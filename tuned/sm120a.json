@@ -24,7 +24,7 @@
       "splitk_max_s": 8,
       "splitk_tile_ratio_num": 1,
       "splitk_tile_ratio_den": 2,
-      "raster_swizzle_log2": 0,
+      "raster_swizzle_log2": 3,
       "batch_invariant": 0,
       "force_route": -1,
       "pdl_enabled": 1
@@ -44,7 +44,7 @@
       "splitk_max_s": 8,
       "splitk_tile_ratio_num": 1,
       "splitk_tile_ratio_den": 2,
-      "raster_swizzle_log2": 0,
+      "raster_swizzle_log2": 3,
       "batch_invariant": 0,
       "force_route": -1,
       "pdl_enabled": 1
