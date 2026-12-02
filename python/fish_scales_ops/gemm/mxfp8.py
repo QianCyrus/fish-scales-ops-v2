@@ -1,0 +1,1030 @@
+"""1x32 MXFP8 ops (dense, quantize, grouped MoE, routing, combine) for sm_120/sm_121."""
+from __future__ import annotations
+
+import dataclasses
+
+import torch
+
+from .._arch import sm_major
+from .._core.config import get_config
+from .._core.device_ctx import current_device_ctx
+from .._core.workspace import caching_allocator_upper_bound
+from . import _epilogue
+
+
+def _sm_count(device=None) -> int:
+    return max(1, current_device_ctx(device).sm_count)
+
+
+def _require_mxfp8_arch() -> None:
+    if sm_major() not in (10, 12):
+        raise NotImplementedError(
+            "linear_mxfp8 / quantize_1x32_fp8 need sm_100/sm_103 (B200/B300) "
+            "or sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use "
+            "linear_fp8 + quantize_1x128_fp8 / quantize_128x128_fp8."
+        )
+
+
+_require_sm120 = _require_mxfp8_arch
+
+
+def _require_prequant_aligned(op: str, name: str, t: torch.Tensor) -> None:
+    if t.numel() > 0 and t.data_ptr() % 16 != 0:
+        raise ValueError(
+            f"{op}: {name}'s data pointer is {t.data_ptr() % 16} bytes past a 16-byte boundary; the pre-quantized "
+            f"activation and its scale must be 16-byte aligned on every route. Pass a tensor of its own (e.g. "
+            f".clone()), or a view that starts at a multiple of 16 bytes"
+        )
+
+
+def _require_weight_aligned(op: str, name: str, t: torch.Tensor) -> None:
+    if t.numel() > 0 and t.data_ptr() % 16 != 0:
+        raise ValueError(
+            f"{op}: {name}'s data pointer is {t.data_ptr() % 16} bytes past a 16-byte boundary; the weight and its "
+            f"scale must be 16-byte aligned on every route (every tensor fso.dense.prepare_weight returns is). Pass a "
+            f"tensor of its own (e.g. .clone()), or a view that starts at a multiple of 16 bytes"
+        )
+
+
+def linear_mxfp8(
+    x_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sx: torch.Tensor,
+    sw: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    activation: str | None = None,
+) -> torch.Tensor:
+    _require_mxfp8_arch()
+    _require_prequant_aligned("linear_mxfp8", "x_fp8", x_fp8)
+    _require_prequant_aligned("linear_mxfp8", "sx", sx)
+    if x_fp8.numel() > 0:
+        _require_weight_aligned("linear_mxfp8", "w_fp8", w_fp8)
+        _require_weight_aligned("linear_mxfp8", "sw", sw)
+    x_fp8 = x_fp8.contiguous()
+    epilogue = None
+    if bias is not None or residual is not None or activation is not None:
+        epilogue = _epilogue.make(
+            "linear_mxfp8",
+            m=int(x_fp8.shape[0]) if x_fp8.dim() == 2 else -1,
+            n=int(w_fp8.shape[0]),
+            device=w_fp8.device,
+            bias=bias,
+            residual=residual,
+            activation=activation,
+        )
+        r = torch.ops.fish_scales_ops.sm120_smallm_rules(
+            int(x_fp8.shape[0]), int(w_fp8.shape[0]), int(w_fp8.shape[1]), _sm_count(w_fp8.device)
+        )
+        _epilogue.require("sm120.smallm" if r[0] else "sm120.mxfp8", epilogue, "linear_mxfp8")
+    return torch.ops.fish_scales_ops.linear_mxfp8_raw(
+        x_fp8.contiguous(),
+        w_fp8.contiguous(),
+        sx.contiguous() if sx.is_contiguous() else sx,
+        sw.contiguous() if sw.is_contiguous() else sw,
+        *(() if epilogue is None else _epilogue.raw_args(epilogue)),
+    )
+
+
+def quantize_1x32_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_mxfp8_arch()
+    return torch.ops.fish_scales_ops.quantize_1x32_packed(x.contiguous(), True)
+
+
+def silu_chunk_mul_quantize_1x32_fp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_mxfp8_arch()
+    return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32(gu.contiguous(), True)
+
+
+def _require_grouped_arch() -> None:
+    if sm_major() not in (10, 12):
+        raise NotImplementedError(
+            "the grouped MXFP8 (MoE) path needs sm_100/sm_103 (B200/B300) or "
+            "sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use the "
+            "block-FP8 grouped surface (linear_fp8_grouped_masked / "
+            "moe_layer_fp8_sm90) — Hopper has no MXFP8 hardware."
+        )
+
+
+_require_sm120_grouped = _require_grouped_arch
+
+
+def linear_mxfp8_grouped_masked(
+    a_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sw: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+    max_active_groups: int = 0,
+    slot_to_expert: torch.Tensor | None = None,
+    problem_shapes: torch.Tensor | None = None,
+) -> torch.Tensor:
+    _require_grouped_arch()
+    return torch.ops.fish_scales_ops.linear_mxfp8_grouped_masked(
+        a_fp8, w_fp8, sa, sw, masked_m, expected_m, max_active_groups, slot_to_expert, problem_shapes
+    )
+
+
+def linear_mxfp8_grouped_masked_swiglu(
+    a_fp8: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sw13: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+    max_active_groups: int = 0,
+    slot_to_expert: torch.Tensor | None = None,
+    problem_shapes: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if sm_major() not in (10, 12):
+        raise NotImplementedError(
+            f"linear_mxfp8_grouped_masked_swiglu needs sm_100/sm_103 (B200 / B300) or sm_120/121; this device "
+            f"is sm_{sm_major()}0, which has no MXFP8 hardware. On sm_90 use the block-FP8 grouped surface."
+        )
+    return torch.ops.fish_scales_ops.linear_mxfp8_grouped_masked_swiglu(
+        a_fp8, w13_fp8, sa, sw13, masked_m, expected_m, max_active_groups, slot_to_expert, problem_shapes
+    )
+
+
+def mxfp8_grouped_swiglu_fused_route(
+    m_cap: int,
+    n_w: int,
+    k: int,
+    num_groups: int,
+    max_active_groups: int = 0,
+    compact: bool = False,
+    expected_m: int = 0,
+) -> bool:
+    return bool(
+        torch.ops.fish_scales_ops.mxfp8_grouped_swiglu_fused_route(
+            m_cap, n_w, k, num_groups, max_active_groups, compact, int(expected_m)
+        )
+    )
+
+
+def mxfp8_grouped_swiglu_available(n_w: int, k: int) -> bool:
+    return bool(torch.ops.fish_scales_ops.mxfp8_grouped_swiglu_available(n_w, k))
+
+
+def mxfp8_grouped_slot_possible(
+    m_cap: int,
+    n_w: int,
+    k: int,
+    num_groups: int,
+    max_active_groups: int = 0,
+    fused_swiglu: bool = False,
+    compact: bool = False,
+    expected_m: int = 0,
+) -> bool:
+    return bool(
+        torch.ops.fish_scales_ops.mxfp8_grouped_slot_possible(
+            m_cap, n_w, k, num_groups, max_active_groups, fused_swiglu, compact, int(expected_m)
+        )
+    )
+
+
+def mxfp8_grouped_problem_shapes_consumed(
+    m_cap: int,
+    n_w: int,
+    k: int,
+    num_groups: int,
+    max_active_groups: int = 0,
+    fused_swiglu: bool = False,
+    compact: bool = False,
+    expected_m: int = 0,
+) -> bool:
+    return bool(
+        torch.ops.fish_scales_ops.mxfp8_grouped_problem_shapes_consumed(
+            m_cap, n_w, k, num_groups, max_active_groups, fused_swiglu, compact, int(expected_m)
+        )
+    )
+
+
+def _w13_interleave_perm(two_inter: int, device: torch.device) -> torch.Tensor:
+    inter = two_inter // 2
+    perm = torch.empty(two_inter, dtype=torch.long, device=device)
+    idx = torch.arange(inter, dtype=torch.long, device=device)
+    perm[0::2] = idx
+    perm[1::2] = inter + idx
+    return perm
+
+
+def _sm100_atom_word_index(rows: torch.Tensor, num_kp: int) -> torch.Tensor:
+    r = rows % 128
+    base = (rows // 128) * (num_kp * 128) + (r % 32) * 4 + (r // 32)
+    kp = torch.arange(num_kp, dtype=torch.long, device=rows.device)
+    return base[:, None] + kp[None, :] * 128
+
+
+def interleave_w13_fp8(
+    w13_fp8: torch.Tensor,
+    sw13: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if sm_major() not in (10, 12):
+        raise NotImplementedError(
+            f"interleave_w13_fp8 targets the fused FC1 weight layout of sm_100/sm_103 and sm_120/121; "
+            f"this device is sm_{sm_major()}0, which has no fused FC1 and no use for the interleaved order."
+        )
+    if w13_fp8.dim() != 3:
+        raise ValueError("w13_fp8 must be [G, 2*I, K]")
+    g, two_inter, k = w13_fp8.shape
+    if two_inter % 2 != 0 or (two_inter // 2) % 128 != 0:
+        raise ValueError("w13_fp8.size(1) must be 2*I with I a multiple of 128")
+    if k % 128 != 0:
+        raise ValueError("K must be a multiple of 128")
+    num_kp = k // 128
+    if sw13.numel() != g * two_inter * num_kp:
+        raise ValueError("sw13 must hold G * 2*I * K/128 int32 words")
+
+    perm = _w13_interleave_perm(two_inter, w13_fp8.device)
+    w_out = w13_fp8.index_select(1, perm).contiguous()
+
+    if sm_major() == 12:
+        s_out = sw13.reshape(g, num_kp, two_inter).index_select(2, perm.to(sw13.device)).contiguous()
+        return w_out, s_out.reshape(sw13.shape)
+
+    dst = _sm100_atom_word_index(torch.arange(two_inter, dtype=torch.long, device=sw13.device), num_kp).reshape(-1)
+    src = _sm100_atom_word_index(perm.to(sw13.device), num_kp).reshape(-1)
+    s_flat = sw13.reshape(g, -1)
+    s_out = torch.empty_like(s_flat)
+    s_out[:, dst] = s_flat[:, src]
+    return w_out, s_out.reshape(sw13.shape)
+
+
+def _ue8m0_scale_handle(sf: torch.Tensor, row_perm: torch.Tensor | None = None) -> torch.Tensor:
+    _require_grouped_arch()
+    if sf.dtype != torch.uint8 or sf.dim() != 3 or int(sf.shape[2]) % 4 != 0:
+        raise ValueError(
+            f"_ue8m0_scale_handle: sf must be uint8 [G, N, K/32] with K % 128 == 0, got {sf.dtype} {list(sf.shape)}"
+        )
+    g, n, kb = int(sf.shape[0]), int(sf.shape[1]), int(sf.shape[2]) // 4
+    s = sf.contiguous()
+    if s.storage_offset() % 4 != 0:
+        s = s.clone()
+    words = s.view(torch.int32)
+    if row_perm is not None:
+        words = words.index_select(1, row_perm.to(device=words.device, dtype=torch.long))
+    if sm_major() == 12:
+        return words.transpose(1, 2).contiguous()
+    n_pad = (n + 127) // 128 * 128
+    out = torch.zeros(g, n_pad * kb, dtype=torch.int32, device=sf.device)
+    dst = _sm100_atom_word_index(torch.arange(n, dtype=torch.long, device=sf.device), kb).reshape(-1)
+    out[:, dst] = words.reshape(g, n * kb)
+    return out
+
+
+def quantize_1x32_grouped_gather_fp8(
+    x: torch.Tensor,
+    slot_of_flat: torch.Tensor,
+    topk: int,
+    num_groups: int,
+    m_cap: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_grouped_arch()
+    return torch.ops.fish_scales_ops.quantize_1x32_grouped_gather(
+        x.contiguous(), slot_of_flat, topk, num_groups, m_cap, True
+    )
+
+
+def silu_chunk_mul_quantize_1x32_grouped_fp8(
+    gu: torch.Tensor,
+    slot_of_flat: torch.Tensor,
+    pairwise: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_grouped_arch()
+    if pairwise and sm_major() not in (10, 12):
+        raise NotImplementedError(
+            f"silu_chunk_mul_quantize_1x32_grouped_fp8(pairwise=True) targets the interleaved gate_up "
+            f"layout of the architectures that have a fused FC1 (sm_100/sm_103 and sm_120/121); this "
+            f"device is sm_{sm_major()}0."
+        )
+    return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, pairwise)
+
+
+_FUSED_COMBINE_SLAB_BYTES = 96 * 1024 * 1024
+
+
+def moe_layer_fused_combine_engages_sm120(m: int, topk: int, hidden: int) -> bool:
+    return m * topk * hidden * 2 >= _FUSED_COMBINE_SLAB_BYTES
+
+
+def linear_mxfp8_grouped_masked_combine(
+    a_fp8: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sw2: torch.Tensor,
+    masked_m: torch.Tensor,
+    row_map: torch.Tensor,
+    weight_of_slot: torch.Tensor,
+    out: torch.Tensor,
+    expected_m: int,
+    max_active_groups: int = 0,
+) -> torch.Tensor:
+    _require_grouped_arch()
+    if sm_major() != 12:
+        raise NotImplementedError(
+            f"linear_mxfp8_grouped_masked_combine is the sm_120/121 fused-combine FC2; this device is sm_{sm_major()}0."
+        )
+    return torch.ops.fish_scales_ops.linear_mxfp8_grouped_masked_combine(
+        a_fp8, w2_fp8, sa, sw2, masked_m, row_map, weight_of_slot, out, int(expected_m), int(max_active_groups)
+    )
+
+
+def quantize_1x32_grouped_gather_out_fp8(
+    x: torch.Tensor,
+    slot_of_flat: torch.Tensor,
+    topk: int,
+    num_groups: int,
+    m_cap: int,
+    x_q: torch.Tensor,
+    packed: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_grouped_arch()
+    torch.ops.fish_scales_ops.quantize_1x32_grouped_gather_out(
+        x.contiguous(), slot_of_flat, int(topk), int(num_groups), int(m_cap), True, x_q, packed
+    )
+    return x_q, packed
+
+
+def silu_chunk_mul_quantize_1x32_grouped_out_fp8(
+    gu: torch.Tensor,
+    slot_of_flat: torch.Tensor,
+    dq: torch.Tensor,
+    sd: torch.Tensor,
+    pairwise: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_grouped_arch()
+    if pairwise and sm_major() not in (10, 12):
+        raise NotImplementedError(
+            f"silu_chunk_mul_quantize_1x32_grouped_out_fp8(pairwise=True) targets the interleaved gate_up "
+            f"layout of the architectures that have a fused FC1 (sm_100/sm_103 and sm_120/121); this "
+            f"device is sm_{sm_major()}0."
+        )
+    torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, pairwise, dq, sd)
+    return dq, sd
+
+
+def linear_mxfp8_grouped_compact(
+    a_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sw: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor,
+    m_cap: int,
+    expected_m: int,
+    max_active_groups: int,
+    slot_to_expert: torch.Tensor | None = None,
+    problem_shapes: torch.Tensor | None = None,
+    ptr_arrays: torch.Tensor | None = None,
+    *,
+    d: torch.Tensor,
+    slot_sched: torch.Tensor | None = None,
+    slot_tiles: torch.Tensor | None = None,
+) -> torch.Tensor:
+    _require_grouped_arch()
+    torch.ops.fish_scales_ops.linear_mxfp8_grouped_compact(
+        a_fp8, w_fp8, sa, sw, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups),
+        slot_to_expert, problem_shapes, ptr_arrays, d, slot_sched, slot_tiles,
+    )
+    return d
+
+
+def linear_mxfp8_grouped_compact_swiglu(
+    a_fp8: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sw13: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor,
+    m_cap: int,
+    expected_m: int,
+    max_active_groups: int,
+    slot_to_expert: torch.Tensor | None = None,
+    problem_shapes: torch.Tensor | None = None,
+    ptr_arrays: torch.Tensor | None = None,
+    *,
+    dq: torch.Tensor,
+    sd: torch.Tensor,
+    slot_sched: torch.Tensor | None = None,
+    slot_tiles: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_grouped_arch()
+    torch.ops.fish_scales_ops.linear_mxfp8_grouped_compact_swiglu(
+        a_fp8, w13_fp8, sa, sw13, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups),
+        slot_to_expert, problem_shapes, ptr_arrays, dq, sd, slot_sched, slot_tiles,
+    )
+    return dq, sd
+
+
+def linear_mxfp8_grouped_compact_combine(
+    a_fp8: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sw2: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor,
+    row_map: torch.Tensor,
+    weight_of_slot: torch.Tensor,
+    m_cap: int,
+    expected_m: int,
+    max_active_groups: int,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    _require_grouped_arch()
+    if sm_major() != 12:
+        raise NotImplementedError(
+            f"linear_mxfp8_grouped_compact_combine is the sm_120/121 fused-combine FC2; this device is sm_{sm_major()}0."
+        )
+    torch.ops.fish_scales_ops.linear_mxfp8_grouped_compact_combine(
+        a_fp8, w2_fp8, sa, sw2, masked_m, blk0, row_map, weight_of_slot, int(m_cap), int(expected_m),
+        int(max_active_groups), out,
+    )
+    return out
+
+
+def moe_build_routing(
+    topk_ids: torch.Tensor,
+    num_groups: int,
+    m_cap: int,
+    *,
+    with_slots: bool = False,
+    problem_shapes_for: list[tuple[int, int]] | None = None,
+    topk_w: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    nk: list[int] = []
+    if problem_shapes_for:
+        for pair in problem_shapes_for:
+            n, k = pair
+            nk.extend((int(n), int(k)))
+    masked_m, row_map, slot_of_flat, slot_to_expert, problem_shapes, weight_of_slot = (
+        torch.ops.fish_scales_ops.moe_build_routing(topk_ids, num_groups, m_cap, with_slots, nk, topk_w)
+    )
+    out: tuple[torch.Tensor, ...] = (masked_m, row_map, slot_of_flat)
+    if with_slots:
+        out = out + (slot_to_expert,)
+    if nk:
+        out = out + ([problem_shapes[i] for i in range(problem_shapes.shape[0])],)
+    if topk_w is not None:
+        out = out + (weight_of_slot,)
+    return out
+
+
+def moe_compact_num_blocks(tokens: int, topk: int, num_groups: int) -> int:
+    pairs = int(tokens) * int(topk)
+    return max(1, (pairs + 127 * min(int(num_groups), pairs)) // 128)
+
+
+def moe_build_routing_compact(
+    topk_ids: torch.Tensor,
+    num_groups: int,
+    num_blocks: int | None = None,
+    *,
+    with_slots: bool = False,
+    with_row_map: bool = False,
+    topk_w: torch.Tensor | None = None,
+    problem_shapes_for: list[tuple[int, int]] | None = None,
+    ptr_bases: list | None = None,
+    ptr_strides: list | None = None,
+    with_tiles: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    m, topk = int(topk_ids.shape[0]), int(topk_ids.shape[1])
+    if num_blocks is None:
+        num_blocks = moe_compact_num_blocks(m, topk, num_groups)
+    nk: list[int] = []
+    for pair in problem_shapes_for or ():
+        n, k = pair
+        nk.extend((int(n), int(k)))
+
+    def _flat(items):
+        out = []
+        for x in items or ():
+            if isinstance(x, (list, tuple)):
+                out.extend(x)
+            else:
+                out.append(x)
+        return out
+
+    bases = _flat(ptr_bases)
+    strides = [int(s) for s in _flat(ptr_strides)]
+    return tuple(
+        torch.ops.fish_scales_ops.moe_build_routing_compact(
+            topk_ids, int(num_groups), int(num_blocks), bool(with_slots), bool(with_row_map), topk_w, nk,
+            bases if bases else None, strides, bool(with_tiles),
+        )
+    )
+
+
+def moe_topk_from_logits(
+    logits: torch.Tensor,
+    topk: int,
+    *,
+    renormalize: bool = True,
+    with_shared_gate: bool = False,
+    num_token_non_padded: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops.fish_scales_ops.moe_topk_from_logits(
+        logits, int(topk), bool(renormalize), bool(with_shared_gate), num_token_non_padded, expert_map,
+    )
+
+
+def moe_router_topk(
+    hidden: torch.Tensor,
+    router_weight: torch.Tensor,
+    topk: int,
+    *,
+    renormalize: bool = True,
+    with_shared_gate: bool = False,
+    num_token_non_padded: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logits = torch.nn.functional.linear(hidden, router_weight)
+    return moe_topk_from_logits(
+        logits, topk, renormalize=renormalize, with_shared_gate=with_shared_gate,
+        num_token_non_padded=num_token_non_padded, expert_map=expert_map,
+    )
+
+
+def moe_build_sorted(
+    topk_ids: torch.Tensor,
+    num_groups: int,
+    block_m: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return torch.ops.fish_scales_ops.moe_build_sorted(topk_ids, num_groups, block_m)
+
+
+def moe_combine(
+    dn: torch.Tensor,
+    slot_of_flat: torch.Tensor,
+    topk_w: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    bias_scale: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops.fish_scales_ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)
+
+
+def moe_combine_sorted(
+    dn: torch.Tensor,
+    flat_to_sorted: torch.Tensor,
+    topk_w: torch.Tensor,
+) -> torch.Tensor:
+    return torch.ops.fish_scales_ops.moe_combine_sorted(dn, flat_to_sorted, topk_w)
+
+
+def quantize_moe_weights_1x32_fp8(
+    w: torch.Tensor,
+    w13_interleave: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_grouped_arch()
+    if w.dim() != 3:
+        raise ValueError("w must be [G, N, K]")
+    G, N, K = w.shape
+    if N % 128 != 0 or K % 128 != 0:
+        raise ValueError("N and K must be multiples of 128")
+    if w13_interleave:
+        if sm_major() not in (10, 12):
+            raise NotImplementedError(
+                f"quantize_moe_weights_1x32_fp8(w13_interleave=True) targets the fused FC1 of sm_100/sm_103 and "
+                f"sm_120/121; this device is sm_{sm_major()}0, which has no fused FC1."
+            )
+        if (N // 2) % 128 != 0:
+            raise ValueError("w13_interleave needs N = 2*I with I a multiple of 128")
+        w = w.index_select(1, _w13_interleave_perm(N, w.device))
+    kp = K // 128
+    w_fp8 = torch.empty(G, N, K, device=w.device, dtype=torch.float8_e4m3fn)
+    sw = torch.empty(G, kp, N, device=w.device, dtype=torch.int32)
+    for g in range(G):
+        q, s = torch.ops.fish_scales_ops.quantize_1x32_packed(w[g].contiguous(), True)
+        w_fp8[g].copy_(q)
+        sw[g].copy_(s.t().view(kp, N))
+    return w_fp8, sw
+
+
+# Register the single INTERNAL_FAKED op (verbatim 0.3.0 contract; never in CALLER_FAKED)
+@torch.library.register_fake("fish_scales_ops::linear_mxfp8_grouped_compact_fc1_fc2")
+def _linear_mxfp8_grouped_compact_fc1_fc2_fake(
+    a, w13, sa, sw13, w2, sw2, masked_m, blk0, m_cap, expected_m,
+    max_active_groups, slot_to_expert, slot_sched, dq, sd, dn, slot_tiles=None,
+):
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Mxfp8LayerPlan:
+    m_cap: int
+    expected_m: int
+    max_active_groups: int
+    fused_fc1: bool
+    want_slots: bool
+    want_ps_fc1: bool
+    want_ps_fc2: bool
+    scatter: bool
+    compact: bool = False
+    num_blocks: int = 0
+    rows: int = 0
+    want_tiles: bool = False
+    fused_slot: bool = False
+
+
+_REGION_ALIGN = 1024
+
+
+def _align_up(n: int, a: int) -> int:
+    return (n + a - 1) // a * a
+
+
+@dataclasses.dataclass(frozen=True)
+class _CompactRegion:
+    sh_off: int
+    gu_off: int
+    total: int
+
+
+def _compact_region(plan: _Mxfp8LayerPlan, hidden: int, n_w: int) -> _CompactRegion:
+    r = plan.rows
+    sh_off = _align_up(r * hidden, _REGION_ALIGN)
+    end = sh_off + 4 * r * (hidden // 128)
+    gu_off = -1
+    if not plan.fused_fc1:
+        gu_off = _align_up(end, _REGION_ALIGN)
+        end = gu_off + 2 * r * n_w
+    dn_bytes = 0 if (plan.scatter or plan.fused_slot) else 2 * r * hidden
+    return _CompactRegion(sh_off, gu_off, max(end, dn_bytes))
+
+
+def _mxfp8_layer_plan(
+    m: int, topk: int, num_experts: int, n_w: int, hidden_size: int, inter: int,
+    w13_interleaved: bool, fused_combine: bool,
+) -> _Mxfp8LayerPlan:
+    ops = torch.ops.fish_scales_ops
+    m_cap = (m + 3) // 4 * 4
+    rows = m * topk
+    expected_m = max(1, (rows + num_experts - 1) // num_experts)
+    max_active_groups = min(rows, num_experts)
+    compact = get_config().moe_compact
+    fused_fc1 = bool(w13_interleaved) and bool(
+        ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, expected_m)
+    )
+    scatter = bool(fused_combine) and moe_layer_fused_combine_engages_sm120(m, topk, hidden_size)
+    num_blocks = moe_compact_num_blocks(m, topk, num_experts) if compact else 0
+    r = 128 * (num_blocks + 1) if compact else 0
+    return _Mxfp8LayerPlan(
+        m_cap, expected_m, max_active_groups, fused_fc1, False, False, False, scatter, compact, num_blocks, r, False, False
+    )
+
+
+def _mxfp8_plan_bytes(plan: _Mxfp8LayerPlan, m: int, topk: int, num_experts: int, hidden: int, inter: int) -> int:
+    a = caching_allocator_upper_bound
+    if plan.compact:
+        g, r = num_experts, plan.rows
+        total = a(4 * g) + a(4 * (g + 1)) + a(4 * m * topk)
+        if plan.scatter:
+            total += 2 * a(4 * plan.num_blocks * 128)
+        total += a(_compact_region(plan, hidden, 2 * inter).total)
+        total += a(r * inter) + a(4 * r * (inter // 128))
+        total += a(2 * m * hidden)
+        return total
+    g, mc = num_experts, plan.m_cap
+    total = a(4 * g) + a(4 * g * mc) + a(4 * m * topk)
+    if plan.scatter:
+        total += a(4 * g * mc)
+    total += a(g * mc * hidden) + a(4 * g * mc * (hidden // 128))
+    if not plan.fused_fc1:
+        total += a(2 * g * mc * 2 * inter)
+    total += a(g * mc * inter) + a(4 * g * mc * (inter // 128))
+    if not plan.scatter:
+        total += a(2 * g * mc * hidden)
+    total += a(2 * m * hidden)
+    return total
+
+
+def moe_layer_transient_bytes_mxfp8(
+    tokens: int,
+    num_experts: int,
+    topk: int,
+    hidden: int,
+    inter: int,
+    *,
+    w13_interleaved: bool,
+    fused_combine: bool = False,
+) -> int:
+    _require_grouped_arch()
+    for name, v in (("tokens", tokens), ("num_experts", num_experts), ("topk", topk), ("hidden", hidden), ("inter", inter)):
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise ValueError(f"moe_layer_transient_bytes_mxfp8: {name} must be a non-negative int, got {v!r}")
+    if tokens == 0:
+        return 0
+    if num_experts < 1 or topk < 1 or hidden % 128 or inter % 128:
+        raise ValueError(
+            "moe_layer_transient_bytes_mxfp8: needs num_experts >= 1, topk >= 1 and hidden and inter "
+            f"multiples of 128, got num_experts={num_experts}, topk={topk}, hidden={hidden}, inter={inter}"
+        )
+    plan = _mxfp8_layer_plan(tokens, topk, num_experts, 2 * inter, hidden, inter, w13_interleaved, fused_combine)
+    return _mxfp8_plan_bytes(plan, tokens, topk, num_experts, hidden, inter)
+
+
+def _moe_layer_mxfp8_compact(
+    hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan, *,
+    bias, bias_scale, out, join, w13_interleaved,
+) -> torch.Tensor:
+    ops = torch.ops.fish_scales_ops
+    m = int(hidden.shape[0])
+    num_experts = int(w13_fp8.shape[0])
+    topk = int(topk_ids.shape[1])
+    n_w = int(w13_fp8.shape[1])
+    hsz = int(hidden.shape[1])
+    inter = int(w2_fp8.shape[2])
+    r = plan.rows
+    dev = hidden.device
+    fp8 = torch.float8_e4m3fn
+
+    reg = _compact_region(plan, hsz, n_w)
+    region = torch.empty(reg.total, device=dev, dtype=torch.uint8)
+    hq = region[: r * hsz].view(fp8).view(1, r, hsz)
+    sh = region[reg.sh_off : reg.sh_off + 4 * r * (hsz // 128)].view(torch.int32).view(1, hsz // 128, r)
+    gu = None if plan.fused_fc1 else (
+        region[reg.gu_off : reg.gu_off + 2 * r * n_w].view(torch.bfloat16).view(1, r, n_w)
+    )
+    dq = torch.empty(1, r, inter, device=dev, dtype=fp8)
+    sd = torch.empty(1, inter // 128, r, device=dev, dtype=torch.int32)
+    dn = None if plan.scatter else region[: 2 * r * hsz].view(torch.bfloat16).view(1, r, hsz)
+
+    masked_m, blk0, slot_of_flat, _slots, _shapes, _ptrs, row_map, weight_of_slot, _sched, _tiles = (
+        ops.moe_build_routing_compact(
+            topk_ids, num_experts, plan.num_blocks, False, plan.scatter,
+            topk_w if plan.scatter else None, [], None, [], False,
+        )
+    )
+    ops.quantize_1x32_grouped_gather_out(hidden, slot_of_flat, topk, 1, r, True, hq, sh)
+    a1 = hq.view(r, hsz)
+    if plan.fused_fc1:
+        ops.linear_mxfp8_grouped_compact_swiglu(
+            a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
+            None, None, None, dq.view(r, inter), sd, None, None,
+        )
+    else:
+        ops.linear_mxfp8_grouped_compact(
+            a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
+            None, None, None, gu.view(r, n_w), None, None,
+        )
+        ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, w13_interleaved, dq, sd)
+    a2 = dq.view(r, inter)
+    if plan.scatter:
+        dst = out if out is not None else torch.empty(m, hsz, device=dev, dtype=torch.bfloat16)
+        if join is not None:
+            join()
+        if bias is None:
+            dst.zero_()
+        elif bias_scale is None:
+            dst.copy_(bias)
+        else:
+            torch.mul(bias, bias_scale.unsqueeze(1), out=dst)
+        ops.linear_mxfp8_grouped_compact_combine(
+            a2, w2_fp8, sd, sw2, masked_m, blk0, row_map, weight_of_slot, plan.m_cap, plan.expected_m,
+            plan.max_active_groups, dst,
+        )
+        return dst
+    ops.linear_mxfp8_grouped_compact(
+        a2, w2_fp8, sd, sw2, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
+        None, None, None, dn.view(r, hsz), None, None,
+    )
+    if join is not None:
+        join()
+    return ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)
+
+
+def _moe_layer_mxfp8(
+    hidden: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    sw13: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    sw2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    bias_scale: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    join=None,
+    w13_interleaved: bool = False,
+    fused_combine: bool = False,
+) -> torch.Tensor:
+    ops = torch.ops.fish_scales_ops
+    m = int(hidden.shape[0])
+    if m == 0:
+        return out if out is not None else torch.empty_like(hidden)
+    num_experts = int(w13_fp8.shape[0])
+    topk = int(topk_ids.shape[1])
+    n_w = int(w13_fp8.shape[1])
+    hidden_size = int(hidden.shape[1])
+    inter = int(w2_fp8.shape[2])
+    plan = _mxfp8_layer_plan(m, topk, num_experts, n_w, hidden_size, inter, w13_interleaved, fused_combine)
+    if plan.compact:
+        return _moe_layer_mxfp8_compact(
+            hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan,
+            bias=bias, bias_scale=bias_scale, out=out, join=join, w13_interleaved=w13_interleaved,
+        )
+    if plan.scatter:
+        masked_m, row_map, slot_of_flat, _slots, _shapes, weight_of_slot = ops.moe_build_routing(
+            topk_ids, num_experts, plan.m_cap, False, [], topk_w
+        )
+    else:
+        masked_m, row_map, slot_of_flat, _slots, _shapes, _w = ops.moe_build_routing(
+            topk_ids, num_experts, plan.m_cap
+        )
+    hq, sh = ops.quantize_1x32_grouped_gather(hidden, slot_of_flat, topk, num_experts, plan.m_cap)
+    if plan.fused_fc1:
+        dq, sd = ops.linear_mxfp8_grouped_masked_swiglu(
+            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, None, None
+        )
+    else:
+        gu = ops.linear_mxfp8_grouped_masked(
+            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, None, None
+        )
+        dq, sd = ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, w13_interleaved)
+    if plan.scatter:
+        dst = out if out is not None else torch.empty(m, hidden_size, device=hidden.device, dtype=torch.bfloat16)
+        if join is not None:
+            join()
+        if bias is None:
+            dst.zero_()
+        elif bias_scale is None:
+            dst.copy_(bias)
+        else:
+            torch.mul(bias, bias_scale.unsqueeze(1), out=dst)
+        return ops.linear_mxfp8_grouped_masked_combine(
+            dq, w2_fp8, sd, sw2, masked_m, row_map, weight_of_slot, dst, plan.expected_m, plan.max_active_groups
+        )
+    dn = ops.linear_mxfp8_grouped_masked(
+        dq, w2_fp8, sd, sw2, masked_m, plan.expected_m, plan.max_active_groups, None, None
+    )
+    if join is not None:
+        join()
+    return ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)
+
+
+def moe_layer_mxfp8_sm120(
+    hidden: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    sw13: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    sw2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    bias_scale: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    join=None,
+    w13_interleaved: bool = False,
+    fused_combine: bool = False,
+) -> torch.Tensor:
+    _require_grouped_arch()
+    if sm_major() != 12:
+        raise NotImplementedError(
+            f"moe_layer_mxfp8_sm120 is the sm_120/121 grouped MXFP8 MoE layer; this device is sm_{sm_major()}0."
+        )
+    if hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
+        raise ValueError("hidden must be bf16 [M, HIDDEN]")
+    if w13_fp8.dim() != 3 or w2_fp8.dim() != 3:
+        raise ValueError("w13_fp8 must be [E, 2*INTER, HIDDEN] and w2_fp8 [E, HIDDEN, INTER]")
+    if topk_ids.dim() != 2 or topk_w.dim() != 2:
+        raise ValueError("topk_ids and topk_w must be [M, topk]")
+    num_experts = int(w13_fp8.shape[0])
+    two_inter = int(w13_fp8.shape[1])
+    hidden_size = int(hidden.shape[1])
+    inter = int(w2_fp8.shape[2])
+    if w2_fp8.shape[0] != num_experts:
+        raise ValueError("w13_fp8 and w2_fp8 must hold the same expert count")
+    if two_inter != 2 * inter:
+        raise ValueError("w13_fp8 must have 2*INTER rows per expert, INTER from w2_fp8")
+    if w13_fp8.shape[2] != hidden_size or w2_fp8.shape[1] != hidden_size:
+        raise ValueError("w13_fp8 and w2_fp8 must both be contracted over HIDDEN")
+    m = int(hidden.shape[0])
+    topk = int(topk_ids.shape[1])
+    if int(topk_w.shape[0]) != m or int(topk_ids.shape[0]) != m:
+        raise ValueError("topk_ids and topk_w must have one row per token of hidden")
+    if int(topk_w.shape[1]) != topk:
+        raise ValueError("topk_ids and topk_w must have the same topk")
+    if topk_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("topk_ids must be int32 or int64")
+
+    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    wts = (topk_w if topk_w.dtype == torch.float32 else topk_w.to(torch.float32)).contiguous()
+    x = hidden if hidden.is_contiguous() else hidden.contiguous()
+    if bias is not None and (bias.dim() != 2 or bias.shape[0] != m or bias.shape[1] != hidden_size):
+        raise ValueError("bias must be [M, HIDDEN]")
+    if bias_scale is not None and bias_scale.numel() != m:
+        raise ValueError("bias_scale must have one entry per token")
+    if out is not None and (out.dim() != 2 or out.shape[0] != m or out.shape[1] != hidden_size or out.dtype != torch.bfloat16):
+        raise ValueError("out must be bf16 [M, HIDDEN]")
+    return _moe_layer_mxfp8(
+        x, w13_fp8, sw13, w2_fp8, sw2, ids, wts,
+        bias=bias, bias_scale=bias_scale, out=out, join=join,
+        w13_interleaved=w13_interleaved, fused_combine=fused_combine,
+    )
+
+
+def _moe_block_overlap_enabled() -> bool:
+    """Kept with exact name for contracts/0.3.0/tests/test_env_knobs.py compatibility."""
+    return get_config().moe_block_overlap
+
+
+def _shared_expert_mxfp8_sm120(hidden, w13_fp8, sw13, w2_fp8, sw2):
+    ops = torch.ops.fish_scales_ops
+    xq, sx = ops.quantize_1x32_packed(hidden, True)
+    gu = ops.linear_mxfp8_raw(xq, w13_fp8, sx, sw13)
+    hq, sh = ops.silu_chunk_mul_quantize_1x32(gu, True)
+    return ops.linear_mxfp8_raw(hq, w2_fp8, sh, sw2)
+
+
+def moe_block_mxfp8_sm120(
+    hidden: torch.Tensor,
+    router_weight: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    sw13: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    sw2: torch.Tensor,
+    *,
+    topk: int,
+    renormalize: bool = True,
+    num_token_non_padded: torch.Tensor | None = None,
+    expert_map: torch.Tensor | None = None,
+    shared_w13_fp8: torch.Tensor | None = None,
+    shared_sw13: torch.Tensor | None = None,
+    shared_w2_fp8: torch.Tensor | None = None,
+    shared_sw2: torch.Tensor | None = None,
+    shared_gate_in_router: bool = False,
+    w13_interleaved: bool = False,
+    fused_combine: bool = False,
+    shared_out: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    overlap_shared: bool | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    _require_grouped_arch()
+    if sm_major() != 12:
+        raise NotImplementedError(
+            f"moe_block_mxfp8_sm120 is the sm_120/121 MoE block; this device is sm_{sm_major()}0."
+        )
+    if hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
+        raise ValueError("hidden must be bf16 [M, HIDDEN]")
+    if router_weight.dim() != 2 or router_weight.dtype != torch.bfloat16:
+        raise ValueError("router_weight must be bf16 [num_experts(+1), HIDDEN]")
+    if router_weight.shape[1] != hidden.shape[1]:
+        raise ValueError("router_weight must contract over HIDDEN")
+    has_shared_weights = shared_w13_fp8 is not None
+    if has_shared_weights and shared_out is not None:
+        raise ValueError("pass either the shared expert's weights (the block runs it) or shared_out (the caller ran it), not both")
+    if has_shared_weights and (shared_sw13 is None or shared_w2_fp8 is None or shared_sw2 is None):
+        raise ValueError("the shared expert needs all four of its weight and scale tensors")
+    num_experts = int(router_weight.shape[0]) - (1 if shared_gate_in_router else 0)
+    num_local = int(w13_fp8.shape[0])
+    if expert_map is None and num_local != num_experts:
+        raise ValueError(
+            f"the router selects over {num_experts} experts but this rank holds {num_local}; "
+            f"an expert-parallel rank must pass expert_map (int32 [num_experts + 1]) so the ids "
+            f"are remapped to its own range"
+        )
+    inter = int(w2_fp8.shape[2])
+    if inter % 128 != 0:
+        raise ValueError(
+            f"INTER per rank is {inter}, which is not a multiple of 128: the 1x32 scale layout "
+            f"blocks the K dimension by 128, so a tensor-parallel split has to keep INTER/tp a multiple of 128"
+        )
+    m = int(hidden.shape[0])
+    x = hidden if hidden.is_contiguous() else hidden.contiguous()
+
+    ids, weights, gate = moe_router_topk(
+        x, router_weight, topk, renormalize=renormalize,
+        with_shared_gate=shared_gate_in_router,
+        num_token_non_padded=num_token_non_padded, expert_map=expert_map,
+    )
+    if shared_gate_in_router:
+        shared_gate = gate
+    join = None
+    if has_shared_weights and m > 0:
+        overlap = _moe_block_overlap_enabled() if overlap_shared is None else bool(overlap_shared)
+        if overlap:
+            current = torch.cuda.current_stream(device=x.device)
+            side = current_device_ctx(x.device).get_side_stream()
+            side.wait_stream(current)
+            with torch.cuda.stream(side):
+                shared_out = _shared_expert_mxfp8_sm120(x, shared_w13_fp8, shared_sw13, shared_w2_fp8, shared_sw2)
+            shared_out.record_stream(current)
+            join = lambda: current.wait_stream(side)  # noqa: E731
+        else:
+            shared_out = _shared_expert_mxfp8_sm120(x, shared_w13_fp8, shared_sw13, shared_w2_fp8, shared_sw2)
+    if shared_out is None and shared_gate is not None:
+        raise ValueError("shared_gate needs a shared expert output to scale")
+
+    return moe_layer_mxfp8_sm120(
+        x, w13_fp8, sw13, w2_fp8, sw2, ids, weights,
+        bias=shared_out, bias_scale=shared_gate, out=out,
+        join=join, w13_interleaved=w13_interleaved, fused_combine=fused_combine,
+    )

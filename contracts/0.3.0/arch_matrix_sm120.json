@@ -1,0 +1,158 @@
+{
+  "device": "NVIDIA GeForce RTX 5090",
+  "probes": {
+    "attention.flash_attn_fwd": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "attention.mxfp8_fwd": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_bf16": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(f32_scales)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8_grouped_masked": {
+      "exc_type": "NotImplementedError",
+      "message": "linear_fp8_grouped_masked is the sm_90 (H200) grouped path; sm_120 uses the MXFP8 grouped path",
+      "status": "error"
+    },
+    "compat.linear_qx": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.moe_layer_fp8_sm90": {
+      "exc_type": "NotImplementedError",
+      "message": "moe_layer_fp8_sm90 is the sm_90 (H200) grouped path",
+      "status": "error"
+    },
+    "compat.quantize_128x128_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_fp8_packed": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x32_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.repack_fp8_act_scales": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.repack_fp8_wgt_scales": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.silu_chunk_mul_quantize_1x32_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.linear(bf16)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear_quantized(bf16)": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.prepare_weight(bsfp8)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.prepare_weight(mxfp4)": {
+      "exc_type": "NotImplementedError",
+      "message": "fso.dense.prepare_weight: format 'mxfp4' is not served by fish_scales_ops on any architecture, and this device (sm_120) serves 'bsfp8', 'mxfp8'. A bf16 weight is quantized at load time with format='bsfp8' or, on sm_100/sm_103 and sm_120/sm_",
+      "status": "error"
+    },
+    "dense.prepare_weight(mxfp8)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.quantize_activation": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.supported(bsfp8)": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "dense.supported(mxfp4)": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "dense.supported(mxfp8)": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "moe.layer(mxfp8)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "moe.prepare_experts(bsfp8_bf16)": {
+      "exc_type": "ValueError",
+      "message": "fso.moe.prepare_experts (format 'bsfp8', sm_120): w13 must be float8_e4m3fn, got torch.bfloat16; bf16 experts are format='mxfp8'",
+      "status": "error"
+    },
+    "moe.prepare_experts(mxfp8)": {
+      "return_type": "MoeExperts",
+      "status": "ok"
+    },
+    "moe.supported(bsfp8)": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "moe.supported(mxfp8)": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "moe.transient_bytes": {
+      "return_type": "int",
+      "status": "ok"
+    },
+    "ops.jit_compiler_sm90": {
+      "exc_type": "RuntimeError",
+      "message": "[blockscale_gemm][ERROR] /home/aniya/fso-030-kit/csrc/gemm/include/blockscale_gemm/arch/sm90/fp8/jit/deep_gemm/jit_utils.cuh:177: sm_90 JIT: cannot load the bundled NVRTC builtins library /home/aniya/fso-030-kit/python/fish_scales_ops/_nvrt",
+      "status": "error"
+    },
+    "ops.mxfp8_dense_route_sm120": {
+      "return_type": "list",
+      "status": "ok"
+    },
+    "ops.mxfp8_dense_smallm_route_sm120": {
+      "return_type": "list",
+      "status": "ok"
+    },
+    "ops.mxfp8_grouped_problem_shapes_consumed": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "ops.mxfp8_grouped_slot_possible": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "ops.mxfp8_grouped_swiglu_available": {
+      "return_type": "bool",
+      "status": "ok"
+    },
+    "ops.sm120_smallm_rules": {
+      "return_type": "list",
+      "status": "ok"
+    }
+  },
+  "sm": [
+    12,
+    0
+  ]
+}

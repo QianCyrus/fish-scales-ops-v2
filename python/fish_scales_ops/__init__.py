@@ -1,0 +1,41 @@
+"""fish-scales-ops — CuTe-DSL + AOT block-scaled FP8 / MXFP8 dense GEMM, MoE layer
+and Flash Attention (Phase 1: RTX 5090 / sm_120).
+
+Public surface matches fish-scales-ops 0.3.0 verbatim:
+    fso.__all__ == ["dense", "moe", "attention", "compat", "build_info"]
+"""
+from __future__ import annotations
+
+import copy
+
+import torch  # noqa: F401
+
+from . import _build_info
+
+_BUILD_INFO = _build_info.read()
+_build_info.check_torch(_BUILD_INFO)
+
+# Register all 55 raw ops in pure Python via torch.library ("Combination B").
+# Zero C++ libtorch extension, zero `import cutlass`, zero `import tvm_ffi` at import time.
+from ._ops import register as _register_ops  # noqa: E402
+
+_register_ops.register_all()
+
+from . import attention, compat, dense, gemm, moe  # noqa: E402
+
+__all__ = ["dense", "moe", "attention", "compat", "build_info"]
+
+__version__ = "0.4.0"  # keep in step with python/pyproject.toml
+
+
+def build_info() -> dict:
+    """How this copy of fish_scales_ops was built, as a new dict on every call."""
+    if _BUILD_INFO is None:
+        return {
+            "source_build": True,
+            "version": __version__,
+            "torch": str(torch.__version__),
+            "backend": "cutedsl_aot_tvm_ffi",
+            "arch_list": ["sm_120a"],
+        }
+    return copy.deepcopy(_BUILD_INFO)

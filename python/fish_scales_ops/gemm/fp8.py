@@ -1,0 +1,287 @@
+"""1x128 / 128x128 FP8 ops — quantize, GEMM, scale repack, and sm_90 compat helpers."""
+from __future__ import annotations
+
+import os
+
+import torch
+
+from .._arch import sm_major
+from .._core.config import get_config
+from . import _epilogue
+
+
+def _sm90_act_scale(sx: torch.Tensor) -> torch.Tensor:
+    if sx.dim() == 2 and sx.shape[1] > 1 and sx.stride() == (1, sx.shape[0]):
+        mp, kb = sx.shape
+        return sx.t().view(kb * mp).view(mp, kb)
+    return sx.contiguous()
+
+
+def linear_fp8(
+    x_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sx: torch.Tensor,
+    sw: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    activation: str | None = None,
+) -> torch.Tensor:
+    major = sm_major()
+    if major == 9 and (sx.dtype != torch.float32 or sw.dtype != torch.float32):
+        raise ValueError(
+            "linear_fp8 on sm_90 takes FP32 scales from quantize_1x128_fp8 / quantize_128x128_fp8; "
+            f"got sx {sx.dtype} and sw {sw.dtype}. The int32 pre-packed scales are the Blackwell "
+            "(sm_100/103, sm_120/121) layout."
+        )
+    epilogue = None
+    if bias is not None or residual is not None or activation is not None:
+        m = int(x_fp8.shape[0]) if x_fp8.dim() == 2 else -1
+        epilogue = _epilogue.make(
+            "linear_fp8",
+            m=m,
+            n=int(w_fp8.shape[0]),
+            device=w_fp8.device,
+            bias=bias,
+            residual=residual,
+            activation=activation,
+        )
+        _epilogue.require("sm120.fp8" if major == 12 else "sm90", epilogue, "linear_fp8")
+    return torch.ops.fish_scales_ops.linear_fp8(
+        x_fp8.contiguous(),
+        w_fp8.contiguous(),
+        _sm90_act_scale(sx) if major == 9 else sx.contiguous(),
+        sw.contiguous(),
+        *(() if epilogue is None else _epilogue.raw_args(epilogue)),
+    )
+
+
+def quantize_1x128_fp8(
+    x: torch.Tensor,
+    use_ue8m0: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if use_ue8m0 is None:
+        use_ue8m0 = sm_major() >= 10
+    return torch.ops.fish_scales_ops.quantize_1x128(x.contiguous(), use_ue8m0)
+
+
+def _require_blackwell_scale_layout(name: str) -> None:
+    major = sm_major()
+    if major < 10:
+        raise NotImplementedError(
+            f"{name} produces the int32 UE8M0 scale layout of the Blackwell GEMMs "
+            f"(sm_100/103, sm_120/121); this device is sm_{major}x. On sm_90 pass the FP32 "
+            "scales of quantize_1x128_fp8 / quantize_128x128_fp8 to linear_fp8 directly."
+        )
+
+
+def quantize_1x128_fp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    _require_blackwell_scale_layout("quantize_1x128_fp8_packed")
+    return torch.ops.fish_scales_ops.quantize_1x128_packed(x.contiguous(), True)
+
+
+def quantize_128x128_fp8(
+    w: torch.Tensor,
+    use_ue8m0: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if use_ue8m0 is None:
+        use_ue8m0 = sm_major() >= 10
+    return torch.ops.fish_scales_ops.quantize_128x128(w.contiguous(), use_ue8m0)
+
+
+def repack_fp8_act_scales(sx_f32: torch.Tensor) -> torch.Tensor:
+    _require_blackwell_scale_layout("repack_fp8_act_scales")
+    return torch.ops.fish_scales_ops.repack_fp8_act_scales(sx_f32.contiguous())
+
+
+def repack_fp8_wgt_scales(sw_f32: torch.Tensor) -> torch.Tensor:
+    _require_blackwell_scale_layout("repack_fp8_wgt_scales")
+    return torch.ops.fish_scales_ops.repack_fp8_wgt_scales(sw_f32.contiguous())
+
+
+def linear_qx(
+    x_bf16: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sw: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    activation: str | None = None,
+) -> torch.Tensor:
+    epilogue = None
+    if bias is not None or residual is not None or activation is not None:
+        major = sm_major()
+        epilogue = _epilogue.make(
+            "linear_qx",
+            m=int(x_bf16.shape[0]) if x_bf16.dim() == 2 else -1,
+            n=int(w_fp8.shape[0]),
+            device=w_fp8.device,
+            bias=bias,
+            residual=residual,
+            activation=activation,
+        )
+        if major in (9, 12):
+            _epilogue.require("sm120.fp8" if major == 12 else "sm90", epilogue, "linear_qx")
+        return torch.ops.fish_scales_ops.linear_qx(
+            x_bf16.contiguous(),
+            w_fp8.contiguous(),
+            sw.contiguous(),
+            *_epilogue.raw_args(epilogue),
+        )
+    return torch.ops.fish_scales_ops.linear_qx(
+        x_bf16.contiguous(),
+        w_fp8.contiguous(),
+        sw.contiguous(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# sm_90 grouped compat wrappers (exact signatures & sm_120 refusals)
+# ---------------------------------------------------------------------------
+
+def linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError(
+            "linear_fp8_grouped_masked is the sm_90 (H200) grouped path; "
+            "sm_120 uses the MXFP8 grouped path"
+        )
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m)
+
+
+def quantize_1x128_grouped_gather_sm90(x, slot_of_flat, topk, num_groups, m_cap):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.quantize_1x128_grouped_gather_sm90(
+        x.contiguous(), slot_of_flat, topk, num_groups, m_cap
+    )
+
+
+def silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat)
+
+
+def linear_fp8_grouped_contiguous(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous(
+        a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m
+    )
+
+
+def linear_fp8_grouped_contiguous_swapab(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab(
+        a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
+    )
+
+
+def quantize_1x128_sorted_gather_sm90(x, flat_to_sorted, p_max, topk):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.quantize_1x128_sorted_gather_sm90(x.contiguous(), flat_to_sorted, p_max, topk)
+
+
+def silu_chunk_mul_quantize_1x128_sorted_sm90(gu, flat_to_sorted):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x128_sorted_sm90(gu, flat_to_sorted)
+
+
+def quantize_moe_weights_1x128_fp8_sm90(w):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    if w.dim() != 3:
+        raise ValueError("w must be [G, N, K]")
+    G, N, K = w.shape
+    if N % 128 != 0 or K % 128 != 0:
+        raise ValueError("N and K must be multiples of 128")
+    w_fp8 = torch.empty(G, N, K, device=w.device, dtype=torch.float8_e4m3fn)
+    sw = torch.empty(G, N // 128, K // 128, device=w.device, dtype=torch.float32)
+    for g in range(G):
+        q, s = torch.ops.fish_scales_ops.quantize_128x128(w[g].contiguous(), False)
+        w_fp8[g].copy_(q)
+        sw[g].copy_(s)
+    return w_fp8, sw
+
+
+MOE_SWAP_BLOCK_N_CASCADE = ((12, 16), (24, 32))
+
+
+def moe_swap_ab_block_n(M, num_experts, topk):
+    forced = os.environ.get("FSO_SWAP_BN")
+    if forced is not None:
+        v = int(forced)
+        return None if v == 0 else v
+    rows = int(M) * int(topk) / float(num_experts)
+    for max_rows, block_n in MOE_SWAP_BLOCK_N_CASCADE:
+        if rows <= max_rows:
+            return block_n
+    return None
+
+
+def moe_swap_ab_max_m(num_experts, topk):
+    return (MOE_SWAP_BLOCK_N_CASCADE[-1][0] * int(num_experts)) // int(topk)
+
+
+_SM90_REGION_ALIGN = 1024
+
+
+def _sm90_region(p_max, hidden, inter, fused_fc1):
+    a = _SM90_REGION_ALIGN
+    ld = (p_max + 3) // 4 * 4
+    sh_off = (p_max * hidden + a - 1) // a * a
+    end = sh_off + 4 * (hidden // 128) * ld
+    gu_off = -1
+    if not fused_fc1:
+        gu_off = (end + a - 1) // a * a
+        end = gu_off + 2 * p_max * 2 * inter
+    return sh_off, gu_off, max(end, 2 * p_max * hidden)
+
+
+def _sm90_layer_plan(M, num_experts, topk, hidden, inter):
+    rows = int(M) * int(topk)
+    expected_m = max(1, (rows + num_experts - 1) // num_experts)
+    block_n = moe_swap_ab_block_n(M, num_experts, topk)
+    use_swap = block_n is not None
+    block = block_n if use_swap else 64
+    active_max = min(rows, int(num_experts))
+    p_max = (rows + active_max * (block - 1) + block - 1) // block * block
+    fused_fc1 = ((2 * int(inter)) % 256 == 0 and int(hidden) % 128 == 0 and get_config().fc1_fused)
+    return expected_m, use_swap, block, p_max, fused_fc1
+
+
+def moe_layer_transient_bytes_sm90(tokens, num_experts, topk, hidden, inter):
+    for name, v in (("tokens", tokens), ("num_experts", num_experts), ("topk", topk), ("hidden", hidden), ("inter", inter)):
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise ValueError(f"moe_layer_transient_bytes_sm90: {name} must be a non-negative int, got {v!r}")
+    if tokens == 0:
+        return 0
+    if num_experts < 1 or topk < 1 or hidden % 128 or inter % 128:
+        raise ValueError(
+            "moe_layer_transient_bytes_sm90: needs num_experts >= 1, topk >= 1 and hidden and inter "
+            f"multiples of 128, got num_experts={num_experts}, topk={topk}, hidden={hidden}, inter={inter}"
+        )
+
+    def a(nbytes):
+        n = int(nbytes)
+        if n <= 0:
+            return 0
+        r = (n + 511) // 512 * 512
+        return r + (1 << 20) if r > (1 << 20) else r
+
+    _, _, _, p_max, fused_fc1 = _sm90_layer_plan(tokens, num_experts, topk, hidden, inter)
+    ld = (p_max + 3) // 4 * 4
+    total = a(4 * p_max) + a(4 * tokens * topk) + a(4)
+    total += a(_sm90_region(p_max, hidden, inter, fused_fc1)[2])
+    total += a(p_max * inter) + a(4 * (inter // 128) * ld)
+    total += a(2 * tokens * hidden)
+    return total
+
+
+def moe_layer_fp8_sm90(hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w):
+    if sm_major() != 9:
+        raise NotImplementedError("moe_layer_fp8_sm90 is the sm_90 (H200) grouped path")
+    raise NotImplementedError("moe_layer_fp8_sm90 is not built in fso_v2 Phase 1 (sm_120 only)")

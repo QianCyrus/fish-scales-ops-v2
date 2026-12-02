@@ -1,0 +1,16 @@
+[
+  "version",
+  "commit",
+  "dirty",
+  "built_at",
+  "torch",
+  "cuda_toolkit",
+  "nvcc",
+  "gcc",
+  "python",
+  "arch_list",
+  "cutlass_commit",
+  "nvrtc",
+  "image",
+  "glibc_required"
+]

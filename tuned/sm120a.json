@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "git_commit": "initial-sm120a-phase1",
+    "arch": "sm_120a",
+    "device": "NVIDIA GeForce RTX 5090 (170 SMs, 96 MiB L2)",
+    "measured_at": "2026-12-02T00:00:00Z",
+    "bench_cmd": "initial defaults seeded from 0.3.0 sm_120 rules; re-tuned per Phase 2-6"
+  },
+  "host_family_select": {
+    "smallm_m_max": 64,
+    "smallm_r1_n_min": 512,
+    "smallm_r2_n_min": 512,
+    "fused_combine_slab_bytes": 100663296
+  },
+  "families": {
+    "quant": {
+      "scatter_min_waves": 1,
+      "flat_max_waves": 16,
+      "stride_waves": 4,
+      "pdl_enabled": 1,
+      "force_route": -1
+    },
+    "dense_mxfp8": {
+      "splitk_min_k_blocks": 8,
+      "splitk_max_s": 8,
+      "splitk_tile_ratio_num": 1,
+      "splitk_tile_ratio_den": 2,
+      "raster_swizzle_log2": 0,
+      "batch_invariant": 0,
+      "force_route": -1,
+      "pdl_enabled": 1
+    },
+    "dense_smallm": {
+      "splitk_min_k_blocks": 4,
+      "splitk_max_s": 8,
+      "splitk_tile_ratio_num": 1,
+      "splitk_tile_ratio_den": 1,
+      "raster_swizzle_log2": 0,
+      "batch_invariant": 0,
+      "force_route": -1,
+      "pdl_enabled": 1
+    },
+    "dense_bsfp8": {
+      "splitk_min_k_blocks": 8,
+      "splitk_max_s": 8,
+      "splitk_tile_ratio_num": 1,
+      "splitk_tile_ratio_den": 2,
+      "raster_swizzle_log2": 0,
+      "batch_invariant": 0,
+      "force_route": -1,
+      "pdl_enabled": 1
+    },
+    "moe_grouped": {
+      "decode_m_gate": 64,
+      "group_order": 0,
+      "group_block": 1,
+      "scatter_warp": 1,
+      "batch_invariant": 0,
+      "force_route": -1,
+      "pdl_enabled": 1
+    },
+    "attention": {
+      "decode_split_target_waves": 2,
+      "prefill_tile_order": 0,
+      "force_route": -1,
+      "pdl_enabled": 1
+    }
+  }
+}

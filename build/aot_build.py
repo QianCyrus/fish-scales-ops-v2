@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Offline CPU-only AOT builder for fso_v2 (sm_120a).
+
+Compiles every kernel declared in build/manifest.py in parallel into its own
+PIC object file (.o) + .cubin + .ptx using content-hash caching, links them
+into python/fish_scales_ops/_lib/libfso_kernels_sm120a.so, bundles
+libcute_dsl_runtime.so (zero `import cutlass` at runtime), emits
+kernels_meta.json, copies tuned/sm120a.json, and generates
+python/fish_scales_ops/include/fso/activation_contract.h.
+
+Usage:
+    CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py [--jobs 8] [--force] [--family quant]
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import importlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from build.manifest import SM120_KERNELS  # noqa: E402
+from spec.quant_contract import write_activation_contract_h  # noqa: E402
+
+ARCH = "sm_120a"
+BUILD_DIR = ROOT / "build_artifacts" / ARCH
+LIB_DIR = ROOT / "python" / "fish_scales_ops" / "_lib"
+HEADER_PATH = ROOT / "python" / "fish_scales_ops" / "include" / "fso" / "activation_contract.h"
+TUNED_SRC = ROOT / "tuned" / "sm120a.json"
+
+
+def _source_hash(spec_name: str, module_name: str, extra_files: list[pathlib.Path]) -> str:
+    h = hashlib.sha256()
+    h.update(f"{ARCH}:{spec_name}:{module_name}".encode())
+    files = list(extra_files)
+    mod_path = ROOT / (module_name.replace(".", "/") + ".py")
+    if mod_path.exists():
+        files.append(mod_path)
+    for common in sorted((ROOT / "kernels" / "common").glob("*.py")):
+        files.append(common)
+    files.append(ROOT / "build" / "manifest.py")
+    for p in sorted(set(files)):
+        h.update(str(p.relative_to(ROOT)).encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _compile_one_worker(args_tuple: tuple[str, str, bool]) -> dict[str, Any]:
+    """Subprocess worker: compile a single kernel on CPU with CUTE_DSL_ARCH=sm_120a."""
+    spec_name, out_dir_str, force = args_tuple
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["CUTE_DSL_ARCH"] = ARCH
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
+    import cutlass
+    import cutlass.cute as cute
+    from build.manifest import SM120_KERNELS
+
+    spec = next(k for k in SM120_KERNELS if k.name == spec_name)
+    out_dir = pathlib.Path(out_dir_str)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    obj_path = out_dir / f"{spec.name}.o"
+    cubin_path = out_dir / f"{spec.name}.cubin"
+    ptx_path = out_dir / f"{spec.name}.ptx"
+    hash_path = out_dir / f"{spec.name}.sha256"
+
+    src_hash = _source_hash(spec.name, spec.module, []) + f":dsl={cutlass.__version__}"
+    if not force and obj_path.exists() and cubin_path.exists() and hash_path.exists():
+        if hash_path.read_text(encoding="utf-8").strip() == src_hash:
+            return {
+                "name": spec.name,
+                "cached": True,
+                "elapsed_s": 0.0,
+                "obj": str(obj_path),
+                "cubin": str(cubin_path),
+                "hash": src_hash,
+            }
+
+    t0 = time.perf_counter()
+    mod = importlib.import_module(spec.module)
+    fn = getattr(mod, spec.fn)
+    fake_args = spec.make_fake_args(cute, cutlass)
+    opts = f"--gpu-arch {ARCH} --enable-tvm-ffi --keep-ptx --keep-cubin"
+    compiled = cute.compile(fn, *fake_args, options=opts)
+    compiled.export_to_c(str(obj_path), function_name=spec.name, enable_pic=True)
+
+    cubin_bytes = getattr(compiled, "__cubin__", None)
+    if cubin_bytes is None:
+        raise RuntimeError(f"Kernel {spec.name} did not expose __cubin__ after --keep-cubin")
+    cubin_path.write_bytes(cubin_bytes)
+
+    ptx_text = getattr(compiled, "__ptx__", None)
+    if ptx_text is not None:
+        if isinstance(ptx_text, bytes):
+            ptx_path.write_bytes(ptx_text)
+        else:
+            ptx_path.write_text(str(ptx_text), encoding="utf-8")
+
+    hash_path.write_text(src_hash + "\n", encoding="utf-8")
+    elapsed = time.perf_counter() - t0
+    return {
+        "name": spec.name,
+        "cached": False,
+        "elapsed_s": round(elapsed, 3),
+        "obj": str(obj_path),
+        "cubin": str(cubin_path),
+        "hash": src_hash,
+    }
+
+
+def _run_link(obj_paths: list[str], so_path: pathlib.Path, lib_dir: pathlib.Path) -> dict[str, Any]:
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["CUTE_DSL_ARCH"] = ARCH
+    import cutlass
+    import cutlass.cute as cute
+
+    runtime_libs = cute.runtime.find_runtime_libraries(enable_tvm_ffi=True)
+    bundled: list[str] = []
+    link_libs: list[str] = []
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    for lib_str in runtime_libs:
+        p = pathlib.Path(lib_str)
+        if p.name.startswith("libcute_dsl_runtime"):
+            dst = lib_dir / p.name
+            if not dst.exists() or dst.stat().st_size != p.stat().st_size:
+                shutil.copy2(p, dst)
+            bundled.append(dst.name)
+            link_libs.append(str(dst))
+        else:
+            link_libs.append(str(p))
+
+    rpaths = [f"-Wl,-rpath,$ORIGIN"]
+    seen_dirs = {str(lib_dir)}
+    for lib_str in link_libs:
+        d = str(pathlib.Path(lib_str).parent)
+        if d not in seen_dirs:
+            rpaths.append(f"-Wl,-rpath,{d}")
+            seen_dirs.add(d)
+
+    cmd = ["gcc", "-shared", "-o", str(so_path)] + obj_paths + link_libs + rpaths
+    subprocess.run(cmd, check=True)
+    return {
+        "so_path": str(so_path),
+        "so_bytes": so_path.stat().st_size,
+        "bundled_libs": bundled,
+        "cutlass_dsl_version": str(cutlass.__version__),
+    }
+
+
+def build_all(jobs: int = 8, force: bool = False, family: str | None = None) -> int:
+    t_total = time.perf_counter()
+    # Always keep generated activation_contract.h in sync with spec/quant_contract.py
+    write_activation_contract_h(HEADER_PATH)
+
+    specs = [s for s in SM120_KERNELS if family is None or s.family == family]
+    if not specs:
+        print(f"No kernels matched family={family!r}")
+        return 1
+
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
+
+    work = [(s.name, str(BUILD_DIR), force) for s in specs]
+    results: list[dict[str, Any]] = []
+    n_workers = min(max(1, jobs), len(work))
+    print(f"[aot_build] Compiling {len(work)} {ARCH} kernels with {n_workers} worker(s) (CPU-only)...")
+    if n_workers == 1:
+        for item in work:
+            r = _compile_one_worker(item)
+            results.append(r)
+            tag = "CACHED" if r["cached"] else f"{r['elapsed_s']:.2f}s"
+            print(f"  {r['name']:44s} [{tag}]")
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+            futs = {pool.submit(_compile_one_worker, item): item[0] for item in work}
+            for fut in concurrent.futures.as_completed(futs):
+                r = fut.result()
+                results.append(r)
+                tag = "CACHED" if r["cached"] else f"{r['elapsed_s']:.2f}s"
+                print(f"  {r['name']:44s} [{tag}]")
+
+    results.sort(key=lambda r: r["name"])
+    obj_paths = [r["obj"] for r in results]
+    so_path = LIB_DIR / "libfso_kernels_sm120a.so"
+    link_info = _run_link(obj_paths, so_path, LIB_DIR)
+
+    # Copy tuned/sm120a.json into _lib/ for wheel packaging
+    shutil.copy2(TUNED_SRC, LIB_DIR / "tuned_sm120a.json")
+
+    # Emit kernels_meta.json
+    by_name = {r["name"]: r for r in results}
+    meta = {
+        "schema_version": 1,
+        "arch": ARCH,
+        "so_file": so_path.name,
+        "so_bytes": link_info["so_bytes"],
+        "bundled_libs": link_info["bundled_libs"],
+        "cutlass_dsl_version": link_info["cutlass_dsl_version"],
+        "kernels": {
+            s.name: {
+                "module": s.module,
+                "fn": s.fn,
+                "family": s.family,
+                "tuning_family": s.tuning_family,
+                "route_fields": list(s.route_fields),
+                "reg_cap": s.reg_cap,
+                "workspace_formula": s.workspace_formula,
+                "cubin": str(pathlib.Path(by_name[s.name]["cubin"]).relative_to(ROOT)),
+                "hash": by_name[s.name]["hash"],
+            }
+            for s in specs
+        },
+    }
+    meta_path = LIB_DIR / "kernels_meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    elapsed_total = time.perf_counter() - t_total
+    print(
+        f"[aot_build] Linked {so_path.relative_to(ROOT)} "
+        f"({link_info['so_bytes'] / 1024:.1f} KiB, {len(specs)} kernels) in {elapsed_total:.2f}s"
+    )
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--family", type=str, default=None)
+    args = ap.parse_args()
+    return build_all(jobs=args.jobs, force=args.force, family=args.family)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

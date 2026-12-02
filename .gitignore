@@ -1,0 +1,22 @@
+# Compiled AOT artifacts & caches
+build_artifacts/
+python/fish_scales_ops/_lib/*.so
+python/fish_scales_ops/_lib/*.o
+python/fish_scales_ops/_lib/*.cubin
+python/fish_scales_ops/_lib/*.ptx
+python/fish_scales_ops/_lib/kernels_meta.json
+python/fish_scales_ops/_lib/tuned_sm120a.json
+*.o
+*.so
+*.cubin
+*.ptx
+*.sha256
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+python/build/
+.DS_Store

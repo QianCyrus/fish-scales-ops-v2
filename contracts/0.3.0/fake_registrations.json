@@ -1,0 +1,17 @@
+{
+  "total_ops": 59,
+  "with_meta": [
+    "fish_scales_ops::dense_linear",
+    "fish_scales_ops::dense_linear_quantized",
+    "fish_scales_ops::dense_quantize_activation",
+    "fish_scales_ops::linear_mxfp8_grouped_compact_fc1_fc2",
+    "fish_scales_ops::moe_layer"
+  ],
+  "with_fake": [
+    "fish_scales_ops::dense_linear",
+    "fish_scales_ops::dense_linear_quantized",
+    "fish_scales_ops::dense_quantize_activation",
+    "fish_scales_ops::linear_mxfp8_grouped_compact_fc1_fc2",
+    "fish_scales_ops::moe_layer"
+  ]
+}

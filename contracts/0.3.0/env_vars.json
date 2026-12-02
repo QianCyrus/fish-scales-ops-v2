@@ -1,0 +1,152 @@
+[
+  {
+    "name": "FSO_BATCH_INVARIANT",
+    "category": "semantic",
+    "read": "once",
+    "sm120_030": "warn_once_noop"
+  },
+  {
+    "name": "FSO_MOE_FUSED_COMBINE",
+    "category": "semantic",
+    "read": "once",
+    "sm120_030": "allow_atomic_combine"
+  },
+  {
+    "name": "FSO_FC1_FUSED",
+    "category": "semantic",
+    "read": "once",
+    "sm120_030": "fc1_swiglu_and_w13_layout"
+  },
+  {
+    "name": "FSO_MOE_BLOCK_OVERLAP",
+    "category": "semantic",
+    "read": "once",
+    "sm120_030": "shared_side_stream"
+  },
+  {
+    "name": "FSO_DISABLE_PDL",
+    "category": "semantic",
+    "read": "once",
+    "sm120_030": "drop_pdl_launch_attr"
+  },
+  {
+    "name": "FSO_MOE_COMPACT",
+    "category": "ab_compat",
+    "read": "once",
+    "sm120_030": "compact_vs_masked_slab"
+  },
+  {
+    "name": "FSO_DISABLE_STREAMK",
+    "category": "ab_compat",
+    "read": "once",
+    "sm120_030": "no_k_split"
+  },
+  {
+    "name": "FSO_SMALLM_ROUTE",
+    "category": "ab_compat",
+    "read": "once",
+    "sm120_030": "smallm_rules_0_1"
+  },
+  {
+    "name": "FSO_FORCE_TILE",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "force_tile"
+  },
+  {
+    "name": "FSO_FORCE_TILE_K",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "force_tile_k_filter"
+  },
+  {
+    "name": "FSO_FORCE_KSPLIT",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "force_ksplit"
+  },
+  {
+    "name": "FSO_FORCE_MIN_BLOCKS",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "force_min_blocks"
+  },
+  {
+    "name": "FSO_FORCE_SMALLM",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "force_smallm"
+  },
+  {
+    "name": "FSO_FORCE_SCHED_GROUP",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "force_sched_group"
+  },
+  {
+    "name": "FSO_DISABLE_OVERRIDES",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "disable_shape_overrides"
+  },
+  {
+    "name": "FSO_ROUTING_COMPACT_PATH",
+    "category": "ab_compat",
+    "read": "once",
+    "sm120_030": "small_cta_cluster"
+  },
+  {
+    "name": "FSO_ROUTING_COMPACT_THREADS",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "cta_threads"
+  },
+  {
+    "name": "FSO_MOE_ROUTING_MULTI",
+    "category": "ab_compat",
+    "read": "once",
+    "sm120_030": "multi_cta_routing"
+  },
+  {
+    "name": "FSO_MOE_SCATTER_WARP",
+    "category": "debug",
+    "read": "every_call",
+    "sm120_030": "scatter_warp_selection"
+  },
+  {
+    "name": "FSO_MOE_DECODE_GATE",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "decode_tile_gate"
+  },
+  {
+    "name": "FSO_MOE_GROUP_ORDER",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "group_order"
+  },
+  {
+    "name": "FSO_MOE_GROUP_BLOCK",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "group_block"
+  },
+  {
+    "name": "FSO_GATHER_QUANT_ONCE",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "token_vs_pair_gather"
+  },
+  {
+    "name": "FSO_GATHER_QUANT_TOPK_STATIC",
+    "category": "debug",
+    "read": "once",
+    "sm120_030": "topk8_static_specialization"
+  },
+  {
+    "name": "FSO_LOG",
+    "category": "debug",
+    "read": "every_call",
+    "sm120_030": "stderr_diagnostics"
+  }
+]

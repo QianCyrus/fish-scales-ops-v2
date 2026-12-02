@@ -1,0 +1,2723 @@
+{
+  "fish_scales_ops.attention.DecodePagedPlan": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "B"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "H_q"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "H_kv"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "D"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "max_blocks"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "kv_split_k"
+      },
+      {
+        "default_repr": "'cuda'",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "device"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.DecodePagedPlan.run": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "self"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_scales"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_cache_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_cache_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block_table"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "seq_lens"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "softmax_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.FlashAttnDispatch": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "kernel_id"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sm_version"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "backend"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.PrefillPagedPlan": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "qo_indptr_cpu"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "num_q_heads"
+      },
+      {
+        "default_repr": "'cuda'",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "device"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.PrefillPagedPlan.run": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "self"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_scales"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_pool_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_pool_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "qo_indptr"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "paged_kv_indices"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "paged_kv_indptr"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "paged_kv_last_page_len"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "softmax_scale"
+      },
+      {
+        "default_repr": "True",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "causal"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.compute_k_chan_scale": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_bf16"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.compute_v_chan_scale": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_bf16"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.flash_attn_fwd": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "softmax_scale"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "causal"
+      },
+      {
+        "default_repr": "-1",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "window_left"
+      },
+      {
+        "default_repr": "-1",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "window_right"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "return_dispatch"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.mxfp8_decode_paged_fwd": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_scales"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_cache_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_cache_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block_table"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "seq_lens"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "softmax_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "kv_split_k"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.mxfp8_fwd": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_scales"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_scales"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_scales"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "softmax_scale"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "causal"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.mxfp8_paged_prefill_fwd": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_scales"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_pool_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_pool_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_chan_scale"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "qo_indptr"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "paged_kv_indices"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "paged_kv_indptr"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "paged_kv_last_page_len"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "softmax_scale"
+      },
+      {
+        "default_repr": "True",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "causal"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.plan_decode_paged": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "B"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "H_q"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "H_kv"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "D"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "max_blocks"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "kv_split_k"
+      },
+      {
+        "default_repr": "'cuda'",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "device"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.plan_paged_prefill": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "qo_indptr_cpu"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "num_q_heads"
+      },
+      {
+        "default_repr": "'cuda'",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "device"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.pre_quantize_k": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_bf16"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "kv_tile_rows"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.pre_quantize_q": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_bf16"
+      },
+      {
+        "default_repr": "16",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_tile_rows"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.pre_quantize_v": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_bf16"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "kv_tile_rows"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.quantize_kv_to_paged": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_bf16"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_bf16"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "page_size"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k_chan_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "v_chan_scale"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.quantize_q_grouped": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_bf16"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "n_kv_heads"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      }
+    ]
+  },
+  "fish_scales_ops.attention.quantize_q_ragged": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "q_bf16"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "n_q_heads"
+      },
+      {
+        "default_repr": "32",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block"
+      }
+    ]
+  },
+  "fish_scales_ops.build_info": {
+    "params": []
+  },
+  "fish_scales_ops.compat.interleave_w13_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_bf16": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sx"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "residual"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "activation"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_fp8_grouped_contiguous": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sorted_expert_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_fp8_grouped_contiguous_swapab": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sorted_expert_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block_n"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_fp8_grouped_masked": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sx"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "residual"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "activation"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8_grouped_compact": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "blk0"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_to_expert"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "problem_shapes"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "ptr_arrays"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "d"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "slot_sched"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "slot_tiles"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8_grouped_compact_combine": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw2"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "blk0"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "row_map"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight_of_slot"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8_grouped_compact_swiglu": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "blk0"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_to_expert"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "problem_shapes"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "ptr_arrays"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "dq"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "sd"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "slot_sched"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "slot_tiles"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8_grouped_masked": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_to_expert"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "problem_shapes"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8_grouped_masked_combine": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw2"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "row_map"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight_of_slot"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "out"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_mxfp8_grouped_masked_swiglu": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "a_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sa"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "masked_m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_to_expert"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "problem_shapes"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.linear_qx": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x_bf16"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "residual"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "activation"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_block_mxfp8_sm120": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "router_weight"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw2"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "topk"
+      },
+      {
+        "default_repr": "True",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "renormalize"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "num_token_non_padded"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "expert_map"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_w13_fp8"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_sw13"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_w2_fp8"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_sw2"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_gate_in_router"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "w13_interleaved"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "fused_combine"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_out"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "shared_gate"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "overlap_shared"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_build_routing": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "with_slots"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "problem_shapes_for"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "topk_w"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_build_routing_compact": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_blocks"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "with_slots"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "with_row_map"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "topk_w"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "problem_shapes_for"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "ptr_bases"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "ptr_strides"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "with_tiles"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_build_sorted": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "block_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_combine": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "dn"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_w"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_combine_sorted": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "dn"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "flat_to_sorted"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_w"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_layer_fp8_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw2"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_w"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_layer_fused_combine_engages_sm120": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_layer_mxfp8_sm120": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2_fp8"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw2"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_w"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "out"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "join"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "w13_interleaved"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "fused_combine"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_layer_transient_bytes_mxfp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "tokens"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "inter"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "w13_interleaved"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "fused_combine"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_layer_transient_bytes_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "tokens"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "inter"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_router_topk": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "router_weight"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "default_repr": "True",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "renormalize"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "with_shared_gate"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "num_token_non_padded"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "expert_map"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_swap_ab_block_n": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "M"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_swap_ab_max_m": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.moe_topk_from_logits": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "logits"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "default_repr": "True",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "renormalize"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "with_shared_gate"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "num_token_non_padded"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "expert_map"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.mxfp8_grouped_problem_shapes_consumed": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "n_w"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "fused_swiglu"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "compact"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.mxfp8_grouped_slot_possible": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "n_w"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "fused_swiglu"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "compact"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.mxfp8_grouped_swiglu_available": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "n_w"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.mxfp8_grouped_swiglu_fused_route": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "n_w"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "k"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "max_active_groups"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "compact"
+      },
+      {
+        "default_repr": "0",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "expected_m"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_128x128_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "use_ue8m0"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x128_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "use_ue8m0"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x128_fp8_packed": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x128_grouped_gather_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x128_sorted_gather_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "flat_to_sorted"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "p_max"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x32_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x32_grouped_gather_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_1x32_grouped_gather_out_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_groups"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "m_cap"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x_q"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "packed"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_moe_weights_1x128_fp8_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.quantize_moe_weights_1x32_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_interleave"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.repack_fp8_act_scales": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sx_f32"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.repack_fp8_wgt_scales": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw_f32"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.silu_chunk_mul_quantize_1x128_grouped_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "gu"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.silu_chunk_mul_quantize_1x128_sorted_sm90": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "gu"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "flat_to_sorted"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.silu_chunk_mul_quantize_1x32_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "gu"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.silu_chunk_mul_quantize_1x32_grouped_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "gu"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "pairwise"
+      }
+    ]
+  },
+  "fish_scales_ops.compat.silu_chunk_mul_quantize_1x32_grouped_out_fp8": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "gu"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "slot_of_flat"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "dq"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sd"
+      },
+      {
+        "default_repr": "False",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "pairwise"
+      }
+    ]
+  },
+  "fish_scales_ops.dense.DenseWeight": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "kind"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "format"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "arch"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "in_features"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "out_features"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "scale"
+      }
+    ]
+  },
+  "fish_scales_ops.dense.activation_contract": {
+    "params": []
+  },
+  "fish_scales_ops.dense.describe": {
+    "params": []
+  },
+  "fish_scales_ops.dense.include_dir": {
+    "params": []
+  },
+  "fish_scales_ops.dense.linear": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "x_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "residual"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "activation"
+      }
+    ]
+  },
+  "fish_scales_ops.dense.linear_quantized": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "x_scale"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "activation"
+      }
+    ]
+  },
+  "fish_scales_ops.dense.prepare_weight": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "format"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "scale"
+      }
+    ]
+  },
+  "fish_scales_ops.dense.quantize_activation": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "x"
+      }
+    ]
+  },
+  "fish_scales_ops.dense.supported": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "format"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "arch"
+      }
+    ]
+  },
+  "fish_scales_ops.moe.MoeExperts": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "kind"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "arch"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "num_experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "inter"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "sw2"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13_interleaved"
+      }
+    ]
+  },
+  "fish_scales_ops.moe.describe": {
+    "params": []
+  },
+  "fish_scales_ops.moe.layer": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "hidden"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_ids"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk_w"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "bias_scale"
+      }
+    ]
+  },
+  "fish_scales_ops.moe.prepare_experts": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w13"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "w2"
+      },
+      {
+        "has_default": false,
+        "kind": "KEYWORD_ONLY",
+        "name": "format"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "sw13"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "KEYWORD_ONLY",
+        "name": "sw2"
+      }
+    ]
+  },
+  "fish_scales_ops.moe.supported": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "format"
+      },
+      {
+        "default_repr": "None",
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "arch"
+      }
+    ]
+  },
+  "fish_scales_ops.moe.transient_bytes": {
+    "params": [
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "experts"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "tokens"
+      },
+      {
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "topk"
+      }
+    ]
+  }
+}
