@@ -205,13 +205,23 @@ def _smallm_fits(nc: int, rt: int, wk: int, k: int, cj: int) -> bool:
     return _smallm_smem_total(nc, rt, wk, k, cj) <= _K_SMEM_MAX - _K_SMEM_MARGIN
 
 
-def _smallm_config(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
+def _smallm_config(m: int, n: int, k: int, sms: int = 170) -> tuple[int, int, int, int, int]:
     """Return (nc, rt, wk, cj, smem)."""
     nc0 = (m + 7) // 8
     nb = k // 32
     short_k = (nb // 8) <= 4
-    nc = 2 if (nc0 == 1 and n >= 4096) else nc0
-    order = ((8, 2), (4, 2), (8, 1), (4, 1)) if short_k else ((8, 1), (4, 1))
+    # Wide-N single-wave RT=2 decode (e.g. wqkv 4608x2048 -> 144 CTAs, gdn_in 6144x2048 -> 192 CTAs @ 2 CTAs/SM):
+    # keeps X resident in 44.5 KiB SMEM (M<=8, K<=4096) for 1-launch high-MBU decode; M>=16 routes to 32x64 WS-TMA.
+    wide_n_rt2 = (
+        n > 16 * sms
+        and (n // 32) <= (sms * 6) // 5
+        and (m <= 8 and k <= 4096)
+    )
+    nc = 2 if (nc0 == 1 and n >= 4096 and not wide_n_rt2) else nc0
+    if short_k or wide_n_rt2:
+        order = ((8, 2), (4, 2), (8, 1), (4, 1))
+    else:
+        order = ((8, 1), (4, 1))
     wk = rt = cj = 0
     for c_wk, c_rt in order:
         if _smallm_fits(nc, c_rt, c_wk, k, 0):
@@ -237,10 +247,15 @@ def _smallm_config(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
 def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
     if m < 1 or m > _K_MAX_M:
         return False
-    nc, rt, wk, cj, _ = _smallm_config(m, n, k)
-    if cj != 0 or nc > _K_R1_NC_MAX or (n // (16 * rt)) > sms:
+    nc, rt, wk, cj, _ = _smallm_config(m, n, k, sms)
+    if cj != 0 or nc > _K_R1_NC_MAX:
         return False
-    if (n // (16 * rt)) < _K_R1_DRAM_TGS:
+    ntg = n // (16 * rt)
+    # RT=1 runs 1 CTA/SM (ntg <= sms); RT=2 runs 2 CTAs/SM (44.5 KiB) so up to 1.2x sms fits 1 wave.
+    max_tgs = sms if rt == 1 else (sms * 6) // 5
+    if ntg > max_tgs:
+        return False
+    if ntg < _K_R1_DRAM_TGS:
         fill = 1.0
     else:
         steps = (k / 32.0) / float(wk) * float(rt)
@@ -252,7 +267,7 @@ def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
 def _smallm_rule_r2(m: int, n: int, k: int, sms: int) -> bool:
     if m < 1 or m > _K_MAX_M:
         return False
-    _, rt, _, _, _ = _smallm_config(m, n, k)
+    _, rt, _, _, _ = _smallm_config(m, n, k, sms)
     t = float(n // (16 * rt))
     budget = _K_BUDGET_R2 * (t / _K_R2_TGS0) if t > _K_R2_TGS0 else _K_BUDGET_R2
     kq = math.sqrt(math.sqrt(float(k) / 2048.0))
@@ -278,7 +293,7 @@ def sm120_smallm_rules_impl(M: int, N: int, K: int, sms: int) -> list[int]:
         raise RuntimeError(f"sm120_smallm_rules: sms must be in [1, 65536], got {sms}")
     if not _smallm_shape_served(M, N, K):
         return [0] * 9
-    nc, rt, wk, cj, smem = _smallm_config(M, N, K)
+    nc, rt, wk, cj, smem = _smallm_config(M, N, K, sms)
     cfg = get_config()
     r1 = _smallm_rule_r1(M, N, K, sms)
     r2 = _smallm_rule_r2(M, N, K, sms)
@@ -293,6 +308,80 @@ def sm120_smallm_rules_impl(M: int, N: int, K: int, sms: int) -> list[int]:
         takes_2b = r1
         takes_bf16x = r2
     return [1 if takes_2b else 0, 1 if takes_bf16x else 0, 1 if r1 else 0, 1 if r2 else 0, nc, rt, wk, cj, smem]
+
+
+def _plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, int, int, int, int, int, int]:
+    """Parameterized SM120 MXFP8 dense tile & split-K planner reading tuned/sm120a.json.
+
+    Returns (tile_m, tile_n, stages, min_blocks, split_k, swizzle_log2, pdl).
+    Every single-launch tile (128x128, 64x64, 32x64) accumulates along k=0,32,64,... identically.
+    """
+    cfg = get_config()
+    fam_cfg = get_tuning_table()["families"]["dense_mxfp8"]
+    swizzle_log2 = max(0, int(fam_cfg.get("raster_swizzle_log2", 0)))
+    pdl = _dense_pdl_flag(fam_cfg)
+
+    force_override = _parse_force_ksplit()
+    bi, force = resolve_force_and_bi(fam_cfg, force_override=force_override, arch_major=ctx.sm_major)
+
+    sm_count = max(1, ctx.sm_count)
+    k_blocks = K // 128
+    min_kb = int(fam_cfg["splitk_min_k_blocks"])
+    max_s = int(fam_cfg["splitk_max_s"])
+    ratio_num = int(fam_cfg["splitk_tile_ratio_num"])
+    ratio_den = max(1, int(fam_cfg["splitk_tile_ratio_den"]))
+
+    tiles_160 = ((M + 159) // 160) * max(1, N // 128)
+    tiles_128 = ((M + 127) // 128) * max(1, N // 128)
+    tiles_128x64 = ((M + 127) // 128) * max(1, N // 64)
+    tiles_64 = ((M + 63) // 64) * max(1, N // 64)
+    tiles_32 = ((M + 31) // 32) * max(1, N // 64)
+
+    if bi == 0 and not cfg.disable_streamk and k_blocks > 1 and force >= 1:
+        split_k = min(force, k_blocks)
+        if split_k > 1:
+            return 64, 64, 4, 2, split_k, swizzle_log2, pdl
+
+    # Single-launch tile wave-fill selection (using tuned ratio_num / ratio_den):
+    waves_160 = (tiles_160 + sm_count - 1) // sm_count
+    waves_128 = (tiles_128 + sm_count - 1) // sm_count
+    tail_128 = tiles_128 - (waves_128 - 1) * sm_count
+    if (
+        M >= 1024
+        and tiles_128 >= sm_count
+        and waves_160 * 5 < waves_128 * 4
+        and (tail_128 > sm_count // 8 or waves_128 - waves_160 >= 2)
+    ):
+        return 160, 128, 2, 1, 1, swizzle_log2, pdl
+    if (M >= 256 and tiles_128 * ratio_den >= sm_count * ratio_num) or (M >= 128 and tiles_128 >= sm_count):
+        return 128, 128, 2, 1, 1, swizzle_log2, pdl
+    if M >= 256 and tiles_128x64 * ratio_den >= sm_count * ratio_num:
+        return 128, 64, 2, 1, 1, swizzle_log2, pdl
+    if M >= 128 and tiles_64 * ratio_den >= sm_count * ratio_num:
+        return 64, 64, 4, 2, 1, swizzle_log2, pdl
+
+    # Under-filled mid/small M: prefer zero-reduce single-launch 32x64 (6-stage, 2 CTAs/SM) once grid fills >= 64 CTAs
+    if (
+        bi != 0
+        or cfg.disable_streamk
+        or force == 1
+        or k_blocks < min_kb
+        or tiles_32 * ratio_den >= sm_count * ratio_num
+        or (M >= 16 and tiles_32 >= 64)
+    ):
+        if M <= 128 or tiles_64 * ratio_den < sm_count * ratio_num:
+            return 32, 64, 6, 2, 1, swizzle_log2, pdl
+        return 64, 64, 4, 2, 1, swizzle_log2, pdl
+
+    # Tiny tile count with sufficient K (e.g. narrow-N M<=64): 64x64 WS-TMA split-K + vectorized ldg128 reduce
+    target_s = (sm_count + tiles_64 - 1) // max(1, tiles_64)
+    split_k = max(1, min(max_s, target_s, max(1, k_blocks // 2)))
+    if split_k > 1:
+        log_stderr(
+            f"dense_mxfp8 route=splitk s={split_k} M={M} N={N} K={K} tiles={tiles_64} sm={sm_count}"
+        )
+        return 64, 64, 4, 2, split_k, swizzle_log2, pdl
+    return 32, 64, 6, 2, 1, swizzle_log2, pdl
 
 
 def mxfp8_dense_smallm_route_sm120(M: int, N: int, K: int, bf16x: bool) -> list[int]:
@@ -324,11 +413,11 @@ def mxfp8_dense_route_sm120(M: int, N: int, K: int) -> list[int]:
     if M < 0 or N <= 0 or K <= 0:
         raise RuntimeError(f"mxfp8_dense_route_sm120: M >= 0, N > 0, K > 0, got {M}, {N}, {K}")
     if M == 0 or K < 128:
-        return [64, 128, 2, 2, 0, 1, 0, 0]
-    split_k, _, _ = _compute_split_k(M, N, K, 64, 128, "dense_mxfp8", ctx)
+        return [64, 64, 4, 2, 0, 1, 0, 0]
+    tm, tn, stages, min_blocks, split_k, _, _ = _plan_mxfp8_dense(M, N, K, ctx)
     scratch = split_k * M * N * 4 if split_k > 1 else 0
     # [tile_m, tile_n, stages, min_blocks, sched_group, k_split, smallm, scratch_bytes]
-    return [64, 128, 2, 2, 0, split_k, 0, scratch]
+    return [tm, tn, stages, min_blocks, 0, split_k, 0, scratch]
 
 
 def jit_compiler_sm90() -> str:
@@ -364,8 +453,10 @@ def _launch_smallm_prequant(
 
     with device_guard(dev):
         if M <= 8:
-            ntg_rt1 = N // 16
-            if ntg_rt1 <= sm_count * 2:
+            use_rt2 = (N % 32 == 0) and (K <= 1024 or (N // 16) > sm_count)
+            if not use_rt2:
+                ntg_rt1 = N // 16
+                grid_x = min(ntg_rt1, sm_count)
                 _cached_kernel("dense_smallm_prequant_m8_rt1_sm120")(
                     x_fp8.view(torch.uint8).view(-1),
                     _raw_flat_i32(sx_int32),
@@ -381,7 +472,7 @@ def _launch_smallm_prequant(
                     has_bias,
                     has_res,
                     act_code,
-                    ntg_rt1,
+                    grid_x,
                     pdl,
                 )
             else:
@@ -405,10 +496,31 @@ def _launch_smallm_prequant(
                     grid_x,
                     pdl,
                 )
+        elif M <= 16 and (N % 32 == 0) and K <= 2048 and (K <= 1024 or (N // 16) > sm_count):
+            ntg = N // 32
+            grid_x = min(ntg, sm_count * 2)
+            _cached_kernel("dense_smallm_prequant_m16_rt2_sm120")(
+                x_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                m_pad,
+                has_bias,
+                has_res,
+                act_code,
+                grid_x,
+                pdl,
+            )
         else:
             ntg = N // 16
             grid_y = 1 if M <= 32 else 2
-            grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
+            grid_x = min(ntg, max(1, sm_count // grid_y))
             _cached_kernel("dense_smallm_prequant_sm120")(
                 x_fp8.view(torch.uint8).view(-1),
                 _raw_flat_i32(sx_int32),
@@ -454,8 +566,10 @@ def _launch_smallm_bf16x(
 
     with device_guard(dev):
         if M <= 8:
-            ntg_rt1 = N // 16
-            if ntg_rt1 <= sm_count * 2:
+            use_rt2 = (N % 32 == 0) and (K <= 1024 or (N // 16) > sm_count)
+            if not use_rt2:
+                ntg_rt1 = N // 16
+                grid_x = min(ntg_rt1, sm_count)
                 _cached_kernel("dense_smallm_bf16x_m8_rt1_sm120")(
                     x.view(-1).view(torch.int64),
                     w_fp8.view(torch.uint8).view(-1),
@@ -469,7 +583,7 @@ def _launch_smallm_bf16x(
                     has_bias,
                     has_res,
                     act_code,
-                    ntg_rt1,
+                    grid_x,
                     pdl,
                 )
             else:
@@ -491,10 +605,29 @@ def _launch_smallm_bf16x(
                     grid_x,
                     pdl,
                 )
+        elif M <= 16 and (N % 32 == 0) and K <= 2048 and (K <= 1024 or (N // 16) > sm_count):
+            ntg = N // 32
+            grid_x = min(ntg, sm_count * 2)
+            _cached_kernel("dense_smallm_bf16x_m16_rt2_sm120")(
+                x.view(-1).view(torch.int64),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                has_bias,
+                has_res,
+                act_code,
+                grid_x,
+                pdl,
+            )
         else:
             ntg = N // 16
             grid_y = 1 if M <= 32 else 2
-            grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
+            grid_x = min(ntg, max(1, sm_count // grid_y))
             _cached_kernel("dense_smallm_bf16x_sm120")(
                 x.view(-1).view(torch.int64),
                 w_fp8.view(torch.uint8).view(-1),
@@ -648,14 +781,24 @@ def linear_mxfp8_raw(
     b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
     r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else _dummy_u16(dev)
 
-    split_k, swizzle_log2, pdl = _compute_split_k(M, N, K, 64, 128, "dense_mxfp8", ctx)
-    tiles_n = N // 128
+    tm, tn, _, _, split_k, swizzle_log2, pdl = _plan_mxfp8_dense(M, N, K, ctx)
 
     with device_guard(dev):
         if split_k == 1:
-            tiles_m = (M + 127) // 128
+            tiles_m = (M + tm - 1) // tm
+            tiles_n = N // tn
             grid_x = tiles_m * tiles_n
-            _cached_kernel("dense_mxfp8_bf16_sm120")(
+            if tm == 160 and tn == 128:
+                kname = "dense_mxfp8_bf16_160x128_sm120"
+            elif tm == 128 and tn == 128:
+                kname = "dense_mxfp8_bf16_sm120"
+            elif tm == 128 and tn == 64:
+                kname = "dense_mxfp8_bf16_128x64_sm120"
+            elif tm == 64 and tn == 64:
+                kname = "dense_mxfp8_bf16_64x64_sm120"
+            else:
+                kname = "dense_mxfp8_bf16_32x64_sm120"
+            _cached_kernel(kname)(
                 x_c.view(torch.uint8).view(M, K),
                 w_c.view(torch.uint8).view(N, K),
                 _raw_flat_i32(sx_int32),
@@ -676,11 +819,12 @@ def linear_mxfp8_raw(
             )
         else:
             tiles_m = (M + 63) // 64
+            tiles_n = N // 64
             grid_x = tiles_m * tiles_n
             partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
             _cached_kernel("dense_mxfp8_splitk_sm120")(
-                x_c.view(torch.uint8).view(-1),
-                w_c.view(torch.uint8).view(-1),
+                x_c.view(torch.uint8).view(M, K),
+                w_c.view(torch.uint8).view(N, K),
                 _raw_flat_i32(sx_int32),
                 _raw_flat_i32(sw_int32),
                 partials,
@@ -693,7 +837,9 @@ def linear_mxfp8_raw(
                 grid_x,
                 pdl,
             )
-            red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
+            elems_per_thread = 8 if (N % 8 == 0) else (2 if (N % 2 == 0) else 1)
+            red_work = (M * N + elems_per_thread - 1) // elems_per_thread
+            red_ctas = min(max(1, (red_work + 255) // 256), max(1, ctx.sm_count) * 16)
             _cached_kernel("dense_splitk_reduce_bf16_sm120")(
                 partials,
                 b_u16,
@@ -825,12 +971,12 @@ def linear_mxfp8_quantized_raw(
     w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
     b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
 
-    split_k, swizzle_log2, pdl = _compute_split_k(M, N, K, 64, 128, "dense_mxfp8", ctx)
-    tiles_n = N // 128
+    _, _, _, _, split_k, swizzle_log2, pdl = _plan_mxfp8_dense(M, N, K, ctx)
 
     with device_guard(dev):
         if split_k == 1:
             tiles_m = (M + 127) // 128
+            tiles_n = N // 128
             grid_x = tiles_m * tiles_n
             _cached_kernel("dense_mxfp8_quant_sm120")(
                 x_c.view(torch.uint8).view(M, K),
@@ -852,11 +998,12 @@ def linear_mxfp8_quantized_raw(
             )
         else:
             tiles_m = (M + 63) // 64
+            tiles_n = N // 64
             grid_x = tiles_m * tiles_n
             partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
             _cached_kernel("dense_mxfp8_splitk_sm120")(
-                x_c.view(torch.uint8).view(-1),
-                w_c.view(torch.uint8).view(-1),
+                x_c.view(torch.uint8).view(M, K),
+                w_c.view(torch.uint8).view(N, K),
                 _raw_flat_i32(sx_int32),
                 _raw_flat_i32(sw_int32),
                 partials,
