@@ -1,0 +1,271 @@
+{
+  "device": "NVIDIA B300 SXM6 AC",
+  "probes": {
+    "attention.flash_attn_fwd": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "attention.mxfp8_decode_paged_fwd": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.mxfp8_decode_paged_fwd runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_10x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.mxfp8_fwd": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.mxfp8_fwd runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_10x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.mxfp8_paged_prefill_fwd": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.mxfp8_paged_prefill_fwd runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_10x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA)",
+      "status": "error"
+    },
+    "attention.plan_decode_paged": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.DecodePagedPlan runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_10x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.plan_paged_prefill": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.PrefillPagedPlan runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_10x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "compat.linear_bf16": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(N_64)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(f32_scales)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(i32_scales)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(mixed_f32_i32)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(mixed_i32_f32)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8_grouped_masked": {
+      "exc_type": "NotImplementedError",
+      "message": "linear_fp8_grouped_masked is the sm_90 (H200) grouped path; sm_120 uses the MXFP8 grouped path",
+      "status": "error"
+    },
+    "compat.linear_mxfp8_grouped_masked_combine": {
+      "exc_type": "NotImplementedError",
+      "message": "linear_mxfp8_grouped_masked_combine is the sm_120/121 fused-combine FC2; this device is sm_100.",
+      "status": "error"
+    },
+    "compat.linear_qx": {
+      "exc_type": "RuntimeError",
+      "message": "linear_qx (runner path) is not available on sm_100/sm_103; use quantize_1x128_fp8_packed + linear_fp8 with UE8M0 weight scales (repack_fp8_wgt_scales) instead",
+      "status": "error"
+    },
+    "compat.moe_layer_fp8_sm90": {
+      "exc_type": "NotImplementedError",
+      "message": "moe_layer_fp8_sm90 is the sm_90 (H200) grouped path",
+      "status": "error"
+    },
+    "compat.quantize_128x128_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_fp8_packed": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x32_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.repack_fp8_act_scales": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.repack_fp8_wgt_scales": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.silu_chunk_mul_quantize_1x32_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.linear(bf16)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear(bf16,bias+res+gelu_erf)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear(prequant)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear_quantized(bf16)": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.linear_quantized(bf16,bias+gelu_erf)": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.prepare_weight(bsfp8)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.prepare_weight(mxfp4)": {
+      "exc_type": "NotImplementedError",
+      "message": "fso.dense.prepare_weight: format 'mxfp4' is not served by fish_scales_ops on any architecture, and this device (sm_103) serves 'bsfp8', 'mxfp8'. A bf16 weight is quantized at load time with format='bsfp8' or, on sm_100/sm_103 and sm_120/sm_",
+      "status": "error"
+    },
+    "dense.prepare_weight(mxfp8)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.prepare_weight(mxfp8).meta": {
+      "return_type": "dict",
+      "status": "ok",
+      "value": {
+        "arch": 103,
+        "kind": "mxfp8",
+        "scale_dtype": "torch.int32",
+        "scale_shape": [
+          128
+        ],
+        "scale_stride": [
+          1
+        ]
+      }
+    },
+    "dense.quantize_activation": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.quantize_activation.meta": {
+      "return_type": "dict",
+      "status": "ok",
+      "value": {
+        "sx_dtype": "torch.int32",
+        "sx_shape": [
+          128
+        ],
+        "sx_stride": [
+          1
+        ],
+        "xq_shape": [
+          16,
+          128
+        ]
+      }
+    },
+    "dense.supported(bsfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "dense.supported(mxfp4)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "dense.supported(mxfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "moe.layer(mxfp8)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "moe.prepare_experts(bsfp8_bf16)": {
+      "exc_type": "ValueError",
+      "message": "fso.moe.prepare_experts (format 'bsfp8', sm_103): w13 must be float8_e4m3fn, got torch.bfloat16; bf16 experts are format='mxfp8'",
+      "status": "error"
+    },
+    "moe.prepare_experts(mxfp8)": {
+      "return_type": "MoeExperts",
+      "status": "ok"
+    },
+    "moe.supported(bsfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "moe.supported(mxfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "moe.transient_bytes": {
+      "return_type": "int",
+      "status": "ok",
+      "value": 339456
+    },
+    "ops.jit_compiler_sm90": {
+      "exc_type": "RuntimeError",
+      "message": "[blockscale_gemm][ERROR] /home/aniya/fish-scales-ops/csrc/gemm/include/blockscale_gemm/arch/sm90/fp8/jit/deep_gemm/jit_utils.cuh:177: sm_90 JIT: cannot load the bundled NVRTC builtins library /home/aniya/fish-scales-ops/python/fish_scales_o",
+      "status": "error"
+    },
+    "ops.linear_mxfp8_bf16x": {
+      "exc_type": "RuntimeError",
+      "message": "linear_mxfp8_bf16x: the current device is not sm_120/sm_121 (it is the bf16-x entry of the sm_120 dense MXFP8 GEMM; other architectures quantize with quantize_1x32_packed and call linear_mxfp8_raw)",
+      "status": "error"
+    },
+    "ops.mxfp8_dense_route_sm120": {
+      "exc_type": "RuntimeError",
+      "message": "mxfp8_dense_route_sm120: the current device is not sm_120/sm_121",
+      "status": "error"
+    },
+    "ops.mxfp8_dense_smallm_route_sm120": {
+      "exc_type": "RuntimeError",
+      "message": "mxfp8_dense_smallm_route_sm120: the current device is not sm_120/sm_121",
+      "status": "error"
+    },
+    "ops.mxfp8_grouped_problem_shapes_consumed(16)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "ops.mxfp8_grouped_problem_shapes_consumed(2048)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "ops.mxfp8_grouped_slot_possible(16)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "ops.mxfp8_grouped_slot_possible(2048)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "ops.mxfp8_grouped_swiglu_available": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "ops.sm120_smallm_rules": {
+      "return_type": "list",
+      "status": "ok"
+    }
+  },
+  "sm": [
+    10,
+    3
+  ]
+}
