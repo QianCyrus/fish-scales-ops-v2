@@ -271,8 +271,8 @@ def _grouped_compact_combine_args(cute, cutlass):
 def _grouped_bf16_decode_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
-        _fake_1d(cute, cutlass.Uint32, 16),
-        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_3d_u8(cute, cutlass),
+        _fake_3d_u8(cute, cutlass),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
@@ -286,8 +286,8 @@ def _grouped_bf16_decode_args(cute, cutlass):
 def _grouped_swiglu_decode_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
-        _fake_1d(cute, cutlass.Uint32, 16),
-        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_3d_u8(cute, cutlass),
+        _fake_3d_u8(cute, cutlass),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
@@ -302,8 +302,8 @@ def _grouped_swiglu_decode_args(cute, cutlass):
 def _grouped_combine_decode_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
-        _fake_1d(cute, cutlass.Uint32, 16),
-        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_3d_u8(cute, cutlass),
+        _fake_3d_u8(cute, cutlass),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
@@ -379,9 +379,29 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_build_routing_compact_small_args,
     ),
     KernelSpec(
+        name="moe_build_routing_compact_cta256_sm120",
+        module="kernels.sm120.moe_glue",
+        fn="moe_build_routing_compact_cta256_sm120",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_args,
+    ),
+    KernelSpec(
         name="moe_build_routing_compact_sm120",
         module="kernels.sm120.moe_glue",
         fn="moe_build_routing_compact_sm120",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_cluster_sm120",
+        module="kernels.sm120.moe_glue",
+        fn="moe_build_routing_compact_cluster_sm120",
         family="moe",
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled",),
@@ -469,7 +489,7 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         reg_cap=168,
         make_fake_args=_grouped_compact_combine_args,
     ),
-    # --- MoE Native SM120 Grouped MXFP8 GEMMs (Decode BM=16 BN=64, masked+compact) ---
+    # --- MoE Native SM120 Grouped MXFP8 GEMMs (Warp-Specialized 3D TMA Decode BM=16, masked+compact) ---
     KernelSpec(
         name="moe_grouped_bf16_decode_sm120",
         module="kernels.sm120.moe_grouped",
@@ -500,11 +520,11 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         reg_cap=128,
         make_fake_args=_grouped_combine_decode_args,
     ),
-    # --- MoE Native SM120 Grouped MXFP8 GEMMs (Small-M <= 4 Swap-AB KW=8, masked+compact) ---
+    # --- MoE Native SM120 Grouped MXFP8 GEMMs (Warp-Specialized 3D TMA Mid-M BM=32 BN=128, masked+compact) ---
     KernelSpec(
-        name="moe_grouped_bf16_m8_sm120",
+        name="moe_grouped_bf16_mid32_sm120",
         module="kernels.sm120.moe_grouped",
-        fn="moe_grouped_bf16_m8_sm120",
+        fn="moe_grouped_bf16_mid32_sm120",
         family="moe",
         tuning_family="moe_grouped",
         route_fields=_MOE_GROUPED_FIELDS,
@@ -512,9 +532,9 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_grouped_bf16_decode_args,
     ),
     KernelSpec(
-        name="moe_grouped_swiglu_m8_sm120",
+        name="moe_grouped_swiglu_mid32_sm120",
         module="kernels.sm120.moe_grouped",
-        fn="moe_grouped_swiglu_m8_sm120",
+        fn="moe_grouped_swiglu_mid32_sm120",
         family="moe",
         tuning_family="moe_grouped",
         route_fields=_MOE_GROUPED_FIELDS,
@@ -522,9 +542,9 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_grouped_swiglu_decode_args,
     ),
     KernelSpec(
-        name="moe_grouped_combine_m8_sm120",
+        name="moe_grouped_combine_mid32_sm120",
         module="kernels.sm120.moe_grouped",
-        fn="moe_grouped_combine_m8_sm120",
+        fn="moe_grouped_combine_mid32_sm120",
         family="moe",
         tuning_family="moe_grouped",
         route_fields=_MOE_GROUPED_FIELDS,
