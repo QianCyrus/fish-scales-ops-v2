@@ -9,6 +9,8 @@ from .._core.loader import get_kernel, get_tuning_table
 
 _LOG2E = 1.4426950408889634
 _BC_BY_D = {32: 128, 64: 64, 128: 64, 256: 32}
+_PREFILL_CTAS_PER_SM = {32: 3, 64: 4, 128: 2, 256: 1}
+_PAGED_PREFILL_CTAS_PER_SM = {32: 4, 64: 4, 128: 3, 256: 1}
 _SUPPORTED_D = (32, 64, 128, 256)
 _DECODE_WARPS_BY_D = {32: 4, 64: 4, 128: 2, 256: 2}
 
@@ -119,7 +121,7 @@ def mxfp8_attn_fwd(
     v_c = _contig(v_fp8)
     vs_c = _contig(v_scales)
 
-    ctas_per_sm = 1 if D == 256 else 2
+    ctas_per_sm = _PREFILL_CTAS_PER_SM[D]
     max_grid = sm_count * ctas_per_sm
     grid_x = total_work if total_work < max_grid else max_grid
 
@@ -253,7 +255,7 @@ def mxfp8_attn_fwd_paged(
     k_u8 = k_c.view(torch.uint8).view(-1) if k_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
     v_u8 = v_c.view(torch.uint8).view(-1) if v_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
 
-    ctas_per_sm = 1 if D == 256 else 2
+    ctas_per_sm = _PAGED_PREFILL_CTAS_PER_SM[D]
     max_grid = sm_count * ctas_per_sm
     grid_x = tw if tw < max_grid else max_grid
 
