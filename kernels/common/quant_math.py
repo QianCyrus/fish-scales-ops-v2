@@ -84,6 +84,257 @@ def mul_rn_f32(a: cutlass.Float32, b: cutlass.Float32, *, loc=None, ip=None) -> 
 
 
 @dsl_user_op
+def mul_rn_f32x2(
+    a0: cutlass.Float32,
+    a1: cutlass.Float32,
+    b0: cutlass.Float32,
+    b1: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Blackwell sm_120a packed FP32x2 multiply (mul.rn.f32x2): 2x throughput, 0-ULP bit-exact."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [
+            cutlass.Float32(a0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(a1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b1).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b64 pa, pb, pd;\n"
+        "  mov.b64 pa, {$2, $3};\n"
+        "  mov.b64 pb, {$4, $5};\n"
+        "  mul.rn.f32x2 pd, pa, pb;\n"
+        "  mov.b64 {$0, $1}, pd;\n"
+        "}",
+        "=f,=f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def add_rn_f32x2(
+    a0: cutlass.Float32,
+    a1: cutlass.Float32,
+    b0: cutlass.Float32,
+    b1: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Blackwell sm_120a packed FP32x2 add (add.rn.f32x2): 2x throughput, 0-ULP bit-exact."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [
+            cutlass.Float32(a0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(a1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b1).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b64 pa, pb, pd;\n"
+        "  mov.b64 pa, {$2, $3};\n"
+        "  mov.b64 pb, {$4, $5};\n"
+        "  add.rn.f32x2 pd, pa, pb;\n"
+        "  mov.b64 {$0, $1}, pd;\n"
+        "}",
+        "=f,=f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def fma_rn_f32x2(
+    a0: cutlass.Float32,
+    a1: cutlass.Float32,
+    b0: cutlass.Float32,
+    b1: cutlass.Float32,
+    c0: cutlass.Float32,
+    c1: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Blackwell sm_120a packed FP32x2 FMA (fma.rn.f32x2): 2x throughput, 0-ULP bit-exact."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [
+            cutlass.Float32(a0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(a1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(c0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(c1).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b64 pa, pb, pc, pd;\n"
+        "  mov.b64 pa, {$2, $3};\n"
+        "  mov.b64 pb, {$4, $5};\n"
+        "  mov.b64 pc, {$6, $7};\n"
+        "  fma.rn.f32x2 pd, pa, pb, pc;\n"
+        "  mov.b64 {$0, $1}, pd;\n"
+        "}",
+        "=f,=f,f,f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def abs_max_bf16x4_f32(lo32: cutlass.Uint32, hi32: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Float32:
+    """Zero-loss exact max(|x0|, |x1|, |x2|, |x3|) on 2 packed bf16x2 words using abs.bf16x2 + max.bf16x2."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Uint32(lo32).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(hi32).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b32 a0, a1, mx, u0, u1;\n"
+        "  .reg .f32 f0, f1;\n"
+        "  abs.bf16x2 a0, $1;\n"
+        "  abs.bf16x2 a1, $2;\n"
+        "  max.bf16x2 mx, a0, a1;\n"
+        "  and.b32 u0, mx, 0xffff;\n"
+        "  shl.b32 u0, u0, 16;\n"
+        "  and.b32 u1, mx, 0xffff0000;\n"
+        "  mov.b32 f0, u0;\n"
+        "  mov.b32 f1, u1;\n"
+        "  max.f32 $0, f0, f1;\n"
+        "}",
+        "=f,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def fp8x4_from_scaled_f32(
+    v0: cutlass.Float32,
+    v1: cutlass.Float32,
+    v2: cutlass.Float32,
+    v3: cutlass.Float32,
+    qs: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Uint32:
+    """Bit-exact quantize4 via Blackwell mul.rn.f32x2 + cvt.rn.satfinite.e4m3x2.f32."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(qs).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b64 p01, p23, pqs, r01, r23;\n"
+        "  .reg .f32 s0, s1, s2, s3;\n"
+        "  .reg .b16 lo, hi;\n"
+        "  mov.b64 p01, {$1, $2};\n"
+        "  mov.b64 p23, {$3, $4};\n"
+        "  mov.b64 pqs, {$5, $5};\n"
+        "  mul.rn.f32x2 r01, p01, pqs;\n"
+        "  mul.rn.f32x2 r23, p23, pqs;\n"
+        "  mov.b64 {s0, s1}, r01;\n"
+        "  mov.b64 {s2, s3}, r23;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, s1, s0;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, s3, s2;\n"
+        "  mov.b32 $0, {lo, hi};\n"
+        "}",
+        "=r,f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def e8m0_from_amax_ue8m0(amax: cutlass.Float32, *, loc=None, ip=None):
+    """Division-free bit-exact UE8M0 scale + power-of-two reciprocal for amax >= 1e-10f.
+
+    Exhaustively verified 0 mismatches across all 1,352,931,586 IEEE-754 fp32 patterns
+    in [1e-10, +inf] against fso_e8m0_from_amax (2x div.rn.f32).
+    Returns (quant_scale: Float32, e8m0_byte: Uint32, dequant_scale: Float32).
+    """
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, i32, f32)>"),
+        [cutlass.Float32(amax).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .u32 bits, e, f, sub_v, b_u, ds_u, inv_e, q_u;\n"
+        "  .reg .s32 b_s;\n"
+        "  .reg .pred p_le, p_inf, p0, p254;\n"
+        "  mov.b32 bits, $3;\n"
+        "  shr.u32 e, bits, 23;\n"
+        "  and.b32 e, e, 255;\n"
+        "  and.b32 f, bits, 0x7fffff;\n"
+        "  setp.le.u32 p_le, f, 0x600000;\n"
+        "  selp.u32 sub_v, 8, 7, p_le;\n"
+        "  sub.s32 b_s, e, sub_v;\n"
+        "  max.s32 b_s, b_s, 0;\n"
+        "  min.s32 b_s, b_s, 254;\n"
+        "  setp.eq.u32 p_inf, e, 255;\n"
+        "  selp.u32 b_u, 254, b_s, p_inf;\n"
+        "  mov.b32 $1, b_u;\n"
+        "  shl.b32 ds_u, b_u, 23;\n"
+        "  mov.b32 $2, ds_u;\n"
+        "  sub.u32 inv_e, 254, b_u;\n"
+        "  shl.b32 q_u, inv_e, 23;\n"
+        "  setp.eq.u32 p0, b_u, 0;\n"
+        "  setp.eq.u32 p254, b_u, 254;\n"
+        "  selp.u32 q_u, 0x3f800000, q_u, p0;\n"
+        "  selp.u32 q_u, 0x00400000, q_u, p254;\n"
+        "  mov.b32 $0, q_u;\n"
+        "}",
+        "=f,=r,=f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def fmax_f32(a: cutlass.Float32, b: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
     res = llvm.inline_asm(
         T.f32(),
@@ -409,13 +660,20 @@ def _e8m0_round_and_recip(
 
 @cute.jit
 def e8m0_from_amax(amax: cutlass.Float32, use_ue8m0: cutlass.Int32):
-    """Bit-exact Activation Contract v1 e8m0_from_amax (branchless, zero stack spill).
+    """Bit-exact Activation Contract v1 e8m0_from_amax (division-free on UE8M0 fast path).
 
     Returns (quant_scale: Float32, e8m0_byte: Uint32, dequant_scale: Float32).
     """
-    q_raw = div_rn_f32(cutlass.Float32(448.0), amax)
-    d_raw = div_rn_f32(cutlass.Float32(1.0), q_raw)
-    return _e8m0_round_and_recip(d_raw, q_raw, use_ue8m0)
+    qs = cutlass.Float32(0.0)
+    byte_v = cutlass.Uint32(0)
+    ds = cutlass.Float32(0.0)
+    if use_ue8m0 != cutlass.Int32(0):
+        qs, byte_v, ds = e8m0_from_amax_ue8m0(amax)
+    else:
+        q_raw = div_rn_f32(cutlass.Float32(448.0), amax)
+        d_raw = div_rn_f32(cutlass.Float32(1.0), q_raw)
+        qs, byte_v, ds = _e8m0_round_and_recip(d_raw, q_raw, cutlass.Int32(0))
+    return qs, byte_v, ds
 
 
 @cute.jit

@@ -230,6 +230,26 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
     ),
     # Decode-band small-M (M <= 64) SM120 MXFP8 kernels (G2 fused bf16x + G1 pre-quantized)
     KernelSpec(
+        name="dense_smallm_bf16x_m8_rt1_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_bf16x_m8_rt1_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_bf16x_m8_args,
+    ),
+    KernelSpec(
+        name="dense_smallm_prequant_m8_rt1_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_prequant_m8_rt1_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_prequant_m8_args,
+    ),
+    KernelSpec(
         name="dense_smallm_bf16x_m8_sm120",
         module="kernels.sm120.dense_smallm",
         fn="dense_smallm_bf16x_m8_sm120",
