@@ -4,11 +4,20 @@ from __future__ import annotations
 from build.manifest import KernelSpec, _env_stream, _fake_1d
 
 
+def _fake_2d_rowmajor(cute, dtype, dim0, dim1, align_bytes: int):
+    return cute.runtime.make_fake_compact_tensor(
+        dtype, (dim0, dim1), stride_order=(1, 0), assumed_align=align_bytes
+    )
+
+
 def _dense_mxfp8_bf16_args(cute, cutlass):
     i32 = cutlass.Int32(0)
+    m_sym = cute.sym_int()
+    n_sym = cute.sym_int(divisibility=128)
+    k_sym = cute.sym_int(divisibility=128)
     return (
-        _fake_1d(cute, cutlass.Uint8, 16),
-        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
         _fake_1d(cute, cutlass.Int32, 4),
         _fake_1d(cute, cutlass.Int32, 4),
         _fake_1d(cute, cutlass.Uint16, 2),
@@ -21,9 +30,12 @@ def _dense_mxfp8_bf16_args(cute, cutlass):
 
 def _dense_mxfp8_quant_args(cute, cutlass):
     i32 = cutlass.Int32(0)
+    m_sym = cute.sym_int()
+    n_sym = cute.sym_int(divisibility=128)
+    k_sym = cute.sym_int(divisibility=128)
     return (
-        _fake_1d(cute, cutlass.Uint8, 16),
-        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
         _fake_1d(cute, cutlass.Int32, 4),
         _fake_1d(cute, cutlass.Int32, 4),
         _fake_1d(cute, cutlass.Uint16, 2),
