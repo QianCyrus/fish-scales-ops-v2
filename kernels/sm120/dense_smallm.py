@@ -81,7 +81,16 @@ _M8_XB_BYTES = _M8_MTILE * _M8_CB       # 1024
 _M8_RED_BYTES = _KW * _M8_RT * _M8_MTILE * _RED_STRIDE * 4  # 10240
 _M8_SMEM_BYTES = _M8_XQ_BYTES + _M8_XB_BYTES + _M8_RED_BYTES  # 44288 <= 49152
 
-# m64 layout (NC=4, M_TILE=32, RT=1, K_ROWS=16, CB=32, red aliases xs_q; 2 CTAs/SM = 69632 B <= 99 KiB)
+# m64 layout (2 CTAs/SM <= 49152 B):
+# - m_cur <= 16 fast path: NC=2, M_TILE=16, RT=1, CB=64 -> XQ(33280) + XB(1024) + RED(10240) = 44544 B (separate red!)
+# - m_cur > 16 path:       NC=4, M_TILE=32, RT=1, CB=32 -> XQ(33792) + XB(1024) = 34816 B (red=20480 aliases 0)
+_M64_M16_MTILE = 16
+_M64_M16_CB = 64
+_M64_M16_RS = _M64_M16_CB * 32 + 32               # 2080 bytes (% 128 == 32 -> bank-conflict-free)
+_M64_M16_XQ_BYTES = _M64_M16_MTILE * _M64_M16_RS  # 33280
+_M64_M16_XB_BYTES = _M64_M16_MTILE * _M64_M16_CB  # 1024
+_M64_M16_RED_BYTES = _KW * 1 * _M64_M16_MTILE * _RED_STRIDE * 4  # 10240
+
 _M64_MTILE = 32
 _M64_RT = 1
 _M64_KROWS = 16
@@ -89,7 +98,7 @@ _M64_CB = 32
 _M64_RS = _M64_CB * 32 + 32             # 1056 bytes (% 128 == 32 -> bank-conflict-free)
 _M64_XQ_BYTES = _M64_MTILE * _M64_RS    # 33792
 _M64_XB_BYTES = _M64_MTILE * _M64_CB    # 1024
-_M64_SMEM_BYTES = _M64_XQ_BYTES + _M64_XB_BYTES  # 34816 <= 49152 (red = 20480 aliases 0)
+_M64_SMEM_BYTES = _M64_M16_XQ_BYTES + _M64_M16_XB_BYTES + _M64_M16_RED_BYTES  # 44544 <= 49152
 
 
 @dsl_user_op
@@ -113,7 +122,7 @@ def _sts64_u32(smem_addr: cutlass.Uint32, v0: cutlass.Uint32, v1: cutlass.Uint32
 
 
 # =============================================================================
-# Shared Activation Staging Helpers (Valid-Rows-Only, Zero Wasted Padding!)
+# Shared Activation Staging Helpers (Valid-Rows-Only, Division-Free Fast Paths!)
 # =============================================================================
 
 @cute.jit
@@ -132,48 +141,131 @@ def _stage_x_prequant(
     RS: int,
     CB: int,
 ):
-    """Stage ONLY valid rows [0..m_valid-1] via single-commit cp.async16 + cp.async4_ca scales."""
-    units_per_row = nbc << cutlass.Int32(1)
-    total_units = m_valid * units_per_row
+    """Stage ONLY valid rows [0..m_valid-1] via single-commit cp.async16 + cp.async4_ca scales.
+
+    Uses zero-division bitshift + pointer-increment fast paths for full power-of-2 chunks
+    (nbc == 32 / 64 / 128).
+    """
     gX_base = cutlass.Uint64(X_u8.iterator.toint())
-    k_b0_bytes = cutlass.Int64(chunk_b0 << cutlass.Int32(5))
-    src16 = cutlass.Int32(16)
-
-    it = tidx
-    while it < total_units:
-        mr = cutlass.Int32(0)
-        u = it
-        if m_valid > cutlass.Int32(1):
-            mr = it // units_per_row
-            u = it - mr * units_per_row
-        m = m_base + mr
-        g_addr = gX_base + cutlass.Uint64(
-            cutlass.Int64(m) * cutlass.Int64(K) + k_b0_bytes + cutlass.Int64(u << cutlass.Int32(4))
-        )
-        s_addr = xs_q_base + cutlass.Uint32(mr * cutlass.Int32(RS) + (u << cutlass.Int32(4)))
-        cp_async16(s_addr, g_addr, src16)
-        it = it + cutlass.Int32(_THREADS)
-
-    wpr = nbc >> cutlass.Int32(2)
-    total_words = m_valid * wpr
-    kp0 = chunk_b0 >> cutlass.Int32(2)
     gSX_base = cutlass.Uint64(SX_i32.iterator.toint())
+    k_b0_bytes = cutlass.Int64(chunk_b0 << cutlass.Int32(5))
+    kp0 = chunk_b0 >> cutlass.Int32(2)
+    src16 = cutlass.Int32(16)
     src4 = cutlass.Int32(4)
 
-    it = tidx
-    while it < total_words:
-        mr = cutlass.Int32(0)
-        q = it
-        if m_valid > cutlass.Int32(1):
-            mr = it // wpr
-            q = it - mr * wpr
-        m = m_base + mr
-        g_sf_addr = gSX_base + cutlass.Uint64(
-            (cutlass.Int64(kp0 + q) * cutlass.Int64(m_pad) + cutlass.Int64(m)) << cutlass.Int64(2)
-        )
-        s_sf_addr = xs_b_base + cutlass.Uint32(mr * cutlass.Int32(CB) + (q << cutlass.Int32(2)))
-        cp_async4_ca(s_sf_addr, g_sf_addr, src4)
-        it = it + cutlass.Int32(_THREADS)
+    use_fast = cutlass.Int32(0)
+    if cutlass.const_expr(CB == 32):
+        if nbc == cutlass.Int32(32):
+            use_fast = cutlass.Int32(1)
+            u = tidx & cutlass.Int32(63)
+            mr = tidx >> cutlass.Int32(6)
+            g_addr = gX_base + cutlass.Uint64(
+                cutlass.Int64(m_base + mr) * cutlass.Int64(K) + k_b0_bytes + cutlass.Int64(u << cutlass.Int32(4))
+            )
+            s_addr = xs_q_base + cutlass.Uint32(mr * cutlass.Int32(RS) + (u << cutlass.Int32(4)))
+            g_step = cutlass.Uint64(cutlass.Int64(K) << cutlass.Int64(2))
+            s_step = cutlass.Uint32(4 * RS)
+            while mr < m_valid:
+                cp_async16(s_addr, g_addr, src16)
+                g_addr = g_addr + g_step
+                s_addr = s_addr + s_step
+                mr = mr + cutlass.Int32(4)
+
+            q = tidx & cutlass.Int32(7)
+            mr_s = tidx >> cutlass.Int32(3)
+            if mr_s < m_valid:
+                g_sf_addr = gSX_base + cutlass.Uint64(
+                    (cutlass.Int64(kp0 + q) * cutlass.Int64(m_pad) + cutlass.Int64(m_base + mr_s)) << cutlass.Int64(2)
+                )
+                s_sf_addr = xs_b_base + cutlass.Uint32(mr_s * cutlass.Int32(CB) + (q << cutlass.Int32(2)))
+                cp_async4_ca(s_sf_addr, g_sf_addr, src4)
+
+    if cutlass.const_expr(CB == 64):
+        if nbc == cutlass.Int32(64):
+            use_fast = cutlass.Int32(1)
+            u = tidx & cutlass.Int32(127)
+            mr = tidx >> cutlass.Int32(7)
+            g_addr = gX_base + cutlass.Uint64(
+                cutlass.Int64(m_base + mr) * cutlass.Int64(K) + k_b0_bytes + cutlass.Int64(u << cutlass.Int32(4))
+            )
+            s_addr = xs_q_base + cutlass.Uint32(mr * cutlass.Int32(RS) + (u << cutlass.Int32(4)))
+            g_step = cutlass.Uint64(cutlass.Int64(K) << cutlass.Int64(1))
+            s_step = cutlass.Uint32(2 * RS)
+            while mr < m_valid:
+                cp_async16(s_addr, g_addr, src16)
+                g_addr = g_addr + g_step
+                s_addr = s_addr + s_step
+                mr = mr + cutlass.Int32(2)
+
+            q = tidx & cutlass.Int32(15)
+            mr_s = tidx >> cutlass.Int32(4)
+            if mr_s < m_valid:
+                g_sf_addr = gSX_base + cutlass.Uint64(
+                    (cutlass.Int64(kp0 + q) * cutlass.Int64(m_pad) + cutlass.Int64(m_base + mr_s)) << cutlass.Int64(2)
+                )
+                s_sf_addr = xs_b_base + cutlass.Uint32(mr_s * cutlass.Int32(CB) + (q << cutlass.Int32(2)))
+                cp_async4_ca(s_sf_addr, g_sf_addr, src4)
+
+    if cutlass.const_expr(CB >= 128):
+        if nbc == cutlass.Int32(128):
+            use_fast = cutlass.Int32(1)
+            u = tidx
+            mr = cutlass.Int32(0)
+            g_addr = gX_base + cutlass.Uint64(
+                cutlass.Int64(m_base) * cutlass.Int64(K) + k_b0_bytes + cutlass.Int64(u << cutlass.Int32(4))
+            )
+            s_addr = xs_q_base + cutlass.Uint32(u << cutlass.Int32(4))
+            g_step = cutlass.Uint64(cutlass.Int64(K))
+            s_step = cutlass.Uint32(RS)
+            while mr < m_valid:
+                cp_async16(s_addr, g_addr, src16)
+                g_addr = g_addr + g_step
+                s_addr = s_addr + s_step
+                mr = mr + cutlass.Int32(1)
+
+            q = tidx & cutlass.Int32(31)
+            mr_s = tidx >> cutlass.Int32(5)
+            if mr_s < m_valid:
+                g_sf_addr = gSX_base + cutlass.Uint64(
+                    (cutlass.Int64(kp0 + q) * cutlass.Int64(m_pad) + cutlass.Int64(m_base + mr_s)) << cutlass.Int64(2)
+                )
+                s_sf_addr = xs_b_base + cutlass.Uint32(mr_s * cutlass.Int32(CB) + (q << cutlass.Int32(2)))
+                cp_async4_ca(s_sf_addr, g_sf_addr, src4)
+
+    if use_fast == cutlass.Int32(0):
+        units_per_row = nbc << cutlass.Int32(1)
+        total_units = m_valid * units_per_row
+        it = tidx
+        while it < total_units:
+            mr = cutlass.Int32(0)
+            u = it
+            if m_valid > cutlass.Int32(1):
+                mr = it // units_per_row
+                u = it - mr * units_per_row
+            m = m_base + mr
+            g_addr = gX_base + cutlass.Uint64(
+                cutlass.Int64(m) * cutlass.Int64(K) + k_b0_bytes + cutlass.Int64(u << cutlass.Int32(4))
+            )
+            s_addr = xs_q_base + cutlass.Uint32(mr * cutlass.Int32(RS) + (u << cutlass.Int32(4)))
+            cp_async16(s_addr, g_addr, src16)
+            it = it + cutlass.Int32(_THREADS)
+
+        wpr = nbc >> cutlass.Int32(2)
+        total_words = m_valid * wpr
+        it = tidx
+        while it < total_words:
+            mr = cutlass.Int32(0)
+            q = it
+            if m_valid > cutlass.Int32(1):
+                mr = it // wpr
+                q = it - mr * wpr
+            m = m_base + mr
+            g_sf_addr = gSX_base + cutlass.Uint64(
+                (cutlass.Int64(kp0 + q) * cutlass.Int64(m_pad) + cutlass.Int64(m)) << cutlass.Int64(2)
+            )
+            s_sf_addr = xs_b_base + cutlass.Uint32(mr * cutlass.Int32(CB) + (q << cutlass.Int32(2)))
+            cp_async4_ca(s_sf_addr, g_sf_addr, src4)
+            it = it + cutlass.Int32(_THREADS)
 
     cute.arch.cp_async_commit_group()
     cute.arch.cp_async_wait_group(0)
@@ -228,8 +320,25 @@ def _stage_x_bf16(
                 mr = cutlass.Int32(0)
                 q = hw
             else:
-                mr = hw // wpr
-                q = hw - mr * wpr
+                div_done = cutlass.Int32(0)
+                if cutlass.const_expr(CB == 32):
+                    if wpr == cutlass.Int32(8):
+                        mr = hw >> cutlass.Int32(3)
+                        q = hw & cutlass.Int32(7)
+                        div_done = cutlass.Int32(1)
+                if cutlass.const_expr(CB == 64):
+                    if wpr == cutlass.Int32(16):
+                        mr = hw >> cutlass.Int32(4)
+                        q = hw & cutlass.Int32(15)
+                        div_done = cutlass.Int32(1)
+                if cutlass.const_expr(CB >= 128):
+                    if wpr == cutlass.Int32(32):
+                        mr = hw >> cutlass.Int32(5)
+                        q = hw & cutlass.Int32(31)
+                        div_done = cutlass.Int32(1)
+                if div_done == cutlass.Int32(0):
+                    mr = hw // wpr
+                    q = hw - mr * wpr
             m = m_base + mr
             kp = kp0 + q
             g_addr = gX_base + cutlass.Uint64(
@@ -729,6 +838,286 @@ def _smallm_m8_reduce_store(
 
 
 @cute.jit
+def _smallm_m16_preload4(
+    W_u8: cute.Tensor,
+    SW_i32: cute.Tensor,
+    ra0: cute.Tensor,
+    ra1: cute.Tensor,
+    ra2: cute.Tensor,
+    ra3: cute.Tensor,
+    rws: cute.Tensor,
+    tg: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    chunk_b0: cutlass.Int32,
+    nbc: cutlass.Int32,
+    wk: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Issue up to 4 initial weight steps (u=0..3) into ring registers (overlaps with X staging!)."""
+    g = lane >> cutlass.Int32(2)
+    tig = lane & cutlass.Int32(3)
+    srow = g + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+
+    b_rem = nbc - wk
+    j_valid = cutlass.Int32(0)
+    if b_rem > cutlass.Int32(0):
+        j_valid = (b_rem + cutlass.Int32(7)) >> cutlass.Int32(3)
+
+    gW_base = cutlass.Uint64(W_u8.iterator.toint())
+    gSW_base = cutlass.Uint64(SW_i32.iterator.toint())
+    n0 = tg * cutlass.Int32(_M64_KROWS)
+    w_ptr = gW_base + cutlass.Uint64(
+        cutlass.Int64(n0 + g) * cutlass.Int64(K)
+        + cutlass.Int64((chunk_b0 + wk) << cutlass.Int32(5))
+        + cutlass.Int64(tig << cutlass.Int32(3))
+    )
+    sw_ptr = gSW_base + cutlass.Uint64(
+        (cutlass.Int64((chunk_b0 >> cutlass.Int32(2)) + (wk >> cutlass.Int32(2))) * cutlass.Int64(N)
+         + cutlass.Int64(n0 + srow)) << cutlass.Int64(2)
+    )
+    w_row8 = cutlass.Uint64(cutlass.Int64(8) * cutlass.Int64(K))
+    sw_step_j = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(3))
+
+    if j_valid == cutlass.Int32(8):
+        for u in cutlass.range_constexpr(4):
+            wp = w_ptr + cutlass.Uint64(u * 256)
+            v0, v2 = ldg64_nc_noalloc(wp)
+            v1, v3 = ldg64_nc_noalloc(wp + w_row8)
+            ra0[u] = v0
+            ra1[u] = v1
+            ra2[u] = v2
+            ra3[u] = v3
+            rws[u] = ldg32_nc(sw_ptr + cutlass.Uint64(u) * sw_step_j)
+    elif j_valid > cutlass.Int32(0):
+        for u in cutlass.range_constexpr(4):
+            if cutlass.Int32(u) < j_valid:
+                wp = w_ptr + cutlass.Uint64(u * 256)
+                v0, v2 = ldg64_nc_noalloc(wp)
+                v1, v3 = ldg64_nc_noalloc(wp + w_row8)
+                ra0[u] = v0
+                ra1[u] = v1
+                ra2[u] = v2
+                ra3[u] = v3
+                rws[u] = ldg32_nc(sw_ptr + cutlass.Uint64(u) * sw_step_j)
+
+    return j_valid, w_ptr, sw_ptr, w_row8, sw_step_j
+
+
+@cute.jit
+def _smallm_m16_consume_preloaded(
+    ra0: cute.Tensor,
+    ra1: cute.Tensor,
+    ra2: cute.Tensor,
+    ra3: cute.Tensor,
+    rws: cute.Tensor,
+    xs_q_base: cutlass.Uint32,
+    xs_b_base: cutlass.Uint32,
+    acc: cute.Tensor,
+    w_ptr: cutlass.Uint64,
+    sw_ptr: cutlass.Uint64,
+    w_row8: cutlass.Uint64,
+    sw_step_j: cutlass.Uint64,
+    j_valid: cutlass.Int32,
+    wk: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Consume preloaded u=0..3 while software-pipelining u=4..7 for m_cur <= 16 (NC=2, CB=64)."""
+    if j_valid > cutlass.Int32(0):
+        g = lane >> cutlass.Int32(2)
+        tig = lane & cutlass.Int32(3)
+        shift = cutlass.Uint32((wk & cutlass.Int32(3)) << cutlass.Int32(3))
+        xq_ptr = xs_q_base + cutlass.Uint32(g * cutlass.Int32(_M64_M16_RS) + (wk << cutlass.Int32(5)) + (tig << cutlass.Int32(3)))
+        xb_ptr = xs_b_base + cutlass.Uint32(g * cutlass.Int32(_M64_M16_CB) + wk)
+
+        w_hi = w_ptr + cutlass.Uint64(1024)
+        sw_hi = sw_ptr + (sw_step_j << cutlass.Uint64(2))
+
+        if j_valid == cutlass.Int32(8):
+            # 100% branchless steady-state + drain over all 8 steps (full CB=64 chunk)
+            for u in cutlass.range_constexpr(4):
+                a0 = ra0[u]
+                a1 = ra1[u]
+                a2 = ra2[u]
+                a3 = ra3[u]
+                ws = rws[u] >> shift
+
+                wp = w_hi + cutlass.Uint64(u * 256)
+                v0, v2 = ldg64_nc_noalloc(wp)
+                v1, v3 = ldg64_nc_noalloc(wp + w_row8)
+                ra0[u] = v0
+                ra1[u] = v1
+                ra2[u] = v2
+                ra3[u] = v3
+                rws[u] = ldg32_nc(sw_hi + cutlass.Uint64(u) * sw_step_j)
+
+                for jc in cutlass.range_constexpr(2):
+                    b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_M16_RS + u * 256))
+                    bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_M16_CB + u * 8))
+                    r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                        acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                        a0, a1, a2, a3, b0, b1, ws, bs, 0, 0,
+                    )
+                    acc[jc, 0] = r0
+                    acc[jc, 1] = r1
+                    acc[jc, 2] = r2
+                    acc[jc, 3] = r3
+
+            for u in cutlass.range_constexpr(4):
+                ws = rws[u] >> shift
+                for jc in cutlass.range_constexpr(2):
+                    b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_M16_RS + (u + 4) * 256))
+                    bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_M16_CB + (u + 4) * 8))
+                    r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                        acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                        ra0[u], ra1[u], ra2[u], ra3[u], b0, b1, ws, bs, 0, 0,
+                    )
+                    acc[jc, 0] = r0
+                    acc[jc, 1] = r1
+                    acc[jc, 2] = r2
+                    acc[jc, 3] = r3
+        else:
+            for u in cutlass.range_constexpr(4):
+                if cutlass.Int32(u) < j_valid:
+                    a0 = ra0[u]
+                    a1 = ra1[u]
+                    a2 = ra2[u]
+                    a3 = ra3[u]
+                    ws = rws[u] >> shift
+
+                    if cutlass.Int32(u + 4) < j_valid:
+                        wp = w_hi + cutlass.Uint64(u * 256)
+                        v0, v2 = ldg64_nc_noalloc(wp)
+                        v1, v3 = ldg64_nc_noalloc(wp + w_row8)
+                        ra0[u] = v0
+                        ra1[u] = v1
+                        ra2[u] = v2
+                        ra3[u] = v3
+                        rws[u] = ldg32_nc(sw_hi + cutlass.Uint64(u) * sw_step_j)
+
+                    for jc in cutlass.range_constexpr(2):
+                        b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_M16_RS + u * 256))
+                        bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_M16_CB + u * 8))
+                        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                            acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                            a0, a1, a2, a3, b0, b1, ws, bs, 0, 0,
+                        )
+                        acc[jc, 0] = r0
+                        acc[jc, 1] = r1
+                        acc[jc, 2] = r2
+                        acc[jc, 3] = r3
+
+            for u in cutlass.range_constexpr(4):
+                if cutlass.Int32(u + 4) < j_valid:
+                    ws = rws[u] >> shift
+                    for jc in cutlass.range_constexpr(2):
+                        b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_M16_RS + (u + 4) * 256))
+                        bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_M16_CB + (u + 4) * 8))
+                        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                            acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                            ra0[u], ra1[u], ra2[u], ra3[u], b0, b1, ws, bs, 0, 0,
+                        )
+                        acc[jc, 0] = r0
+                        acc[jc, 1] = r1
+                        acc[jc, 2] = r2
+                        acc[jc, 3] = r3
+
+
+@cute.jit
+def _smallm_m16_chunk_mma(
+    W_u8: cute.Tensor,
+    SW_i32: cute.Tensor,
+    xs_q_base: cutlass.Uint32,
+    xs_b_base: cutlass.Uint32,
+    acc: cute.Tensor,
+    tg: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    chunk_b0: cutlass.Int32,
+    nbc: cutlass.Int32,
+    wk: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """M=9..16 chunk MMA (NC=2, CB=64): preload + consume."""
+    ra0 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+    ra1 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+    ra2 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+    ra3 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+    rws = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+    ra0.fill(0)
+    ra1.fill(0)
+    ra2.fill(0)
+    ra3.fill(0)
+    rws.fill(0)
+    j_valid, w_ptr, sw_ptr, w_row8, sw_step_j = _smallm_m16_preload4(
+        W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
+        tg, N, K, chunk_b0, nbc, wk, lane,
+    )
+    _smallm_m16_consume_preloaded(
+        ra0, ra1, ra2, ra3, rws, xs_q_base, xs_b_base, acc,
+        w_ptr, sw_ptr, w_row8, sw_step_j, j_valid, wk, lane,
+    )
+
+
+@cute.jit
+def _smallm_m16_reduce_store(
+    acc: cute.Tensor,
+    red_base: cutlass.Uint32,
+    bias_u16: cute.Tensor,
+    res_u16: cute.Tensor,
+    D_u16: cute.Tensor,
+    tg: cutlass.Int32,
+    m_base: cutlass.Int32,
+    m_cur: cutlass.Int32,
+    N: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_res: cutlass.Int32,
+    act_code: cutlass.Int32,
+    tidx: cutlass.Int32,
+    wk: cutlass.Int32,
+    lane: cutlass.Int32,
+    need_tail_barrier: cutlass.Int32,
+):
+    """Deterministic cross-warp SMEM reduction & BF16 store for m_cur <= 16 (separate red, single pass)."""
+    g = lane >> cutlass.Int32(2)
+    tig = lane & cutlass.Int32(3)
+    for jc in cutlass.range_constexpr(2):
+        col0 = cutlass.Int32(jc * 8) + (tig << cutlass.Int32(1))
+        col1 = col0 + cutlass.Int32(1)
+        base_c0 = (wk * cutlass.Int32(_M64_M16_MTILE) + col0) * cutlass.Int32(_RED_STRIDE)
+        base_c1 = (wk * cutlass.Int32(_M64_M16_MTILE) + col1) * cutlass.Int32(_RED_STRIDE)
+        sts_f32(red_base + cutlass.Uint32((base_c0 + g) << cutlass.Int32(2)), acc[jc, 0])
+        sts_f32(red_base + cutlass.Uint32((base_c1 + g) << cutlass.Int32(2)), acc[jc, 1])
+        sts_f32(red_base + cutlass.Uint32((base_c0 + g + cutlass.Int32(8)) << cutlass.Int32(2)), acc[jc, 2])
+        sts_f32(red_base + cutlass.Uint32((base_c1 + g + cutlass.Int32(8)) << cutlass.Int32(2)), acc[jc, 3])
+    cute.arch.barrier()
+
+    # m_cur <= 16 -> total_out = m_cur * 16 <= 256 (single pass, no loop!)
+    total_out = m_cur << cutlass.Int32(4)
+    if tidx < total_out:
+        mr = tidx >> cutlass.Int32(4)
+        r16 = tidx & cutlass.Int32(15)
+        v = lds_f32(red_base + cutlass.Uint32((mr * cutlass.Int32(_RED_STRIDE) + r16) << cutlass.Int32(2)))
+        for wk2 in cutlass.range_constexpr(1, _KW):
+            idx_r = (cutlass.Int32(wk2 * _M64_M16_MTILE) + mr) * cutlass.Int32(_RED_STRIDE) + r16
+            v = add_rn_f32(v, lds_f32(red_base + cutlass.Uint32(idx_r << cutlass.Int32(2))))
+        m = m_base + mr
+        n = (tg << cutlass.Int32(4)) + r16
+        out_idx = cutlass.Int64(m) * cutlass.Int64(N) + cutlass.Int64(n)
+        if (has_bias | has_res | act_code) != cutlass.Int32(0):
+            b_val = cutlass.Float32(0.0)
+            if has_bias != cutlass.Int32(0):
+                b_val = bf16_u16_to_f32(bias_u16[n])
+            r_val = cutlass.Float32(0.0)
+            if has_res != cutlass.Int32(0):
+                r_val = bf16_u16_to_f32(res_u16[out_idx])
+            v = apply_dense_epilogue(v, has_bias, b_val, has_res, r_val, act_code)
+        D_u16[out_idx] = f32_to_bf16_u16(v)
+    if need_tail_barrier != cutlass.Int32(0):
+        cute.arch.barrier()
+
+
+@cute.jit
 def _smallm_m64_chunk_mma(
     W_u8: cute.Tensor,
     SW_i32: cute.Tensor,
@@ -743,7 +1132,7 @@ def _smallm_m64_chunk_mma(
     wk: cutlass.Int32,
     lane: cutlass.Int32,
 ):
-    """M=9..64 chunk MMA: _M64_CB=32 -> j_valid <= 4, so all 4 weight steps preload in one burst!"""
+    """M=17..64 chunk MMA (NC=4, CB=32 -> j_valid <= 4): 2-step software-pipelined ping-pong."""
     g = lane >> cutlass.Int32(2)
     tig = lane & cutlass.Int32(3)
     srow = g + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
@@ -773,44 +1162,122 @@ def _smallm_m64_chunk_mma(
         xq_ptr = xs_q_base + cutlass.Uint32(g * cutlass.Int32(_M64_RS) + (wk << cutlass.Int32(5)) + (tig << cutlass.Int32(3)))
         xb_ptr = xs_b_base + cutlass.Uint32(g * cutlass.Int32(_M64_CB) + wk)
 
-        ra0 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
-        ra1 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
-        ra2 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
-        ra3 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
-        rws = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
-        ra0.fill(0)
-        ra1.fill(0)
-        ra2.fill(0)
-        ra3.fill(0)
-        rws.fill(0)
+        if j_valid == cutlass.Int32(4):
+            # Branchless 2-step ahead ping-pong (10 weight regs, zero 4-step burst stall!)
+            p0_0, p0_2 = ldg64_nc_noalloc(w_ptr)
+            p0_1, p0_3 = ldg64_nc_noalloc(w_ptr + w_row8)
+            ps0 = ldg32_nc(sw_ptr)
 
-        # Issue all j_valid (<= 4) weight steps of this chunk back-to-back with zero stalls!
-        for u in cutlass.range_constexpr(4):
-            if cutlass.Int32(u) < j_valid:
-                wp = w_ptr + cutlass.Uint64(u * 256)
-                v0, v2 = ldg64_nc_noalloc(wp)
-                v1, v3 = ldg64_nc_noalloc(wp + w_row8)
-                ra0[u] = v0
-                ra1[u] = v1
-                ra2[u] = v2
-                ra3[u] = v3
-                rws[u] = ldg32_nc(sw_ptr + cutlass.Uint64(u) * sw_step_j)
+            wp1 = w_ptr + cutlass.Uint64(256)
+            p1_0, p1_2 = ldg64_nc_noalloc(wp1)
+            p1_1, p1_3 = ldg64_nc_noalloc(wp1 + w_row8)
+            ps1 = ldg32_nc(sw_ptr + sw_step_j)
 
-        # Consume all j_valid steps (up to 16 back-to-back MMAs)
-        for u in cutlass.range_constexpr(4):
-            if cutlass.Int32(u) < j_valid:
-                ws = rws[u] >> shift
+            # u = 0: save p0, prefetch u = 2 into p0 while running jc=0..3
+            a0, a1, a2, a3, ws = p0_0, p0_1, p0_2, p0_3, ps0 >> shift
+            wp2 = w_ptr + cutlass.Uint64(512)
+            p0_0, p0_2 = ldg64_nc_noalloc(wp2)
+            p0_1, p0_3 = ldg64_nc_noalloc(wp2 + w_row8)
+            ps0 = ldg32_nc(sw_ptr + (sw_step_j << cutlass.Uint64(1)))
+            for jc in cutlass.range_constexpr(4):
+                b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_RS))
+                bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_CB))
+                r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                    acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                    a0, a1, a2, a3, b0, b1, ws, bs, 0, 0,
+                )
+                acc[jc, 0] = r0
+                acc[jc, 1] = r1
+                acc[jc, 2] = r2
+                acc[jc, 3] = r3
+
+            # u = 1: save p1, prefetch u = 3 into p1 while running jc=0..3
+            a0, a1, a2, a3, ws = p1_0, p1_1, p1_2, p1_3, ps1 >> shift
+            wp3 = w_ptr + cutlass.Uint64(768)
+            p1_0, p1_2 = ldg64_nc_noalloc(wp3)
+            p1_1, p1_3 = ldg64_nc_noalloc(wp3 + w_row8)
+            ps1 = ldg32_nc(sw_ptr + cutlass.Uint64(3) * sw_step_j)
+            for jc in cutlass.range_constexpr(4):
+                b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_RS + 256))
+                bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_CB + 8))
+                r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                    acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                    a0, a1, a2, a3, b0, b1, ws, bs, 0, 0,
+                )
+                acc[jc, 0] = r0
+                acc[jc, 1] = r1
+                acc[jc, 2] = r2
+                acc[jc, 3] = r3
+
+            # u = 2: consume p0
+            ws = ps0 >> shift
+            for jc in cutlass.range_constexpr(4):
+                b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_RS + 512))
+                bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_CB + 16))
+                r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                    acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                    p0_0, p0_1, p0_2, p0_3, b0, b1, ws, bs, 0, 0,
+                )
+                acc[jc, 0] = r0
+                acc[jc, 1] = r1
+                acc[jc, 2] = r2
+                acc[jc, 3] = r3
+
+            # u = 3: consume p1
+            ws = ps1 >> shift
+            for jc in cutlass.range_constexpr(4):
+                b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_RS + 768))
+                bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_CB + 24))
+                r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                    acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
+                    p1_0, p1_1, p1_2, p1_3, b0, b1, ws, bs, 0, 0,
+                )
+                acc[jc, 0] = r0
+                acc[jc, 1] = r1
+                acc[jc, 2] = r2
+                acc[jc, 3] = r3
+        else:
+            # Partial tail chunk (1 <= j_valid <= 3): 1-step ahead ping-pong
+            w0_a0, w0_a2 = ldg64_nc_noalloc(w_ptr)
+            w0_a1, w0_a3 = ldg64_nc_noalloc(w_ptr + w_row8)
+            ws0 = ldg32_nc(sw_ptr)
+
+            jj = cutlass.Int32(0)
+            while jj < j_valid:
+                w_ptr = w_ptr + cutlass.Uint64(256)
+                sw_ptr = sw_ptr + sw_step_j
+                jj_next = jj + cutlass.Int32(1)
+                n_a0 = cutlass.Uint32(0)
+                n_a1 = cutlass.Uint32(0)
+                n_a2 = cutlass.Uint32(0)
+                n_a3 = cutlass.Uint32(0)
+                n_ws = cutlass.Uint32(0)
+                if jj_next < j_valid:
+                    n_a0, n_a2 = ldg64_nc_noalloc(w_ptr)
+                    n_a1, n_a3 = ldg64_nc_noalloc(w_ptr + w_row8)
+                    n_ws = ldg32_nc(sw_ptr)
+
+                ws = ws0 >> shift
                 for jc in cutlass.range_constexpr(4):
-                    b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_RS + u * 256))
-                    bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_CB + u * 8))
+                    b0, b1 = lds64(xq_ptr + cutlass.Uint32(jc * 8 * _M64_RS))
+                    bs = lds8(xb_ptr + cutlass.Uint32(jc * 8 * _M64_CB))
                     r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
                         acc[jc, 0], acc[jc, 1], acc[jc, 2], acc[jc, 3],
-                        ra0[u], ra1[u], ra2[u], ra3[u], b0, b1, ws, bs, 0, 0,
+                        w0_a0, w0_a1, w0_a2, w0_a3, b0, b1, ws, bs, 0, 0,
                     )
                     acc[jc, 0] = r0
                     acc[jc, 1] = r1
                     acc[jc, 2] = r2
                     acc[jc, 3] = r3
+
+                xq_ptr = xq_ptr + cutlass.Uint32(256)
+                xb_ptr = xb_ptr + cutlass.Uint32(8)
+                w0_a0 = n_a0
+                w0_a1 = n_a1
+                w0_a2 = n_a2
+                w0_a3 = n_a3
+                ws0 = n_ws
+                jj = jj_next
 
 
 @cute.jit
@@ -1170,7 +1637,7 @@ def _dense_smallm_bf16x_m8_kernel(
         )
         tg = bidx
         while tg < ntg:
-            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4)), cutlass.Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4), stride=(4, 1)), cutlass.Float32)
             acc.fill(0.0)
             _smallm_m8_chunk_mma(
                 W_u8, SW_i32, xs_q_base, xs_b_base, acc,
@@ -1188,7 +1655,7 @@ def _dense_smallm_bf16x_m8_kernel(
         # Chunked path for K > 4096 (e.g. K=5120, 7680, 9728)
         tg = bidx
         while tg < ntg:
-            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4)), cutlass.Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4), stride=(4, 1)), cutlass.Float32)
             acc.fill(0.0)
             chunk_b0 = cutlass.Int32(0)
             while chunk_b0 < nb:
@@ -1295,7 +1762,7 @@ def _dense_smallm_prequant_m8_kernel(
         )
         tg = bidx
         while tg < ntg:
-            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4)), cutlass.Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4), stride=(4, 1)), cutlass.Float32)
             acc.fill(0.0)
             _smallm_m8_chunk_mma(
                 W_u8, SW_i32, xs_q_base, xs_b_base, acc,
@@ -1312,7 +1779,7 @@ def _dense_smallm_prequant_m8_kernel(
     else:
         tg = bidx
         while tg < ntg:
-            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4)), cutlass.Float32)
+            acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4), stride=(4, 1)), cutlass.Float32)
             acc.fill(0.0)
             chunk_b0 = cutlass.Int32(0)
             while chunk_b0 < nb:
@@ -1403,7 +1870,6 @@ def _dense_smallm_bf16x_kernel(
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M64_SMEM_BYTES,)), byte_alignment=16)
     xs_q_base = cutlass.Uint32(s_buf.iterator.toint())
-    xs_b_base = xs_q_base + cutlass.Uint32(_M64_XQ_BYTES)
 
     wk = tidx >> cutlass.Int32(5)
     lane = tidx & cutlass.Int32(31)
@@ -1416,36 +1882,109 @@ def _dense_smallm_bf16x_kernel(
         m_cur = m_rem
 
     if m_cur > cutlass.Int32(0):
-        tg = bidx
-        while tg < ntg:
-            acc = cute.make_rmem_tensor(cute.make_layout((4, 4)), cutlass.Float32)
-            acc.fill(0.0)
-            chunk_b0 = cutlass.Int32(0)
-            while chunk_b0 < nb:
-                rem = nb - chunk_b0
-                nbc = cutlass.Int32(_M64_CB)
-                if rem < nbc:
-                    nbc = rem
+        if m_cur <= cutlass.Int32(_M64_M16_MTILE):
+            xs_b_m16 = xs_q_base + cutlass.Uint32(_M64_M16_XQ_BYTES)
+            red_m16 = xs_b_m16 + cutlass.Uint32(_M64_M16_XB_BYTES)
+            if nb <= cutlass.Int32(_M64_M16_CB):
                 _stage_x_bf16(
-                    X_i64, xs_q_base, xs_b_base, K,
-                    m_base, m_cur, chunk_b0, nbc, tidx,
-                    _M64_RS, _M64_CB,
+                    X_i64, xs_q_base, xs_b_m16, K,
+                    m_base, m_cur, cutlass.Int32(0), nb, tidx,
+                    _M64_M16_RS, _M64_M16_CB,
                 )
-                _smallm_m64_chunk_mma(
-                    W_u8, SW_i32, xs_q_base, xs_b_base, acc,
-                    tg, N, K, chunk_b0, nbc, wk, lane,
+                tg = bidx
+                while tg < ntg:
+                    acc16 = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
+                    acc16.fill(0.0)
+                    _smallm_m16_chunk_mma(
+                        W_u8, SW_i32, xs_q_base, xs_b_m16, acc16,
+                        tg, N, K, cutlass.Int32(0), nb, wk, lane,
+                    )
+                    need_bar = cutlass.Int32(0)
+                    if tg + gdim < ntg:
+                        need_bar = cutlass.Int32(1)
+                    _smallm_m16_reduce_store(
+                        acc16, red_m16, bias_u16, res_u16, D_u16,
+                        tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
+                    )
+                    tg = tg + gdim
+            else:
+                tg = bidx
+                while tg < ntg:
+                    acc16 = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
+                    acc16.fill(0.0)
+                    chunk_b0 = cutlass.Int32(0)
+                    while chunk_b0 < nb:
+                        rem = nb - chunk_b0
+                        nbc = cutlass.Int32(_M64_M16_CB)
+                        if rem < nbc:
+                            nbc = rem
+                        ra0 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra1 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra2 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra3 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        rws = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra0.fill(0)
+                        ra1.fill(0)
+                        ra2.fill(0)
+                        ra3.fill(0)
+                        rws.fill(0)
+                        # Overlap first 4 DRAM weight steps with bf16 X quantization + barrier!
+                        j_valid, w_ptr, sw_ptr, w_row8, sw_step_j = _smallm_m16_preload4(
+                            W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
+                            tg, N, K, chunk_b0, nbc, wk, lane,
+                        )
+                        _stage_x_bf16(
+                            X_i64, xs_q_base, xs_b_m16, K,
+                            m_base, m_cur, chunk_b0, nbc, tidx,
+                            _M64_M16_RS, _M64_M16_CB,
+                        )
+                        _smallm_m16_consume_preloaded(
+                            ra0, ra1, ra2, ra3, rws, xs_q_base, xs_b_m16, acc16,
+                            w_ptr, sw_ptr, w_row8, sw_step_j, j_valid, wk, lane,
+                        )
+                        if chunk_b0 + cutlass.Int32(_M64_M16_CB) < nb:
+                            cute.arch.barrier()
+                        chunk_b0 = chunk_b0 + cutlass.Int32(_M64_M16_CB)
+                    need_bar = cutlass.Int32(0)
+                    if tg + gdim < ntg:
+                        need_bar = cutlass.Int32(1)
+                    _smallm_m16_reduce_store(
+                        acc16, red_m16, bias_u16, res_u16, D_u16,
+                        tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
+                    )
+                    tg = tg + gdim
+        else:
+            xs_b_base = xs_q_base + cutlass.Uint32(_M64_XQ_BYTES)
+            tg = bidx
+            while tg < ntg:
+                acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
+                acc.fill(0.0)
+                chunk_b0 = cutlass.Int32(0)
+                while chunk_b0 < nb:
+                    rem = nb - chunk_b0
+                    nbc = cutlass.Int32(_M64_CB)
+                    if rem < nbc:
+                        nbc = rem
+                    _stage_x_bf16(
+                        X_i64, xs_q_base, xs_b_base, K,
+                        m_base, m_cur, chunk_b0, nbc, tidx,
+                        _M64_RS, _M64_CB,
+                    )
+                    _smallm_m64_chunk_mma(
+                        W_u8, SW_i32, xs_q_base, xs_b_base, acc,
+                        tg, N, K, chunk_b0, nbc, wk, lane,
+                    )
+                    if chunk_b0 + cutlass.Int32(_M64_CB) < nb:
+                        cute.arch.barrier()
+                    chunk_b0 = chunk_b0 + cutlass.Int32(_M64_CB)
+                need_bar = cutlass.Int32(0)
+                if tg + gdim < ntg:
+                    need_bar = cutlass.Int32(1)
+                _smallm_m64_reduce_store(
+                    acc, xs_q_base, bias_u16, res_u16, D_u16,
+                    tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
                 )
-                if chunk_b0 + cutlass.Int32(_M64_CB) < nb:
-                    cute.arch.barrier()
-                chunk_b0 = chunk_b0 + cutlass.Int32(_M64_CB)
-            need_bar = cutlass.Int32(0)
-            if tg + gdim < ntg:
-                need_bar = cutlass.Int32(1)
-            _smallm_m64_reduce_store(
-                acc, xs_q_base, bias_u16, res_u16, D_u16,
-                tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
-            )
-            tg = tg + gdim
+                tg = tg + gdim
 
 
 @cute.jit
@@ -1475,7 +2014,6 @@ def dense_smallm_bf16x_sm120(
         block=[_THREADS, 1, 1],
         stream=stream,
         use_pdl=True,
-        min_blocks_per_mp=2,
         preferred_smem_carveout=100,
     )
 
@@ -1510,7 +2048,6 @@ def _dense_smallm_prequant_kernel(
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M64_SMEM_BYTES,)), byte_alignment=16)
     xs_q_base = cutlass.Uint32(s_buf.iterator.toint())
-    xs_b_base = xs_q_base + cutlass.Uint32(_M64_XQ_BYTES)
 
     wk = tidx >> cutlass.Int32(5)
     lane = tidx & cutlass.Int32(31)
@@ -1523,36 +2060,109 @@ def _dense_smallm_prequant_kernel(
         m_cur = m_rem
 
     if m_cur > cutlass.Int32(0):
-        tg = bidx
-        while tg < ntg:
-            acc = cute.make_rmem_tensor(cute.make_layout((4, 4)), cutlass.Float32)
-            acc.fill(0.0)
-            chunk_b0 = cutlass.Int32(0)
-            while chunk_b0 < nb:
-                rem = nb - chunk_b0
-                nbc = cutlass.Int32(_M64_CB)
-                if rem < nbc:
-                    nbc = rem
+        if m_cur <= cutlass.Int32(_M64_M16_MTILE):
+            xs_b_m16 = xs_q_base + cutlass.Uint32(_M64_M16_XQ_BYTES)
+            red_m16 = xs_b_m16 + cutlass.Uint32(_M64_M16_XB_BYTES)
+            if nb <= cutlass.Int32(_M64_M16_CB):
                 _stage_x_prequant(
-                    X_u8, SX_i32, xs_q_base, xs_b_base, K, m_pad,
-                    m_base, m_cur, chunk_b0, nbc, tidx,
-                    _M64_RS, _M64_CB,
+                    X_u8, SX_i32, xs_q_base, xs_b_m16, K, m_pad,
+                    m_base, m_cur, cutlass.Int32(0), nb, tidx,
+                    _M64_M16_RS, _M64_M16_CB,
                 )
-                _smallm_m64_chunk_mma(
-                    W_u8, SW_i32, xs_q_base, xs_b_base, acc,
-                    tg, N, K, chunk_b0, nbc, wk, lane,
+                tg = bidx
+                while tg < ntg:
+                    acc16 = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
+                    acc16.fill(0.0)
+                    _smallm_m16_chunk_mma(
+                        W_u8, SW_i32, xs_q_base, xs_b_m16, acc16,
+                        tg, N, K, cutlass.Int32(0), nb, wk, lane,
+                    )
+                    need_bar = cutlass.Int32(0)
+                    if tg + gdim < ntg:
+                        need_bar = cutlass.Int32(1)
+                    _smallm_m16_reduce_store(
+                        acc16, red_m16, bias_u16, res_u16, D_u16,
+                        tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
+                    )
+                    tg = tg + gdim
+            else:
+                tg = bidx
+                while tg < ntg:
+                    acc16 = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
+                    acc16.fill(0.0)
+                    chunk_b0 = cutlass.Int32(0)
+                    while chunk_b0 < nb:
+                        rem = nb - chunk_b0
+                        nbc = cutlass.Int32(_M64_M16_CB)
+                        if rem < nbc:
+                            nbc = rem
+                        ra0 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra1 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra2 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra3 = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        rws = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Uint32)
+                        ra0.fill(0)
+                        ra1.fill(0)
+                        ra2.fill(0)
+                        ra3.fill(0)
+                        rws.fill(0)
+                        # Overlap first 4 DRAM weight steps with cp.async X staging + barrier!
+                        j_valid, w_ptr, sw_ptr, w_row8, sw_step_j = _smallm_m16_preload4(
+                            W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
+                            tg, N, K, chunk_b0, nbc, wk, lane,
+                        )
+                        _stage_x_prequant(
+                            X_u8, SX_i32, xs_q_base, xs_b_m16, K, m_pad,
+                            m_base, m_cur, chunk_b0, nbc, tidx,
+                            _M64_M16_RS, _M64_M16_CB,
+                        )
+                        _smallm_m16_consume_preloaded(
+                            ra0, ra1, ra2, ra3, rws, xs_q_base, xs_b_m16, acc16,
+                            w_ptr, sw_ptr, w_row8, sw_step_j, j_valid, wk, lane,
+                        )
+                        if chunk_b0 + cutlass.Int32(_M64_M16_CB) < nb:
+                            cute.arch.barrier()
+                        chunk_b0 = chunk_b0 + cutlass.Int32(_M64_M16_CB)
+                    need_bar = cutlass.Int32(0)
+                    if tg + gdim < ntg:
+                        need_bar = cutlass.Int32(1)
+                    _smallm_m16_reduce_store(
+                        acc16, red_m16, bias_u16, res_u16, D_u16,
+                        tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
+                    )
+                    tg = tg + gdim
+        else:
+            xs_b_base = xs_q_base + cutlass.Uint32(_M64_XQ_BYTES)
+            tg = bidx
+            while tg < ntg:
+                acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
+                acc.fill(0.0)
+                chunk_b0 = cutlass.Int32(0)
+                while chunk_b0 < nb:
+                    rem = nb - chunk_b0
+                    nbc = cutlass.Int32(_M64_CB)
+                    if rem < nbc:
+                        nbc = rem
+                    _stage_x_prequant(
+                        X_u8, SX_i32, xs_q_base, xs_b_base, K, m_pad,
+                        m_base, m_cur, chunk_b0, nbc, tidx,
+                        _M64_RS, _M64_CB,
+                    )
+                    _smallm_m64_chunk_mma(
+                        W_u8, SW_i32, xs_q_base, xs_b_base, acc,
+                        tg, N, K, chunk_b0, nbc, wk, lane,
+                    )
+                    if chunk_b0 + cutlass.Int32(_M64_CB) < nb:
+                        cute.arch.barrier()
+                    chunk_b0 = chunk_b0 + cutlass.Int32(_M64_CB)
+                need_bar = cutlass.Int32(0)
+                if tg + gdim < ntg:
+                    need_bar = cutlass.Int32(1)
+                _smallm_m64_reduce_store(
+                    acc, xs_q_base, bias_u16, res_u16, D_u16,
+                    tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
                 )
-                if chunk_b0 + cutlass.Int32(_M64_CB) < nb:
-                    cute.arch.barrier()
-                chunk_b0 = chunk_b0 + cutlass.Int32(_M64_CB)
-            need_bar = cutlass.Int32(0)
-            if tg + gdim < ntg:
-                need_bar = cutlass.Int32(1)
-            _smallm_m64_reduce_store(
-                acc, xs_q_base, bias_u16, res_u16, D_u16,
-                tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
-            )
-            tg = tg + gdim
+                tg = tg + gdim
 
 
 @cute.jit
@@ -1584,6 +2194,5 @@ def dense_smallm_prequant_sm120(
         block=[_THREADS, 1, 1],
         stream=stream,
         use_pdl=True,
-        min_blocks_per_mp=2,
         preferred_smem_carveout=100,
     )

@@ -656,8 +656,8 @@ def linear_mxfp8_raw(
             tiles_m = (M + 127) // 128
             grid_x = tiles_m * tiles_n
             _cached_kernel("dense_mxfp8_bf16_sm120")(
-                x_c.view(torch.uint8).view(-1),
-                w_c.view(torch.uint8).view(-1),
+                x_c.view(torch.uint8).view(M, K),
+                w_c.view(torch.uint8).view(N, K),
                 _raw_flat_i32(sx_int32),
                 _raw_flat_i32(sw_int32),
                 b_u16,
@@ -833,8 +833,8 @@ def linear_mxfp8_quantized_raw(
             tiles_m = (M + 127) // 128
             grid_x = tiles_m * tiles_n
             _cached_kernel("dense_mxfp8_quant_sm120")(
-                x_c.view(torch.uint8).view(-1),
-                w_c.view(torch.uint8).view(-1),
+                x_c.view(torch.uint8).view(M, K),
+                w_c.view(torch.uint8).view(N, K),
                 _raw_flat_i32(sx_int32),
                 _raw_flat_i32(sw_int32),
                 b_u16,
