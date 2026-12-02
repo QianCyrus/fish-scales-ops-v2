@@ -1,0 +1,334 @@
+{
+  "device": "NVIDIA H200",
+  "probes": {
+    "attention.flash_attn_fwd": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "attention.mxfp8_decode_paged_fwd": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.mxfp8_decode_paged_fwd runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_9x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.mxfp8_fwd": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.mxfp8_fwd runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_9x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.mxfp8_paged_prefill_fwd": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.mxfp8_paged_prefill_fwd runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_9x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.plan_decode_paged": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.DecodePagedPlan runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_9x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "attention.plan_paged_prefill": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops.attention.PrefillPagedPlan runs the sm_120/sm_121 MXFP8 attention kernel and this device is sm_9x. On sm_90 and sm_100/103 fso has no native attention kernel; use fish_scales_ops.attention.flash_attn_fwd (torch SDPA).",
+      "status": "error"
+    },
+    "compat.linear_bf16": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(f32_scales)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8(int32_scales)": {
+      "exc_type": "ValueError",
+      "message": "linear_fp8 on sm_90 takes FP32 scales from quantize_1x128_fp8 / quantize_128x128_fp8; got sx torch.int32 and sw torch.int32. The int32 pre-packed scales are the Blackwell (sm_100/103, sm_120/121) layout.",
+      "status": "error"
+    },
+    "compat.linear_fp8_grouped_contiguous": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8_grouped_contiguous_swapab": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_fp8_grouped_masked": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.linear_mxfp8": {
+      "exc_type": "NotImplementedError",
+      "message": "linear_mxfp8 / quantize_1x32_fp8 need sm_100/sm_103 (B200/B300) or sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use linear_fp8 + quantize_1x128_fp8 / quantize_128x128_fp8.",
+      "status": "error"
+    },
+    "compat.linear_qx": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.moe_build_routing": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.moe_build_sorted": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.moe_combine": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.moe_combine_sorted": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.moe_layer_fp8_sm90": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "compat.moe_layer_mxfp8_sm120": {
+      "exc_type": "NotImplementedError",
+      "message": "the grouped MXFP8 (MoE) path needs sm_100/sm_103 (B200/B300) or sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use the block-FP8 grouped surface (linear_fp8_grouped_masked / moe_layer_fp8_sm90) \u2014 Hopper has no MXFP8 hardware.",
+      "status": "error"
+    },
+    "compat.moe_layer_transient_bytes_sm90": {
+      "return_type": "int",
+      "status": "ok"
+    },
+    "compat.moe_router_topk": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.moe_swap_ab_block_n": {
+      "return_type": "int",
+      "status": "ok"
+    },
+    "compat.moe_swap_ab_max_m": {
+      "return_type": "int",
+      "status": "ok"
+    },
+    "compat.moe_topk_from_logits": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_128x128_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_fp8": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_fp8_packed": {
+      "exc_type": "NotImplementedError",
+      "message": "quantize_1x128_fp8_packed produces the int32 UE8M0 scale layout of the Blackwell GEMMs (sm_100/103, sm_120/121); this device is sm_9x. On sm_90 pass the FP32 scales of quantize_1x128_fp8 / quantize_128x128_fp8 to linear_fp8 directly.",
+      "status": "error"
+    },
+    "compat.quantize_1x128_grouped_gather_sm90": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x128_sorted_gather_sm90": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.quantize_1x32_fp8": {
+      "exc_type": "NotImplementedError",
+      "message": "linear_mxfp8 / quantize_1x32_fp8 need sm_100/sm_103 (B200/B300) or sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use linear_fp8 + quantize_1x128_fp8 / quantize_128x128_fp8.",
+      "status": "error"
+    },
+    "compat.quantize_moe_weights_1x128_fp8_sm90": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.repack_fp8_act_scales": {
+      "exc_type": "NotImplementedError",
+      "message": "repack_fp8_act_scales produces the int32 UE8M0 scale layout of the Blackwell GEMMs (sm_100/103, sm_120/121); this device is sm_9x. On sm_90 pass the FP32 scales of quantize_1x128_fp8 / quantize_128x128_fp8 to linear_fp8 directly.",
+      "status": "error"
+    },
+    "compat.repack_fp8_wgt_scales": {
+      "exc_type": "NotImplementedError",
+      "message": "repack_fp8_wgt_scales produces the int32 UE8M0 scale layout of the Blackwell GEMMs (sm_100/103, sm_120/121); this device is sm_9x. On sm_90 pass the FP32 scales of quantize_1x128_fp8 / quantize_128x128_fp8 to linear_fp8 directly.",
+      "status": "error"
+    },
+    "compat.silu_chunk_mul_quantize_1x128_grouped_sm90": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.silu_chunk_mul_quantize_1x128_sorted_sm90": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "compat.silu_chunk_mul_quantize_1x32_fp8": {
+      "exc_type": "NotImplementedError",
+      "message": "linear_mxfp8 / quantize_1x32_fp8 need sm_100/sm_103 (B200/B300) or sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use linear_fp8 + quantize_1x128_fp8 / quantize_128x128_fp8.",
+      "status": "error"
+    },
+    "dense.activation_contract": {
+      "return_type": "dict",
+      "status": "ok"
+    },
+    "dense.describe": {
+      "return_type": "str",
+      "status": "ok"
+    },
+    "dense.linear(bf16)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear(epilogue_bias_gelu_res)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear(prequant)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "dense.linear_quantized(bf16)": {
+      "exc_type": "NotImplementedError",
+      "message": "fish_scales_ops::dense_linear_quantized (sm_90, kind 'bsfp8'): the dense epilogue (quantized output (linear_quantized)) is not implemented yet on the route this call takes [sm_90, the DeepGEMM JIT route gemm_dispatch_sm90] (fish_scales_ops ",
+      "status": "error"
+    },
+    "dense.prepare_weight(bsfp8_bf16)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.prepare_weight(bsfp8_fp8)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.prepare_weight(bsfp8_n320)": {
+      "return_type": "DenseWeight",
+      "status": "ok"
+    },
+    "dense.prepare_weight(mxfp4)": {
+      "exc_type": "NotImplementedError",
+      "message": "fso.dense.prepare_weight: format 'mxfp4' is not served by fish_scales_ops on any architecture, and this device (sm_90) serves 'bsfp8'. A bf16 weight is quantized at load time with format='bsfp8' or, on sm_100/sm_103 and sm_120/sm_121, forma",
+      "status": "error"
+    },
+    "dense.prepare_weight(mxfp8)": {
+      "exc_type": "NotImplementedError",
+      "message": "fso.dense.prepare_weight: format 'mxfp8' needs MXFP8 hardware (sm_100/sm_103 or sm_120/sm_121) and this device is sm_90, which has none. On sm_90 serve a block-FP8 checkpoint, or a bf16 weight, with format='bsfp8'.",
+      "status": "error"
+    },
+    "dense.quantize_activation": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "dense.supported(bsfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "dense.supported(mxfp4)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "dense.supported(mxfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "moe.describe": {
+      "return_type": "str",
+      "status": "ok"
+    },
+    "moe.layer(bsfp8)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "moe.layer(bsfp8_bias)": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "moe.prepare_experts(bsfp8)": {
+      "return_type": "MoeExperts",
+      "status": "ok"
+    },
+    "moe.prepare_experts(bsfp8_bf16)": {
+      "exc_type": "ValueError",
+      "message": "fso.moe.prepare_experts (format 'bsfp8', sm_90): w13 must be float8_e4m3fn, got torch.bfloat16; bf16 experts are format='mxfp8'",
+      "status": "error"
+    },
+    "moe.prepare_experts(bsfp8_zero_copy)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "moe.prepare_experts(mxfp8)": {
+      "exc_type": "NotImplementedError",
+      "message": "fso.moe.prepare_experts: format 'mxfp8' needs MXFP8 hardware (sm_100/sm_103 or sm_120/sm_121) and this device is sm_90, which has none. On sm_90 serve block-FP8 experts with format='bsfp8', or serve this checkpoint with another MoE backend.",
+      "status": "error"
+    },
+    "moe.supported(bsfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": true
+    },
+    "moe.supported(mxfp8)": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "moe.transient_bytes": {
+      "return_type": "int",
+      "status": "ok"
+    },
+    "ops.jit_compiler_sm90": {
+      "return_type": "str",
+      "status": "ok"
+    },
+    "ops.linear_fp8_grouped_contiguous_2wg": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "ops.linear_fp8_grouped_contiguous_swapab_pair": {
+      "return_type": "Tensor",
+      "status": "ok"
+    },
+    "ops.linear_fp8_grouped_contiguous_swapab_swiglu": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "ops.linear_fp8_grouped_contiguous_swiglu": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "ops.mxfp8_dense_route_sm120": {
+      "exc_type": "RuntimeError",
+      "message": "mxfp8_dense_route_sm120: the current device is not sm_120/sm_121",
+      "status": "error"
+    },
+    "ops.mxfp8_dense_smallm_route_sm120": {
+      "exc_type": "RuntimeError",
+      "message": "mxfp8_dense_smallm_route_sm120: the current device is not sm_120/sm_121",
+      "status": "error"
+    },
+    "ops.mxfp8_grouped_problem_shapes_consumed": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "ops.mxfp8_grouped_slot_possible": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "ops.mxfp8_grouped_swiglu_available": {
+      "return_type": "bool",
+      "status": "ok",
+      "value": false
+    },
+    "ops.quantize_1x128_contract": {
+      "return_type": "tuple",
+      "status": "ok"
+    },
+    "ops.sm120_smallm_rules": {
+      "return_type": "list",
+      "status": "ok"
+    }
+  },
+  "sm": [
+    9,
+    0
+  ]
+}
