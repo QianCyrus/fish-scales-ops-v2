@@ -49,7 +49,10 @@ def _source_hash(spec_name: str, module_name: str, extra_files: list[pathlib.Pat
         files.append(mod_path)
     for common in sorted((ROOT / "kernels" / "common").glob("*.py")):
         files.append(common)
-    files.append(ROOT / "build" / "manifest.py")
+    for manifest_file in sorted((ROOT / "build").glob("manifest*.py")):
+        files.append(manifest_file)
+    for spec_file in sorted((ROOT / "spec").glob("*.py")):
+        files.append(spec_file)
     for p in sorted(set(files)):
         h.update(str(p.relative_to(ROOT)).encode())
         h.update(p.read_bytes())

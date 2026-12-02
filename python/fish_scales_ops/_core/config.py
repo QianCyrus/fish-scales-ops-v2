@@ -136,6 +136,14 @@ def moe_scatter_warp_enabled() -> bool:
     return env_flag("FSO_MOE_SCATTER_WARP", default=True)
 
 
+def swap_bn_override() -> Optional[int]:
+    """FSO_SWAP_BN override (centralized from gemm/fp8.py)."""
+    raw = os.environ.get("FSO_SWAP_BN")
+    if raw is None:
+        return None
+    return int(raw)
+
+
 def log_stderr(msg: str) -> None:
     if log_enabled():
         print(f"[fso] {msg}", file=sys.stderr, flush=True)

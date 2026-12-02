@@ -12,7 +12,6 @@ Never add `from __future__ import annotations` in any file under kernels/.
 """
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute import math as cmath
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
@@ -119,6 +118,54 @@ def bias_term_f32(b: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
     return cutlass.Float32(res)
 
 
+@dsl_user_op
+def erff_libdevice_f32(a: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
+    """Exact CUDA 13.0 libdevice __nv_erff sequence (0-ULP bit-identical across all fp32 inputs).
+
+    Matches fish-scales-ops 0.3.0 common/epilogue_device.cuh (erff) and
+    dense_epi_math.cuh (dense_erff_pair) bit for bit without calling MLIR's
+    approximate math.erf lowering.
+    """
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .f32 t, xs, rs, rl, nt, e, ome, res_l;\n"
+        "  .reg .pred p_large;\n"
+        "  abs.f32 t, $1;\n"
+        "  setp.ge.f32 p_large, t, 0f3F8060FE;\n"
+        "  mul.rn.f32 xs, $1, $1;\n"
+        "  fma.rn.f32 rs, 0f38B1E96A, xs, 0fBA574D20;\n"
+        "  fma.rn.f32 rs, rs, xs, 0f3BAAD5EA;\n"
+        "  fma.rn.f32 rs, rs, xs, 0fBCDC1BE7;\n"
+        "  fma.rn.f32 rs, rs, xs, 0f3DE718AF;\n"
+        "  fma.rn.f32 rs, rs, xs, 0fBEC093AC;\n"
+        "  fma.rn.f32 rs, rs, xs, 0f3E0375D3;\n"
+        "  fma.rn.f32 rs, rs, $1, $1;\n"
+        "  fma.rn.f32 rl, 0f38EB4C3A, t, 0fBAAE005B;\n"
+        "  fma.rn.f32 rl, rl, t, 0f3C09919F;\n"
+        "  fma.rn.f32 rl, rl, t, 0fBD24D99A;\n"
+        "  fma.rn.f32 rl, rl, t, 0f3E235519;\n"
+        "  fma.rn.f32 rl, rl, t, 0f3F69B4F9;\n"
+        "  fma.rn.f32 rl, rl, t, 0f3F210A14;\n"
+        "  neg.f32 nt, t;\n"
+        "  fma.rn.f32 rl, rl, nt, nt;\n"
+        "  ex2.approx.ftz.f32 e, rl;\n"
+        "  neg.f32 e, e;\n"
+        "  add.rn.f32 ome, 0f3F800000, e;\n"
+        "  copysign.f32 res_l, $1, ome;\n"
+        "  selp.f32 $0, res_l, rs, p_large;\n"
+        "}",
+        "=f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
 @cute.jit
 def gelu_erf_f32(v: cutlass.Float32) -> cutlass.Float32:
     """Exact 0.3.0 erf-GELU in fp32: 0.5 * v * (1 + erff(v * kDenseSqrt1_2)).
@@ -128,8 +175,8 @@ def gelu_erf_f32(v: cutlass.Float32) -> cutlass.Float32:
     """
     sqrt1_2 = u32_as_float(cutlass.Uint32(0x3F3504F3))
     arg = mul_rn_f32(v, sqrt1_2)
-    e = cmath.erf(arg, fastmath=False)
-    one_plus_e = add_rn_f32(cutlass.Float32(1.0), cutlass.Float32(e))
+    e = erff_libdevice_f32(arg)
+    one_plus_e = add_rn_f32(cutlass.Float32(1.0), e)
     half_v = mul_rn_f32(cutlass.Float32(0.5), v)
     return mul_rn_f32(half_v, one_plus_e)
 

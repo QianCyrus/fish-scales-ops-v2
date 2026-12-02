@@ -52,7 +52,7 @@ def _cp_async_cg_16(smem_ptr: cute.Pointer, gmem_ptr: cute.Pointer, *, loc=None,
             gmem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
         ],
         "cp.async.cg.shared.global [$0], [$1], 16;",
-        "r,l",
+        "r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -67,7 +67,7 @@ def _zero_shared_16(smem_ptr: cute.Pointer, *, loc=None, ip=None):
         None,
         [smem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
         "st.shared.v4.u32 [$0], {0, 0, 0, 0};",
-        "r",
+        "r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -142,7 +142,7 @@ def _st_shared_u16(smem_ptr: cute.Pointer, val: cutlass.Uint16, *, loc=None, ip=
             cutlass.Uint16(val).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.u16 [$0], $1;",
-        "r,h",
+        "r,h,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -160,7 +160,7 @@ def _st_global_u32(gmem_ptr: cute.Pointer, val: cutlass.Uint32, *, loc=None, ip=
             cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
         ],
         "st.global.u32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -278,8 +278,7 @@ def _mxfp8_decode_paged_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, bidy, _ = cute.arch.block_idx()
 
-    if pdl != cutlass.Int32(0):
-        pdl_wait_fence()
+    pdl_wait_fence()
 
     n_kblk = head_dim // 32
     n_qk_tiles = _BC // 8
@@ -668,8 +667,8 @@ def _mxfp8_decode_paged_kernel(
 
             # Fused last-CTA atomic reduction across all num_splits splits
             if has_sync != cutlass.Int32(0):
-                cute.arch.sync_warp()
                 cute.arch.fence_acq_rel_gpu()
+                cute.arch.sync_warp()
 
                 o_acc = cute.make_rmem_tensor((k_per_lane,), cutlass.Float32)
                 g_end = gqa_group - g_base
@@ -730,6 +729,7 @@ def _mxfp8_decode_paged_kernel(
 
                     g_off = g_off + cutlass.Int32(1)
 
+    cute.arch.barrier()
     if pdl != cutlass.Int32(0):
         if tidx == cutlass.Int32(0):
             pdl_launch_dependents_fence()

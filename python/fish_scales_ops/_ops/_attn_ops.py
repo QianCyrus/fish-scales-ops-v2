@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 
 from .._core.config import get_config
-from .._core.device_ctx import get_device_ctx
+from .._core.device_ctx import device_guard, get_device_ctx
 from .._core.loader import get_kernel, get_tuning_table
 
 _LOG2E = 1.4426950408889634
@@ -63,6 +63,15 @@ def mxfp8_attn_fwd(
         raise RuntimeError("q/k/v must be CUDA tensors")
     if not (q_scales.is_cuda and k_scales.is_cuda and v_scales.is_cuda):
         raise RuntimeError("q/k/v scales must be CUDA tensors")
+    dev = q_fp8.device
+    if not (
+        k_fp8.device == dev
+        and v_fp8.device == dev
+        and q_scales.device == dev
+        and k_scales.device == dev
+        and v_scales.device == dev
+    ):
+        raise RuntimeError(f"mxfp8_attn_fwd: all tensors must be on {dev}")
     if not (
         q_fp8.dtype == torch.float8_e4m3fn
         and k_fp8.dtype == torch.float8_e4m3fn
@@ -115,26 +124,27 @@ def mxfp8_attn_fwd(
     grid_x = total_work if total_work < max_grid else max_grid
 
     fn = _cached_kernel(f"mxfp8_attn_fwd_d{D}_sm120")
-    fn(
-        q_c.view(-1).view(torch.uint32),
-        qs_c.view(-1),
-        k_c.view(torch.uint8).view(-1),
-        ks_c.view(-1),
-        v_c.view(torch.uint8).view(-1),
-        vs_c.view(-1),
-        o.view(-1).view(torch.uint32),
-        B,
-        H_q,
-        H_kv,
-        Sq,
-        Sk,
-        float(softmax_scale) * _LOG2E,
-        1 if causal else 0,
-        total_work,
-        grid_x,
-        tile_order,
-        pdl,
-    )
+    with device_guard(dev):
+        fn(
+            q_c.view(-1).view(torch.uint32),
+            qs_c.view(-1),
+            k_c.view(torch.uint8).view(-1),
+            ks_c.view(-1),
+            v_c.view(torch.uint8).view(-1),
+            vs_c.view(-1),
+            o.view(-1).view(torch.uint32),
+            B,
+            H_q,
+            H_kv,
+            Sq,
+            Sk,
+            float(softmax_scale) * _LOG2E,
+            1 if causal else 0,
+            total_work,
+            grid_x,
+            tile_order,
+            pdl,
+        )
     return o
 
 
@@ -156,6 +166,21 @@ def mxfp8_attn_fwd_paged(
 ) -> torch.Tensor:
     if not (q_fp8.is_cuda and k_pool.is_cuda and v_pool.is_cuda):
         raise RuntimeError("q / k_pool / v_pool must be CUDA")
+    dev = q_fp8.device
+    for _name, _t in (
+        ("q_scales", q_scales),
+        ("k_pool", k_pool),
+        ("k_chan_scale", k_chan_scale),
+        ("v_pool", v_pool),
+        ("v_chan_scale", v_chan_scale),
+        ("qo_indptr", qo_indptr),
+        ("paged_kv_indices", paged_kv_indices),
+        ("paged_kv_indptr", paged_kv_indptr),
+        ("paged_kv_last_page_len", paged_kv_last_page_len),
+        ("work_units", work_units),
+    ):
+        if _t.device != dev:
+            raise RuntimeError(f"mxfp8_attn_fwd_paged: {_name} must be on {dev}")
     if not (
         q_fp8.dtype == torch.float8_e4m3fn
         and k_pool.dtype == torch.float8_e4m3fn
@@ -233,28 +258,29 @@ def mxfp8_attn_fwd_paged(
     grid_x = tw if tw < max_grid else max_grid
 
     fn = _cached_kernel(f"mxfp8_attn_paged_d{D}_sm120")
-    fn(
-        q_c.view(-1).view(torch.uint32),
-        qs_c.view(-1),
-        k_u8,
-        ks_c.view(-1),
-        v_u8,
-        vs_c.view(-1),
-        qo_c.view(-1),
-        kv_idx_c.view(-1),
-        kv_ind_c.view(-1),
-        kv_last_c.view(-1),
-        wu_c.view(-1),
-        o.view(-1).view(torch.uint32),
-        tw,
-        H_q,
-        H_kv,
-        page_size,
-        1 if causal else 0,
-        float(softmax_scale) * _LOG2E,
-        grid_x,
-        pdl,
-    )
+    with device_guard(dev):
+        fn(
+            q_c.view(-1).view(torch.uint32),
+            qs_c.view(-1),
+            k_u8,
+            ks_c.view(-1),
+            v_u8,
+            vs_c.view(-1),
+            qo_c.view(-1),
+            kv_idx_c.view(-1),
+            kv_ind_c.view(-1),
+            kv_last_c.view(-1),
+            wu_c.view(-1),
+            o.view(-1).view(torch.uint32),
+            tw,
+            H_q,
+            H_kv,
+            page_size,
+            1 if causal else 0,
+            float(softmax_scale) * _LOG2E,
+            grid_x,
+            pdl,
+        )
     return o
 
 
@@ -277,6 +303,18 @@ def mxfp8_decode_paged(
 ) -> torch.Tensor:
     if not (q_fp8.is_cuda and k_pool.is_cuda and v_pool.is_cuda):
         raise RuntimeError("q / k_pool / v_pool must be CUDA")
+    dev = q_fp8.device
+    for _name, _t in (
+        ("q_scales", q_scales),
+        ("k_pool", k_pool),
+        ("k_chan_scale", k_chan_scale),
+        ("v_pool", v_pool),
+        ("v_chan_scale", v_chan_scale),
+        ("block_table", block_table),
+        ("seq_lens", seq_lens),
+    ):
+        if _t.device != dev:
+            raise RuntimeError(f"mxfp8_decode_paged: {_name} must be on {dev}")
     if not (
         q_fp8.dtype == torch.float8_e4m3fn
         and k_pool.dtype == torch.float8_e4m3fn
@@ -345,12 +383,21 @@ def mxfp8_decode_paged(
     v_u8 = v_c.view(torch.uint8).view(-1) if v_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
 
     if ns > 1:
-        if m_partial.numel() == 0 or l_partial.numel() == 0 or o_partial.numel() == 0:
-            raise RuntimeError("mxfp8_decode_paged: num_splits > 1 requires non-empty partial buffers")
+        if (
+            m_partial.numel() < B * H_q * ns
+            or l_partial.numel() < B * H_q * ns
+            or o_partial.numel() < B * H_q * ns * D
+        ):
+            raise RuntimeError("mxfp8_decode_paged: num_splits > 1 requires partial buffers sized for B * H_q * num_splits")
+        if m_partial.device != dev or l_partial.device != dev or o_partial.device != dev:
+            raise RuntimeError(f"mxfp8_decode_paged: partial buffers must be on {dev}")
         mp_f32 = _contig(m_partial).view(-1)
         lp_f32 = _contig(l_partial).view(-1)
         op_f32 = _contig(o_partial).view(-1)
         has_sync = 1 if sync_counter.numel() > 0 else 0
+        if has_sync:
+            if sync_counter.device != dev or sync_counter.numel() < B * H_q:
+                raise RuntimeError("mxfp8_decode_paged: sync_counter must be on same device with >= B * H_q entries")
         sc_i32 = _contig(sync_counter).view(-1) if has_sync else sl_c.view(-1)
     else:
         # Never dereferenced when num_splits == 1; pass valid non-null CUDA placeholders (zero allocation)
@@ -366,30 +413,31 @@ def mxfp8_decode_paged(
     grid_x = (total_wu + warps_per_cta - 1) // warps_per_cta
 
     fn = _cached_kernel(f"mxfp8_decode_paged_d{D}_sm120")
-    fn(
-        q_c.view(-1).view(torch.uint32),
-        qs_c.view(-1),
-        k_u8,
-        ks_c.view(-1),
-        v_u8,
-        vs_c.view(-1),
-        bt_c.view(-1),
-        sl_c.view(-1),
-        o.view(torch.uint16).view(-1),
-        mp_f32,
-        lp_f32,
-        op_f32,
-        sc_i32,
-        B,
-        H_q,
-        H_kv,
-        max_blocks,
-        ns,
-        int(target_counter),
-        has_sync,
-        page_size,
-        float(softmax_scale) * _LOG2E,
-        grid_x,
-        pdl,
-    )
+    with device_guard(dev):
+        fn(
+            q_c.view(-1).view(torch.uint32),
+            qs_c.view(-1),
+            k_u8,
+            ks_c.view(-1),
+            v_u8,
+            vs_c.view(-1),
+            bt_c.view(-1),
+            sl_c.view(-1),
+            o.view(torch.uint16).view(-1),
+            mp_f32,
+            lp_f32,
+            op_f32,
+            sc_i32,
+            B,
+            H_q,
+            H_kv,
+            max_blocks,
+            ns,
+            int(target_counter),
+            has_sync,
+            page_size,
+            float(softmax_scale) * _LOG2E,
+            grid_x,
+            pdl,
+        )
     return o
