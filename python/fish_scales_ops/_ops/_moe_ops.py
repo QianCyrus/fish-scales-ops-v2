@@ -100,6 +100,7 @@ def _resolve_moe_grouped_route(
     m_cap: int,
     expected_m: int,
     num_groups: int,
+    max_active_groups: int = 0,
 ) -> tuple[str, int, int, int]:
     """Return (route: 'm8'|'decode'|'prefill', perm_stride, group_block, pdl) from tuned/sm120a.json + config."""
     cfg = get_config()
@@ -128,7 +129,13 @@ def _resolve_moe_grouped_route(
         except ValueError:
             tm = 64
         route = "decode" if tm <= 32 else "prefill"
-    elif not bi and m_cap <= 8 and decode_m_gate >= 8:
+    elif (
+        not bi
+        and m_cap <= 4
+        and decode_m_gate >= 8
+        and max_active_groups > 0
+        and max_active_groups <= 24
+    ):
         route = "m8"
     elif (m_cap <= decode_m_gate) or (expected_m <= max(1, decode_m_gate // 4)):
         route = "decode"
@@ -137,7 +144,8 @@ def _resolve_moe_grouped_route(
 
     log_stderr(
         f"moe_grouped route={route} "
-        f"m_cap={m_cap} em={expected_m} G={num_groups} perm={perm_stride} gb={group_block} bi={bi}"
+        f"m_cap={m_cap} em={expected_m} G={num_groups} mag={max_active_groups} "
+        f"perm={perm_stride} gb={group_block} bi={bi}"
     )
     return route, perm_stride, group_block, pdl
 
@@ -986,10 +994,12 @@ def linear_mxfp8_grouped_masked(
     if m_cap == 0:
         return y
 
-    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(m_cap, int(expected_m), G)
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        m_cap, int(expected_m), G, int(max_active_groups)
+    )
     with device_guard(a_fp8.device):
         if route == "m8":
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 8, 32, sm_count, 4)
+            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 4, 16, sm_count, 2)
             _cached_kernel("moe_grouped_bf16_m8_sm120")(
                 a_fp8.view(-1).view(torch.uint32),
                 w_fp8.view(-1).view(torch.uint32),
@@ -1031,10 +1041,10 @@ def linear_mxfp8_grouped_masked(
                 pdl,
             )
         else:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 64, 128, sm_count, 2)
+            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 128, 128, sm_count, 1)
             _cached_kernel("moe_grouped_masked_bf16_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w_fp8.view(-1).view(torch.uint32),
+                a_fp8.view(G, m_cap, K).view(torch.uint8),
+                w_fp8.view(G, N, K).view(torch.uint8),
                 sa_int32.view(-1).view(torch.uint32),
                 sw_int32.view(-1).view(torch.uint32),
                 masked_m.reshape(-1),
@@ -1081,10 +1091,12 @@ def linear_mxfp8_grouped_masked_swiglu(
     if m_cap == 0:
         return h, sh
 
-    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(m_cap, int(expected_m), G)
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        m_cap, int(expected_m), G, int(max_active_groups)
+    )
     with device_guard(a_fp8.device):
         if route == "m8":
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 8, 64, sm_count, 3)
+            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 4, 64, sm_count, 2)
             _cached_kernel("moe_grouped_swiglu_m8_sm120")(
                 a_fp8.view(-1).view(torch.uint32),
                 w13_fp8.view(-1).view(torch.uint32),
@@ -1128,10 +1140,10 @@ def linear_mxfp8_grouped_masked_swiglu(
                 pdl,
             )
         else:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 64, 128, sm_count, 2)
+            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 128, 128, sm_count, 1)
             _cached_kernel("moe_grouped_masked_swiglu_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w13_fp8.view(-1).view(torch.uint32),
+                a_fp8.view(G, m_cap, K).view(torch.uint8),
+                w13_fp8.view(G, N, K).view(torch.uint8),
                 sa_int32.view(-1).view(torch.uint32),
                 sw13_int32.view(-1).view(torch.uint32),
                 masked_m.reshape(-1),
@@ -1183,10 +1195,12 @@ def linear_mxfp8_grouped_masked_combine(
     if m_cap == 0 or int(out.shape[0]) == 0:
         return out
 
-    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(m_cap, int(expected_m), G)
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        m_cap, int(expected_m), G, int(max_active_groups)
+    )
     with device_guard(dev):
         if route == "m8":
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 8, 32, sm_count, 4)
+            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 4, 16, sm_count, 2)
             _cached_kernel("moe_grouped_combine_m8_sm120")(
                 a_fp8.view(-1).view(torch.uint32),
                 w2_fp8.view(-1).view(torch.uint32),
@@ -1232,10 +1246,10 @@ def linear_mxfp8_grouped_masked_combine(
                 pdl,
             )
         else:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 64, 128, sm_count, 2)
+            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 128, 128, sm_count, 1)
             _cached_kernel("moe_grouped_masked_combine_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w2_fp8.view(-1).view(torch.uint32),
+                a_fp8.view(G, m_cap, K).view(torch.uint8),
+                w2_fp8.view(G, N, K).view(torch.uint8),
                 sa_int32.view(-1).view(torch.uint32),
                 sw2_int32.view(-1).view(torch.uint32),
                 masked_m.reshape(-1),
@@ -1284,10 +1298,12 @@ def linear_mxfp8_grouped_compact(
         raise RuntimeError(f"{op}: d must be on {a.device}")
     require_tma_store_aligned(d, op, "d")
 
-    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(int(m_cap), int(expected_m), G)
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        int(m_cap), int(expected_m), G, int(max_active_groups)
+    )
     with device_guard(a.device):
         if route == "m8":
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 8, 32, sm_count, 4)
+            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 4, 16, sm_count, 2)
             _cached_kernel("moe_grouped_bf16_m8_sm120")(
                 a.view(-1).view(torch.uint32),
                 b.view(-1).view(torch.uint32),
@@ -1329,10 +1345,10 @@ def linear_mxfp8_grouped_compact(
                 pdl,
             )
         else:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 64, 128, sm_count, 2)
+            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 128, 128, sm_count, 1)
             _cached_kernel("moe_grouped_compact_bf16_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
+                a.view(R, K).view(torch.uint8),
+                b.view(G, N, K).view(torch.uint8),
                 sa.view(-1).view(torch.uint32),
                 sb.view(-1).view(torch.uint32),
                 masked_m.reshape(-1),
@@ -1386,10 +1402,12 @@ def linear_mxfp8_grouped_compact_swiglu(
         raise RuntimeError(f"{op}: dq and sd must be on {a.device}")
     require_tma_store_aligned(dq, op, "dq")
 
-    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(int(m_cap), int(expected_m), G)
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        int(m_cap), int(expected_m), G, int(max_active_groups)
+    )
     with device_guard(a.device):
         if route == "m8":
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 8, 64, sm_count, 3)
+            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 4, 64, sm_count, 2)
             _cached_kernel("moe_grouped_swiglu_m8_sm120")(
                 a.view(-1).view(torch.uint32),
                 b.view(-1).view(torch.uint32),
@@ -1433,10 +1451,10 @@ def linear_mxfp8_grouped_compact_swiglu(
                 pdl,
             )
         else:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 64, 128, sm_count, 2)
+            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 128, 128, sm_count, 1)
             _cached_kernel("moe_grouped_compact_swiglu_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
+                a.view(R, K).view(torch.uint8),
+                b.view(G, N, K).view(torch.uint8),
                 sa.view(-1).view(torch.uint32),
                 sb.view(-1).view(torch.uint32),
                 masked_m.reshape(-1),
@@ -1491,10 +1509,12 @@ def linear_mxfp8_grouped_compact_combine(
     if int(out.shape[0]) == 0:
         return
 
-    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(int(m_cap), int(expected_m), G)
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        int(m_cap), int(expected_m), G, int(max_active_groups)
+    )
     with device_guard(dev):
         if route == "m8":
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 8, 32, sm_count, 4)
+            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 4, 16, sm_count, 2)
             _cached_kernel("moe_grouped_combine_m8_sm120")(
                 a.view(-1).view(torch.uint32),
                 b.view(-1).view(torch.uint32),
@@ -1540,10 +1560,10 @@ def linear_mxfp8_grouped_compact_combine(
                 pdl,
             )
         else:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 64, 128, sm_count, 2)
+            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 128, 128, sm_count, 1)
             _cached_kernel("moe_grouped_compact_combine_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
+                a.view(R, K).view(torch.uint8),
+                b.view(G, N, K).view(torch.uint8),
                 sa.view(-1).view(torch.uint32),
                 sb.view(-1).view(torch.uint32),
                 masked_m.reshape(-1),
