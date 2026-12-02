@@ -371,12 +371,15 @@ def mxfp8_decode_paged(
     ks_c = _contig(k_chan_scale)
     v_c = _contig(v_pool)
     vs_c = _contig(v_chan_scale)
+    if (vs_c.data_ptr() & 15) != 0:
+        vs_c = vs_c.clone()
     sl_c = _contig(seq_lens)
     bt_c = _contig(block_table) if block_table.numel() > 0 else sl_c
 
     k_u8 = k_c.view(torch.uint8).view(-1) if k_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
     v_u8 = v_c.view(torch.uint8).view(-1) if v_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
 
+    tc = int(target_counter)
     if ns > 1:
         if (
             m_partial.numel() < B * H_q * ns
@@ -389,10 +392,16 @@ def mxfp8_decode_paged(
         mp_f32 = _contig(m_partial).view(-1)
         lp_f32 = _contig(l_partial).view(-1)
         op_f32 = _contig(o_partial).view(-1)
+        if (op_f32.data_ptr() & 15) != 0:
+            op_f32 = op_f32.clone()
         has_sync = 1 if sync_counter.numel() > 0 else 0
         if has_sync:
             if sync_counter.device != dev or sync_counter.numel() < B * H_q:
                 raise RuntimeError("mxfp8_decode_paged: sync_counter must be on same device with >= B * H_q entries")
+            if tc < 0:
+                # DecodePagedPlan self-resetting sync_counter sentinel: winning CTA resets sync_counter[bhq] = 0
+                has_sync = 2
+                tc = -tc
         sc_i32 = _contig(sync_counter).view(-1) if has_sync else sl_c.view(-1)
     else:
         # Never dereferenced when num_splits == 1; pass valid non-null CUDA placeholders (zero allocation)
@@ -427,7 +436,7 @@ def mxfp8_decode_paged(
             H_kv,
             max_blocks,
             ns,
-            int(target_counter),
+            tc,
             has_sync,
             page_size,
             float(softmax_scale) * _LOG2E,

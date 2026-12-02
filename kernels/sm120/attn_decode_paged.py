@@ -1,21 +1,24 @@
-"""SM120 (RTX 5090 / sm_120a) CuTe-DSL MXFP8 paged-KV single-token decode kernels (Round 2).
+"""SM120 (RTX 5090 / sm_120a) CuTe-DSL MXFP8 paged-KV single-token decode kernels (Round 3).
 
 AOT-compiled to .o/.cubin with --enable-tvm-ffi and use_tvm_ffi_env_stream=True.
-CTA-Cooperative Split-KV architecture (1 work unit per CTA -> 100% SM utilization across all 170 SMs):
-  - D=32  : 2 cooperative warps/CTA, Bc=32, stages=3, zero-SMEM P (12.0 KiB smem, 4+ CTAs/SM)
-  - D=64  : 2 cooperative warps/CTA, Bc=32, stages=3, zero-SMEM P (24.0 KiB smem, 4 CTAs/SM)
-  - D=128 : 2 cooperative warps/CTA, Bc=32, stages=3, zero-SMEM P (48.0 KiB smem, 2 CTAs/SM -> 512 warps!)
-  - D=256 : 1 warp/CTA,              Bc=32, stages=2, zero-SMEM P + swizzled s_Q (36.0 KiB smem, 2 CTAs/SM)
+CTA-Cooperative architecture (1 work unit per CTA -> 100% SM utilization across all 170 SMs):
+  - D=32  : 2-warp strided Split-KV, Bc=32, stages=3, zero-SMEM P (12.0 KiB smem, 4+ CTAs/SM)
+  - D=64  : 2-warp strided Split-KV, Bc=32, stages=3, zero-SMEM P (24.0 KiB smem, 4 CTAs/SM)
+  - D=128 : 2-warp strided Split-KV, Bc=32, stages=3, zero-SMEM P (48.0 KiB smem, 2 CTAs/SM)
+  - D=256 : 2-warp Split-D (d0..127 / d128..255), Bc=32, stages=3, register-resident Q (zero s_Q!),
+            aliased zero-extra-SMEM S exchange (48.0 KiB smem, 2 CTAs/SM -> 4 warps/SM, 2x DRAM MLP)
 
-Round-2 SM120 optimizations (100% lossless):
-  - 2-warp cooperative strided split-KV (step=2): both warps simultaneously read both 32-token halves
-    of every 64-token page (100% L2 128B-line utilization on V_pool + 2x warp-level DRAM MLP across all 170 SMs)
-    with zero CTA barriers in the KV loop and zero-extra-SMEM aliased cross-warp reduction in epilogue
-  - Row-major rmem fragment layouts (stride=(4, 1))
-  - Outer-kb QK MMA ordering (eliminates accumulator RAW hazards)
-  - Hoisted thread-specific K/V pool bases, strides, block_table row base, and 32-bit SMEM stage ring
-  - True warp-uniform branch skip on pv_acc rescale (prevents ptxas if-conversion of 64/128 FMULs)
-  - cluster=[1, 1, 1] GPC spreading across all 12 GPCs on RTX 5090
+Round-3 SM120 optimizations (100% lossless):
+  - D=256 2-warp Split-D: halves Q/K/V/pv_acc per warp to D=128 footprint (REG 255 -> ~170,
+    zero s_Q SMEM, zero Q ldmatrix, 3-stage pipeline with 1 CTA barrier/tile, 2x DRAM MLP,
+    zero epilogue cross-warp KV reduction, parallel 2-warp O / O_partial stores)
+  - Vectorized 2-warp parallel fused Split-K reduction:
+      * Coalesced 64-bit st.global.v2.f32 O_partial writes (skip empty splits)
+      * Parallel lane atomic_add across all GQA heads in 1 warp op + self-resetting sync_counter
+        (has_sync == 2 eliminates per-call sync_counter.zero_() kernel in DecodePagedPlan)
+      * 32-lane cooperative M_partial/L_partial warp-shuffle reduction + ballot active-split mask
+      * 4-way (D=128/256) / 2-way (D=32/64) unrolled 128-bit ld.global.cg.v4.f32 O_partial
+        accumulation with Blackwell fma.rn.f32x2 + hoisted V_chan_scale loads + stg64_u32 BF16 out
 
 Never add `from __future__ import annotations` in this module.
 """
@@ -25,7 +28,15 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-from kernels.common.epilogue import ldmatrix_x4, ldg32_nc, lds_f32, sts_f32
+from kernels.common.epilogue import (
+    ldg32_nc,
+    ldmatrix_x4,
+    lds32,
+    lds_f32,
+    stg64_u32,
+    sts32,
+    sts_f32,
+)
 from kernels.common.mma_sm120 import (
     ex2_approx_f32,
     f32_to_bf16_u16,
@@ -42,7 +53,6 @@ from kernels.common.quant_math import (
     fp8x4_from_floats,
     mul_rn_f32x2,
     shfl_bfly_f32,
-    shfl_idx_u32,
     u32_as_float,
 )
 from kernels.common.sync import (
@@ -65,21 +75,6 @@ def _cp_async_cg_16_u32(smem_addr: cutlass.Uint32, gmem_addr: cutlass.Uint64, *,
         ],
         "cp.async.cg.shared.global [$0], [$1], 16;",
         "r,l,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _zero_shared_16_u32(smem_addr: cutlass.Uint32, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
-        "st.shared.v4.u32 [$0], {0, 0, 0, 0};",
-        "r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -129,11 +124,245 @@ def _ldg_nc_u16(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint
 
 
 @dsl_user_op
+def _ldg_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Float32:
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _ldg64_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ldg128_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ldg_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Float32:
+    """Weak coherent float32 load (ordered by prior atom.acq_rel.gpu + CCTL.IVALL)."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _ldg_noalloc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Float32:
+    """Weak streaming float32 load bypassing L1 allocation (LDG.E.EF, zero STRONG.GPU stall)."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _ldg64_noalloc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """Weak streaming v2.f32 load bypassing L1 allocation (LDG.E.64.EF)."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ldg128_noalloc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """Weak streaming v4.f32 load bypassing L1 allocation (LDG.E.128.EF, full L2 MLP)."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _stg64_noalloc_f32(
+    gmem_addr: cutlass.Uint64,
+    v0: cutlass.Float32,
+    v1: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Streaming 64-bit global store bypassing L1 (writes straight to L2 for split-K partials)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.v2.f32 [$0], {$1, $2};",
+        "l,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _stg_noalloc_s32(gmem_ptr: cute.Pointer, val: cutlass.Int32, *, loc=None, ip=None):
+    """Streaming 32-bit global store bypassing L1 (writes sync_counter reset straight to L2)."""
+    llvm.inline_asm(
+        None,
+        [
+            gmem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.s32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _sts64_f32(smem_addr: cutlass.Uint32, v0: cutlass.Float32, v1: cutlass.Float32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v2.f32 [$0], {$1, $2};",
+        "r,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _lds64_f32(smem_addr: cutlass.Uint32, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
 def _st_global_u32(gmem_ptr: cute.Pointer, val: cutlass.Uint32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [
             gmem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_u32_addr(gmem_addr: cutlass.Uint64, val: cutlass.Uint32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
             cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
         ],
         "st.global.u32 [$0], $1;",
@@ -187,15 +416,62 @@ def _warp_any_eq(a: cutlass.Int32, b: cutlass.Int32, *, loc=None, ip=None) -> cu
     return cutlass.Int32(res)
 
 
-@cute.jit
-def _swizzle_off(r: cutlass.Int32, c: cutlass.Int32, cols: cutlass.Constexpr[int]) -> cutlass.Int32:
-    if cutlass.const_expr(cols == 32):
-        return ((r << cutlass.Int32(5)) + c) ^ (((r >> cutlass.Int32(2)) & cutlass.Int32(1)) << cutlass.Int32(4))
-    if cutlass.const_expr(cols == 64):
-        return ((r << cutlass.Int32(6)) + c) ^ (((r >> cutlass.Int32(1)) & cutlass.Int32(3)) << cutlass.Int32(4))
-    if cutlass.const_expr(cols == 128):
-        return ((r << cutlass.Int32(7)) + c) ^ ((r & cutlass.Int32(7)) << cutlass.Int32(4))
-    return ((r << cutlass.Int32(8)) + c) ^ ((r & cutlass.Int32(7)) << cutlass.Int32(4))
+@dsl_user_op
+def _warp_ballot_nz(val: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Uint32:
+    """Full-warp ballot bitmask of lanes with val != 0."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Int32(val).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.s32 p, $1, 0;\n"
+        "  vote.sync.ballot.b32 $0, p, 0xffffffff;\n"
+        "}",
+        "=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _ctz_u32(val: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Int32:
+    """Index of lowest set bit in non-zero uint32 (brev + clz, 2 cycles)."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(val).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 rev;\n"
+        "  brev.b32 rev, $1;\n"
+        "  clz.b32 $0, rev;\n"
+        "}",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
+
+
+@dsl_user_op
+def _popc_u32(val: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(val).ir_value(loc=loc, ip=ip)],
+        "popc.b32 $0, $1;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
 
 
 @dsl_user_op
@@ -215,6 +491,25 @@ def _shfl_idx_u32_sync(val: cutlass.Uint32, src_lane: cutlass.Int32, *, loc=None
         ip=ip,
     )
     return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _shfl_idx_f32_sync(val: cutlass.Float32, src_lane: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Float32:
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Float32(val).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(src_lane).ir_value(loc=loc, ip=ip),
+        ],
+        "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+        "=f,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
 
 
 @dsl_user_op
@@ -244,6 +539,15 @@ def _warp_any_ne_one_pair(a: cutlass.Float32, b: cutlass.Float32, *, loc=None, i
 
 
 @cute.jit
+def _swizzle_off(r: cutlass.Int32, c: cutlass.Int32, cols: cutlass.Constexpr[int]) -> cutlass.Int32:
+    if cutlass.const_expr(cols == 32):
+        return ((r << cutlass.Int32(5)) + c) ^ (((r >> cutlass.Int32(2)) & cutlass.Int32(1)) << cutlass.Int32(4))
+    if cutlass.const_expr(cols == 64):
+        return ((r << cutlass.Int32(6)) + c) ^ (((r >> cutlass.Int32(1)) & cutlass.Int32(3)) << cutlass.Int32(4))
+    return ((r << cutlass.Int32(7)) + c) ^ ((r & cutlass.Int32(7)) << cutlass.Int32(4))
+
+
+@cute.jit
 def _pack_p_reg_to_a(
     u01_lo: cutlass.Uint32,
     u01_hi: cutlass.Uint32,
@@ -269,7 +573,7 @@ def _advance_page_cursor(
     page_bc_ratio: cutlass.Int32,
     step: cutlass.Constexpr[int],
 ):
-    """Division-free incremental page cursor supporting step=1 (W=1) and step=2 (W=2 coop)."""
+    """Division-free incremental page cursor supporting step=1 (Split-D) and step=2 (Split-KV)."""
     if cutlass.const_expr(step == 1):
         pf_in_tile = pf_in_tile + cutlass.Int32(1)
         if pf_in_tile == page_bc_ratio:
@@ -301,39 +605,33 @@ def _issue_decode_kv_stage_ptrs(
     v_src_step: cutlass.Uint64,
     page_outer: cutlass.Int32,
     page_inner: cutlass.Int32,
-    head_dim: cutlass.Constexpr[int],
+    d_warp: cutlass.Constexpr[int],
 ):
-    """Hoisted-pointer 16B cp.async.cg K+V tile load for 1 warp."""
-    k_chunks_per_row = head_dim // 16
-    k_s_step = 32 // k_chunks_per_row  # D=32:16, D=64:8, D=128:4, D=256:2
-    k_iters = _BC // k_s_step          # D=32:2,  D=64:4, D=128:8, D=256:16
-    v_iters = head_dim // 16           # v_d_step = 16 -> +512 B/iter
+    """Hoisted-pointer 16B cp.async.cg K+V tile load for 1 warp (d_warp in {32, 64, 128})."""
+    k_chunks_per_row = d_warp // 16
+    k_s_step = 32 // k_chunks_per_row  # d_warp=32:16, 64:8, 128:4
+    k_iters = _BC // k_s_step          # d_warp=32:2,  64:4, 128:8
+    v_iters = d_warp // 16             # v_d_step = 16 -> +512 B/iter
 
     slot = cutlass.Int32(ldg32_nc(bt_row_base + cutlass.Uint64(cutlass.Int64(page_outer) << cutlass.Int64(2))))
 
     k_src = k_thread_base + cutlass.Uint64(
         cutlass.Int64(slot) * k_page_stride + cutlass.Int64(page_inner) * k_tile_stride
     )
-    if cutlass.const_expr(head_dim <= 64):
+    if cutlass.const_expr(d_warp <= 64):
         k_dst = k_dst0
         for _ in cutlass.range_constexpr(k_iters):
             _cp_async_cg_16_u32(k_dst, k_src)
             k_dst = k_dst + cutlass.Uint32(512)
             k_src = k_src + k_src_step
-    elif cutlass.const_expr(head_dim == 128):
-        # k_s0 in 0..3 (bit 2 == 0) and k_stage_base % 1024 == 0 -> XOR bit 6 + ki*512 is exact
+    else:
+        # d_warp == 128: k_s0 in 0..3 (bit 2 == 0) and k_stage_base % 1024 == 0 -> XOR bit 6 + ki*512 is exact
         k_dst_odd = k_dst0 ^ cutlass.Uint32(64)
         for ki in cutlass.range_constexpr(k_iters):
             if cutlass.const_expr((ki & 1) == 0):
                 _cp_async_cg_16_u32(k_dst0 + cutlass.Uint32(ki * 512), k_src)
             else:
                 _cp_async_cg_16_u32(k_dst_odd + cutlass.Uint32(ki * 512), k_src)
-            k_src = k_src + k_src_step
-    else:
-        # D=256: k_s0 in 0..1 (bits 1..2 == 0) and k_stage_base % 1024 == 0 -> XOR (ki&3)<<5 + ki*512 is exact
-        for ki in cutlass.range_constexpr(k_iters):
-            k_dst = (k_dst0 ^ cutlass.Uint32((ki & 3) << 5)) + cutlass.Uint32(ki * 512)
-            _cp_async_cg_16_u32(k_dst, k_src)
             k_src = k_src + k_src_step
 
     v_src = v_thread_base + cutlass.Uint64(
@@ -380,40 +678,35 @@ def _mxfp8_decode_paged_kernel(
 
     pdl_wait_fence()
 
-    n_kblk = head_dim // 32
+    # D=256 uses 2-warp Split-D (each warp owns d_warp=128); D=32/64/128 use 2-warp strided Split-KV.
+    split_d = head_dim == 256
+    d_warp = head_dim // 2 if split_d else head_dim
+    kv_step = 1 if split_d else num_warps
+
+    n_kblk_total = head_dim // 32
+    n_kblk_warp = d_warp // 32
     n_qk_tiles = _BC // 8
     n_qk_pairs = n_qk_tiles // 2
-    n_pv_tiles = head_dim // 8
-    n_pv_pairs = n_pv_tiles // 2
-    n_scale_words = (n_kblk + 3) // 4
-    k_per_lane = head_dim // 32
+    n_pv_tiles_warp = d_warp // 8
+    n_pv_pairs_warp = n_pv_tiles_warp // 2
 
-    stage_k_bytes = _BC * head_dim
-    stage_v_bytes = head_dim * _BC
-    warp_k_bytes = stages * stage_k_bytes
-    warp_v_bytes = stages * stage_v_bytes
-    use_smem_q = head_dim == 256
-    q_bytes = 16 * head_dim
+    stage_k_bytes = _BC * d_warp
+    stage_v_bytes = d_warp * _BC
+    total_k_bytes = num_warps * stages * stage_k_bytes
+    total_v_bytes = num_warps * stages * stage_v_bytes
 
-    # Zero-SMEM P & aliased cross-warp reduction (reuses s_K after KV loop):
-    # D=32: 12 KiB; D=64: 24 KiB; D=128: 48 KiB (2 CTAs/SM, 2 coop warps); D=256: 36 KiB (2 CTAs/SM, 1 warp).
+    # Zero-SMEM Q & zero-SMEM P & aliased scratch in s_K:
+    # D=32: 12 KiB; D=64: 24 KiB; D=128: 48 KiB (2 CTAs/SM); D=256: 48 KiB (stages=3, 2 CTAs/SM) or 32 KiB (stages=2, 3 CTAs/SM).
     smem = cutlass.utils.SmemAllocator()
-    s_K = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((num_warps * warp_k_bytes,)), byte_alignment=1024)
-    s_V = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((num_warps * warp_v_bytes,)), byte_alignment=1024)
-    s_Q = s_K
-    if cutlass.const_expr(use_smem_q):
-        s_Q = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((q_bytes,)), byte_alignment=1024)
+    s_K = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((total_k_bytes,)), byte_alignment=1024)
+    s_V = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((total_v_bytes,)), byte_alignment=1024)
 
     s_K_base = cutlass.Uint32(s_K.iterator.toint())
     s_V_base = cutlass.Uint32(s_V.iterator.toint())
-    s_Q_base = cutlass.Uint32(s_Q.iterator.toint())
     v_k_delta = s_V_base - s_K_base
 
-    warp = cutlass.Int32(0)
-    lane = tidx
-    if cutlass.const_expr(num_warps > 1):
-        warp = tidx >> cutlass.Int32(5)
-        lane = tidx & cutlass.Int32(31)
+    warp = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
     row = lane >> cutlass.Int32(2)
     tid_g = lane & cutlass.Int32(3)
 
@@ -451,137 +744,133 @@ def _mxfp8_decode_paged_kernel(
                 kv_tile_start = n_kv_tiles_total
             n_kv_tiles = kv_tile_end - kv_tile_start
 
-        # Per-warp tile count for strided cooperative split-KV (step = num_warps)
+        # Per-warp tile count: Split-D shares every tile (step=1); Split-KV strides (step=2)
         warp_tiles = n_kv_tiles
-        if cutlass.const_expr(num_warps == 2):
+        my_first_tile = kv_tile_start
+        if cutlass.const_expr(not split_d):
+            my_first_tile = kv_tile_start + warp
             warp_tiles = cutlass.Int32(0)
             if n_kv_tiles > warp:
                 warp_tiles = (n_kv_tiles + cutlass.Int32(1) - warp) >> cutlass.Int32(1)
 
-        warp_k_base = s_K_base + cutlass.Uint32(warp * cutlass.Int32(warp_k_bytes))
+        # Stage ring base and stride (Split-D uses stage-major [stages, 2, 4096]; Split-KV uses warp-major [2, stages, stage_k_bytes])
+        warp_k_base = s_K_base + cutlass.Uint32(warp * cutlass.Int32(stages * stage_k_bytes))
+        stage_stride_u32 = cutlass.Uint32(stage_k_bytes)
+        peer_delta = cutlass.Uint32(0)
+        if cutlass.const_expr(split_d):
+            warp_k_base = s_K_base + cutlass.Uint32(warp * cutlass.Int32(stage_k_bytes))
+            stage_stride_u32 = cutlass.Uint32(num_warps * stage_k_bytes)
+            peer_delta = cutlass.Uint32(stage_k_bytes)
+            if warp != cutlass.Int32(0):
+                peer_delta = cutlass.Uint32(0x100000000 - stage_k_bytes)
 
         # Loop-invariant ldmatrix.x4 coordinates
         b_r16 = (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
         b_c32 = (lane & cutlass.Int32(8)) << cutlass.Int32(1)
-        k_base0 = _swizzle_off(b_r16, b_c32, head_dim)
+        k_base0 = _swizzle_off(b_r16, b_c32, d_warp)
         v_base0 = _swizzle_off(b_r16, b_c32, _BC)
 
-        # Row-major rmem layouts (stride=(4, 1))
-        qfrag_k = 1 if use_smem_q else n_kblk
-        qfrag = cute.make_rmem_tensor(cute.make_layout((qfrag_k, 4), stride=(4, 1)), cutlass.Uint32)
-        if cutlass.const_expr(use_smem_q):
-            Q_batch_addr = cutlass.Uint64(Q_u32.iterator.toint()) + cutlass.Uint64(
-                cutlass.Int64(b) * cutlass.Int64(num_q_heads) * cutlass.Int64(head_dim)
-            )
-            q_ops = (16 * head_dim) // 16
-            q_chunks = head_dim // 16
-            q_r_step = 32 // q_chunks  # 2 rows/iter
-            q_iters = q_ops // 32
-            qr0 = lane // cutlass.Int32(q_chunks)
-            qc0 = (lane & cutlass.Int32(q_chunks - 1)) << cutlass.Int32(4)
-            q_dst0 = s_Q_base + cutlass.Uint32(_swizzle_off(qr0, qc0, head_dim))
-            for qi in cutlass.range_constexpr(q_iters):
-                qr = qr0 + cutlass.Int32(qi * q_r_step)
-                q_dst = (q_dst0 ^ cutlass.Uint32((qi & 3) << 5)) + cutlass.Uint32(qi * 512)
-                if g_base + qr < gqa_group:
-                    hq = h_kv * gqa_group + g_base + qr
-                    q_src = Q_batch_addr + cutlass.Uint64(cutlass.Int64(hq) * cutlass.Int64(head_dim) + cutlass.Int64(qc0))
-                    _cp_async_cg_16_u32(q_dst, q_src)
-                else:
-                    _zero_shared_16_u32(q_dst)
-        else:
-            q_m_lo = g_base + row
-            q_m_hi = q_m_lo + cutlass.Int32(8)
-            q_hq_lo = h_kv * gqa_group + q_m_lo
-            q_hq_hi = q_hq_lo + cutlass.Int32(8)
-            Q_batch_u32 = cutlass.Int64(b) * cutlass.Int64(num_q_heads) * cutlass.Int64(head_dim // 4)
-            q_lo_off = Q_batch_u32 + cutlass.Int64(q_hq_lo) * cutlass.Int64(head_dim // 4)
-            q_hi_off = Q_batch_u32 + cutlass.Int64(q_hq_hi) * cutlass.Int64(head_dim // 4)
-            for kb in cutlass.range_constexpr(n_kblk):
-                k4_lo = cutlass.Int64(kb * 8) + cutlass.Int64(tid_g)
-                k4_hi = k4_lo + cutlass.Int64(4)
-                q0 = cutlass.Uint32(0)
-                q2 = cutlass.Uint32(0)
-                if q_m_lo < gqa_group:
-                    q0 = Q_u32[q_lo_off + k4_lo]
-                    q2 = Q_u32[q_lo_off + k4_hi]
-                q1 = cutlass.Uint32(0)
-                q3 = cutlass.Uint32(0)
-                if q_m_hi < gqa_group:
-                    q1 = Q_u32[q_hi_off + k4_lo]
-                    q3 = Q_u32[q_hi_off + k4_hi]
-                qfrag[kb, 0] = q0
-                qfrag[kb, 1] = q1
-                qfrag[kb, 2] = q2
-                qfrag[kb, 3] = q3
+        # Register-resident Q fragment for all D in {32, 64, 128, 256} (max 16 u32 regs/thread)
+        qfrag = cute.make_rmem_tensor(cute.make_layout((n_kblk_warp, 4), stride=(4, 1)), cutlass.Uint32)
+        q_m_lo = g_base + row
+        q_m_hi = q_m_lo + cutlass.Int32(8)
+        q_hq_lo = h_kv * gqa_group + q_m_lo
+        q_hq_hi = q_hq_lo + cutlass.Int32(8)
+        Q_batch_u32 = cutlass.Int64(b) * cutlass.Int64(num_q_heads) * cutlass.Int64(head_dim // 4)
+        d_off_u32 = cutlass.Int64(0)
+        if cutlass.const_expr(split_d):
+            d_off_u32 = cutlass.Int64(warp * cutlass.Int32(d_warp // 4))
+        q_lo_off = Q_batch_u32 + cutlass.Int64(q_hq_lo) * cutlass.Int64(head_dim // 4) + d_off_u32
+        q_hi_off = Q_batch_u32 + cutlass.Int64(q_hq_hi) * cutlass.Int64(head_dim // 4) + d_off_u32
+        for kb in cutlass.range_constexpr(n_kblk_warp):
+            k4_lo = cutlass.Int64(kb * 8) + cutlass.Int64(tid_g)
+            k4_hi = k4_lo + cutlass.Int64(4)
+            q0 = cutlass.Uint32(0)
+            q2 = cutlass.Uint32(0)
+            if q_m_lo < gqa_group:
+                q0 = Q_u32[q_lo_off + k4_lo]
+                q2 = Q_u32[q_lo_off + k4_hi]
+            q1 = cutlass.Uint32(0)
+            q3 = cutlass.Uint32(0)
+            if q_m_hi < gqa_group:
+                q1 = Q_u32[q_hi_off + k4_lo]
+                q3 = Q_u32[q_hi_off + k4_hi]
+            qfrag[kb, 0] = q0
+            qfrag[kb, 1] = q1
+            qfrag[kb, 2] = q2
+            qfrag[kb, 3] = q3
 
-        # Vectorized Q scales [B, H_kv, D/32] and global K channel scales [H_kv, D/32]
-        qs_w = cute.make_rmem_tensor((n_scale_words,), cutlass.Uint32)
-        ks_w = cute.make_rmem_tensor((n_scale_words,), cutlass.Uint32)
+        # Vectorized Q scales [B, H_kv, D/32] and global K channel scales [H_kv, D/32] (1 word/warp for all D!)
+        scale_warp_off = cutlass.Int64(0)
+        if cutlass.const_expr(split_d):
+            scale_warp_off = cutlass.Int64(warp * cutlass.Int32(n_kblk_warp))
         Qs_addr = cutlass.Uint64(Qs_u8.iterator.toint()) + cutlass.Uint64(
-            (cutlass.Int64(b) * cutlass.Int64(num_kv_heads) + cutlass.Int64(h_kv)) * cutlass.Int64(n_kblk)
+            (cutlass.Int64(b) * cutlass.Int64(num_kv_heads) + cutlass.Int64(h_kv)) * cutlass.Int64(n_kblk_total)
+            + scale_warp_off
         )
         Ksc_addr = cutlass.Uint64(K_chan_scale_u8.iterator.toint()) + cutlass.Uint64(
-            cutlass.Int64(h_kv) * cutlass.Int64(n_kblk)
+            cutlass.Int64(h_kv) * cutlass.Int64(n_kblk_total) + scale_warp_off
         )
-        if cutlass.const_expr(head_dim == 32):
-            qs_w[0] = _ldg_nc_u8(Qs_addr)
-            ks_w[0] = _ldg_nc_u8(Ksc_addr)
-        elif cutlass.const_expr(head_dim == 64):
-            qs_w[0] = _ldg_nc_u16(Qs_addr)
-            ks_w[0] = _ldg_nc_u16(Ksc_addr)
-        elif cutlass.const_expr(head_dim == 128):
-            qs_w[0] = ldg32_nc(Qs_addr)
-            ks_w[0] = ldg32_nc(Ksc_addr)
+        if cutlass.const_expr(d_warp == 32):
+            qs_word = _ldg_nc_u8(Qs_addr)
+            ks_word = _ldg_nc_u8(Ksc_addr)
+        elif cutlass.const_expr(d_warp == 64):
+            qs_word = _ldg_nc_u16(Qs_addr)
+            ks_word = _ldg_nc_u16(Ksc_addr)
         else:
-            qs_w[0] = ldg32_nc(Qs_addr)
-            qs_w[1] = ldg32_nc(Qs_addr + cutlass.Uint64(4))
-            ks_w[0] = ldg32_nc(Ksc_addr)
-            ks_w[1] = ldg32_nc(Ksc_addr + cutlass.Uint64(4))
+            qs_word = ldg32_nc(Qs_addr)
+            ks_word = ldg32_nc(Ksc_addr)
 
         # Hoisted K/V pool thread bases, strides, and block_table row pointer
-        k_chunks_per_row = head_dim // 16
+        k_chunks_per_row = d_warp // 16
         k_s_step = 32 // k_chunks_per_row
         k_s0 = lane // cutlass.Int32(k_chunks_per_row)
         k_d0 = (lane & cutlass.Int32(k_chunks_per_row - 1)) << cutlass.Int32(4)
-        k_dst_rel = cutlass.Uint32(_swizzle_off(k_s0, k_d0, head_dim))
+        k_dst_rel = cutlass.Uint32(_swizzle_off(k_s0, k_d0, d_warp))
 
         v_d0 = lane >> cutlass.Int32(1)
         v_s0 = (lane & cutlass.Int32(1)) << cutlass.Int32(4)
         v_dst_rel = cutlass.Uint32(_swizzle_off(v_d0, v_s0, _BC))
+
+        d_off_warp = cutlass.Int32(0)
+        if cutlass.const_expr(split_d):
+            d_off_warp = warp * cutlass.Int32(d_warp)
 
         kv_row_stride = cutlass.Int64(num_kv_heads) * cutlass.Int64(head_dim)
         k_page_stride = cutlass.Int64(page_size) * kv_row_stride
         k_tile_stride = cutlass.Int64(_BC) * kv_row_stride
         k_src_step = cutlass.Uint64(cutlass.Int64(k_s_step) * kv_row_stride)
         k_thread_base = cutlass.Uint64(K_pool_u8.iterator.toint()) + cutlass.Uint64(
-            cutlass.Int64(h_kv * cutlass.Int32(head_dim)) + cutlass.Int64(k_s0) * kv_row_stride + cutlass.Int64(k_d0)
+            cutlass.Int64(h_kv * cutlass.Int32(head_dim) + d_off_warp)
+            + cutlass.Int64(k_s0) * kv_row_stride
+            + cutlass.Int64(k_d0)
         )
 
         v_d_stride = cutlass.Int64(num_kv_heads) * cutlass.Int64(page_size)
         v_page_stride = cutlass.Int64(head_dim) * v_d_stride
         v_src_step = cutlass.Uint64(cutlass.Int64(16) * v_d_stride)
         v_thread_base = cutlass.Uint64(V_pool_u8.iterator.toint()) + cutlass.Uint64(
-            cutlass.Int64(h_kv) * cutlass.Int64(page_size) + cutlass.Int64(v_d0) * v_d_stride + cutlass.Int64(v_s0)
+            cutlass.Int64(h_kv) * cutlass.Int64(page_size)
+            + cutlass.Int64(d_off_warp + v_d0) * v_d_stride
+            + cutlass.Int64(v_s0)
         )
         bt_row_base = cutlass.Uint64(block_table.iterator.toint()) + cutlass.Uint64(
             (cutlass.Int64(b) * cutlass.Int64(max_blocks)) << cutlass.Int64(2)
         )
 
         s_frag = cute.make_rmem_tensor(cute.make_layout((n_qk_tiles, 4), stride=(4, 1)), cutlass.Float32)
-        pv_acc = cute.make_rmem_tensor(cute.make_layout((n_pv_tiles, 4), stride=(4, 1)), cutlass.Float32)
+        pv_acc = cute.make_rmem_tensor(cute.make_layout((n_pv_tiles_warp, 4), stride=(4, 1)), cutlass.Float32)
         m_lo = neg_inf
         m_hi = neg_inf
         l_lo = cutlass.Float32(0.0)
         l_hi = cutlass.Float32(0.0)
-        for nt in cutlass.range_constexpr(n_pv_tiles):
+        for nt in cutlass.range_constexpr(n_pv_tiles_warp):
             pv_acc[nt, 0] = cutlass.Float32(0.0)
             pv_acc[nt, 1] = cutlass.Float32(0.0)
             pv_acc[nt, 2] = cutlass.Float32(0.0)
             pv_acc[nt, 3] = cutlass.Float32(0.0)
 
         # Incremental division-free page cursor initialized once per warp
-        my_first_tile = kv_tile_start + warp
         pf_page = cutlass.Int32(0)
         pf_in_tile = cutlass.Int32(0)
         if warp_tiles > cutlass.Int32(0):
@@ -590,162 +879,142 @@ def _mxfp8_decode_paged_kernel(
 
         # 32-bit SMEM stage ring pointers (s_V stage = s_K stage + v_k_delta saves 3 regs)
         k_st_cur = warp_k_base
-        k_st_nxt = warp_k_base + cutlass.Uint32(stage_k_bytes)
-        k_st_pf = warp_k_base + cutlass.Uint32(2 * stage_k_bytes)
+        k_st_nxt = warp_k_base + stage_stride_u32
+        k_st_pf = warp_k_base + stage_stride_u32 + stage_stride_u32
 
         if cutlass.const_expr(stages == 3):
-            if cutlass.const_expr(use_smem_q):
-                cute.arch.cp_async_commit_group()
-                cute.arch.cp_async_wait_group(0)
-                cute.arch.sync_warp()
             if warp_tiles > cutlass.Int32(0):
                 _issue_decode_kv_stage_ptrs(
                     k_st_cur + k_dst_rel, k_st_cur + v_k_delta + v_dst_rel,
                     k_thread_base, v_thread_base, bt_row_base,
                     k_page_stride, k_tile_stride, v_page_stride, k_src_step, v_src_step,
-                    pf_page, pf_in_tile, head_dim,
+                    pf_page, pf_in_tile, d_warp,
                 )
                 cute.arch.cp_async_commit_group()
-                pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, num_warps)
+                pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, kv_step)
 
                 if cutlass.Int32(1) < warp_tiles:
                     _issue_decode_kv_stage_ptrs(
                         k_st_nxt + k_dst_rel, k_st_nxt + v_k_delta + v_dst_rel,
                         k_thread_base, v_thread_base, bt_row_base,
                         k_page_stride, k_tile_stride, v_page_stride, k_src_step, v_src_step,
-                        pf_page, pf_in_tile, head_dim,
+                        pf_page, pf_in_tile, d_warp,
                     )
-                    pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, num_warps)
+                    pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, kv_step)
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(1)
                 cute.arch.sync_warp()
         else:
-            # 2-stage prologue (D=256): fuse s_Q + tile 0 into 1 wait+sync_warp!
             if warp_tiles > cutlass.Int32(0):
                 _issue_decode_kv_stage_ptrs(
                     k_st_cur + k_dst_rel, k_st_cur + v_k_delta + v_dst_rel,
                     k_thread_base, v_thread_base, bt_row_base,
                     k_page_stride, k_tile_stride, v_page_stride, k_src_step, v_src_step,
-                    pf_page, pf_in_tile, head_dim,
+                    pf_page, pf_in_tile, d_warp,
                 )
-                pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, num_warps)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_warp()
-
-        q_ldm_base0 = cutlass.Uint32(0)
-        if cutlass.const_expr(use_smem_q):
-            q_ldm_base0 = cutlass.Uint32(_swizzle_off(lane & cutlass.Int32(15), lane & cutlass.Int32(16), head_dim))
+                pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, kv_step)
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_warp()
 
         my_it = cutlass.Int32(0)
         kv_tile = my_first_tile
         while my_it < warp_tiles:
-            if cutlass.const_expr(stages == 3):
+            # Prefetch placement:
+            # - Split-KV (stages=3): issue pf before QK (warp-private buffers, 0 CTA barriers).
+            # - Split-D  (stages=2): issue nxt before QK (barrier at end of prev iter freed nxt).
+            # - Split-D  (stages=3): issue pf AFTER the single CTA barrier (guarantees peer done reading pf!).
+            if cutlass.const_expr((not split_d) and stages == 3):
                 if my_it + cutlass.Int32(2) < warp_tiles:
                     _issue_decode_kv_stage_ptrs(
                         k_st_pf + k_dst_rel, k_st_pf + v_k_delta + v_dst_rel,
                         k_thread_base, v_thread_base, bt_row_base,
                         k_page_stride, k_tile_stride, v_page_stride, k_src_step, v_src_step,
-                        pf_page, pf_in_tile, head_dim,
+                        pf_page, pf_in_tile, d_warp,
                     )
-                    pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, num_warps)
+                    pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, kv_step)
                 cute.arch.cp_async_commit_group()
-            else:
+            elif cutlass.const_expr(stages == 2):
                 if my_it + cutlass.Int32(1) < warp_tiles:
                     _issue_decode_kv_stage_ptrs(
                         k_st_nxt + k_dst_rel, k_st_nxt + v_k_delta + v_dst_rel,
                         k_thread_base, v_thread_base, bt_row_base,
                         k_page_stride, k_tile_stride, v_page_stride, k_src_step, v_src_step,
-                        pf_page, pf_in_tile, head_dim,
+                        pf_page, pf_in_tile, d_warp,
                     )
-                    pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, num_warps)
+                    pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, kv_step)
                 cute.arch.cp_async_commit_group()
 
             # QK with OUTER-kb, INNER-np ordering (eliminates accumulator RAW hazards)
-            if cutlass.const_expr(use_smem_q):
-                for kb in cutlass.range_constexpr(n_kblk):
-                    q_off_kb = s_Q_base + (q_ldm_base0 ^ cutlass.Uint32((kb & 3) << 5)) + cutlass.Uint32((kb >> 2) * 128)
-                    qa0, qa1, qa2, qa3 = ldmatrix_x4(q_off_kb)
-                    k_off_kb = k_st_cur + cutlass.Uint32((k_base0 ^ cutlass.Int32((kb & 3) << 5)) + (kb >> 2) * 128)
-                    for np in cutlass.range_constexpr(n_qk_pairs):
-                        b00, b01, b10, b11 = ldmatrix_x4(k_off_kb + cutlass.Uint32(np * 16 * head_dim))
-                        nt0 = np * 2
-                        nt1 = nt0 + 1
-                        if cutlass.const_expr(kb == 0):
-                            z0 = cutlass.Float32(0.0)
-                            s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3] = mma_m16n8k32_mxf8_f32(
-                                z0, z0, z0, z0,
-                                qa0, qa1, qa2, qa3,
-                                b00, b01,
-                                qs_w[0], ks_w[0],
-                                0, 0,
-                            )
-                            s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3] = mma_m16n8k32_mxf8_f32(
-                                z0, z0, z0, z0,
-                                qa0, qa1, qa2, qa3,
-                                b10, b11,
-                                qs_w[0], ks_w[0],
-                                0, 0,
-                            )
-                        else:
-                            s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3] = mma_m16n8k32_mxf8_f32(
-                                s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3],
-                                qa0, qa1, qa2, qa3,
-                                b00, b01,
-                                qs_w[kb // 4], ks_w[kb // 4],
-                                kb & 3, kb & 3,
-                            )
-                            s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3] = mma_m16n8k32_mxf8_f32(
-                                s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3],
-                                qa0, qa1, qa2, qa3,
-                                b10, b11,
-                                qs_w[kb // 4], ks_w[kb // 4],
-                                kb & 3, kb & 3,
-                            )
-            else:
-                for kb in cutlass.range_constexpr(n_kblk):
-                    k_off_kb = k_st_cur + cutlass.Uint32(k_base0 ^ cutlass.Int32((kb & 3) << 5))
-                    qa0 = qfrag[kb, 0]
-                    qa1 = qfrag[kb, 1]
-                    qa2 = qfrag[kb, 2]
-                    qa3 = qfrag[kb, 3]
-                    qsw = qs_w[kb // 4]
-                    ksw = ks_w[kb // 4]
-                    for np in cutlass.range_constexpr(n_qk_pairs):
-                        b00, b01, b10, b11 = ldmatrix_x4(k_off_kb + cutlass.Uint32(np * 16 * head_dim))
-                        nt0 = np * 2
-                        nt1 = nt0 + 1
-                        if cutlass.const_expr(kb == 0):
-                            z0 = cutlass.Float32(0.0)
-                            s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3] = mma_m16n8k32_mxf8_f32(
-                                z0, z0, z0, z0,
-                                qa0, qa1, qa2, qa3,
-                                b00, b01,
-                                qsw, ksw,
-                                0, 0,
-                            )
-                            s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3] = mma_m16n8k32_mxf8_f32(
-                                z0, z0, z0, z0,
-                                qa0, qa1, qa2, qa3,
-                                b10, b11,
-                                qsw, ksw,
-                                0, 0,
-                            )
-                        else:
-                            s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3] = mma_m16n8k32_mxf8_f32(
-                                s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3],
-                                qa0, qa1, qa2, qa3,
-                                b00, b01,
-                                qsw, ksw,
-                                kb & 3, kb & 3,
-                            )
-                            s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3] = mma_m16n8k32_mxf8_f32(
-                                s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3],
-                                qa0, qa1, qa2, qa3,
-                                b10, b11,
-                                qsw, ksw,
-                                kb & 3, kb & 3,
-                            )
+            for kb in cutlass.range_constexpr(n_kblk_warp):
+                k_off_kb = k_st_cur + cutlass.Uint32(k_base0 ^ cutlass.Int32((kb & 3) << 5))
+                qa0 = qfrag[kb, 0]
+                qa1 = qfrag[kb, 1]
+                qa2 = qfrag[kb, 2]
+                qa3 = qfrag[kb, 3]
+                for np in cutlass.range_constexpr(n_qk_pairs):
+                    b00, b01, b10, b11 = ldmatrix_x4(k_off_kb + cutlass.Uint32(np * 16 * d_warp))
+                    nt0 = np * 2
+                    nt1 = nt0 + 1
+                    if cutlass.const_expr(kb == 0):
+                        z0 = cutlass.Float32(0.0)
+                        s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3] = mma_m16n8k32_mxf8_f32(
+                            z0, z0, z0, z0,
+                            qa0, qa1, qa2, qa3,
+                            b00, b01,
+                            qs_word, ks_word,
+                            0, 0,
+                        )
+                        s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3] = mma_m16n8k32_mxf8_f32(
+                            z0, z0, z0, z0,
+                            qa0, qa1, qa2, qa3,
+                            b10, b11,
+                            qs_word, ks_word,
+                            0, 0,
+                        )
+                    else:
+                        s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3] = mma_m16n8k32_mxf8_f32(
+                            s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt0, 2], s_frag[nt0, 3],
+                            qa0, qa1, qa2, qa3,
+                            b00, b01,
+                            qs_word, ks_word,
+                            kb & 3, kb & 3,
+                        )
+                        s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3] = mma_m16n8k32_mxf8_f32(
+                            s_frag[nt1, 0], s_frag[nt1, 1], s_frag[nt1, 2], s_frag[nt1, 3],
+                            qa0, qa1, qa2, qa3,
+                            b10, b11,
+                            qs_word, ks_word,
+                            kb & 3, kb & 3,
+                        )
+
+            # Split-D: exchange partial QK logits S = S_0 + S_1 via dead s_K[cur] (zero extra SMEM, 0 bank conflicts)
+            if cutlass.const_expr(split_d):
+                s_lane_off = cutlass.Uint32(lane << cutlass.Int32(3))
+                my_s_base = k_st_cur + s_lane_off
+                for nt in cutlass.range_constexpr(n_qk_tiles):
+                    _sts64_f32(my_s_base + cutlass.Uint32(nt * 512), s_frag[nt, 0], s_frag[nt, 1])
+                    _sts64_f32(my_s_base + cutlass.Uint32(nt * 512 + 256), s_frag[nt, 2], s_frag[nt, 3])
+                cute.arch.barrier()
+
+                if cutlass.const_expr(stages == 3):
+                    # Both warps finished prev-iter reads from k_st_pf before this barrier -> safe to prefetch now!
+                    if my_it + cutlass.Int32(2) < warp_tiles:
+                        _issue_decode_kv_stage_ptrs(
+                            k_st_pf + k_dst_rel, k_st_pf + v_k_delta + v_dst_rel,
+                            k_thread_base, v_thread_base, bt_row_base,
+                            k_page_stride, k_tile_stride, v_page_stride, k_src_step, v_src_step,
+                            pf_page, pf_in_tile, d_warp,
+                        )
+                        pf_page, pf_in_tile = _advance_page_cursor(pf_page, pf_in_tile, page_bc_ratio, kv_step)
+                    cute.arch.cp_async_commit_group()
+
+                peer_s_base = k_st_cur + peer_delta + s_lane_off
+                for nt in cutlass.range_constexpr(n_qk_tiles):
+                    ps0, ps1 = _lds64_f32(peer_s_base + cutlass.Uint32(nt * 512))
+                    ps2, ps3 = _lds64_f32(peer_s_base + cutlass.Uint32(nt * 512 + 256))
+                    s_frag[nt, 0], s_frag[nt, 1] = add_rn_f32x2(s_frag[nt, 0], s_frag[nt, 1], ps0, ps1)
+                    s_frag[nt, 2], s_frag[nt, 3] = add_rn_f32x2(s_frag[nt, 2], s_frag[nt, 3], ps2, ps3)
 
             # Last KV tile tail masking (true warp-uniform branch, zero BRA.DIV: skipped on 98%+ of tiles)
             if _warp_any_eq(kv_tile, n_kv_tiles_total - cutlass.Int32(1)) != cutlass.Int32(0):
@@ -796,7 +1065,7 @@ def _mxfp8_decode_paged_kernel(
                 _no_ifcvt_fence()
                 l_lo = l_lo * alpha_lo
                 l_hi = l_hi * alpha_hi
-                for nt in cutlass.range_constexpr(n_pv_tiles):
+                for nt in cutlass.range_constexpr(n_pv_tiles_warp):
                     pv_acc[nt, 0], pv_acc[nt, 1] = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], alpha_lo, alpha_lo)
                     pv_acc[nt, 2], pv_acc[nt, 3] = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], alpha_hi, alpha_hi)
 
@@ -843,7 +1112,7 @@ def _mxfp8_decode_paged_kernel(
             lsum_lo = lsum_lo0 + lsum_lo1
             lsum_hi = lsum_hi0 + lsum_hi1
             v_base_stage = k_st_cur + v_k_delta + cutlass.Uint32(v_base0)
-            for np in cutlass.range_constexpr(n_pv_pairs):
+            for np in cutlass.range_constexpr(n_pv_pairs_warp):
                 b00, b01, b10, b11 = ldmatrix_x4(v_base_stage + cutlass.Uint32(np * 16 * _BC))
                 nt0 = np * 2
                 nt1 = nt0 + 1
@@ -875,20 +1144,23 @@ def _mxfp8_decode_paged_kernel(
                 k_st_pf = k_tmp
             else:
                 cute.arch.cp_async_wait_group(0)
-                cute.arch.sync_warp()
+                if cutlass.const_expr(split_d):
+                    cute.arch.barrier()
+                else:
+                    cute.arch.sync_warp()
                 k_tmp = k_st_cur
                 k_st_cur = k_st_nxt
                 k_st_nxt = k_tmp
 
             my_it = my_it + cutlass.Int32(1)
-            kv_tile = kv_tile + cutlass.Int32(num_warps)
+            kv_tile = kv_tile + cutlass.Int32(kv_step)
 
         if cutlass.const_expr(stages == 3):
             if warp_tiles > cutlass.Int32(0):
                 cute.arch.cp_async_wait_group(0)
 
-        # CTA-cooperative 2-warp reduction in aliased s_K (zero extra SMEM, bank-conflict-free)
-        if cutlass.const_expr(num_warps == 2):
+        # CTA-cooperative 2-warp reduction in aliased s_K (ONLY for Split-KV D=32/64/128; Split-D needs none!)
+        if cutlass.const_expr(not split_d):
             cute.arch.barrier()
             if warp == cutlass.Int32(1):
                 if tid_g == cutlass.Int32(0):
@@ -897,7 +1169,7 @@ def _mxfp8_decode_paged_kernel(
                     sts_f32(s_K_base + cutlass.Uint32(64 + (row << cutlass.Int32(2))), l_lo)
                     sts_f32(s_K_base + cutlass.Uint32(64 + ((row + cutlass.Int32(8)) << cutlass.Int32(2))), l_hi)
                 lane_off = s_K_base + cutlass.Uint32(128) + cutlass.Uint32(lane << cutlass.Int32(2))
-                for nt in cutlass.range_constexpr(n_pv_tiles):
+                for nt in cutlass.range_constexpr(n_pv_tiles_warp):
                     off = lane_off + cutlass.Uint32(nt * 512)
                     sts_f32(off, pv_acc[nt, 0])
                     sts_f32(off + cutlass.Uint32(128), pv_acc[nt, 1])
@@ -940,7 +1212,7 @@ def _mxfp8_decode_paged_kernel(
                 l_hi = l_hi * a0_hi + l1_hi * a1_hi
 
                 lane_off = s_K_base + cutlass.Uint32(128) + cutlass.Uint32(lane << cutlass.Int32(2))
-                for nt in cutlass.range_constexpr(n_pv_tiles):
+                for nt in cutlass.range_constexpr(n_pv_tiles_warp):
                     off = lane_off + cutlass.Uint32(nt * 512)
                     o1_0 = lds_f32(off)
                     o1_1 = lds_f32(off + cutlass.Uint32(128))
@@ -951,14 +1223,20 @@ def _mxfp8_decode_paged_kernel(
                     pv_acc[nt, 2] = pv_acc[nt, 2] * a0_hi + o1_2 * a1_hi
                     pv_acc[nt, 3] = pv_acc[nt, 3] * a0_hi + o1_3 * a1_hi
 
-        # Epilogue (executed by warp 0 only; compute m_row/h_q here so never live across KV loop)
-        if warp == cutlass.Int32(0):
-            m_row_lo = g_base + row
-            m_row_hi = m_row_lo + cutlass.Int32(8)
-            h_q_lo = h_kv * gqa_group + m_row_lo
-            h_q_hi = h_q_lo + cutlass.Int32(8)
-            Vsc_base = cutlass.Int64(h_kv) * cutlass.Int64(head_dim)
-            if num_splits == cutlass.Int32(1):
+        # Epilogue: Split-D writes O / O_partial with BOTH warps in parallel; Split-KV writes with warp 0.
+        m_row_lo = g_base + row
+        m_row_hi = m_row_lo + cutlass.Int32(8)
+        h_q_lo = h_kv * gqa_group + m_row_lo
+        h_q_hi = h_q_lo + cutlass.Int32(8)
+        Vsc_base = cutlass.Int64(h_kv) * cutlass.Int64(head_dim)
+        vsc_gmem_base = cutlass.Uint64(V_chan_scale_f32.iterator.toint()) + cutlass.Uint64(Vsc_base << cutlass.Int64(2))
+
+        if num_splits == cutlass.Int32(1):
+            do_write = cutlass.Int32(1)
+            if cutlass.const_expr(not split_d):
+                if warp != cutlass.Int32(0):
+                    do_write = cutlass.Int32(0)
+            if do_write != cutlass.Int32(0):
                 inv_l_lo = cutlass.Float32(0.0)
                 if l_lo > cutlass.Float32(0.0):
                     inv_l_lo = div_rn_f32(cutlass.Float32(1.0), l_lo)
@@ -968,10 +1246,9 @@ def _mxfp8_decode_paged_kernel(
 
                 o_lo_base = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_lo)) * cutlass.Int64(head_dim)
                 o_hi_base = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_hi)) * cutlass.Int64(head_dim)
-                for nt in cutlass.range_constexpr(n_pv_tiles):
-                    n_col = cutlass.Int32(nt * 8) + (tid_g << cutlass.Int32(1))
-                    vs0 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col)]
-                    vs1 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col + cutlass.Int32(1))]
+                for nt in cutlass.range_constexpr(n_pv_tiles_warp):
+                    n_col = d_off_warp + cutlass.Int32(nt * 8) + (tid_g << cutlass.Int32(1))
+                    vs0, vs1 = _ldg64_nc_f32(vsc_gmem_base + cutlass.Uint64(cutlass.Int64(n_col) << cutlass.Int64(2)))
                     if m_row_lo < gqa_group:
                         s0, s1 = mul_rn_f32x2(inv_l_lo, inv_l_lo, vs0, vs1)
                         o0, o1 = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], s0, s1)
@@ -980,9 +1257,10 @@ def _mxfp8_decode_paged_kernel(
                         s2, s3 = mul_rn_f32x2(inv_l_hi, inv_l_hi, vs0, vs1)
                         o2, o3 = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], s2, s3)
                         _st_global_u32(O_u16.iterator + o_hi_base + cutlass.Int64(n_col), f32x2_to_bf16x2(o2, o3))
-            else:
-                off_lo = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_lo)) * cutlass.Int64(num_splits) + cutlass.Int64(split_id)
-                off_hi = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_hi)) * cutlass.Int64(num_splits) + cutlass.Int64(split_id)
+        else:
+            off_lo = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_lo)) * cutlass.Int64(num_splits) + cutlass.Int64(split_id)
+            off_hi = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_hi)) * cutlass.Int64(num_splits) + cutlass.Int64(split_id)
+            if warp == cutlass.Int32(0):
                 if m_row_lo < gqa_group and tid_g == cutlass.Int32(0):
                     m_lo_scaled = neg_inf
                     if m_lo != neg_inf:
@@ -996,85 +1274,337 @@ def _mxfp8_decode_paged_kernel(
                     M_partial[off_hi] = m_hi_scaled
                     L_partial[off_hi] = l_hi * cutlass.Float32(_INV_P_SCALE_F32)
 
-                o_part_lo = off_lo * cutlass.Int64(head_dim)
-                o_part_hi = off_hi * cutlass.Int64(head_dim)
-                for nt in cutlass.range_constexpr(n_pv_tiles):
-                    n_col = cutlass.Int32(nt * 8) + (tid_g << cutlass.Int32(1))
+            # Vectorized 64-bit st.global.v2.f32 O_partial writes (skip empty splits when fused sync active)
+            do_op_write = cutlass.Int32(1)
+            if n_kv_tiles == cutlass.Int32(0) and has_sync != cutlass.Int32(0):
+                do_op_write = cutlass.Int32(0)
+            if cutlass.const_expr(not split_d):
+                if warp != cutlass.Int32(0):
+                    do_op_write = cutlass.Int32(0)
+            if do_op_write != cutlass.Int32(0):
+                op_gmem_base = cutlass.Uint64(O_partial.iterator.toint())
+                o_part_lo_addr = op_gmem_base + cutlass.Uint64((off_lo * cutlass.Int64(head_dim)) << cutlass.Int64(2))
+                o_part_hi_addr = op_gmem_base + cutlass.Uint64((off_hi * cutlass.Int64(head_dim)) << cutlass.Int64(2))
+                for nt in cutlass.range_constexpr(n_pv_tiles_warp):
+                    n_col_b = cutlass.Uint64(cutlass.Int64(d_off_warp + cutlass.Int32(nt * 8) + (tid_g << cutlass.Int32(1))) << cutlass.Int64(2))
                     if m_row_lo < gqa_group:
-                        O_partial[o_part_lo + cutlass.Int64(n_col)] = pv_acc[nt, 0]
-                        O_partial[o_part_lo + cutlass.Int64(n_col + cutlass.Int32(1))] = pv_acc[nt, 1]
+                        _stg64_noalloc_f32(o_part_lo_addr + n_col_b, pv_acc[nt, 0], pv_acc[nt, 1])
                     if m_row_hi < gqa_group:
-                        O_partial[o_part_hi + cutlass.Int64(n_col)] = pv_acc[nt, 2]
-                        O_partial[o_part_hi + cutlass.Int64(n_col + cutlass.Int32(1))] = pv_acc[nt, 3]
+                        _stg64_noalloc_f32(o_part_hi_addr + n_col_b, pv_acc[nt, 2], pv_acc[nt, 3])
 
-                # Fused last-CTA atomic reduction across all num_splits splits
-                if has_sync != cutlass.Int32(0):
-                    cute.arch.fence_acq_rel_gpu()
-                    cute.arch.sync_warp()
+            # Fused 2-warp parallel last-CTA atomic reduction across all num_splits splits
+            if has_sync != cutlass.Int32(0):
+                # CTA-scope barrier orders warp 1's partial writes before warp 0's atom.acq_rel.gpu
+                # (PTX cumulativity: atom.acq_rel.gpu emits MEMBAR.ALL.GPU release + CCTL.IVALL acquire).
+                cute.arch.barrier()
 
-                    o_acc = cute.make_rmem_tensor((k_per_lane,), cutlass.Float32)
-                    g_end = gqa_group - g_base
-                    if g_end > cutlass.Int32(16):
-                        g_end = cutlass.Int32(16)
+                g_end = gqa_group - g_base
+                if g_end > cutlass.Int32(16):
+                    g_end = cutlass.Int32(16)
 
-                    g_off = cutlass.Int32(0)
+                # Single atomic_add per work-unit (b, h_kv, q_grp) on lane 0: 8x-16x less L2 atomic contention
+                # than per-head atomics (all g_end heads in this work-unit are produced together by the same CTA).
+                if tidx == cutlass.Int32(0):
+                    h_q_base = h_kv * gqa_group + g_base
+                    bhq_base = cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_base)
+                    prev = cute.arch.atomic_add(
+                        sync_counter.iterator + bhq_base,
+                        cutlass.Int32(1),
+                        sem="acq_rel",
+                        scope="gpu",
+                    )
+                    is_winner = cutlass.Uint32(0)
+                    if prev + cutlass.Int32(1) == target_counter:
+                        is_winner = cutlass.Uint32(1)
+                        if has_sync == cutlass.Int32(2):
+                            _stg_noalloc_s32(sync_counter.iterator + bhq_base, cutlass.Int32(0))
+                    sts32(s_K_base, is_winner)
+                cute.arch.barrier()
+                is_winner_cta = lds32(s_K_base)
+
+                if is_winner_cta != cutlass.Uint32(0):
+                    mp_gmem_base = cutlass.Uint64(M_partial.iterator.toint())
+                    lp_gmem_base = cutlass.Uint64(L_partial.iterator.toint())
+                    op_gmem_base = cutlass.Uint64(O_partial.iterator.toint())
+                    ou_gmem_base = cutlass.Uint64(O_u16.iterator.toint())
+
+                    # Hoist V_chan_scale_f32 loads ONCE per warp (shared across all Q heads in GQA group)
+                    vsc0 = cutlass.Float32(0.0)
+                    vsc1 = cutlass.Float32(0.0)
+                    vsc2 = cutlass.Float32(0.0)
+                    vsc3 = cutlass.Float32(0.0)
+                    vsc4 = cutlass.Float32(0.0)
+                    vsc5 = cutlass.Float32(0.0)
+                    vsc6 = cutlass.Float32(0.0)
+                    vsc7 = cutlass.Float32(0.0)
+                    if cutlass.const_expr(head_dim == 256):
+                        vsc0, vsc1, vsc2, vsc3 = _ldg128_nc_f32(vsc_gmem_base + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(4)))
+                        vsc4, vsc5, vsc6, vsc7 = _ldg128_nc_f32(vsc_gmem_base + cutlass.Uint64(cutlass.Int64(512) + (cutlass.Int64(lane) << cutlass.Int64(4))))
+                    elif cutlass.const_expr(head_dim == 128):
+                        vsc0, vsc1, vsc2, vsc3 = _ldg128_nc_f32(vsc_gmem_base + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(4)))
+                    elif cutlass.const_expr(head_dim == 64):
+                        vsc0, vsc1 = _ldg64_nc_f32(vsc_gmem_base + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(3)))
+                    else:
+                        vsc0 = _ldg_nc_f32(vsc_gmem_base + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(2)))
+
+                    # 2 warps reduce even/odd Q heads in parallel
+                    g_off = warp
                     while g_off < g_end:
                         h_q = h_kv * gqa_group + g_base + g_off
                         bhq_idx = cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q)
-                        prev = cutlass.Int32(0)
-                        if lane == cutlass.Int32(0):
-                            prev = cute.arch.atomic_add(
-                                sync_counter.iterator + bhq_idx,
-                                cutlass.Int32(1),
-                                sem="acq_rel",
-                                scope="gpu",
-                            )
-                        prev_bcast = cutlass.Int32(shfl_idx_u32(cutlass.Uint32(prev), cutlass.Int32(0)))
-                        if prev_bcast + cutlass.Int32(1) == target_counter:
-                            cute.arch.fence_acq_rel_gpu()
-                            off_bhq = bhq_idx * cutlass.Int64(num_splits)
+                        off_bhq = bhq_idx * cutlass.Int64(num_splits)
+                        m_row_addr = mp_gmem_base + cutlass.Uint64(off_bhq << cutlass.Int64(2))
+                        l_row_addr = lp_gmem_base + cutlass.Uint64(off_bhq << cutlass.Int64(2))
+                        o_row_part_addr = op_gmem_base + cutlass.Uint64((off_bhq * cutlass.Int64(head_dim)) << cutlass.Int64(2))
 
-                            m_final = neg_inf
-                            sk = cutlass.Int32(0)
-                            while sk < num_splits:
-                                mk = M_partial[off_bhq + cutlass.Int64(sk)]
-                                if mk > m_final:
-                                    m_final = mk
-                                sk = sk + cutlass.Int32(1)
+                        # Pass 1: 32-lane coalesced M_partial max + overlap first-32 L_partial load (1 round-trip for sp<=32!)
+                        mk0 = neg_inf
+                        lk0 = cutlass.Float32(0.0)
+                        if lane < num_splits:
+                            mk0 = _ldg_f32(m_row_addr + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(2)))
+                            lk0 = _ldg_f32(l_row_addr + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(2)))
+                        m_lane = mk0
+                        sk_base = cutlass.Int32(32)
+                        while sk_base < num_splits:
+                            sk = sk_base + lane
+                            if sk < num_splits:
+                                mk = _ldg_f32(m_row_addr + cutlass.Uint64(cutlass.Int64(sk) << cutlass.Int64(2)))
+                                m_lane = fmax_f32(m_lane, mk)
+                            sk_base = sk_base + cutlass.Int32(32)
+                        m_final = fmax_f32(m_lane, shfl_bfly_f32(m_lane, cutlass.Int32(16)))
+                        m_final = fmax_f32(m_final, shfl_bfly_f32(m_final, cutlass.Int32(8)))
+                        m_final = fmax_f32(m_final, shfl_bfly_f32(m_final, cutlass.Int32(4)))
+                        m_final = fmax_f32(m_final, shfl_bfly_f32(m_final, cutlass.Int32(2)))
+                        m_final = fmax_f32(m_final, shfl_bfly_f32(m_final, cutlass.Int32(1)))
 
-                            for i in cutlass.range_constexpr(k_per_lane):
-                                o_acc[i] = cutlass.Float32(0.0)
-                            l_final = cutlass.Float32(0.0)
+                        # Pass 2: Tiled-by-32 cooperative L_partial + unrolled weak LDG.E.NA.128 O_partial reduction
+                        l_final = cutlass.Float32(0.0)
+                        a0 = cutlass.Float32(0.0)
+                        a1 = cutlass.Float32(0.0)
+                        a2 = cutlass.Float32(0.0)
+                        a3 = cutlass.Float32(0.0)
+                        a4 = cutlass.Float32(0.0)
+                        a5 = cutlass.Float32(0.0)
+                        a6 = cutlass.Float32(0.0)
+                        a7 = cutlass.Float32(0.0)
 
-                            sk = cutlass.Int32(0)
-                            while sk < num_splits:
-                                mk = M_partial[off_bhq + cutlass.Int64(sk)]
-                                lk = L_partial[off_bhq + cutlass.Int64(sk)]
+                        sk_base = cutlass.Int32(0)
+                        while sk_base < num_splits:
+                            sk = sk_base + lane
+                            alpha_lane = cutlass.Float32(0.0)
+                            contrib_lane = cutlass.Float32(0.0)
+                            active_bit = cutlass.Int32(0)
+                            if sk < num_splits:
+                                mk = mk0
+                                lk = lk0
+                                if sk_base != cutlass.Int32(0):
+                                    mk = _ldg_f32(m_row_addr + cutlass.Uint64(cutlass.Int64(sk) << cutlass.Int64(2)))
+                                    lk = _ldg_f32(l_row_addr + cutlass.Uint64(cutlass.Int64(sk) << cutlass.Int64(2)))
                                 if lk > cutlass.Float32(0.0):
-                                    alpha = ex2_approx_f32(mk - m_final)
-                                    l_final = l_final + alpha * lk
-                                    o_k_base = (off_bhq + cutlass.Int64(sk)) * cutlass.Int64(head_dim)
-                                    for i in cutlass.range_constexpr(k_per_lane):
-                                        d = cutlass.Int32(i * 32) + lane
-                                        o_acc[i] = o_acc[i] + alpha * O_partial[o_k_base + cutlass.Int64(d)]
-                                sk = sk + cutlass.Int32(1)
+                                    alpha_lane = ex2_approx_f32(mk - m_final)
+                                    contrib_lane = alpha_lane * lk
+                                    active_bit = cutlass.Int32(1)
+                            lc = contrib_lane + shfl_bfly_f32(contrib_lane, cutlass.Int32(16))
+                            lc = lc + shfl_bfly_f32(lc, cutlass.Int32(8))
+                            lc = lc + shfl_bfly_f32(lc, cutlass.Int32(4))
+                            lc = lc + shfl_bfly_f32(lc, cutlass.Int32(2))
+                            lc = lc + shfl_bfly_f32(lc, cutlass.Int32(1))
+                            l_final = l_final + lc
 
-                            inv_l = cutlass.Float32(0.0)
-                            if l_final > cutlass.Float32(0.0):
-                                inv_l = div_rn_f32(cutlass.Float32(_INV_P_SCALE_F32), l_final)
+                            active_mask = _warp_ballot_nz(active_bit)
+                            if active_mask != cutlass.Uint32(0):
+                                if cutlass.const_expr(head_dim == 256):
+                                    lane_off16 = cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(4))
+                                    chunk_base_addr = o_row_part_addr + cutlass.Uint64(cutlass.Int64(sk_base) * cutlass.Int64(1024)) + lane_off16
+                                    # 4-way batched weak LDG.E.NA.128 (8x 128b in flight/warp = 8 KiB/CTA!)
+                                    while _popc_u32(active_mask) >= cutlass.Int32(4):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i1 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i2 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i3 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
 
-                            o_row_base = bhq_idx * cutlass.Int64(head_dim)
-                            for i in cutlass.range_constexpr(k_per_lane):
-                                d = cutlass.Int32(i * 32) + lane
-                                factor = inv_l * V_chan_scale_f32[Vsc_base + cutlass.Int64(d)]
-                                O_u16[o_row_base + cutlass.Int64(d)] = f32_to_bf16_u16(o_acc[i] * factor)
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        al1 = _shfl_idx_f32_sync(alpha_lane, i1)
+                                        al2 = _shfl_idx_f32_sync(alpha_lane, i2)
+                                        al3 = _shfl_idx_f32_sync(alpha_lane, i3)
 
-                        g_off = g_off + cutlass.Int32(1)
+                                        p0_a = chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(10))
+                                        p1_a = chunk_base_addr + cutlass.Uint64(cutlass.Int64(i1) << cutlass.Int64(10))
+                                        p2_a = chunk_base_addr + cutlass.Uint64(cutlass.Int64(i2) << cutlass.Int64(10))
+                                        p3_a = chunk_base_addr + cutlass.Uint64(cutlass.Int64(i3) << cutlass.Int64(10))
 
-    if cutlass.const_expr(num_warps > 1):
-        cute.arch.barrier()
-    else:
-        cute.arch.sync_warp()
+                                        x0, x1, x2, x3 = _ldg128_noalloc_f32(p0_a)
+                                        x4, x5, x6, x7 = _ldg128_noalloc_f32(p0_a + cutlass.Uint64(512))
+                                        y0, y1, y2, y3 = _ldg128_noalloc_f32(p1_a)
+                                        y4, y5, y6, y7 = _ldg128_noalloc_f32(p1_a + cutlass.Uint64(512))
+                                        z0, z1, z2, z3 = _ldg128_noalloc_f32(p2_a)
+                                        z4, z5, z6, z7 = _ldg128_noalloc_f32(p2_a + cutlass.Uint64(512))
+                                        w0, w1, w2, w3 = _ldg128_noalloc_f32(p3_a)
+                                        w4, w5, w6, w7 = _ldg128_noalloc_f32(p3_a + cutlass.Uint64(512))
+
+                                        a0, a1 = fma_rn_f32x2(x0, x1, al0, al0, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(x2, x3, al0, al0, a2, a3)
+                                        a4, a5 = fma_rn_f32x2(x4, x5, al0, al0, a4, a5)
+                                        a6, a7 = fma_rn_f32x2(x6, x7, al0, al0, a6, a7)
+
+                                        a0, a1 = fma_rn_f32x2(y0, y1, al1, al1, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(y2, y3, al1, al1, a2, a3)
+                                        a4, a5 = fma_rn_f32x2(y4, y5, al1, al1, a4, a5)
+                                        a6, a7 = fma_rn_f32x2(y6, y7, al1, al1, a6, a7)
+
+                                        a0, a1 = fma_rn_f32x2(z0, z1, al2, al2, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(z2, z3, al2, al2, a2, a3)
+                                        a4, a5 = fma_rn_f32x2(z4, z5, al2, al2, a4, a5)
+                                        a6, a7 = fma_rn_f32x2(z6, z7, al2, al2, a6, a7)
+
+                                        a0, a1 = fma_rn_f32x2(w0, w1, al3, al3, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(w2, w3, al3, al3, a2, a3)
+                                        a4, a5 = fma_rn_f32x2(w4, w5, al3, al3, a4, a5)
+                                        a6, a7 = fma_rn_f32x2(w6, w7, al3, al3, a6, a7)
+
+                                    while active_mask != cutlass.Uint32(0):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        p0_a = chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(10))
+                                        x0, x1, x2, x3 = _ldg128_noalloc_f32(p0_a)
+                                        x4, x5, x6, x7 = _ldg128_noalloc_f32(p0_a + cutlass.Uint64(512))
+                                        a0, a1 = fma_rn_f32x2(x0, x1, al0, al0, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(x2, x3, al0, al0, a2, a3)
+                                        a4, a5 = fma_rn_f32x2(x4, x5, al0, al0, a4, a5)
+                                        a6, a7 = fma_rn_f32x2(x6, x7, al0, al0, a6, a7)
+                                elif cutlass.const_expr(head_dim == 128):
+                                    lane_off16 = cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(4))
+                                    chunk_base_addr = o_row_part_addr + cutlass.Uint64(cutlass.Int64(sk_base) * cutlass.Int64(512)) + lane_off16
+                                    while _popc_u32(active_mask) >= cutlass.Int32(4):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i1 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i2 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i3 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        al1 = _shfl_idx_f32_sync(alpha_lane, i1)
+                                        al2 = _shfl_idx_f32_sync(alpha_lane, i2)
+                                        al3 = _shfl_idx_f32_sync(alpha_lane, i3)
+
+                                        x0, x1, x2, x3 = _ldg128_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(9)))
+                                        y0, y1, y2, y3 = _ldg128_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i1) << cutlass.Int64(9)))
+                                        z0, z1, z2, z3 = _ldg128_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i2) << cutlass.Int64(9)))
+                                        w0, w1, w2, w3 = _ldg128_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i3) << cutlass.Int64(9)))
+
+                                        a0, a1 = fma_rn_f32x2(x0, x1, al0, al0, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(x2, x3, al0, al0, a2, a3)
+                                        a0, a1 = fma_rn_f32x2(y0, y1, al1, al1, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(y2, y3, al1, al1, a2, a3)
+                                        a0, a1 = fma_rn_f32x2(z0, z1, al2, al2, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(z2, z3, al2, al2, a2, a3)
+                                        a0, a1 = fma_rn_f32x2(w0, w1, al3, al3, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(w2, w3, al3, al3, a2, a3)
+
+                                    while active_mask != cutlass.Uint32(0):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        x0, x1, x2, x3 = _ldg128_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(9)))
+                                        a0, a1 = fma_rn_f32x2(x0, x1, al0, al0, a0, a1)
+                                        a2, a3 = fma_rn_f32x2(x2, x3, al0, al0, a2, a3)
+                                elif cutlass.const_expr(head_dim == 64):
+                                    lane_off8 = cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(3))
+                                    chunk_base_addr = o_row_part_addr + cutlass.Uint64(cutlass.Int64(sk_base) * cutlass.Int64(256)) + lane_off8
+                                    while _popc_u32(active_mask) >= cutlass.Int32(2):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i1 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        al1 = _shfl_idx_f32_sync(alpha_lane, i1)
+                                        x0, x1 = _ldg64_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(8)))
+                                        y0, y1 = _ldg64_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i1) << cutlass.Int64(8)))
+                                        a0, a1 = fma_rn_f32x2(x0, x1, al0, al0, a0, a1)
+                                        a0, a1 = fma_rn_f32x2(y0, y1, al1, al1, a0, a1)
+                                    while active_mask != cutlass.Uint32(0):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        x0, x1 = _ldg64_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(8)))
+                                        a0, a1 = fma_rn_f32x2(x0, x1, al0, al0, a0, a1)
+                                else:
+                                    lane_off4 = cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(2))
+                                    chunk_base_addr = o_row_part_addr + cutlass.Uint64(cutlass.Int64(sk_base) * cutlass.Int64(128)) + lane_off4
+                                    while _popc_u32(active_mask) >= cutlass.Int32(2):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        i1 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        al1 = _shfl_idx_f32_sync(alpha_lane, i1)
+                                        x0 = _ldg_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(7)))
+                                        y0 = _ldg_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i1) << cutlass.Int64(7)))
+                                        a0 = a0 + al0 * x0 + al1 * y0
+                                    while active_mask != cutlass.Uint32(0):
+                                        i0 = _ctz_u32(active_mask)
+                                        active_mask = active_mask & (active_mask - cutlass.Uint32(1))
+                                        al0 = _shfl_idx_f32_sync(alpha_lane, i0)
+                                        x0 = _ldg_noalloc_f32(chunk_base_addr + cutlass.Uint64(cutlass.Int64(i0) << cutlass.Int64(7)))
+                                        a0 = a0 + al0 * x0
+
+                            sk_base = sk_base + cutlass.Int32(32)
+
+                        inv_l = cutlass.Float32(0.0)
+                        if l_final > cutlass.Float32(0.0):
+                            inv_l = div_rn_f32(cutlass.Float32(_INV_P_SCALE_F32), l_final)
+
+                        o_out_addr = ou_gmem_base + cutlass.Uint64((bhq_idx * cutlass.Int64(head_dim)) << cutlass.Int64(1))
+                        if cutlass.const_expr(head_dim == 256):
+                            f0, f1 = mul_rn_f32x2(inv_l, inv_l, vsc0, vsc1)
+                            f2, f3 = mul_rn_f32x2(inv_l, inv_l, vsc2, vsc3)
+                            f4, f5 = mul_rn_f32x2(inv_l, inv_l, vsc4, vsc5)
+                            f6, f7 = mul_rn_f32x2(inv_l, inv_l, vsc6, vsc7)
+                            r0, r1 = mul_rn_f32x2(a0, a1, f0, f1)
+                            r2, r3 = mul_rn_f32x2(a2, a3, f2, f3)
+                            r4, r5 = mul_rn_f32x2(a4, a5, f4, f5)
+                            r6, r7 = mul_rn_f32x2(a6, a7, f6, f7)
+                            stg64_u32(
+                                o_out_addr + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(3)),
+                                f32x2_to_bf16x2(r0, r1),
+                                f32x2_to_bf16x2(r2, r3),
+                            )
+                            stg64_u32(
+                                o_out_addr + cutlass.Uint64(cutlass.Int64(256) + (cutlass.Int64(lane) << cutlass.Int64(3))),
+                                f32x2_to_bf16x2(r4, r5),
+                                f32x2_to_bf16x2(r6, r7),
+                            )
+                        elif cutlass.const_expr(head_dim == 128):
+                            f0, f1 = mul_rn_f32x2(inv_l, inv_l, vsc0, vsc1)
+                            f2, f3 = mul_rn_f32x2(inv_l, inv_l, vsc2, vsc3)
+                            r0, r1 = mul_rn_f32x2(a0, a1, f0, f1)
+                            r2, r3 = mul_rn_f32x2(a2, a3, f2, f3)
+                            stg64_u32(
+                                o_out_addr + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(3)),
+                                f32x2_to_bf16x2(r0, r1),
+                                f32x2_to_bf16x2(r2, r3),
+                            )
+                        elif cutlass.const_expr(head_dim == 64):
+                            f0, f1 = mul_rn_f32x2(inv_l, inv_l, vsc0, vsc1)
+                            r0, r1 = mul_rn_f32x2(a0, a1, f0, f1)
+                            _st_global_u32_addr(
+                                o_out_addr + cutlass.Uint64(cutlass.Int64(lane) << cutlass.Int64(2)),
+                                f32x2_to_bf16x2(r0, r1),
+                            )
+                        else:
+                            O_u16[bhq_idx * cutlass.Int64(32) + cutlass.Int64(lane)] = f32_to_bf16_u16(a0 * (inv_l * vsc0))
+
+                        g_off = g_off + cutlass.Int32(2)
+
+    cute.arch.barrier()
     if pdl != cutlass.Int32(0):
         if tidx == cutlass.Int32(0):
             pdl_launch_dependents_fence()
@@ -1248,13 +1778,13 @@ def mxfp8_decode_paged_d256_sm120(
         block_table, seq_lens, O_u16, M_partial, L_partial, O_partial, sync_counter,
         batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
         has_sync, page_size, softmax_scale_log2, pdl,
-        256, 1, 2,
+        256, 2, 3,
     ).launch(
         grid=[grid_x, num_splits, 1],
-        block=[32, 1, 1],
+        block=[64, 1, 1],
         cluster=[1, 1, 1],
         stream=stream,
         use_pdl=True,
-        min_blocks_per_mp=2,
+        min_blocks_per_mp=4,
         preferred_smem_carveout=100,
     )
