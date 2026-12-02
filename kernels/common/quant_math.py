@@ -303,38 +303,119 @@ def unpack_u64_to_u32_pair(w_i64: cutlass.Int64, *, loc=None, ip=None):
     return lo, hi
 
 
+@dsl_user_op
+def _e8m0_round_and_recip(
+    d_raw: cutlass.Float32,
+    q_raw: cutlass.Float32,
+    use_ue8m0: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Branchless bit-exact Activation Contract v1 UE8M0 rounding + power-of-two reciprocal.
+
+    Given q_raw = 448/amax and d_raw = 1/q_raw:
+      exp = (bits(d_raw) >> 23) & 0xFF
+      mant = bits(d_raw) & 0x7FFFFF
+      if use_ue8m0 != 0:
+          b = min(exp + (mant != 0), 254)
+          dequant_scale = u32_as_float(b << 23)
+          quant_scale = 1.0 if b==0 else (0x00400000 if b==254 else u32_as_float((254-b) << 23))
+      else:
+          b = exp
+          dequant_scale = d_raw
+          quant_scale = q_raw
+    """
+    b_u32 = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Float32(d_raw).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(use_ue8m0).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .u32 bits, exp_f, mant, inc, b_ue;\n"
+        "  .reg .pred p_mant, p_ue;\n"
+        "  mov.b32 bits, $1;\n"
+        "  shr.u32 exp_f, bits, 23;\n"
+        "  and.b32 exp_f, exp_f, 255;\n"
+        "  and.b32 mant, bits, 0x7fffff;\n"
+        "  setp.ne.u32 p_mant, mant, 0;\n"
+        "  selp.u32 inc, 1, 0, p_mant;\n"
+        "  add.u32 b_ue, exp_f, inc;\n"
+        "  min.u32 b_ue, b_ue, 254;\n"
+        "  setp.ne.s32 p_ue, $2, 0;\n"
+        "  selp.u32 $0, b_ue, exp_f, p_ue;\n"
+        "}",
+        "=r,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    ds_f32 = llvm.inline_asm(
+        T.f32(),
+        [
+            b_u32,
+            cutlass.Float32(d_raw).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(use_ue8m0).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .u32 ds_u;\n"
+        "  .reg .f32 ds_ue;\n"
+        "  .reg .pred p_ue;\n"
+        "  shl.b32 ds_u, $1, 23;\n"
+        "  mov.b32 ds_ue, ds_u;\n"
+        "  setp.ne.s32 p_ue, $3, 0;\n"
+        "  selp.f32 $0, ds_ue, $2, p_ue;\n"
+        "}",
+        "=f,r,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    qs_f32 = llvm.inline_asm(
+        T.f32(),
+        [
+            b_u32,
+            cutlass.Float32(q_raw).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(use_ue8m0).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .u32 inv_e, q_u;\n"
+        "  .reg .f32 q_ue;\n"
+        "  .reg .pred p0, p254, p_ue;\n"
+        "  sub.u32 inv_e, 254, $1;\n"
+        "  shl.b32 q_u, inv_e, 23;\n"
+        "  setp.eq.u32 p0, $1, 0;\n"
+        "  setp.eq.u32 p254, $1, 254;\n"
+        "  selp.u32 q_u, 0x3f800000, q_u, p0;\n"
+        "  selp.u32 q_u, 0x00400000, q_u, p254;\n"
+        "  mov.b32 q_ue, q_u;\n"
+        "  setp.ne.s32 p_ue, $3, 0;\n"
+        "  selp.f32 $0, q_ue, $2, p_ue;\n"
+        "}",
+        "=f,r,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(qs_f32), cutlass.Uint32(b_u32), cutlass.Float32(ds_f32)
+
+
 @cute.jit
 def e8m0_from_amax(amax: cutlass.Float32, use_ue8m0: cutlass.Int32):
-    """Bit-exact Activation Contract v1 e8m0_from_amax.
+    """Bit-exact Activation Contract v1 e8m0_from_amax (branchless, zero stack spill).
 
     Returns (quant_scale: Float32, e8m0_byte: Uint32, dequant_scale: Float32).
     """
     q_raw = div_rn_f32(cutlass.Float32(448.0), amax)
     d_raw = div_rn_f32(cutlass.Float32(1.0), q_raw)
-    bits = float_as_u32(d_raw)
-    exp_field = (bits >> cutlass.Uint32(23)) & cutlass.Uint32(0xFF)
-
-    quant_scale = q_raw
-    dequant_scale = d_raw
-    byte_out = exp_field
-
-    if use_ue8m0 != cutlass.Int32(0):
-        mant = bits & cutlass.Uint32(0x7FFFFF)
-        has_mant = cutlass.Uint32(0)
-        if mant != cutlass.Uint32(0):
-            has_mant = cutlass.Uint32(1)
-        b = exp_field + has_mant
-        if b > cutlass.Uint32(254):
-            b = cutlass.Uint32(254)
-        byte_out = b
-        ds = u32_as_float(b << cutlass.Uint32(23))
-        dequant_scale = ds
-        if b != cutlass.Uint32(0):
-            quant_scale = div_rn_f32(cutlass.Float32(1.0), ds)
-        else:
-            quant_scale = cutlass.Float32(1.0)
-
-    return quant_scale, byte_out, dequant_scale
+    return _e8m0_round_and_recip(d_raw, q_raw, use_ue8m0)
 
 
 @cute.jit

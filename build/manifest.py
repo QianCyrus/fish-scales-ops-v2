@@ -148,7 +148,7 @@ def _silu_1x32_grouped_args(cute, cutlass):
     )
 
 
-SM120_KERNELS: tuple[KernelSpec, ...] = (
+QUANT_SPECS: tuple[KernelSpec, ...] = (
     # Phase 2: Complete quant & scale-repack family on sm_120a
     KernelSpec(
         name="quantize_1x32_fp32_sm120",
@@ -250,4 +250,12 @@ SM120_KERNELS: tuple[KernelSpec, ...] = (
         reg_cap=64,
         make_fake_args=_silu_1x32_grouped_args,
     ),
+)
+
+from build.manifest_dense import DENSE_SPECS  # noqa: E402
+from build.manifest_moe import MOE_SPECS  # noqa: E402
+from build.manifest_attn import ATTN_SPECS  # noqa: E402
+
+SM120_KERNELS: tuple[KernelSpec, ...] = (
+    QUANT_SPECS + tuple(DENSE_SPECS) + tuple(MOE_SPECS) + tuple(ATTN_SPECS)
 )

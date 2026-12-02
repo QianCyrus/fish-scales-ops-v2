@@ -124,13 +124,13 @@ def _quantize_1x32_packed_kernel(
     num_kp = K >> cutlass.Int32(7)
     k_groups = num_kp // iters
     k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
-    total_warps = cutlass.Int64(m_pad) * cutlass.Int64(k_groups)
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+    total_warps = m_pad * k_groups
+    n_warps = gdim * cutlass.Int32(_WARPS)
+    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
 
     while w < total_warps:
-        m = cutlass.Int32(w // cutlass.Int64(k_groups))
-        kg = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_groups))
+        m = w // k_groups
+        kg = w - m * k_groups
         kp_base = kg * iters
 
         if m >= M:
@@ -219,13 +219,13 @@ def _silu_chunk_mul_quantize_1x32_kernel(
     k_groups = num_kp // iters
     inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
     gu_stride_i64 = inter_i64 << cutlass.Int64(1)
-    total_warps = cutlass.Int64(m_pad) * cutlass.Int64(k_groups)
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+    total_warps = m_pad * k_groups
+    n_warps = gdim * cutlass.Int32(_WARPS)
+    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
 
     while w < total_warps:
-        m = cutlass.Int32(w // cutlass.Int64(k_groups))
-        kg = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_groups))
+        m = w // k_groups
+        kg = w - m * k_groups
         kp_base = kg * iters
 
         if m >= M:
@@ -413,17 +413,17 @@ def _quantize_1x128_packed_kernel(
     k_blocks_in = K >> cutlass.Int32(7)
     k_words = (k_blocks_in + cutlass.Int32(3)) >> cutlass.Int32(2)
     k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
-    total_warps = cutlass.Int64(m_pad) * cutlass.Int64(k_words)
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+    total_warps = m_pad * k_words
+    n_warps = gdim * cutlass.Int32(_WARPS)
+    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
 
     amax_floor = cutlass.Float32(1e-10)
     if bf16_floor != cutlass.Int32(0):
         amax_floor = u32_as_float(cutlass.Uint32(0x2EDC0000))
 
     while w < total_warps:
-        m = cutlass.Int32(w // cutlass.Int64(k_words))
-        kp = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_words))
+        m = w // k_words
+        kp = w - m * k_words
         sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
 
         if m >= M:
