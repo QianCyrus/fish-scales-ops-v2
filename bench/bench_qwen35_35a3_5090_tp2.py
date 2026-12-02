@@ -448,7 +448,7 @@ def bench_dense_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List
 
     for role, N, K, n_layers in DENSE_SHAPES_TP2:
         w_bytes = int(N * K * (1.0 + 1.0 / 32.0))
-        R = weight_copies(w_bytes, min_r=4, max_r=64)
+        R = weight_copies(w_bytes, min_r=4, max_r=256)
         torch.manual_seed(N * 31 + K)
         w_bf16_list = [
             (torch.randn(N, K, device=dev, dtype=torch.bfloat16) / math.sqrt(K))
@@ -571,7 +571,8 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         last_len = kv_len - (pages_per_req - 1) * PS
         kv_last = torch.full((B,), last_len, device=dev, dtype=torch.int32)
 
-        out = attn.mxfp8_paged_prefill_fwd(
+        plan_pp = attn.plan_paged_prefill(qo_indptr_cpu=qo_indptr.detach().cpu(), num_q_heads=Hq, device=dev)
+        out = plan_pp.run(
             qf, qs, kp0, k_cs, vp0, v_cs,
             qo_indptr, kv_indices, kv_indptr, kv_last,
             softmax_scale=scale, causal=True,
@@ -586,10 +587,10 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         cos, rel_l2 = metrics_vs_ref(out[:Sq], ref0)
 
         kv_bytes = kp0.nbytes + vp0.nbytes + k_cs.nbytes + v_cs.nbytes
-        R = weight_copies(kv_bytes, min_r=2, max_r=32)
+        R = weight_copies(kv_bytes, min_r=2, max_r=64)
         pools = [(kp0, vp0)] + [(kp0.clone(), vp0.clone()) for _ in range(R - 1)]
         fns = [
-            lambda kp=kp, vp=vp: attn.mxfp8_paged_prefill_fwd(
+            lambda kp=kp, vp=vp: plan_pp.run(
                 qf, qs, kp, k_cs, vp, v_cs,
                 qo_indptr, kv_indices, kv_indptr, kv_last,
                 softmax_scale=scale, causal=True,
@@ -628,7 +629,8 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         block_table = torch.arange(B * num_pages, device=dev, dtype=torch.int32).view(B, num_pages).contiguous()
         seq_lens = torch.full((B,), kv_len, device=dev, dtype=torch.int32)
 
-        out = attn.mxfp8_decode_paged_fwd(qf, qs, kp0, kcs0, vp0, vcs0, block_table, seq_lens, softmax_scale=scale)
+        plan_dec = attn.plan_decode_paged(B=B, H_q=Hq, H_kv=Hkv, D=D, max_blocks=num_pages, device=dev)
+        out = plan_dec.run(qf, qs, kp0, kcs0, vp0, vcs0, block_table, seq_lens, softmax_scale=scale)
         q_r = q_b.unsqueeze(2)
         k_r = k_b[:, :kv_len].transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
         v_r = v_b[:, :kv_len].transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
@@ -639,10 +641,10 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         torch.cuda.empty_cache()
 
         kv_bytes = kp0.nbytes + vp0.nbytes + kcs0.nbytes + vcs0.nbytes
-        R = weight_copies(kv_bytes, min_r=2, max_r=64)
+        R = weight_copies(kv_bytes, min_r=2, max_r=256)
         pools = [(kp0, kcs0, vp0, vcs0)] + [(kp0.clone(), kcs0.clone(), vp0.clone(), vcs0.clone()) for _ in range(R - 1)]
         fns = [
-            lambda kp=kp, ksc=ksc, vp=vp, vsc=vsc: attn.mxfp8_decode_paged_fwd(
+            lambda kp=kp, ksc=ksc, vp=vp, vsc=vsc: plan_dec.run(
                 qf, qs, kp, ksc, vp, vsc, block_table, seq_lens, softmax_scale=scale,
             )
             for kp, ksc, vp, vsc in pools
