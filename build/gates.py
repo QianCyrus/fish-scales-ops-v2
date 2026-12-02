@@ -28,8 +28,10 @@ from spec.tuning_schema import validate_tuning  # noqa: E402
 
 PYTHON_DIR = ROOT / "python"
 LIB_DIR = PYTHON_DIR / "fish_scales_ops" / "_lib"
-TUNED_PATH = ROOT / "tuned" / "sm120a.json"
-META_PATH = LIB_DIR / "kernels_meta.json"
+TUNED_FILES: tuple[tuple[pathlib.Path, pathlib.Path], ...] = (
+    (ROOT / "tuned" / "sm120a.json", LIB_DIR / "kernels_meta.json"),
+    (ROOT / "tuned" / "sm100.json", LIB_DIR / "kernels_meta_sm100.json"),
+)
 
 
 def _subproc_env() -> dict[str, str]:
@@ -81,13 +83,22 @@ def gate_clean_import() -> tuple[bool, str]:
 
 
 def gate_tuning_schema() -> tuple[bool, str]:
-    tuning = json.loads(TUNED_PATH.read_text(encoding="utf-8"))
-    meta = json.loads(META_PATH.read_text(encoding="utf-8")) if META_PATH.exists() else None
-    errs = validate_tuning(tuning, meta)
-    if errs:
-        return False, "; ".join(errs)
-    n_k = len(meta["kernels"]) if meta else 0
-    return True, f"tuned/sm120a.json valid (provenance ok, aligned with {n_k} AOT kernels)"
+    msgs: list[str] = []
+    all_errs: list[str] = []
+    for tuned_path, meta_path in TUNED_FILES:
+        if not tuned_path.exists():
+            continue
+        tuning = json.loads(tuned_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+        errs = validate_tuning(tuning, meta)
+        if errs:
+            all_errs.extend(f"{tuned_path.name}: {e}" for e in errs)
+        else:
+            n_k = len(meta["kernels"]) if meta else 0
+            msgs.append(f"tuned/{tuned_path.name} valid (provenance ok, aligned with {n_k} AOT kernels)")
+    if all_errs:
+        return False, "; ".join(all_errs)
+    return True, "\n".join(msgs)
 
 
 def gate_host_routing_lint() -> tuple[bool, str]:
@@ -126,8 +137,9 @@ def gate_host_routing_lint() -> tuple[bool, str]:
 
 
 def gate_binary_cubins() -> tuple[bool, str]:
-    if not META_PATH.exists():
-        return False, f"missing {META_PATH}; run build/aot_build.py first"
+    meta_paths = [mp for _, mp in TUNED_FILES if mp.exists()]
+    if not meta_paths:
+        return False, f"missing kernels_meta*.json under {LIB_DIR}; run build/aot_build.py first"
     cuobjdump = shutil.which("cuobjdump")
     if cuobjdump is None:
         cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
@@ -139,35 +151,37 @@ def gate_binary_cubins() -> tuple[bool, str]:
             return True, "SKIP (cuobjdump not found; allowed via flag)"
         return False, "cuobjdump not found in PATH or CUDA_HOME/bin (pass --allow-missing-cuobjdump to skip on CPU-only dev host)"
 
-    meta = json.loads(META_PATH.read_text(encoding="utf-8"))
     lines: list[str] = []
     failures: list[str] = []
-    for kname, kinfo in sorted(meta["kernels"].items()):
-        cubin = ROOT / kinfo["cubin"]
-        if not cubin.exists():
-            failures.append(f"{kname}: missing cubin {cubin}")
-            continue
-        r = subprocess.run([cuobjdump, "-res-usage", str(cubin)], capture_output=True, text=True)
-        if r.returncode != 0:
-            failures.append(f"{kname}: cuobjdump failed: {r.stderr.strip()}")
-            continue
-        reg_m = re.search(r"REG:(\d+)", r.stdout)
-        stack_m = re.search(r"STACK:(\d+)", r.stdout)
-        local_m = re.search(r"LOCAL:(\d+)", r.stdout)
-        smem_m = re.search(r"SHARED:(\d+)", r.stdout)
-        if not reg_m:
-            failures.append(f"{kname}: could not parse REG from cuobjdump:\n{r.stdout}")
-            continue
-        reg = int(reg_m.group(1))
-        stack = int(stack_m.group(1)) if stack_m else 0
-        local = int(local_m.group(1)) if local_m else 0
-        smem = int(smem_m.group(1)) if smem_m else 0
-        cap = int(kinfo["reg_cap"])
-        ok = (stack == 0 and local == 0 and reg <= cap)
-        status = "OK" if ok else "FAIL"
-        lines.append(f"  {kname:42s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d} [{status}]")
-        if not ok:
-            failures.append(f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}")
+    for meta_path in meta_paths:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        lines.append(f"  [{meta_path.name} arch={meta.get('arch')}]")
+        for kname, kinfo in sorted(meta["kernels"].items()):
+            cubin = ROOT / kinfo["cubin"]
+            if not cubin.exists():
+                failures.append(f"{kname}: missing cubin {cubin}")
+                continue
+            r = subprocess.run([cuobjdump, "-res-usage", str(cubin)], capture_output=True, text=True)
+            if r.returncode != 0:
+                failures.append(f"{kname}: cuobjdump failed: {r.stderr.strip()}")
+                continue
+            reg_m = re.search(r"REG:(\d+)", r.stdout)
+            stack_m = re.search(r"STACK:(\d+)", r.stdout)
+            local_m = re.search(r"LOCAL:(\d+)", r.stdout)
+            smem_m = re.search(r"SHARED:(\d+)", r.stdout)
+            if not reg_m:
+                failures.append(f"{kname}: could not parse REG from cuobjdump:\n{r.stdout}")
+                continue
+            reg = int(reg_m.group(1))
+            stack = int(stack_m.group(1)) if stack_m else 0
+            local = int(local_m.group(1)) if local_m else 0
+            smem = int(smem_m.group(1)) if smem_m else 0
+            cap = int(kinfo["reg_cap"])
+            ok = (stack == 0 and local == 0 and reg <= cap)
+            status = "OK" if ok else "FAIL"
+            lines.append(f"  {kname:46s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d} [{status}]")
+            if not ok:
+                failures.append(f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}")
     summary = "\n".join(lines)
     if failures:
         return False, summary + "\nFAILURES: " + "; ".join(failures)

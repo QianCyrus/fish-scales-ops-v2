@@ -50,9 +50,20 @@ def _require_sm120(op: str, device: torch.device):
     return ctx
 
 
-def _moe_pdl_flag() -> int:
+def _require_blackwell(op: str, device: torch.device):
+    ctx = get_device_ctx(device)
+    if ctx.sm_major not in (10, 12):
+        raise NotImplementedError(f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {ctx.arch_label}")
+    return ctx
+
+
+def _arch_sfx(sm_major: int) -> str:
+    return "sm100" if sm_major == 10 else "sm120"
+
+
+def _moe_pdl_flag(arch_major: int | None = None) -> int:
     cfg = get_config()
-    m_cfg = get_tuning_table()["families"]["moe_grouped"]
+    m_cfg = get_tuning_table(arch_major)["families"]["moe_grouped"]
     return 1 if (cfg.pdl_enabled and int(m_cfg.get("pdl_enabled", 1)) != 0) else 0
 
 
@@ -225,7 +236,7 @@ def moe_topk_from_logits(
         raise RuntimeError("logits must have a contiguous expert dimension")
     if logits.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise RuntimeError("logits must be bf16, fp16 or fp32")
-    ctx = _require_sm120("fish_scales_ops::moe_topk_from_logits", logits.device)
+    ctx = _require_blackwell("fish_scales_ops::moe_topk_from_logits", logits.device)
 
     M = int(logits.shape[0])
     width = int(logits.shape[1])
@@ -273,11 +284,12 @@ def moe_topk_from_logits(
     ctas_needed = _ceil_div(M, 4)
     grid_cap = max(1, ctx.sm_count) * 24
     grid_x = min(ctas_needed, grid_cap)
-    pdl = _moe_pdl_flag()
+    pdl = _moe_pdl_flag(ctx.sm_major)
+    sfx = _arch_sfx(ctx.sm_major)
 
     with device_guard(dev):
         if logits.dtype == torch.float32:
-            _cached_kernel("moe_topk_from_logits_f32_sm120")(
+            _cached_kernel(f"moe_topk_from_logits_f32_{sfx}")(
                 logits,
                 nv_arg,
                 em_arg,
@@ -295,7 +307,7 @@ def moe_topk_from_logits(
                 pdl,
             )
         else:
-            _cached_kernel("moe_topk_from_logits_u16_sm120")(
+            _cached_kernel(f"moe_topk_from_logits_u16_{sfx}")(
                 logits.view(torch.uint16),
                 nv_arg,
                 em_arg,
@@ -334,7 +346,7 @@ def moe_build_routing(
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
     if m_cap < 1 or m_cap % 4 != 0:
         raise RuntimeError("m_cap must be a positive multiple of 4")
-    _require_sm120("fish_scales_ops::moe_build_routing", topk_ids.device)
+    ctx = _require_blackwell("fish_scales_ops::moe_build_routing", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -372,13 +384,14 @@ def moe_build_routing(
     dummy_f32 = masked_m.view(torch.float32)
     tw_arg = topk_w.reshape(-1) if want_w else dummy_f32
     wos_arg = weight_of_slot if want_w else dummy_f32
-    pdl = _moe_pdl_flag()
+    pdl = _moe_pdl_flag(ctx.sm_major)
+    sfx = _arch_sfx(ctx.sm_major)
 
     with device_guard(dev):
         if _moe_multi_routing_enabled() and n_pairs >= _ROUTING_MULTI_MIN_PAIRS:
             g_scratch = torch.zeros((num_groups + 1,), dtype=torch.int32, device=dev)
             blocks = max(1, min(_ROUTING_MULTI_MAX_CTAS, _ceil_div(n_pairs, _ROUTING_MULTI_PAIRS_PER_CTA)))
-            _cached_kernel("moe_build_routing_multi_sm120")(
+            _cached_kernel(f"moe_build_routing_multi_{sfx}")(
                 ids_arg,
                 masked_m,
                 row_map,
@@ -400,7 +413,7 @@ def moe_build_routing(
                 pdl,
             )
         else:
-            _cached_kernel("moe_build_routing_sm120")(
+            _cached_kernel(f"moe_build_routing_{sfx}")(
                 ids_arg,
                 masked_m,
                 row_map,
@@ -453,7 +466,7 @@ def moe_build_routing_compact(
         raise RuntimeError("topk_ids must be contiguous")
     if num_groups < 1 or num_groups > _MAX_GROUPS:
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
-    _require_sm120("fish_scales_ops::moe_build_routing_compact", topk_ids.device)
+    ctx = _require_blackwell("fish_scales_ops::moe_build_routing_compact", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -533,7 +546,11 @@ def moe_build_routing_compact(
     ptr_arrays = torch.empty((num_ps if want_ptrs else 0, 3, G), dtype=torch.int64, device=dev)
     row_map = torch.empty((rows if with_row_map else 0,), dtype=torch.int32, device=dev)
     weight_of_slot = torch.empty((rows if want_w else 0,), dtype=torch.float32, device=dev)
-    slot_sched = torch.empty((2 if with_slots else 0,), dtype=torch.int32, device=dev)
+    if with_slots:
+        sched_len = (2 + 2 * G + (int(num_blocks) if with_tiles else 0)) if ctx.sm_major == 10 else 2
+    else:
+        sched_len = 0
+    slot_sched = torch.empty((sched_len,), dtype=torch.int32, device=dev)
     slot_tiles = torch.empty((tiles_cap + 1 if with_tiles else 0,), dtype=torch.int32, device=dev)
 
     ids_arg = topk_ids.reshape(-1) if pairs > 0 else blk0
@@ -547,7 +564,8 @@ def moe_build_routing_compact(
     tw_arg = topk_w.reshape(-1) if want_w else dummy_f32
     wos_arg = weight_of_slot if want_w else dummy_f32
     ptrs_arg = ptr_arrays.reshape(-1) if want_ptrs else blk0[:2].view(torch.int64)
-    pdl = _moe_pdl_flag()
+    pdl = _moe_pdl_flag(ctx.sm_major)
+    sfx = _arch_sfx(ctx.sm_major)
 
     forced_path = get_config().routing_compact_path or ""
     can_small = (pairs <= 128) and (G <= 256) and (not want_ptrs) and (not with_tiles)
@@ -555,7 +573,7 @@ def moe_build_routing_compact(
 
     with device_guard(dev):
         if use_small:
-            _cached_kernel("moe_build_routing_compact_small_sm120")(
+            _cached_kernel(f"moe_build_routing_compact_small_{sfx}")(
                 ids_arg,
                 tw_arg,
                 masked_m,
@@ -577,7 +595,7 @@ def moe_build_routing_compact(
                 pdl,
             )
         else:
-            _cached_kernel("moe_build_routing_compact_sm120")(
+            _cached_kernel(f"moe_build_routing_compact_{sfx}")(
                 ids_arg,
                 tw_arg,
                 masked_m,
@@ -633,7 +651,7 @@ def moe_build_sorted(
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
     if block_m < 1 or (block_m & (block_m - 1)) != 0:
         raise RuntimeError("block_m must be a positive power of 2 (bitwise-ceil padding)")
-    _require_sm120("fish_scales_ops::moe_build_sorted", topk_ids.device)
+    ctx = _require_blackwell("fish_scales_ops::moe_build_sorted", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -653,7 +671,7 @@ def moe_build_sorted(
     ids_arg = topk_ids.reshape(-1) if R > 0 else num_padded_dev
     fts_arg = flat_to_sorted if R > 0 else num_padded_dev
     with device_guard(dev):
-        _cached_kernel("moe_build_sorted_sm120")(
+        _cached_kernel(f"moe_build_sorted_{_arch_sfx(ctx.sm_major)}")(
             ids_arg,
             sorted_expert_ids,
             fts_arg,
@@ -662,7 +680,7 @@ def moe_build_sorted(
             int(num_groups),
             bm,
             p_max,
-            _moe_pdl_flag(),
+            _moe_pdl_flag(ctx.sm_major),
         )
     return sorted_expert_ids, flat_to_sorted, num_padded_dev
 
@@ -676,7 +694,7 @@ def _run_combine(
     out_opt: torch.Tensor | None,
     op_name: str,
 ) -> torch.Tensor:
-    ctx = _require_sm120(op_name, dn.device)
+    ctx = _require_blackwell(op_name, dn.device)
     dev = dn.device
     if slot_of_flat.device != dev or topk_w.device != dev:
         raise RuntimeError(f"{op_name}: every tensor must be on {dev}")
@@ -740,7 +758,7 @@ def _run_combine(
     bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
 
     with device_guard(dev):
-        _cached_kernel("moe_combine_sm120")(
+        _cached_kernel(f"moe_combine_{_arch_sfx(ctx.sm_major)}")(
             dn_i64,
             slot_of_flat.reshape(-1),
             topk_w.reshape(-1),
@@ -753,7 +771,7 @@ def _run_combine(
             1 if has_bias else 0,
             1 if has_bias_scale else 0,
             grid_x,
-            _moe_pdl_flag(),
+            _moe_pdl_flag(ctx.sm_major),
         )
     return out
 

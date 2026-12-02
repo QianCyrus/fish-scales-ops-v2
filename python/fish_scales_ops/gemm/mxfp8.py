@@ -597,11 +597,18 @@ def quantize_moe_weights_1x32_fp8(
         w = w.index_select(1, _w13_interleave_perm(N, w.device))
     kp = K // 128
     w_fp8 = torch.empty(G, N, K, device=w.device, dtype=torch.float8_e4m3fn)
-    sw = torch.empty(G, kp, N, device=w.device, dtype=torch.int32)
-    for g in range(G):
-        q, s = torch.ops.fish_scales_ops.quantize_1x32_packed(w[g].contiguous(), True)
-        w_fp8[g].copy_(q)
-        sw[g].copy_(s.t().view(kp, N))
+    if sm_major() == 10:
+        sw = torch.empty(G, N * kp, device=w.device, dtype=torch.int32)
+        for g in range(G):
+            q, s = torch.ops.fish_scales_ops.quantize_1x32_packed(w[g].contiguous(), True)
+            w_fp8[g].copy_(q)
+            sw[g].copy_(s)
+    else:
+        sw = torch.empty(G, kp, N, device=w.device, dtype=torch.int32)
+        for g in range(G):
+            q, s = torch.ops.fish_scales_ops.quantize_1x32_packed(w[g].contiguous(), True)
+            w_fp8[g].copy_(q)
+            sw[g].copy_(s.t().view(kp, N))
     return w_fp8, sw
 
 
