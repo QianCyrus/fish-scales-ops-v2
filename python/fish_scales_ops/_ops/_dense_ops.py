@@ -1,4 +1,4 @@
-"""Dense GEMM raw ops & host query ops (exact 0.3.0 sm120 small-M rules; Phase 3 GEMM kernels)."""
+"""Dense GEMM raw ops & host query ops (SM120 / RTX 5090 AOT CuTe-DSL kernels)."""
 from __future__ import annotations
 
 import math
@@ -6,8 +6,13 @@ from typing import Optional
 
 import torch
 
-from .._core.config import get_config
-from .._core.device_ctx import current_device_ctx
+from .._core.config import get_config, log_stderr
+from .._core.device_ctx import DeviceContext, current_device_ctx, get_device_ctx
+from .._core.loader import get_kernel, get_tuning_table
+from .._core.routing import resolve_force_and_bi, select_dense_family
+from .._core.workspace import alloc_workspace
+from ._align import require_bf16_vector_aligned, require_tma_aligned
+from ._quant_ops import quantize_1x128_packed, quantize_1x32_packed, repack_fp8_act_scales, repack_fp8_wgt_scales
 
 # Exact sm_120 small-M route constants from 0.3.0 smallm_route.h
 _K_MAX_M = 64
@@ -23,6 +28,166 @@ _K_BUDGET_R2 = 65536.0
 _K_N0_R2 = 24576.0
 _K_R2_TGS0 = 96.0
 
+_KERNEL_CACHE: dict[str, object] = {}
+_DUMMY_U16_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _cached_kernel(name: str):
+    fn = _KERNEL_CACHE.get(name)
+    if fn is None:
+        fn = get_kernel(name)
+        _KERNEL_CACHE[name] = fn
+    return fn
+
+
+def _dummy_u16(device: torch.device) -> torch.Tensor:
+    """Per-device cached 1-element uint16 dummy tensor (CUDA-Graph capture safe)."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    t = _DUMMY_U16_CACHE.get(idx)
+    if t is not None:
+        return t
+    if torch.cuda.is_current_stream_capturing():
+        # Never cache a graph-private allocation across captures.
+        return torch.empty((1,), dtype=torch.uint16, device=device)
+    t = torch.empty((1,), dtype=torch.uint16, device=device)
+    _DUMMY_U16_CACHE[idx] = t
+    return t
+
+
+def _raw_flat_i32(t: torch.Tensor) -> torch.Tensor:
+    """Zero-copy 1-D int32 view in exact underlying memory order starting at t.data_ptr()."""
+    if t.is_contiguous():
+        return t.view(-1)
+    if t.dim() == 2:
+        tt = t.t()
+        if tt.is_contiguous():
+            return tt.view(-1)
+    return t.contiguous().view(-1)
+
+
+def _dense_pdl_flag(fam_cfg: dict) -> int:
+    cfg = get_config()
+    return 1 if (cfg.pdl_enabled and int(fam_cfg.get("pdl_enabled", 1)) != 0) else 0
+
+
+def _parse_force_ksplit() -> int:
+    raw = get_config().force_ksplit
+    if raw is None:
+        return -1
+    try:
+        v = int(raw)
+        return v if v >= 1 else -1
+    except ValueError:
+        return -1
+
+
+def _compute_split_k(
+    M: int,
+    N: int,
+    K: int,
+    tile_m: int,
+    tile_n: int,
+    tuning_family: str,
+    ctx: DeviceContext,
+) -> tuple[int, int, int]:
+    """Parameterized split-K + raster swizzle + PDL from tuned/sm120a.json.
+
+    Honors precedence: batch_invariant > force_route / FSO_FORCE_KSPLIT.
+    Returns (split_k, swizzle_log2, pdl).
+    """
+    cfg = get_config()
+    fam_cfg = get_tuning_table()["families"][tuning_family]
+    swizzle_log2 = max(0, int(fam_cfg.get("raster_swizzle_log2", 0)))
+    pdl = _dense_pdl_flag(fam_cfg)
+
+    force_override = _parse_force_ksplit()
+    bi, force = resolve_force_and_bi(fam_cfg, force_override=force_override)
+
+    k_blocks = K // 128
+    if bi != 0 or cfg.disable_streamk or k_blocks <= 1:
+        return 1, swizzle_log2, pdl
+
+    if force >= 1:
+        split_k = min(force, k_blocks)
+        return max(1, split_k), swizzle_log2, pdl
+
+    min_kb = int(fam_cfg["splitk_min_k_blocks"])
+    max_s = int(fam_cfg["splitk_max_s"])
+    ratio_num = int(fam_cfg["splitk_tile_ratio_num"])
+    ratio_den = max(1, int(fam_cfg["splitk_tile_ratio_den"]))
+    sm_count = max(1, ctx.sm_count)
+
+    tiles_m = (M + tile_m - 1) // tile_m
+    tiles_n = (N + tile_n - 1) // tile_n
+    num_tiles = max(1, tiles_m * tiles_n)
+
+    if k_blocks >= min_kb and num_tiles * ratio_den < sm_count * ratio_num:
+        target_s = (sm_count + num_tiles - 1) // num_tiles
+        split_k = min(max_s, target_s, max(1, k_blocks // 2))
+        split_k = max(1, split_k)
+        if split_k > 1:
+            log_stderr(
+                f"{tuning_family} route=splitk s={split_k} M={M} N={N} K={K} tiles={num_tiles} sm={sm_count}"
+            )
+        return split_k, swizzle_log2, pdl
+
+    return 1, swizzle_log2, pdl
+
+
+def _validate_dense_epilogue(
+    op: str,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    act: int,
+    M: int,
+    N: int,
+    device: torch.device,
+) -> tuple[int, int, int]:
+    """Validate bias/residual/act from metadata only (exact 0.3.0 dense_epilogue_args.h)."""
+    has_bias = 0
+    if bias is not None:
+        if bias.dtype != torch.bfloat16:
+            raise ValueError(f"{op}: bias must be bf16, got {bias.dtype}")
+        if bias.dim() != 1 or int(bias.shape[0]) != N:
+            raise ValueError(f"{op}: bias must be [N] = [{N}], got {list(bias.shape)}")
+        if bias.device != device:
+            raise ValueError(f"{op}: bias is on {bias.device} and the operands on {device}")
+        if not bias.is_contiguous():
+            raise ValueError(f"{op}: bias must be contiguous, got strides {tuple(bias.stride())}")
+        has_bias = 1
+
+    has_res = 0
+    if residual is not None:
+        if residual.dtype != torch.bfloat16:
+            raise ValueError(f"{op}: residual must be bf16, got {residual.dtype}")
+        if residual.dim() != 2 or int(residual.shape[0]) != M or int(residual.shape[1]) != N:
+            raise ValueError(
+                f"{op}: residual must be the output's shape [M, N] = [{M}, {N}], got {list(residual.shape)}"
+            )
+        if residual.device != device:
+            raise ValueError(f"{op}: residual is on {residual.device} and the operands on {device}")
+        if not residual.is_contiguous():
+            raise ValueError(f"{op}: residual must be contiguous, got strides {tuple(residual.stride())}")
+        has_res = 1
+
+    act_i = int(act)
+    if act_i not in (0, 1):
+        raise ValueError(f"{op}: act must be 0 (no activation) or 1 (gelu_erf), got {act_i}")
+    return has_bias, has_res, act_i
+
+
+def _require_sm120_dense(op: str, device: torch.device) -> DeviceContext:
+    ctx = get_device_ctx(device)
+    if ctx.sm_major != 12:
+        raise NotImplementedError(
+            f"{op}: MXFP8/BSFP8/BF16 AOT dense kernels require sm_120/sm_121; this device is {ctx.arch_label}"
+        )
+    return ctx
+
+
+# =============================================================================
+# Host Query Ops (exact 0.3.0 sm120 small-M rules & route queries)
+# =============================================================================
 
 def _smallm_smem_total(nc: int, rt: int, wk: int, k: int, cj: int) -> int:
     nb = k // 32
@@ -155,17 +320,233 @@ def mxfp8_dense_route_sm120(M: int, N: int, K: int) -> list[int]:
     ctx = current_device_ctx()
     if ctx.sm_major != 12:
         raise RuntimeError("mxfp8_dense_route_sm120: the current device is not sm_120/sm_121")
-    # 8-element diagnostic tuple [tile_m, tile_n, tile_k, k_split, min_blocks, sched, smallm, streamk]
-    return [128, 128, 128, 1, 1, 0, 0, 0]
+    if M < 0 or N <= 0 or K <= 0:
+        raise RuntimeError(f"mxfp8_dense_route_sm120: M >= 0, N > 0, K > 0, got {M}, {N}, {K}")
+    if M == 0 or K < 128:
+        return [64, 128, 2, 2, 0, 1, 0, 0]
+    split_k, _, _ = _compute_split_k(M, N, K, 64, 128, "dense_mxfp8", ctx)
+    scratch = split_k * M * N * 4 if split_k > 1 else 0
+    # [tile_m, tile_n, stages, min_blocks, sched_group, k_split, smallm, scratch_bytes]
+    return [64, 128, 2, 2, 0, split_k, 0, scratch]
 
 
 def jit_compiler_sm90() -> str:
     raise RuntimeError("sm_90 JIT compiler is not built in fso_v2 (Phase 1 targets sm_120/sm_121 AOT only)")
 
 
-# -----------------------------------------------------------------------------
-# Dense GEMM raw ops (Phase 3 implementations will replace these stubs)
-# -----------------------------------------------------------------------------
+# =============================================================================
+# Internal Launch Helpers
+# =============================================================================
+
+def _launch_smallm_prequant(
+    x_fp8: torch.Tensor,
+    sx_int32: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sw_int32: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    has_bias: int,
+    has_res: int,
+    act_code: int,
+    M: int,
+    N: int,
+    K: int,
+    ctx: DeviceContext,
+) -> torch.Tensor:
+    dev = x_fp8.device
+    m_pad = (M + 3) & ~3
+    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
+    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else _dummy_u16(dev)
+    pdl = _dense_pdl_flag(get_tuning_table()["families"]["dense_smallm"])
+    sm_count = max(1, ctx.sm_count)
+
+    if M <= 8:
+        ntg = N // 32
+        grid_x = min(ntg, sm_count * 2)
+        _cached_kernel("dense_smallm_prequant_m8_sm120")(
+            x_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_int32),
+            w_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sw_int32),
+            b_u16,
+            r_u16,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            m_pad,
+            has_bias,
+            has_res,
+            act_code,
+            grid_x,
+            pdl,
+        )
+    else:
+        ntg = N // 16
+        grid_y = 1 if M <= 32 else 2
+        grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
+        _cached_kernel("dense_smallm_prequant_sm120")(
+            x_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_int32),
+            w_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sw_int32),
+            b_u16,
+            r_u16,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            m_pad,
+            has_bias,
+            has_res,
+            act_code,
+            grid_x,
+            grid_y,
+            pdl,
+        )
+    return y
+
+
+def _launch_smallm_bf16x(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sw_int32: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    has_bias: int,
+    has_res: int,
+    act_code: int,
+    M: int,
+    N: int,
+    K: int,
+    ctx: DeviceContext,
+) -> torch.Tensor:
+    dev = x.device
+    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
+    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else _dummy_u16(dev)
+    pdl = _dense_pdl_flag(get_tuning_table()["families"]["dense_smallm"])
+    sm_count = max(1, ctx.sm_count)
+
+    if M <= 8:
+        ntg = N // 32
+        grid_x = min(ntg, sm_count * 2)
+        _cached_kernel("dense_smallm_bf16x_m8_sm120")(
+            x.view(-1).view(torch.int64),
+            w_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sw_int32),
+            b_u16,
+            r_u16,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            has_bias,
+            has_res,
+            act_code,
+            grid_x,
+            pdl,
+        )
+    else:
+        ntg = N // 16
+        grid_y = 1 if M <= 32 else 2
+        grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
+        _cached_kernel("dense_smallm_bf16x_sm120")(
+            x.view(-1).view(torch.int64),
+            w_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sw_int32),
+            b_u16,
+            r_u16,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            has_bias,
+            has_res,
+            act_code,
+            grid_x,
+            grid_y,
+            pdl,
+        )
+    return y
+
+
+def _launch_bsfp8_gemm(
+    x_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sx_i32: torch.Tensor,
+    sw_i32: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    ctx: DeviceContext,
+) -> torch.Tensor:
+    dev = x_fp8.device
+    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    sx_stride = int(sx_i32.shape[0])
+    sw_stride = int(sw_i32.shape[0])
+    split_k, swizzle_log2, pdl = _compute_split_k(M, N, K, 64, 128, "dense_bsfp8", ctx)
+    tiles_m = (M + 63) // 64
+    tiles_n = (N + 127) // 128
+    grid_x = tiles_m * tiles_n
+
+    if split_k == 1:
+        _cached_kernel("dense_bsfp8_sm120")(
+            x_fp8.view(torch.uint8).view(-1),
+            w_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_i32),
+            _raw_flat_i32(sw_i32),
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            sx_stride,
+            sw_stride,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
+    else:
+        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+        _cached_kernel("dense_bsfp8_splitk_sm120")(
+            x_fp8.view(torch.uint8).view(-1),
+            w_fp8.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_i32),
+            _raw_flat_i32(sw_i32),
+            partials,
+            M,
+            N,
+            K,
+            sx_stride,
+            sw_stride,
+            split_k,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
+        red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
+        dummy = _dummy_u16(dev)
+        _cached_kernel("dense_splitk_reduce_bf16_sm120")(
+            partials,
+            dummy,
+            dummy,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            split_k,
+            0,
+            0,
+            0,
+            red_ctas,
+            pdl,
+        )
+    return y
+
+
+# =============================================================================
+# Dense GEMM Raw Ops (exact 0.3.0 signatures, schemas, checks, and semantics)
+# =============================================================================
 
 def linear_mxfp8_raw(
     x_fp8: torch.Tensor,
@@ -176,7 +557,109 @@ def linear_mxfp8_raw(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
-    raise NotImplementedError("linear_mxfp8_raw AOT kernel is scheduled for Phase 3")
+    op = "fish_scales_ops::linear_mxfp8_raw"
+    if not (x_fp8.is_cuda and w_fp8.is_cuda):
+        raise RuntimeError("x/w must be on CUDA")
+    if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
+        raise RuntimeError("x_fp8 / w_fp8 must be float8_e4m3fn")
+    if sx_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
+        raise RuntimeError("sx / sw must be int32 (packed UE8M0)")
+    if x_fp8.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError("x_fp8 / w_fp8 must be 2D")
+
+    M, K = int(x_fp8.shape[0]), int(x_fp8.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K:
+        raise RuntimeError("w.size(1) must match x.size(1)")
+    if K % 128 != 0:
+        raise RuntimeError("K must be a multiple of 128")
+    if N % 128 != 0:
+        raise RuntimeError("N must be a multiple of 128 (BlockScaled atom requires it)")
+
+    require_tma_aligned(x_fp8, op, "x_fp8")
+    require_tma_aligned(sx_int32, op, "sx_int32")
+    if M > 0:
+        require_tma_aligned(w_fp8, op, "w_fp8")
+        require_tma_aligned(sw_int32, op, "sw_int32")
+
+    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
+    ctx = _require_sm120_dense(op, x_fp8.device)
+
+    dev = x_fp8.device
+    if M == 0:
+        return torch.empty((0, N), dtype=torch.bfloat16, device=dev)
+
+    x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
+    w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+
+    if select_dense_family(M, N, K, bf16x=False, quantized=False, ctx=ctx) == "sm120.smallm":
+        return _launch_smallm_prequant(
+            x_c, sx_int32, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K, ctx
+        )
+
+    m_pad = (M + 3) & ~3
+    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
+    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else _dummy_u16(dev)
+
+    split_k, swizzle_log2, pdl = _compute_split_k(M, N, K, 64, 128, "dense_mxfp8", ctx)
+    tiles_m = (M + 63) // 64
+    tiles_n = N // 128
+    grid_x = tiles_m * tiles_n
+
+    if split_k == 1:
+        _cached_kernel("dense_mxfp8_bf16_sm120")(
+            x_c.view(torch.uint8).view(-1),
+            w_c.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_int32),
+            _raw_flat_i32(sw_int32),
+            b_u16,
+            r_u16,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            m_pad,
+            has_bias,
+            has_res,
+            act_code,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
+    else:
+        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+        _cached_kernel("dense_mxfp8_splitk_sm120")(
+            x_c.view(torch.uint8).view(-1),
+            w_c.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_int32),
+            _raw_flat_i32(sw_int32),
+            partials,
+            M,
+            N,
+            K,
+            m_pad,
+            split_k,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
+        red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
+        _cached_kernel("dense_splitk_reduce_bf16_sm120")(
+            partials,
+            b_u16,
+            r_u16,
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            split_k,
+            has_bias,
+            has_res,
+            act_code,
+            red_ctas,
+            pdl,
+        )
+    return y
 
 
 def linear_mxfp8_bf16x(
@@ -187,7 +670,54 @@ def linear_mxfp8_bf16x(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
-    raise NotImplementedError("linear_mxfp8_bf16x AOT kernel is scheduled for Phase 3")
+    op = "fish_scales_ops::linear_mxfp8_bf16x"
+    if not (x.is_cuda and w_fp8.is_cuda):
+        raise RuntimeError("linear_mxfp8_bf16x: x / w must be on CUDA")
+    ctx = get_device_ctx(x.device)
+    if ctx.sm_major != 12:
+        raise RuntimeError(
+            "linear_mxfp8_bf16x: the current device is not sm_120/sm_121 (it is the bf16-x entry of the sm_120 dense "
+            "MXFP8 GEMM; other architectures quantize with quantize_1x32_packed and call linear_mxfp8_raw)"
+        )
+    if x.dtype != torch.bfloat16:
+        raise RuntimeError(f"linear_mxfp8_bf16x: x must be bf16, got {x.dtype}")
+    if w_fp8.dtype != torch.float8_e4m3fn:
+        raise RuntimeError("linear_mxfp8_bf16x: w_fp8 must be float8_e4m3fn")
+    if sw_int32.dtype != torch.int32:
+        raise RuntimeError("linear_mxfp8_bf16x: sw must be int32 (packed UE8M0)")
+    if x.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError("linear_mxfp8_bf16x: x / w_fp8 must be 2D")
+    if not x.is_contiguous():
+        raise RuntimeError("linear_mxfp8_bf16x: x must be contiguous")
+
+    M, K = int(x.shape[0]), int(x.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K:
+        raise RuntimeError("linear_mxfp8_bf16x: w.size(1) must match x.size(1)")
+    if K % 128 != 0:
+        raise RuntimeError("linear_mxfp8_bf16x: K must be a multiple of 128")
+    if N % 128 != 0:
+        raise RuntimeError("linear_mxfp8_bf16x: N must be a multiple of 128 (BlockScaled atom requires it)")
+
+    require_bf16_vector_aligned(x, M, K, 8, op, "x")
+    if M > 0:
+        require_tma_aligned(w_fp8, op, "w_fp8")
+        require_tma_aligned(sw_int32, op, "sw_int32")
+
+    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x.device)
+    if M == 0:
+        return torch.empty((0, N), dtype=torch.bfloat16, device=x.device)
+
+    w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+    x_vec16 = (x.data_ptr() % 16 == 0)
+    if x_vec16 and select_dense_family(M, N, K, bf16x=True, quantized=False, ctx=ctx) == "sm120.smallm":
+        return _launch_smallm_bf16x(
+            x, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K, ctx
+        )
+
+    # Quantize x (enforces 8B alignment contract via quantize_1x32_packed), then run linear_mxfp8_raw.
+    x_q, sx = quantize_1x32_packed(x, True)
+    return linear_mxfp8_raw(x_q, w_c, sx, sw_int32, bias, residual, act)
 
 
 def linear_mxfp8_quantized_raw(
@@ -198,7 +728,107 @@ def linear_mxfp8_quantized_raw(
     bias: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    raise NotImplementedError("linear_mxfp8_quantized_raw AOT kernel is scheduled for Phase 3")
+    op = "fish_scales_ops::linear_mxfp8_quantized_raw"
+    if not (x_fp8.is_cuda and w_fp8.is_cuda):
+        raise RuntimeError(f"{op}: x/w must be on CUDA")
+    if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
+        raise RuntimeError(f"{op}: x_fp8 / w_fp8 must be float8_e4m3fn")
+    if sx_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
+        raise RuntimeError(f"{op}: sx / sw must be int32 (packed UE8M0)")
+    if x_fp8.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError(f"{op}: x_fp8 / w_fp8 must be 2D")
+
+    M, K = int(x_fp8.shape[0]), int(x_fp8.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K:
+        raise RuntimeError(f"{op}: w.size(1) must match x.size(1)")
+    if K % 128 != 0:
+        raise RuntimeError(f"{op}: K must be a multiple of 128")
+    if N % 128 != 0:
+        raise ValueError(
+            f"{op}: N = {N} must be a multiple of 128 (the quantized result is the next "
+            "GEMM's activation, whose K is a multiple of 128)"
+        )
+
+    require_tma_aligned(x_fp8, op, "x_fp8")
+    require_tma_aligned(sx_int32, op, "sx_int32")
+    if M > 0:
+        require_tma_aligned(w_fp8, op, "w_fp8")
+        require_tma_aligned(sw_int32, op, "sw_int32")
+
+    has_bias, _, act_code = _validate_dense_epilogue(op, bias, None, act, M, N, x_fp8.device)
+    ctx = _require_sm120_dense(op, x_fp8.device)
+
+    dev = x_fp8.device
+    m_pad = (M + 3) & ~3
+    kb_out = N >> 7
+    xq = torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev)
+    sq_km = torch.empty((kb_out, m_pad), dtype=torch.int32, device=dev)
+    if M == 0:
+        return xq, sq_km.t()
+
+    x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
+    w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
+
+    split_k, swizzle_log2, pdl = _compute_split_k(M, N, K, 64, 128, "dense_mxfp8", ctx)
+    tiles_m = (M + 63) // 64
+    tiles_n = N // 128
+    grid_x = tiles_m * tiles_n
+
+    if split_k == 1:
+        _cached_kernel("dense_mxfp8_quant_sm120")(
+            x_c.view(torch.uint8).view(-1),
+            w_c.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_int32),
+            _raw_flat_i32(sw_int32),
+            b_u16,
+            xq.view(torch.uint8).view(-1),
+            sq_km.view(-1),
+            M,
+            N,
+            K,
+            m_pad,
+            has_bias,
+            act_code,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
+    else:
+        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+        _cached_kernel("dense_mxfp8_splitk_sm120")(
+            x_c.view(torch.uint8).view(-1),
+            w_c.view(torch.uint8).view(-1),
+            _raw_flat_i32(sx_int32),
+            _raw_flat_i32(sw_int32),
+            partials,
+            M,
+            N,
+            K,
+            m_pad,
+            split_k,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
+        total_chunks = m_pad * (N >> 3)
+        red_ctas = min(max(1, (total_chunks + 255) // 256), max(1, ctx.sm_count) * 16)
+        _cached_kernel("dense_splitk_reduce_quant_sm120")(
+            partials,
+            b_u16,
+            xq.view(torch.uint8).view(-1),
+            sq_km.view(-1),
+            M,
+            N,
+            m_pad,
+            split_k,
+            has_bias,
+            act_code,
+            red_ctas,
+            pdl,
+        )
+    return xq, sq_km.t()
 
 
 def linear_fp8(
@@ -210,7 +840,72 @@ def linear_fp8(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
-    raise NotImplementedError("linear_fp8 AOT kernel is scheduled for Phase 3")
+    op = "fish_scales_ops::linear_fp8"
+    if not (x_fp8.is_cuda and w_fp8.is_cuda):
+        raise RuntimeError("x_fp8 / w_fp8 must be on CUDA")
+    if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
+        raise RuntimeError("x_fp8 / w_fp8 must be fp8_e4m3")
+    if not (x_fp8.is_contiguous() and w_fp8.is_contiguous()):
+        raise RuntimeError("x_fp8 / w_fp8 must be contiguous")
+    if x_fp8.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError("x_fp8 / w_fp8 must be 2D")
+    if not (sx.is_cuda and sw.is_cuda):
+        raise RuntimeError("scales must be on CUDA")
+
+    M, K = int(x_fp8.shape[0]), int(x_fp8.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K:
+        raise RuntimeError("w.size(1) must match x.size(1)")
+    if K % 128 != 0:
+        raise RuntimeError(f"K must be a multiple of 128 (1x128 activation scale blocks); got K={K}")
+
+    require_tma_aligned(x_fp8, op, "x_fp8")
+    if sx.dtype == torch.int32:
+        require_tma_aligned(sx, op, "sx")
+    if M > 0:
+        require_tma_aligned(w_fp8, op, "w_fp8")
+        if sw.dtype == torch.int32:
+            require_tma_aligned(sw, op, "sw")
+
+    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
+    ctx = _require_sm120_dense(op, x_fp8.device)
+
+    if has_bias or has_res or act_code != 0:
+        raise NotImplementedError(
+            f"{op} (sm_120/sm_121, the block-FP8 1x128 dense kernel): the dense epilogue is not "
+            "implemented on the sm_120 block-FP8 route; call without bias/residual/activation and "
+            "apply it to the bf16 result"
+        )
+
+    sx_packed_in = sx.dtype == torch.int32
+    sw_packed_in = sw.dtype == torch.int32
+    if sx_packed_in != sw_packed_in:
+        raise RuntimeError(
+            "sx and sw must both be FP32 (auto-pack each call) or both be int32 (pre-packed); got mixed dtypes"
+        )
+
+    if M == 0:
+        return torch.empty((0, N), dtype=torch.bfloat16, device=x_fp8.device)
+
+    if not sx_packed_in:
+        if sx.dtype != torch.float32 or sw.dtype != torch.float32:
+            raise RuntimeError(
+                "sm_120 FP8 scales must be FP32 (use quantize_1x128(use_ue8m0=True)) "
+                "or int32 (pre-packed via repack_fp8_act_scales / repack_fp8_wgt_scales)"
+            )
+        k_blocks_in = int(sx.shape[1])
+        if k_blocks_in != K // 128:
+            raise RuntimeError(f"sx.size(1) must be K/128; got {k_blocks_in} for K={K}")
+        if int(sw.shape[1]) != k_blocks_in:
+            raise RuntimeError(f"sw must have same K/128 as sx; got {int(sw.shape[1])}")
+        # check=False avoids host sync so linear_fp8 stays CUDA-Graph capturable.
+        sx_use = repack_fp8_act_scales(sx, check=False)
+        sw_use = repack_fp8_wgt_scales(sw, check=False)
+    else:
+        sx_use = sx
+        sw_use = sw
+
+    return _launch_bsfp8_gemm(x_fp8, w_fp8, sx_use, sw_use, M, N, K, ctx)
 
 
 def linear_qx(
@@ -221,8 +916,90 @@ def linear_qx(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
-    raise NotImplementedError("linear_qx AOT kernel is scheduled for Phase 3")
+    op = "fish_scales_ops::linear_qx"
+    if not (x_bf16.is_cuda and x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous()):
+        raise RuntimeError("x_bf16 must be contiguous CUDA bf16")
+    if not (w_fp8.is_cuda and w_fp8.dtype == torch.float8_e4m3fn and w_fp8.is_contiguous()):
+        raise RuntimeError("w_fp8 must be contiguous CUDA fp8_e4m3")
+    if x_bf16.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError("x and w must be 2D")
+    if not (sw.is_cuda and sw.dtype == torch.float32):
+        raise RuntimeError("sw must be CUDA float32")
+
+    M, K = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K:
+        raise RuntimeError("w.size(1) must match x.size(1)")
+    if K % 128 != 0:
+        raise RuntimeError(f"K must be a multiple of 128 (1x128 activation scale blocks); got K={K}")
+
+    require_bf16_vector_aligned(x_bf16, M, K, 4, op, "x_bf16")
+    if M > 0:
+        require_tma_aligned(w_fp8, op, "w_fp8")
+
+    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_bf16.device)
+    ctx = _require_sm120_dense(op, x_bf16.device)
+
+    if has_bias or has_res or act_code != 0:
+        raise NotImplementedError(
+            f"{op} (sm_120/sm_121, the block-FP8 1x128 dense kernel): the dense epilogue is not "
+            "implemented on the sm_120 block-FP8 route; call without bias/residual/activation and "
+            "apply it to the bf16 result"
+        )
+
+    if M == 0:
+        return torch.empty((0, N), dtype=torch.bfloat16, device=x_bf16.device)
+
+    # 4-byte aligned x_bf16 (e.g. offset 4 or 12 when K % 512 == 0) is accepted by linear_qx;
+    # clone once into 16B-aligned storage before quantize_1x128_packed (LDG.64).
+    x_use = x_bf16 if (x_bf16.data_ptr() % 8 == 0) else x_bf16.clone()
+    x_q, sx_p = quantize_1x128_packed(x_use, True)
+    sw_p = repack_fp8_wgt_scales(sw, check=False)
+    return _launch_bsfp8_gemm(x_q, w_fp8, sx_p, sw_p, M, N, K, ctx)
 
 
 def linear_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    raise NotImplementedError("linear_bf16 AOT kernel is scheduled for Phase 3")
+    op = "fish_scales_ops::linear_bf16"
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()):
+        raise RuntimeError("x must be contiguous CUDA bf16")
+    if not (w.is_cuda and w.dtype == torch.bfloat16 and w.is_contiguous()):
+        raise RuntimeError("w must be contiguous CUDA bf16")
+    if x.dim() != 2 or w.dim() != 2:
+        raise RuntimeError("x and w must be 2D")
+
+    M, K = int(x.shape[0]), int(x.shape[1])
+    N = int(w.shape[0])
+    if int(w.shape[1]) != K:
+        raise RuntimeError("w.size(1) must match x.size(1)")
+
+    require_bf16_vector_aligned(x, M, K, 4, op, "x")
+    ctx = _require_sm120_dense(op, x.device)
+
+    dev = x.device
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    if K == 0:
+        return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+
+    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    fam_cfg = get_tuning_table()["families"]["dense_bsfp8"]
+    swizzle_log2 = max(0, int(fam_cfg.get("raster_swizzle_log2", 0)))
+    pdl = _dense_pdl_flag(fam_cfg)
+    aligned16 = 1 if (x.data_ptr() % 16 == 0 and w.data_ptr() % 16 == 0 and K % 32 == 0) else 0
+    tiles_m = (M + 63) // 64
+    tiles_n = (N + 127) // 128
+    grid_x = tiles_m * tiles_n
+
+    _cached_kernel("dense_bf16_sm120")(
+        x.view(torch.uint16).view(-1),
+        w.view(torch.uint16).view(-1),
+        y.view(torch.uint16).view(-1),
+        M,
+        N,
+        K,
+        aligned16,
+        swizzle_log2,
+        grid_x,
+        pdl,
+    )
+    return y

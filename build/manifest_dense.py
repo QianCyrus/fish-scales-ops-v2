@@ -1,4 +1,313 @@
-"""Phase 3 Dense GEMM kernel specs (populated on feat/phase3-dense-gemm)."""
+"""Phase 3 Dense GEMM kernel specs (SM120 / RTX 5090 AOT manifest)."""
 from __future__ import annotations
 
-DENSE_SPECS: tuple = ()
+from build.manifest import KernelSpec, _env_stream, _fake_1d
+
+
+def _dense_mxfp8_bf16_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_mxfp8_quant_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint8, 8),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_mxfp8_splitk_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_splitk_reduce_bf16_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_splitk_reduce_quant_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint8, 8),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_smallm_bf16x_m8_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int64, 8),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_smallm_prequant_m8_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_smallm_bf16x_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int64, 8),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_smallm_prequant_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_bsfp8_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_bsfp8_splitk_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Uint8, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_bf16_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+DENSE_SPECS: tuple[KernelSpec, ...] = (
+    # General SM120 MXFP8 block-scaled dense GEMM + split-K + quantized output
+    KernelSpec(
+        name="dense_mxfp8_bf16_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_bf16_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_bf16_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_quant_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_quant_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_quant_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_splitk_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_splitk_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=(
+            "splitk_min_k_blocks",
+            "splitk_max_s",
+            "splitk_tile_ratio_num",
+            "splitk_tile_ratio_den",
+            "raster_swizzle_log2",
+            "batch_invariant",
+            "force_route",
+            "pdl_enabled",
+        ),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_splitk_args,
+        workspace_formula="split_k * M * N * 4",
+    ),
+    KernelSpec(
+        name="dense_splitk_reduce_bf16_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_splitk_reduce_bf16_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("pdl_enabled",),
+        reg_cap=96,
+        make_fake_args=_dense_splitk_reduce_bf16_args,
+    ),
+    KernelSpec(
+        name="dense_splitk_reduce_quant_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_splitk_reduce_quant_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("pdl_enabled",),
+        reg_cap=96,
+        make_fake_args=_dense_splitk_reduce_quant_args,
+    ),
+    # Decode-band small-M (M <= 64) SM120 MXFP8 kernels (G2 fused bf16x + G1 pre-quantized)
+    KernelSpec(
+        name="dense_smallm_bf16x_m8_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_bf16x_m8_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_bf16x_m8_args,
+    ),
+    KernelSpec(
+        name="dense_smallm_prequant_m8_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_prequant_m8_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_prequant_m8_args,
+    ),
+    KernelSpec(
+        name="dense_smallm_bf16x_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_bf16x_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_bf16x_args,
+    ),
+    KernelSpec(
+        name="dense_smallm_prequant_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_prequant_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_prequant_args,
+    ),
+    # Block-FP8 (1x128 x 128x128) + BF16 dense GEMM kernels
+    KernelSpec(
+        name="dense_bsfp8_sm120",
+        module="kernels.sm120.dense_bsfp8",
+        fn="dense_bsfp8_sm120",
+        family="dense",
+        tuning_family="dense_bsfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_bsfp8_args,
+    ),
+    KernelSpec(
+        name="dense_bsfp8_splitk_sm120",
+        module="kernels.sm120.dense_bsfp8",
+        fn="dense_bsfp8_splitk_sm120",
+        family="dense",
+        tuning_family="dense_bsfp8",
+        route_fields=(
+            "splitk_min_k_blocks",
+            "splitk_max_s",
+            "splitk_tile_ratio_num",
+            "splitk_tile_ratio_den",
+            "raster_swizzle_log2",
+            "batch_invariant",
+            "force_route",
+            "pdl_enabled",
+        ),
+        reg_cap=168,
+        make_fake_args=_dense_bsfp8_splitk_args,
+        workspace_formula="split_k * M * N * 4",
+    ),
+    KernelSpec(
+        name="dense_bf16_sm120",
+        module="kernels.sm120.dense_bsfp8",
+        fn="dense_bf16_sm120",
+        family="dense",
+        tuning_family="dense_bsfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_bf16_args,
+    ),
+)
