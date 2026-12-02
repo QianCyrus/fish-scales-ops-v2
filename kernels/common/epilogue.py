@@ -861,3 +861,197 @@ def swizzle_tile_mn(
         tm = in_g // g_w
         tn = first_n + (in_g - tm * g_w)
     return tm, tn
+
+
+# =============================================================================
+# SM120 (sm_120a) Warp-Specialized TMA, mbarrier, and Named Barrier Primitives
+# =============================================================================
+
+@dsl_user_op
+def named_barrier_sync(bar_id: int, num_threads: int, *, loc=None, ip=None):
+    """Named CTA barrier (bar.sync bar_id, num_threads) for warp-specialized math warps."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"bar.sync {int(bar_id)}, {int(num_threads)};",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_init_u32(mbar_addr: cutlass.Uint32, count: cutlass.Int32, *, loc=None, ip=None):
+    """Initialize a 64-bit shared-memory mbarrier at 32-bit SMEM address."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(mbar_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(count).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.init.shared::cta.b64 [$0], $1;",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def fence_mbarrier_init_release(*, loc=None, ip=None):
+    """Release fence after mbarrier.init (PTX 8.x cluster/CTA visibility)."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.mbarrier_init.release.cluster;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_arrive_u32(mbar_addr: cutlass.Uint32, *, loc=None, ip=None):
+    """Signal 1 arrival on shared-memory mbarrier."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Uint32(mbar_addr).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b64 state;\n"
+        "  mbarrier.arrive.shared::cta.b64 state, [$0];\n"
+        "}",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_arrive_expect_tx_u32(
+    mbar_addr: cutlass.Uint32,
+    tx_bytes: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Arrive on mbarrier and add tx_bytes to expected TMA transaction count."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(mbar_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(tx_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b64 state;\n"
+        "  mbarrier.arrive.expect_tx.shared::cta.b64 state, [$0], $1;\n"
+        "}",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_expect_tx_u32(
+    mbar_addr: cutlass.Uint32,
+    tx_bytes: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Add tx_bytes to expected TMA transaction count without arriving."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(mbar_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(tx_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "mbarrier.expect_tx.shared::cta.b64 [$0], $1;",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbarrier_try_wait_u32(
+    mbar_addr: cutlass.Uint32,
+    parity: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Int32:
+    """Single try_wait.parity poll on shared-memory mbarrier (returns 1 if complete, 0 otherwise)."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Uint32(mbar_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(parity).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  mbarrier.try_wait.parity.shared::cta.b64 p, [$1], $2, 10000000;\n"
+        "  selp.s32 $0, 1, 0, p;\n"
+        "}",
+        "=r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
+
+
+@cute.jit
+def mbarrier_wait_u32(mbar_addr: cutlass.Uint32, parity: cutlass.Int32):
+    """Wait until shared-memory mbarrier completes the given phase parity (0 or 1)."""
+    done = cutlass.Int32(0)
+    while done == cutlass.Int32(0):
+        done = mbarrier_try_wait_u32(mbar_addr, parity)
+
+
+@dsl_user_op
+def cp_async_bulk_1d(
+    smem_addr: cutlass.Uint32,
+    gmem_addr: cutlass.Uint64,
+    nbytes: cutlass.Uint32,
+    mbar_addr: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """1D TMA bulk async copy from global to shared memory tracked by mbarrier."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(nbytes).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(mbar_addr).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
+        "r,l,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
