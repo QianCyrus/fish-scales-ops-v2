@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from .._core.device_ctx import get_device_ctx
+from .._core.device_ctx import device_guard, get_device_ctx
 from .._core.loader import get_kernel
 from .._core.routing import quant_gather_scatter_mode, quant_grid_bound, quant_pdl_flag
 from ._align import require_bf16_vector_aligned, require_out_aligned
@@ -24,13 +24,17 @@ def _check_cuda_bf16(t: torch.Tensor, name: str, require_contig: bool = True) ->
 
 
 def _check_scales_are_ue8m0(s_f32: torch.Tensor, what: str) -> None:
-    mant = torch.bitwise_and(s_f32.contiguous().view(torch.int32), 0x7FFFFF)
-    if bool((mant != 0).any().item()):
-        raise RuntimeError(
-            f"{what} must be UE8M0-exact (powers of two): quantize with use_ue8m0=True (sm_120 default). "
-            "A non-power-of-two FP32 scale would be truncated to its exponent and the block dequantised "
-            "0.5-1.0x too small."
-        )
+    with device_guard(s_f32.device):
+        if torch.cuda.is_current_stream_capturing():
+            # Never perform a host sync (.item()) during CUDA Graph capture.
+            return
+        mant = torch.bitwise_and(s_f32.contiguous().view(torch.int32), 0x7FFFFF)
+        if bool((mant != 0).any().item()):
+            raise RuntimeError(
+                f"{what} must be UE8M0-exact (powers of two): quantize with use_ue8m0=True (sm_120 default). "
+                "A non-power-of-two FP32 scale would be truncated to its exponent and the block dequantised "
+                "0.5-1.0x too small."
+            )
 
 
 _KERNEL_CACHE: dict[str, object] = {}
@@ -106,17 +110,18 @@ def quantize_1x32(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor
         ctx = get_device_ctx(x.device)
         grid_x = quant_grid_bound(m_pad * k_blocks, ctx)
         fn = get_kernel("quantize_1x32_fp32_sm120")
-        fn(
-            x_flat.view(torch.uint16).reshape(-1),
-            x_q.view(torch.uint8).reshape(-1),
-            scales.reshape(-1),
-            M,
-            K,
-            m_pad,
-            1 if use_ue8m0 else 0,
-            grid_x,
-            quant_pdl_flag(),
-        )
+        with device_guard(x.device):
+            fn(
+                x_flat.view(torch.uint16).reshape(-1),
+                x_q.view(torch.uint8).reshape(-1),
+                scales.reshape(-1),
+                M,
+                K,
+                m_pad,
+                1 if use_ue8m0 else 0,
+                grid_x,
+                quant_pdl_flag(),
+            )
     return x_q.view(x.shape), scales
 
 
@@ -145,18 +150,19 @@ def quantize_1x32_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch
     if M > 0:
         iters = 2 if ((k_blocks_out & 1) == 0) else 1
         grid_x = _fast_grid(m_pad * (k_blocks_out // iters), flat_cap, stride_cap)
-        _cached_kernel("quantize_1x32_packed_sm120")(
-            x_c.view(-1).view(torch.int64),
-            x_q.view(-1).view(torch.int32),
-            packed_km.view(-1),
-            M,
-            K,
-            m_pad,
-            1 if use_ue8m0 else 0,
-            iters,
-            grid_x,
-            pdl,
-        )
+        with device_guard(dev):
+            _cached_kernel("quantize_1x32_packed_sm120")(
+                x_c.view(-1).view(torch.int64),
+                x_q.view(-1).view(torch.int32),
+                packed_km.view(-1),
+                M,
+                K,
+                m_pad,
+                1 if use_ue8m0 else 0,
+                iters,
+                grid_x,
+                pdl,
+            )
     return x_q, packed_km.t()
 
 
@@ -189,18 +195,19 @@ def silu_chunk_mul_quantize_1x32(gu: torch.Tensor, use_ue8m0: bool = True) -> tu
     if M > 0:
         iters = 2 if ((k_blocks_out & 1) == 0) else 1
         grid_x = _fast_grid(m_pad * (k_blocks_out // iters), flat_cap, stride_cap)
-        _cached_kernel("silu_chunk_mul_quantize_1x32_sm120")(
-            gu_c.view(-1).view(torch.int64),
-            x_q.view(-1).view(torch.int32),
-            packed_km.view(-1),
-            M,
-            inter,
-            m_pad,
-            1 if use_ue8m0 else 0,
-            iters,
-            grid_x,
-            pdl,
-        )
+        with device_guard(dev):
+            _cached_kernel("silu_chunk_mul_quantize_1x32_sm120")(
+                gu_c.view(-1).view(torch.int64),
+                x_q.view(-1).view(torch.int32),
+                packed_km.view(-1),
+                M,
+                inter,
+                m_pad,
+                1 if use_ue8m0 else 0,
+                iters,
+                grid_x,
+                pdl,
+            )
     return x_q, packed_km.t()
 
 
@@ -247,19 +254,20 @@ def quantize_1x128(x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tens
     rows_to_run = m_pad if zero_pad_rows else M
     grid_x = quant_grid_bound(rows_to_run * k_blocks, ctx)
     fn = get_kernel("quantize_1x128_fp32_sm120")
-    fn(
-        x_use.view(torch.int64).reshape(-1),
-        x_q_pad.view(torch.int32).reshape(-1),
-        scales.reshape(-1),
-        M,
-        k_aligned,
-        m_pad,
-        1 if use_ue8m0 else 0,
-        bf16_floor,
-        zero_pad_rows,
-        grid_x,
-        quant_pdl_flag(),
-    )
+    with device_guard(x.device):
+        fn(
+            x_use.view(torch.int64).reshape(-1),
+            x_q_pad.view(torch.int32).reshape(-1),
+            scales.reshape(-1),
+            M,
+            k_aligned,
+            m_pad,
+            1 if use_ue8m0 else 0,
+            bf16_floor,
+            zero_pad_rows,
+            grid_x,
+            quant_pdl_flag(),
+        )
 
     x_q = x_q_pad[:, :K].contiguous() if K != k_aligned else x_q_pad
     return x_q.view(x.shape), scales
@@ -302,18 +310,19 @@ def quantize_1x128_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torc
         x_use = x if ((x.data_ptr() & 7) == 0) else x.clone()
         bf16_floor = 0 if ((K & 511) == 0) else 1
         grid_x = _fast_grid(m_pad * k_words, flat_cap, stride_cap)
-        _cached_kernel("quantize_1x128_packed_sm120")(
-            x_use.view(-1).view(torch.int64),
-            x_q.view(-1).view(torch.int32),
-            packed.view(-1),
-            M,
-            K,
-            m_pad,
-            1 if use_ue8m0 else 0,
-            bf16_floor,
-            grid_x,
-            pdl,
-        )
+        with device_guard(dev):
+            _cached_kernel("quantize_1x128_packed_sm120")(
+                x_use.view(-1).view(torch.int64),
+                x_q.view(-1).view(torch.int32),
+                packed.view(-1),
+                M,
+                K,
+                m_pad,
+                1 if use_ue8m0 else 0,
+                bf16_floor,
+                grid_x,
+                pdl,
+            )
     return x_q, packed
 
 
@@ -334,15 +343,16 @@ def quantize_128x128(w: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Te
         total_tiles = n_blocks * k_blocks
         grid_x = min(total_tiles, max(1, ctx.sm_count) * 16)
         fn = get_kernel("quantize_128x128_sm120")
-        fn(
-            w.view(torch.uint16).reshape(-1),
-            w_q.view(torch.uint8).reshape(-1),
-            scales.reshape(-1),
-            N,
-            K,
-            1 if use_ue8m0 else 0,
-            grid_x,
-        )
+        with device_guard(w.device):
+            fn(
+                w.view(torch.uint16).reshape(-1),
+                w_q.view(torch.uint8).reshape(-1),
+                scales.reshape(-1),
+                N,
+                K,
+                1 if use_ue8m0 else 0,
+                grid_x,
+            )
     return w_q, scales
 
 
@@ -370,14 +380,15 @@ def repack_mxfp8_scales(scales_f32: torch.Tensor) -> torch.Tensor:
         total = m_pad * k_blocks_out
         grid_x = min(_ceil_div(total, 256), max(1, get_device_ctx(scales_f32.device).sm_count) * 24)
         fn = get_kernel("repack_ue8m0_per_row_sm120")
-        fn(
-            packed.t().reshape(-1),
-            scales_f32.contiguous().reshape(-1),
-            m_pad,
-            k_blocks_in,
-            k_blocks_out,
-            grid_x,
-        )
+        with device_guard(scales_f32.device):
+            fn(
+                packed.t().reshape(-1),
+                scales_f32.contiguous().reshape(-1),
+                m_pad,
+                k_blocks_in,
+                k_blocks_out,
+                grid_x,
+            )
     return packed
 
 
@@ -401,14 +412,15 @@ def repack_fp8_act_scales(sx_f32: torch.Tensor, check: bool = True) -> torch.Ten
         total = m_pad * k_blocks_out
         grid_x = min(_ceil_div(total, 256), max(1, get_device_ctx(sx_f32.device).sm_count) * 24)
         fn = get_kernel("repack_ue8m0_per_row_sm120")
-        fn(
-            packed.reshape(-1),
-            sx_f32.contiguous().reshape(-1),
-            m_pad,
-            k_blocks_in,
-            k_blocks_out,
-            grid_x,
-        )
+        with device_guard(sx_f32.device):
+            fn(
+                packed.reshape(-1),
+                sx_f32.contiguous().reshape(-1),
+                m_pad,
+                k_blocks_in,
+                k_blocks_out,
+                grid_x,
+            )
     return packed
 
 
@@ -432,15 +444,16 @@ def repack_fp8_wgt_scales(sw_f32: torch.Tensor, check: bool = True) -> torch.Ten
         total = n_pad * k_blocks_out
         grid_x = min(_ceil_div(total, 256), max(1, get_device_ctx(sw_f32.device).sm_count) * 24)
         fn = get_kernel("repack_ue8m0_expand_n_sm120")
-        fn(
-            packed.reshape(-1),
-            sw_f32.contiguous().reshape(-1),
-            n_pad,
-            n_blocks_in,
-            k_blocks_in,
-            k_blocks_out,
-            grid_x,
-        )
+        with device_guard(sw_f32.device):
+            fn(
+                packed.reshape(-1),
+                sw_f32.contiguous().reshape(-1),
+                n_pad,
+                n_blocks_in,
+                k_blocks_in,
+                k_blocks_out,
+                grid_x,
+            )
     return packed
 
 
@@ -467,7 +480,10 @@ def _run_grouped_gather(
         raise RuntimeError("x must be contiguous")
     if not (slot_of_flat.is_cuda and slot_of_flat.dtype == torch.int32 and slot_of_flat.is_contiguous()):
         raise RuntimeError("slot_of_flat must be contiguous CUDA int32")
-    _require_sm120_quant(op_name, x.device)
+    dev = x.device
+    if slot_of_flat.device != dev or x_q.device != dev or packed.device != dev:
+        raise RuntimeError(f"{op_name}: every tensor must be on {dev}")
+    _require_sm120_quant(op_name, dev)
 
     M, K = int(x.shape[0]), int(x.shape[1])
     if K % 128 != 0:
@@ -486,7 +502,7 @@ def _run_grouped_gather(
     if n_pairs == 0:
         return
 
-    ctx = get_device_ctx(x.device)
+    ctx = get_device_ctx(dev)
     num_kp = K // 128
     iters = 2 if (num_kp % 2 == 0) else 1
     k_groups = num_kp // iters
@@ -495,22 +511,23 @@ def _run_grouped_gather(
     grid_x = quant_grid_bound(work_warps, ctx)
 
     fn = get_kernel("quantize_1x32_grouped_gather_sm120")
-    fn(
-        x.view(torch.int64).reshape(-1),
-        slot_of_flat.reshape(-1),
-        x_q.view(torch.int32).reshape(-1),
-        packed.reshape(-1),
-        n_pairs,
-        M,
-        topk,
-        m_cap,
-        K,
-        1 if use_ue8m0 else 0,
-        iters,
-        scatter_mode,
-        grid_x,
-        quant_pdl_flag(),
-    )
+    with device_guard(dev):
+        fn(
+            x.view(torch.int64).reshape(-1),
+            slot_of_flat.reshape(-1),
+            x_q.view(torch.int32).reshape(-1),
+            packed.reshape(-1),
+            n_pairs,
+            M,
+            topk,
+            m_cap,
+            K,
+            1 if use_ue8m0 else 0,
+            iters,
+            scatter_mode,
+            grid_x,
+            quant_pdl_flag(),
+        )
 
 
 def quantize_1x32_grouped_gather(
@@ -567,7 +584,10 @@ def _run_silu_grouped(
         raise RuntimeError("gu must be 2D [R, 2*INTER] or 3D [G, m_cap, 2*INTER]")
     if not (slot_of_flat.is_cuda and slot_of_flat.dtype == torch.int32 and slot_of_flat.is_contiguous()):
         raise RuntimeError("slot_of_flat must be contiguous CUDA int32")
-    _require_sm120_quant(op_name, gu.device)
+    dev = gu.device
+    if slot_of_flat.device != dev or dq.device != dev or sd.device != dev:
+        raise RuntimeError(f"{op_name}: every tensor must be on {dev}")
+    _require_sm120_quant(op_name, dev)
 
     if gu.dim() == 2:
         G, m_cap, two_inter = 1, int(gu.shape[0]), int(gu.shape[1])
@@ -590,27 +610,28 @@ def _run_silu_grouped(
     if n_pairs == 0:
         return
 
-    ctx = get_device_ctx(gu.device)
+    ctx = get_device_ctx(dev)
     num_kp = inter // 128
     iters = 2 if (num_kp % 2 == 0) else 1
     k_groups = num_kp // iters
     grid_x = quant_grid_bound(n_pairs * k_groups, ctx)
 
     fn = get_kernel("silu_chunk_mul_quantize_1x32_grouped_sm120")
-    fn(
-        gu.view(torch.int64).reshape(-1),
-        slot_of_flat.reshape(-1),
-        dq.view(torch.int32).reshape(-1),
-        sd.reshape(-1),
-        n_pairs,
-        m_cap,
-        inter,
-        1 if use_ue8m0 else 0,
-        1 if pairwise else 0,
-        iters,
-        grid_x,
-        quant_pdl_flag(),
-    )
+    with device_guard(dev):
+        fn(
+            gu.view(torch.int64).reshape(-1),
+            slot_of_flat.reshape(-1),
+            dq.view(torch.int32).reshape(-1),
+            sd.reshape(-1),
+            n_pairs,
+            m_cap,
+            inter,
+            1 if use_ue8m0 else 0,
+            1 if pairwise else 0,
+            iters,
+            grid_x,
+            quant_pdl_flag(),
+        )
 
 
 def silu_chunk_mul_quantize_1x32_grouped(
@@ -659,8 +680,75 @@ def quantize_1x128_grouped_gather_sm90(x, slot_of_flat, topk, num_groups, m_cap)
     raise NotImplementedError("quantize_1x128_grouped_gather_sm90 is the sm_90 (H200) grouped path only")
 
 
-def quantize_1x128_sorted_gather_sm90(x, flat_to_sorted, p_max, topk, x_q=None, sa=None):
-    raise NotImplementedError("quantize_1x128_sorted_gather_sm90 is the sm_90 (H200) grouped path only")
+def quantize_1x128_sorted_gather_sm90(
+    x: torch.Tensor,
+    flat_to_sorted: torch.Tensor,
+    p_max: int,
+    topk: int,
+    x_q: torch.Tensor | None = None,
+    sa: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Raw 1x128 sorted gather op (callable on any CUDA arch in 0.3.0; honors exact alignment contract)."""
+    op = "fish_scales_ops::quantize_1x128_sorted_gather_sm90"
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()):
+        raise RuntimeError("x must be contiguous CUDA bf16 [M, K]")
+    if not (flat_to_sorted.is_cuda and flat_to_sorted.dtype == torch.int32 and flat_to_sorted.is_contiguous()):
+        raise RuntimeError("flat_to_sorted must be contiguous CUDA int32")
+    dev = x.device
+    if flat_to_sorted.device != dev:
+        raise RuntimeError(f"{op}: flat_to_sorted must be on {dev}")
+    _require_sm120_quant(op, dev)
+
+    M, K = int(x.shape[0]), int(x.shape[1])
+    P_max = int(p_max)
+    tk = int(topk)
+    R = int(flat_to_sorted.numel())
+    if K % 128 != 0:
+        raise RuntimeError("K must be a multiple of 128")
+    Kb = K // 128
+    sfa_ld = _ceil_div(P_max, 4) * 4
+
+    if R > 0 and tk > 0:
+        n_tokens = _ceil_div(R, tk)
+        x_vec = 8 if n_tokens < 32 else (16 if (x.data_ptr() & 15) == 0 else 8)
+        xq_vec = 4 if n_tokens < 32 else 8
+    else:
+        x_vec = 2
+        xq_vec = 1
+
+    require_bf16_vector_aligned(x, M, K, x_vec, op, "x")
+
+    if x_q is not None:
+        if not (x_q.is_cuda and x_q.dtype == torch.float8_e4m3fn and x_q.is_contiguous()):
+            raise RuntimeError(f"{op}: x_q must be contiguous CUDA float8_e4m3fn")
+        if x_q.device != dev or tuple(x_q.shape) != (P_max, K):
+            raise RuntimeError(f"{op}: x_q must be on {dev} with shape ({P_max}, {K}), got {tuple(x_q.shape)}")
+        require_out_aligned(x_q, P_max, K, xq_vec, op, "x_q")
+        xq_out = x_q
+    else:
+        xq_out = torch.empty((P_max, K), dtype=torch.float8_e4m3fn, device=dev)
+
+    if sa is not None:
+        if not (sa.is_cuda and sa.dtype == torch.float32 and sa.is_contiguous()):
+            raise RuntimeError(f"{op}: sa must be contiguous CUDA float32")
+        if sa.device != dev or tuple(sa.shape) != (Kb, sfa_ld):
+            raise RuntimeError(f"{op}: sa must be on {dev} with shape ({Kb}, {sfa_ld}), got {tuple(sa.shape)}")
+        sa_out = sa
+    else:
+        sa_out = torch.empty((Kb, sfa_ld), dtype=torch.float32, device=dev)
+
+    if R > 0 and tk > 0 and M > 0 and P_max > 0:
+        with device_guard(dev):
+            tok_q, tok_s = quantize_1x128(x, use_ue8m0=False)
+            dst = flat_to_sorted.reshape(-1).to(torch.int64)
+            tok_idx = torch.arange(R, device=dev, dtype=torch.int64) // tk
+            valid = (dst >= 0) & (dst < P_max) & (tok_idx < M)
+            dst_v = dst[valid]
+            tok_v = tok_idx[valid]
+            if dst_v.numel() > 0:
+                xq_out.view(torch.uint8).index_copy_(0, dst_v, tok_q.view(torch.uint8).index_select(0, tok_v))
+                sa_out.index_copy_(1, dst_v, tok_s[:M].index_select(0, tok_v).t())
+    return xq_out, sa_out
 
 
 def silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat):

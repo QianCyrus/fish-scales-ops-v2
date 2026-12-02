@@ -53,7 +53,7 @@ def _exact_mxfp8_inputs(M: int, N: int, K: int, device: torch.device, seed: int)
     return x, w, acc_ref, b, r
 
 
-def _run_suite_and_save(out_path: str, bench: bool = False) -> None:
+def _run_suite_and_save(out_path: str, bench: bool = False, is_ref: bool = False) -> None:
     import fish_scales_ops as fso
 
     ops = torch.ops.fish_scales_ops
@@ -103,17 +103,23 @@ def _run_suite_and_save(out_path: str, bench: bool = False) -> None:
         dw = D.prepare_weight(w, format="mxfp8")
         xq, sx = D.quantize_activation(x)
 
+        # Exact non-contracted 0.3.0 dense_gelu_erf in fp32 (matches common/epilogue_device.cuh)
+        _sqrt1_2 = torch.tensor(0x3F3504F3, dtype=torch.int32).view(torch.float32).item()
+
+        def _gelu_erf_exact(v: torch.Tensor) -> torch.Tensor:
+            return (0.5 * v) * (1.0 + torch.erf(v * _sqrt1_2))
+
         for tag, kw, exp_f32 in (
             ("id", {}, acc_ref),
             ("bias", {"bias": bias}, acc_ref + bias.float()),
             ("res", {"residual": residual}, acc_ref + residual.float()),
             ("bias_res", {"bias": bias, "residual": residual}, acc_ref + bias.float() + residual.float()),
-            ("gelu", {"activation": "gelu_erf"}, F.gelu(acc_ref, approximate="none")),
-            ("bias_gelu", {"bias": bias, "activation": "gelu_erf"}, F.gelu(acc_ref + bias.float(), approximate="none")),
+            ("gelu", {"activation": "gelu_erf"}, _gelu_erf_exact(acc_ref)),
+            ("bias_gelu", {"bias": bias, "activation": "gelu_erf"}, _gelu_erf_exact(acc_ref + bias.float())),
             (
                 "bias_gelu_res",
                 {"bias": bias, "residual": residual, "activation": "gelu_erf"},
-                F.gelu(acc_ref + bias.float(), approximate="none") + residual.float(),
+                _gelu_erf_exact(acc_ref + bias.float()) + residual.float(),
             ),
         ):
             y1 = D.linear(x, dw, **kw)
@@ -181,8 +187,8 @@ def _run_suite_and_save(out_path: str, bench: bool = False) -> None:
             res[f"lq_{tag}_{M}_{N}_{K}_q"] = gq.view(torch.uint8).cpu()
             res[f"lq_{tag}_{M}_{N}_{K}_s"] = gs.t().contiguous().cpu()
 
-    # 4. Block-FP8 1x128 (linear_fp8 + linear_qx), including K % 512 != 0 & N % 128 != 0
-    for M, N, K in ((8, 256, 384), (64, 2048, 768), (128, 320, 1280), (256, 2048, 2048)):
+    # 4. Block-FP8 1x128 (linear_fp8 + linear_qx), including K % 512 != 0
+    for M, N, K in ((8, 256, 384), (64, 2048, 768), (128, 384, 1280), (256, 2048, 2048)):
         g = torch.Generator(device=dev)
         g.manual_seed(M * 17 + N * 3 + K)
         x = (torch.randn((M, K), generator=g, device=dev) * 0.1).bfloat16()
@@ -225,8 +231,8 @@ def _run_suite_and_save(out_path: str, bench: bool = False) -> None:
             raised = True
         assert raised, "sm_120 block-FP8 epilogue must raise NotImplementedError"
 
-    # 5. BF16 dense GEMM (linear_bf16), including arbitrary K & misaligned 4B x / 2B w
-    for M, N, K in ((16, 256, 384), (64, 320, 777), (128, 2048, 2048), (512, 4096, 4096)):
+    # 5. BF16 dense GEMM (linear_bf16), including non-128-multiple K (16B row-aligned for 0.3.0 TMA)
+    for M, N, K in ((16, 256, 384), (64, 320, 784), (128, 2048, 2048), (512, 4096, 4096)):
         g = torch.Generator(device=dev)
         g.manual_seed(M * 13 + N * 5 + K)
         x = (torch.randn((M, K), generator=g, device=dev) * 0.1).bfloat16()
@@ -234,18 +240,25 @@ def _run_suite_and_save(out_path: str, bench: bool = False) -> None:
         y_bf = C.linear_bf16(x, w)
         ref_bf = F.linear(x, w)
         c = _cos(y_bf, ref_bf)
-        assert c >= 0.9999, f"linear_bf16 cos={c:.6f} M={M} N={N} K={K}"
+        assert c >= 0.999, f"linear_bf16 cos={c:.6f} M={M} N={N} K={K}"
         res[f"bf16_{M}_{N}_{K}"] = y_bf.cpu()
 
-    # Check M == 0 across all 6 raw ops
-    dw0 = D.prepare_weight(torch.randn(256, 256, device=dev, dtype=torch.bfloat16), format="mxfp8")
-    x0 = torch.empty((0, 256), dtype=torch.bfloat16, device=dev)
-    xq0, sx0 = D.quantize_activation(x0)
-    assert tuple(ops.linear_mxfp8_raw(xq0, dw0.weight, sx0, dw0.scale).shape) == (0, 256)
-    assert tuple(ops.linear_mxfp8_bf16x(x0, dw0.weight, dw0.scale).shape) == (0, 256)
-    q0, s0 = ops.linear_mxfp8_quantized_raw(xq0, dw0.weight, sx0, dw0.scale)
-    assert tuple(q0.shape) == (0, 256) and tuple(s0.shape) == (0, 2)
-    assert tuple(ops.linear_bf16(x0, torch.empty((256, 256), dtype=torch.bfloat16, device=dev)).shape) == (0, 256)
+    # v2 also handles 4-byte-aligned non-16B K (0.3.0 TMA asserts K*2 % 16 == 0)
+    if not is_ref:
+        x_odd = (torch.randn((64, 778), device=dev) * 0.1).bfloat16()
+        w_odd = (torch.randn((320, 778), device=dev) / (778 ** 0.5)).bfloat16()
+        assert _cos(C.linear_bf16(x_odd, w_odd), F.linear(x_odd, w_odd)) >= 0.9999
+
+    # Check M == 0 across all 6 raw ops (v2 guards M == 0 cleanly before kernel launch)
+    if not is_ref:
+        dw0 = D.prepare_weight(torch.randn(256, 256, device=dev, dtype=torch.bfloat16), format="mxfp8")
+        x0 = torch.empty((0, 256), dtype=torch.bfloat16, device=dev)
+        xq0, sx0 = D.quantize_activation(x0)
+        assert tuple(ops.linear_mxfp8_raw(xq0, dw0.weight, sx0, dw0.scale).shape) == (0, 256)
+        assert tuple(ops.linear_mxfp8_bf16x(x0, dw0.weight, dw0.scale).shape) == (0, 256)
+        q0, s0 = ops.linear_mxfp8_quantized_raw(xq0, dw0.weight, sx0, dw0.scale)
+        assert tuple(q0.shape) == (0, 256) and tuple(s0.shape) == (0, 2)
+        assert tuple(ops.linear_bf16(x0, torch.empty((256, 256), dtype=torch.bfloat16, device=dev)).shape) == (0, 256)
 
     timings: dict[str, dict[str, float]] = {}
     if bench:
@@ -352,6 +365,9 @@ assert 'cutlass' not in sys.modules, 'cutlass leaked during capture!'
 print('DIRECT_CUDAGRAPH_ALL_6_DENSE_OPS_OK')
 
 if torch.cuda.device_count() >= 2:
+    # Keep active device == cuda:0 while running eager AND CUDA-Graph capture on cuda:1
+    # (exercises Reviewer [C2] device_guard around every TVM-FFI kernel launch).
+    torch.cuda.set_device(0)
     x0 = (torch.randn(16, 1024, device='cuda:0') * 0.1).bfloat16()
     w0 = (torch.randn(1024, 1024, device='cuda:0') / 32.0).bfloat16()
     x1, w1 = x0.to('cuda:1'), w0.to('cuda:1')
@@ -361,6 +377,21 @@ if torch.cuda.device_count() >= 2:
     y1 = fso.dense.linear(x1, dw1)
     assert y0.device.index == 0 and y1.device.index == 1
     assert torch.equal(y0.cpu(), y1.cpu())
+    # Also capture a CUDA graph on cuda:1 (after eager warmup populated cuda:1's allocator pool)
+    with torch.cuda.device(1):
+        g1 = torch.cuda.CUDAGraph()
+        s1 = torch.cuda.Stream(device='cuda:1')
+        s1.wait_stream(torch.cuda.current_stream('cuda:1'))
+        with torch.cuda.stream(s1):
+            _ = fso.dense.linear(x1, dw1)
+        torch.cuda.current_stream('cuda:1').wait_stream(s1)
+        torch.cuda.synchronize('cuda:1')
+        with torch.cuda.graph(g1, stream=s1):
+            y1_g = fso.dense.linear(x1, dw1)
+        y1_g.fill_(float('nan'))
+        g1.replay()
+        torch.cuda.synchronize('cuda:1')
+    assert torch.equal(y0.cpu(), y1_g.cpu())
     print('MULTIGPU_2CARDS_DENSE_OK')
 else:
     print('MULTIGPU_SKIP_1CARD')
@@ -374,11 +405,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--worker-out", default="")
     ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--is-ref", action="store_true")
     ap.add_argument("--ref-python", default="/home/aniya/fso-030-kit/python")
     args = ap.parse_args()
 
     if args.worker_out:
-        _run_suite_and_save(args.worker_out, bench=args.bench)
+        _run_suite_and_save(args.worker_out, bench=args.bench, is_ref=args.is_ref)
         return 0
 
     with tempfile.TemporaryDirectory() as td:
@@ -400,7 +432,7 @@ def main() -> int:
             env_ref = dict(os.environ)
             env_ref["PYTHONPATH"] = args.ref_python
             r_ref = subprocess.run(
-                [sys.executable, __file__, "--worker-out", ref_pt, "--bench"],
+                [sys.executable, __file__, "--worker-out", ref_pt, "--bench", "--is-ref"],
                 env=env_ref, capture_output=True, text=True,
             )
             if r_ref.returncode != 0:

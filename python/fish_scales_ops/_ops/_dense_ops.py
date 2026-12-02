@@ -7,7 +7,7 @@ from typing import Optional
 import torch
 
 from .._core.config import get_config, log_stderr
-from .._core.device_ctx import DeviceContext, current_device_ctx, get_device_ctx
+from .._core.device_ctx import DeviceContext, current_device_ctx, device_guard, get_device_ctx
 from .._core.loader import get_kernel, get_tuning_table
 from .._core.routing import resolve_force_and_bi, select_dense_family
 from .._core.workspace import alloc_workspace
@@ -46,10 +46,11 @@ def _dummy_u16(device: torch.device) -> torch.Tensor:
     t = _DUMMY_U16_CACHE.get(idx)
     if t is not None:
         return t
-    if torch.cuda.is_current_stream_capturing():
-        # Never cache a graph-private allocation across captures.
-        return torch.empty((1,), dtype=torch.uint16, device=device)
-    t = torch.empty((1,), dtype=torch.uint16, device=device)
+    with device_guard(device):
+        if torch.cuda.is_current_stream_capturing():
+            # Never cache a graph-private allocation across captures.
+            return torch.empty((1,), dtype=torch.uint16, device=device)
+        t = torch.empty((1,), dtype=torch.uint16, device=device)
     _DUMMY_U16_CACHE[idx] = t
     return t
 
@@ -101,7 +102,7 @@ def _compute_split_k(
     pdl = _dense_pdl_flag(fam_cfg)
 
     force_override = _parse_force_ksplit()
-    bi, force = resolve_force_and_bi(fam_cfg, force_override=force_override)
+    bi, force = resolve_force_and_bi(fam_cfg, force_override=force_override, arch_major=ctx.sm_major)
 
     k_blocks = K // 128
     if bi != 0 or cfg.disable_streamk or k_blocks <= 1:
@@ -361,50 +362,51 @@ def _launch_smallm_prequant(
     pdl = _dense_pdl_flag(get_tuning_table()["families"]["dense_smallm"])
     sm_count = max(1, ctx.sm_count)
 
-    if M <= 8:
-        ntg = N // 32
-        grid_x = min(ntg, sm_count * 2)
-        _cached_kernel("dense_smallm_prequant_m8_sm120")(
-            x_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_int32),
-            w_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sw_int32),
-            b_u16,
-            r_u16,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            K,
-            m_pad,
-            has_bias,
-            has_res,
-            act_code,
-            grid_x,
-            pdl,
-        )
-    else:
-        ntg = N // 16
-        grid_y = 1 if M <= 32 else 2
-        grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
-        _cached_kernel("dense_smallm_prequant_sm120")(
-            x_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_int32),
-            w_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sw_int32),
-            b_u16,
-            r_u16,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            K,
-            m_pad,
-            has_bias,
-            has_res,
-            act_code,
-            grid_x,
-            grid_y,
-            pdl,
-        )
+    with device_guard(dev):
+        if M <= 8:
+            ntg = N // 32
+            grid_x = min(ntg, sm_count * 2)
+            _cached_kernel("dense_smallm_prequant_m8_sm120")(
+                x_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                m_pad,
+                has_bias,
+                has_res,
+                act_code,
+                grid_x,
+                pdl,
+            )
+        else:
+            ntg = N // 16
+            grid_y = 1 if M <= 32 else 2
+            grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
+            _cached_kernel("dense_smallm_prequant_sm120")(
+                x_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                m_pad,
+                has_bias,
+                has_res,
+                act_code,
+                grid_x,
+                grid_y,
+                pdl,
+            )
     return y
 
 
@@ -429,46 +431,47 @@ def _launch_smallm_bf16x(
     pdl = _dense_pdl_flag(get_tuning_table()["families"]["dense_smallm"])
     sm_count = max(1, ctx.sm_count)
 
-    if M <= 8:
-        ntg = N // 32
-        grid_x = min(ntg, sm_count * 2)
-        _cached_kernel("dense_smallm_bf16x_m8_sm120")(
-            x.view(-1).view(torch.int64),
-            w_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sw_int32),
-            b_u16,
-            r_u16,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            K,
-            has_bias,
-            has_res,
-            act_code,
-            grid_x,
-            pdl,
-        )
-    else:
-        ntg = N // 16
-        grid_y = 1 if M <= 32 else 2
-        grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
-        _cached_kernel("dense_smallm_bf16x_sm120")(
-            x.view(-1).view(torch.int64),
-            w_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sw_int32),
-            b_u16,
-            r_u16,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            K,
-            has_bias,
-            has_res,
-            act_code,
-            grid_x,
-            grid_y,
-            pdl,
-        )
+    with device_guard(dev):
+        if M <= 8:
+            ntg = N // 32
+            grid_x = min(ntg, sm_count * 2)
+            _cached_kernel("dense_smallm_bf16x_m8_sm120")(
+                x.view(-1).view(torch.int64),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                has_bias,
+                has_res,
+                act_code,
+                grid_x,
+                pdl,
+            )
+        else:
+            ntg = N // 16
+            grid_y = 1 if M <= 32 else 2
+            grid_x = min(ntg, max(1, (sm_count * 2) // grid_y))
+            _cached_kernel("dense_smallm_bf16x_sm120")(
+                x.view(-1).view(torch.int64),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                has_bias,
+                has_res,
+                act_code,
+                grid_x,
+                grid_y,
+                pdl,
+            )
     return y
 
 
@@ -491,56 +494,57 @@ def _launch_bsfp8_gemm(
     tiles_n = (N + 127) // 128
     grid_x = tiles_m * tiles_n
 
-    if split_k == 1:
-        _cached_kernel("dense_bsfp8_sm120")(
-            x_fp8.view(torch.uint8).view(-1),
-            w_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_i32),
-            _raw_flat_i32(sw_i32),
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            K,
-            sx_stride,
-            sw_stride,
-            swizzle_log2,
-            grid_x,
-            pdl,
-        )
-    else:
-        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
-        _cached_kernel("dense_bsfp8_splitk_sm120")(
-            x_fp8.view(torch.uint8).view(-1),
-            w_fp8.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_i32),
-            _raw_flat_i32(sw_i32),
-            partials,
-            M,
-            N,
-            K,
-            sx_stride,
-            sw_stride,
-            split_k,
-            swizzle_log2,
-            grid_x,
-            pdl,
-        )
-        red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
-        dummy = _dummy_u16(dev)
-        _cached_kernel("dense_splitk_reduce_bf16_sm120")(
-            partials,
-            dummy,
-            dummy,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            split_k,
-            0,
-            0,
-            0,
-            red_ctas,
-            pdl,
-        )
+    with device_guard(dev):
+        if split_k == 1:
+            _cached_kernel("dense_bsfp8_sm120")(
+                x_fp8.view(torch.uint8).view(-1),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_i32),
+                _raw_flat_i32(sw_i32),
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                sx_stride,
+                sw_stride,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+        else:
+            partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+            _cached_kernel("dense_bsfp8_splitk_sm120")(
+                x_fp8.view(torch.uint8).view(-1),
+                w_fp8.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_i32),
+                _raw_flat_i32(sw_i32),
+                partials,
+                M,
+                N,
+                K,
+                sx_stride,
+                sw_stride,
+                split_k,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+            red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
+            dummy = _dummy_u16(dev)
+            _cached_kernel("dense_splitk_reduce_bf16_sm120")(
+                partials,
+                dummy,
+                dummy,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                split_k,
+                0,
+                0,
+                0,
+                red_ctas,
+                pdl,
+            )
     return y
 
 
@@ -586,8 +590,10 @@ def linear_mxfp8_raw(
     ctx = _require_sm120_dense(op, x_fp8.device)
 
     dev = x_fp8.device
-    if M == 0:
-        return torch.empty((0, N), dtype=torch.bfloat16, device=dev)
+    if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
 
     x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
     w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
@@ -607,58 +613,59 @@ def linear_mxfp8_raw(
     tiles_n = N // 128
     grid_x = tiles_m * tiles_n
 
-    if split_k == 1:
-        _cached_kernel("dense_mxfp8_bf16_sm120")(
-            x_c.view(torch.uint8).view(-1),
-            w_c.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_int32),
-            _raw_flat_i32(sw_int32),
-            b_u16,
-            r_u16,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            K,
-            m_pad,
-            has_bias,
-            has_res,
-            act_code,
-            swizzle_log2,
-            grid_x,
-            pdl,
-        )
-    else:
-        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
-        _cached_kernel("dense_mxfp8_splitk_sm120")(
-            x_c.view(torch.uint8).view(-1),
-            w_c.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_int32),
-            _raw_flat_i32(sw_int32),
-            partials,
-            M,
-            N,
-            K,
-            m_pad,
-            split_k,
-            swizzle_log2,
-            grid_x,
-            pdl,
-        )
-        red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
-        _cached_kernel("dense_splitk_reduce_bf16_sm120")(
-            partials,
-            b_u16,
-            r_u16,
-            y.view(torch.uint16).view(-1),
-            M,
-            N,
-            split_k,
-            has_bias,
-            has_res,
-            act_code,
-            red_ctas,
-            pdl,
-        )
+    with device_guard(dev):
+        if split_k == 1:
+            _cached_kernel("dense_mxfp8_bf16_sm120")(
+                x_c.view(torch.uint8).view(-1),
+                w_c.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                m_pad,
+                has_bias,
+                has_res,
+                act_code,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+        else:
+            partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+            _cached_kernel("dense_mxfp8_splitk_sm120")(
+                x_c.view(torch.uint8).view(-1),
+                w_c.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                _raw_flat_i32(sw_int32),
+                partials,
+                M,
+                N,
+                K,
+                m_pad,
+                split_k,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+            red_ctas = min(max(1, (M * N + 255) // 256), max(1, ctx.sm_count) * 16)
+            _cached_kernel("dense_splitk_reduce_bf16_sm120")(
+                partials,
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                split_k,
+                has_bias,
+                has_res,
+                act_code,
+                red_ctas,
+                pdl,
+            )
     return y
 
 
@@ -705,8 +712,11 @@ def linear_mxfp8_bf16x(
         require_tma_aligned(sw_int32, op, "sw_int32")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x.device)
-    if M == 0:
-        return torch.empty((0, N), dtype=torch.bfloat16, device=x.device)
+    dev = x.device
+    if w_fp8.device != dev or sw_int32.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
 
     w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
     x_vec16 = (x.data_ptr() % 16 == 0)
@@ -760,11 +770,13 @@ def linear_mxfp8_quantized_raw(
     ctx = _require_sm120_dense(op, x_fp8.device)
 
     dev = x_fp8.device
+    if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
     m_pad = (M + 3) & ~3
     kb_out = N >> 7
     xq = torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev)
     sq_km = torch.empty((kb_out, m_pad), dtype=torch.int32, device=dev)
-    if M == 0:
+    if M == 0 or N == 0:
         return xq, sq_km.t()
 
     x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
@@ -776,58 +788,59 @@ def linear_mxfp8_quantized_raw(
     tiles_n = N // 128
     grid_x = tiles_m * tiles_n
 
-    if split_k == 1:
-        _cached_kernel("dense_mxfp8_quant_sm120")(
-            x_c.view(torch.uint8).view(-1),
-            w_c.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_int32),
-            _raw_flat_i32(sw_int32),
-            b_u16,
-            xq.view(torch.uint8).view(-1),
-            sq_km.view(-1),
-            M,
-            N,
-            K,
-            m_pad,
-            has_bias,
-            act_code,
-            swizzle_log2,
-            grid_x,
-            pdl,
-        )
-    else:
-        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
-        _cached_kernel("dense_mxfp8_splitk_sm120")(
-            x_c.view(torch.uint8).view(-1),
-            w_c.view(torch.uint8).view(-1),
-            _raw_flat_i32(sx_int32),
-            _raw_flat_i32(sw_int32),
-            partials,
-            M,
-            N,
-            K,
-            m_pad,
-            split_k,
-            swizzle_log2,
-            grid_x,
-            pdl,
-        )
-        total_chunks = m_pad * (N >> 3)
-        red_ctas = min(max(1, (total_chunks + 255) // 256), max(1, ctx.sm_count) * 16)
-        _cached_kernel("dense_splitk_reduce_quant_sm120")(
-            partials,
-            b_u16,
-            xq.view(torch.uint8).view(-1),
-            sq_km.view(-1),
-            M,
-            N,
-            m_pad,
-            split_k,
-            has_bias,
-            act_code,
-            red_ctas,
-            pdl,
-        )
+    with device_guard(dev):
+        if split_k == 1:
+            _cached_kernel("dense_mxfp8_quant_sm120")(
+                x_c.view(torch.uint8).view(-1),
+                w_c.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                _raw_flat_i32(sw_int32),
+                b_u16,
+                xq.view(torch.uint8).view(-1),
+                sq_km.view(-1),
+                M,
+                N,
+                K,
+                m_pad,
+                has_bias,
+                act_code,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+        else:
+            partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+            _cached_kernel("dense_mxfp8_splitk_sm120")(
+                x_c.view(torch.uint8).view(-1),
+                w_c.view(torch.uint8).view(-1),
+                _raw_flat_i32(sx_int32),
+                _raw_flat_i32(sw_int32),
+                partials,
+                M,
+                N,
+                K,
+                m_pad,
+                split_k,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+            total_chunks = m_pad * (N >> 3)
+            red_ctas = min(max(1, (total_chunks + 255) // 256), max(1, ctx.sm_count) * 16)
+            _cached_kernel("dense_splitk_reduce_quant_sm120")(
+                partials,
+                b_u16,
+                xq.view(torch.uint8).view(-1),
+                sq_km.view(-1),
+                M,
+                N,
+                m_pad,
+                split_k,
+                has_bias,
+                act_code,
+                red_ctas,
+                pdl,
+            )
     return xq, sq_km.t()
 
 
@@ -884,8 +897,11 @@ def linear_fp8(
             "sx and sw must both be FP32 (auto-pack each call) or both be int32 (pre-packed); got mixed dtypes"
         )
 
-    if M == 0:
-        return torch.empty((0, N), dtype=torch.bfloat16, device=x_fp8.device)
+    dev = x_fp8.device
+    if w_fp8.device != dev or sx.device != dev or sw.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
 
     if not sx_packed_in:
         if sx.dtype != torch.float32 or sw.dtype != torch.float32:
@@ -947,8 +963,11 @@ def linear_qx(
             "apply it to the bf16 result"
         )
 
-    if M == 0:
-        return torch.empty((0, N), dtype=torch.bfloat16, device=x_bf16.device)
+    dev = x_bf16.device
+    if w_fp8.device != dev or sw.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
 
     # 4-byte aligned x_bf16 (e.g. offset 4 or 12 when K % 512 == 0) is accepted by linear_qx;
     # clone once into 16B-aligned storage before quantize_1x128_packed (LDG.64).
@@ -976,6 +995,8 @@ def linear_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     ctx = _require_sm120_dense(op, x.device)
 
     dev = x.device
+    if w.device != dev:
+        raise RuntimeError(f"{op}: x and w must be on {dev}")
     if M == 0 or N == 0:
         return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
     if K == 0:
@@ -990,16 +1011,17 @@ def linear_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     tiles_n = (N + 127) // 128
     grid_x = tiles_m * tiles_n
 
-    _cached_kernel("dense_bf16_sm120")(
-        x.view(torch.uint16).view(-1),
-        w.view(torch.uint16).view(-1),
-        y.view(torch.uint16).view(-1),
-        M,
-        N,
-        K,
-        aligned16,
-        swizzle_log2,
-        grid_x,
-        pdl,
-    )
+    with device_guard(dev):
+        _cached_kernel("dense_bf16_sm120")(
+            x.view(torch.uint16).view(-1),
+            w.view(torch.uint16).view(-1),
+            y.view(torch.uint16).view(-1),
+            M,
+            N,
+            K,
+            aligned16,
+            swizzle_log2,
+            grid_x,
+            pdl,
+        )
     return y

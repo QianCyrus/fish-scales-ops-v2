@@ -6,7 +6,9 @@ from typing import Optional
 
 import torch
 
-from ..._core.device_ctx import current_device_ctx
+from ..._core.device_ctx import current_device_ctx, device_guard
+from ..._core.loader import get_tuning_table
+from ..._core.routing import resolve_force_and_bi
 from . import _require_sm120
 
 FP8_E4M3_MAX = 448.0
@@ -20,9 +22,17 @@ def _sm_count(device=None) -> int:
 
 
 def _auto_kv_split(B: int, H_kv: int, device=None) -> int:
+    ctx = current_device_ctx(device)
+    attn_cfg = get_tuning_table()["families"]["attention"]
+    bi, force = resolve_force_and_bi(attn_cfg, arch_major=ctx.sm_major)
+    if bi != 0:
+        return 1
+    if force >= 1:
+        return int(force)
     work_units = max(B * H_kv, 1)
-    sm_count = _sm_count(device)
-    target = max(2 * sm_count // work_units, 1)
+    sm_count = max(1, ctx.sm_count)
+    target_waves = max(1, int(attn_cfg["decode_split_target_waves"]))
+    target = max(target_waves * sm_count // work_units, 1)
     s = 1
     while s * 2 <= target:
         s *= 2
@@ -83,8 +93,6 @@ def mxfp8_decode_paged_fwd(
     B, H_q, D = q_fp8.shape
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(D)
-    if out is None:
-        out = torch.empty(B, H_q, D, dtype=torch.bfloat16, device=q_fp8.device)
     if kv_split_k is None:
         kv_split_k = _auto_kv_split(B, k_cache_fp8.size(2), device=q_fp8.device)
     assert kv_split_k >= 1
@@ -111,6 +119,8 @@ def mxfp8_decode_paged_fwd(
         m_partial, l_partial, o_partial, sync_counter,
         int(kv_split_k), int(target_counter), float(softmax_scale),
     )
+    if out is None:
+        return out_real
     out.copy_(out_real)
     return out
 
@@ -175,8 +185,6 @@ class DecodePagedPlan:
     ) -> torch.Tensor:
         if softmax_scale is None:
             softmax_scale = 1.0 / math.sqrt(self.D)
-        if out is None:
-            out = torch.empty(self.B, self.H_q, self.D, dtype=torch.bfloat16, device=q_fp8.device)
 
         for _name, _t in (
             ("q_fp8", q_fp8), ("q_scales", q_scales),
@@ -190,7 +198,9 @@ class DecodePagedPlan:
             )
 
         if self.kv_split_k > 1:
-            if torch.cuda.is_current_stream_capturing():
+            with device_guard(q_fp8.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing:
                 self._sync_counter.zero_()
                 target_counter = self.kv_split_k
                 self._expected_counter = 0
@@ -199,6 +209,9 @@ class DecodePagedPlan:
                 self._sync_counter.zero_()
                 target_counter = self.kv_split_k
             else:
+                if self._expected_counter + self.kv_split_k > (1 << 30):
+                    self._sync_counter.zero_()
+                    self._expected_counter = 0
                 self._expected_counter += self.kv_split_k
                 target_counter = self._expected_counter
         else:
@@ -210,6 +223,8 @@ class DecodePagedPlan:
             self._m_partial, self._l_partial, self._o_partial, self._sync_counter,
             int(self.kv_split_k), int(target_counter), float(softmax_scale),
         )
+        if out is None:
+            return out_real
         out.copy_(out_real)
         return out
 

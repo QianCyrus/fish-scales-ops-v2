@@ -44,7 +44,6 @@ MOE_ROUTE_FIELDS: tuple[str, ...] = (
     "decode_m_gate",
     "group_order",
     "group_block",
-    "scatter_warp",
     "batch_invariant",
     "force_route",
     "pdl_enabled",
@@ -53,8 +52,14 @@ MOE_ROUTE_FIELDS: tuple[str, ...] = (
 ATTN_ROUTE_FIELDS: tuple[str, ...] = (
     "decode_split_target_waves",
     "prefill_tile_order",
+    "batch_invariant",
     "force_route",
     "pdl_enabled",
+)
+
+HOST_FAMILY_SELECT_KEYS: tuple[str, ...] = (
+    "smallm_m_max",
+    "fused_combine_slab_bytes",
 )
 
 FAMILY_FIELDS: dict[str, tuple[str, ...]] = {
@@ -91,6 +96,12 @@ def validate_tuning(data: dict[str, Any], kernels_meta: dict[str, Any] | None = 
         sm_m_max = host_select.get("smallm_m_max")
         if not isinstance(sm_m_max, int) or isinstance(sm_m_max, bool) or not (0 <= sm_m_max <= 128):
             errors.append(f"host_family_select.smallm_m_max must be int in [0, 128], got {sm_m_max!r}")
+        slab = host_select.get("fused_combine_slab_bytes")
+        if not isinstance(slab, int) or isinstance(slab, bool) or slab <= 0:
+            errors.append(f"host_family_select.fused_combine_slab_bytes must be positive int, got {slab!r}")
+        extra_hs = set(host_select) - set(HOST_FAMILY_SELECT_KEYS)
+        if extra_hs:
+            errors.append(f"host_family_select has unknown keys: {sorted(extra_hs)}")
 
     families = data.get("families")
     if not isinstance(families, dict):

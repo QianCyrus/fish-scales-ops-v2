@@ -8,6 +8,8 @@ import torch
 from .._arch import sm_major
 from .._core.config import get_config
 from .._core.device_ctx import current_device_ctx
+from .._core.loader import get_tuning_table
+from .._core.routing import resolve_force_and_bi
 from .._core.workspace import caching_allocator_upper_bound
 from . import _epilogue
 
@@ -303,11 +305,9 @@ def silu_chunk_mul_quantize_1x32_grouped_fp8(
     return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, pairwise)
 
 
-_FUSED_COMBINE_SLAB_BYTES = 96 * 1024 * 1024
-
-
 def moe_layer_fused_combine_engages_sm120(m: int, topk: int, hidden: int) -> bool:
-    return m * topk * hidden * 2 >= _FUSED_COMBINE_SLAB_BYTES
+    slab_bytes = int(get_tuning_table()["host_family_select"]["fused_combine_slab_bytes"])
+    return m * topk * hidden * 2 >= slab_bytes
 
 
 def linear_mxfp8_grouped_masked_combine(
@@ -670,7 +670,8 @@ def _mxfp8_layer_plan(
     fused_fc1 = bool(w13_interleaved) and bool(
         ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, expected_m)
     )
-    scatter = bool(fused_combine) and moe_layer_fused_combine_engages_sm120(m, topk, hidden_size)
+    bi, _ = resolve_force_and_bi(get_tuning_table()["families"]["moe_grouped"], arch_major=sm_major())
+    scatter = (bi == 0) and bool(fused_combine) and moe_layer_fused_combine_engages_sm120(m, topk, hidden_size)
     num_blocks = moe_compact_num_blocks(m, topk, num_experts) if compact else 0
     r = 128 * (num_blocks + 1) if compact else 0
     return _Mxfp8LayerPlan(
@@ -1014,6 +1015,7 @@ def moe_block_mxfp8_sm120(
             current = torch.cuda.current_stream(device=x.device)
             side = current_device_ctx(x.device).get_side_stream()
             side.wait_stream(current)
+            x.record_stream(side)
             with torch.cuda.stream(side):
                 shared_out = _shared_expert_mxfp8_sm120(x, shared_w13_fp8, shared_sw13, shared_w2_fp8, shared_sw2)
             shared_out.record_stream(current)

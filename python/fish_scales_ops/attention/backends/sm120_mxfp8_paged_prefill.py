@@ -94,12 +94,10 @@ def mxfp8_paged_prefill_fwd(
     total_q, H_q, D = q_fp8.shape
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(D)
-    if out is None:
-        out = torch.empty(total_q, H_q, D, dtype=torch.bfloat16, device=q_fp8.device)
 
     work_units, total_work = _build_work_units(qo_indptr.detach().cpu(), int(H_q), q_fp8.device)
     if total_work == 0:
-        return out
+        return out if out is not None else torch.empty(total_q, H_q, D, dtype=torch.bfloat16, device=q_fp8.device)
 
     out_real = torch.ops.fish_scales_ops.mxfp8_attn_fwd_paged(
         q_fp8.contiguous(), q_scales.contiguous(),
@@ -109,6 +107,8 @@ def mxfp8_paged_prefill_fwd(
         paged_kv_indptr.contiguous(), paged_kv_last_page_len.contiguous(),
         work_units, int(total_work), bool(causal), float(softmax_scale),
     )
+    if out is None:
+        return out_real
     out.copy_(out_real)
     return out
 
@@ -165,15 +165,15 @@ class PrefillPagedPlan:
         total_q, H_q, D = q_fp8.shape
         if softmax_scale is None:
             softmax_scale = 1.0 / math.sqrt(D)
-        if out is None:
-            out = torch.empty(total_q, H_q, D, dtype=torch.bfloat16, device=q_fp8.device)
         if self.total_work == 0:
-            return out
+            return out if out is not None else torch.empty(total_q, H_q, D, dtype=torch.bfloat16, device=q_fp8.device)
         out_real = torch.ops.fish_scales_ops.mxfp8_attn_fwd_paged(
             q_fp8, q_scales, k_pool_fp8, k_chan_scale, v_pool_fp8, v_chan_scale,
             qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
             self.work_units, int(self.total_work), bool(causal), float(softmax_scale),
         )
+        if out is None:
+            return out_real
         out.copy_(out_real)
         return out
 

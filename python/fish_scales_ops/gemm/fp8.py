@@ -211,10 +211,11 @@ MOE_SWAP_BLOCK_N_CASCADE = ((12, 16), (24, 32))
 
 
 def moe_swap_ab_block_n(M, num_experts, topk):
-    forced = os.environ.get("FSO_SWAP_BN")
+    from .._core.config import swap_bn_override
+
+    forced = swap_bn_override()
     if forced is not None:
-        v = int(forced)
-        return None if v == 0 else v
+        return None if forced == 0 else forced
     rows = int(M) * int(topk) / float(num_experts)
     for max_rows, block_n in MOE_SWAP_BLOCK_N_CASCADE:
         if rows <= max_rows:

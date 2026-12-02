@@ -9,8 +9,6 @@
   },
   "host_family_select": {
     "smallm_m_max": 64,
-    "smallm_r1_n_min": 512,
-    "smallm_r2_n_min": 512,
     "fused_combine_slab_bytes": 100663296
   },
   "families": {
@@ -55,7 +53,6 @@
       "decode_m_gate": 64,
       "group_order": 0,
       "group_block": 1,
-      "scatter_warp": 1,
       "batch_invariant": 0,
       "force_route": -1,
       "pdl_enabled": 1
@@ -63,6 +60,7 @@
     "attention": {
       "decode_split_target_waves": 2,
       "prefill_tile_order": 0,
+      "batch_invariant": 0,
       "force_route": -1,
       "pdl_enabled": 1
     }

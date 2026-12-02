@@ -13,12 +13,12 @@ from cutlass._mlir.dialects import llvm
 
 @dsl_user_op
 def pdl_wait_fence(*, loc=None, ip=None):
-    """Issue griddepcontrol.wait with side-effects so global loads cannot hoist above it."""
+    """Issue griddepcontrol.wait with memory clobber so global loads cannot hoist above it."""
     llvm.inline_asm(
         None,
         [],
         "griddepcontrol.wait;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -29,12 +29,12 @@ def pdl_wait_fence(*, loc=None, ip=None):
 
 @dsl_user_op
 def pdl_launch_dependents_fence(*, loc=None, ip=None):
-    """Issue griddepcontrol.launch_dependents with side-effects."""
+    """Issue griddepcontrol.launch_dependents with memory clobber."""
     llvm.inline_asm(
         None,
         [],
         "griddepcontrol.launch_dependents;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -50,7 +50,7 @@ def fence_proxy_async_cta(*, loc=None, ip=None):
         None,
         [],
         "fence.proxy.async.shared::cta;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -61,9 +61,14 @@ def fence_proxy_async_cta(*, loc=None, ip=None):
 
 @cute.jit
 def pdl_prologue(pdl: cutlass.Int32, tidx: cutlass.Int32, release_at_start: cutlass.Int32):
-    """Standard PDL prologue: wait for parent, optionally release dependent from thread 0."""
+    """Standard PDL prologue: ALWAYS wait for parent when launched with use_pdl=True,
+    and optionally release dependent grid from thread 0 when pdl != 0.
+
+    Unconditional griddepcontrol.wait guarantees memory safety even when pdl=0
+    in mixed per-family PDL configs or after external PDL-enabled kernels.
+    """
+    pdl_wait_fence()
     if pdl != cutlass.Int32(0):
-        pdl_wait_fence()
         if release_at_start != cutlass.Int32(0):
             if tidx == cutlass.Int32(0):
                 pdl_launch_dependents_fence()

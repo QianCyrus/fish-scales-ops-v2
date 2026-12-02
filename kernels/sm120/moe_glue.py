@@ -606,11 +606,14 @@ def moe_build_routing_sm120_kernel(
                 valid = cutlass.Int32(1)
         if valid != cutlass.Int32(0):
             r = cute.arch.atomic_add(s_cnt.iterator + eid, cutlass.Int32(1))
-            slot = eid * m_cap + r
-            row_map[slot] = i // topk
-            slot_of_flat[i] = slot
-            if has_weights != cutlass.Int32(0):
-                weight_of_slot[slot] = topk_w[i]
+            if r < m_cap:
+                slot = eid * m_cap + r
+                row_map[slot] = i // topk
+                slot_of_flat[i] = slot
+                if has_weights != cutlass.Int32(0):
+                    weight_of_slot[slot] = topk_w[i]
+            else:
+                slot_of_flat[i] = cutlass.Int32(-1)
         else:
             slot_of_flat[i] = cutlass.Int32(-1)
         i = i + cutlass.Int32(_ROUTING_THREADS)
@@ -619,13 +622,13 @@ def moe_build_routing_sm120_kernel(
     g2 = tidx
     while g2 < num_groups:
         c = s_cnt[g2]
-        masked_m[g2] = c
+        rows_clamped = c
+        if rows_clamped < cutlass.Int32(0):
+            rows_clamped = cutlass.Int32(0)
+        if rows_clamped > m_cap:
+            rows_clamped = m_cap
+        masked_m[g2] = rows_clamped
         if num_ps > cutlass.Int32(0):
-            rows_clamped = c
-            if rows_clamped < cutlass.Int32(0):
-                rows_clamped = cutlass.Int32(0)
-            if rows_clamped > m_cap:
-                rows_clamped = m_cap
             _emit_problem_shapes(
                 problem_shapes, g2, num_groups, rows_clamped, num_ps,
                 ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
@@ -760,17 +763,21 @@ def moe_build_routing_multi_sm120_kernel(
                 valid = cutlass.Int32(1)
         if valid != cutlass.Int32(0):
             r = cute.arch.atomic_add(s_fill.iterator + eid, cutlass.Int32(1))
-            slot = eid * m_cap + s_base[eid] + r
-            row_map[slot] = i2 // topk
-            slot_of_flat[i2] = slot
-            if has_weights != cutlass.Int32(0):
-                weight_of_slot[slot] = topk_w[i2]
+            local_row = s_base[eid] + r
+            if local_row < m_cap:
+                slot = eid * m_cap + local_row
+                row_map[slot] = i2 // topk
+                slot_of_flat[i2] = slot
+                if has_weights != cutlass.Int32(0):
+                    weight_of_slot[slot] = topk_w[i2]
+            else:
+                slot_of_flat[i2] = cutlass.Int32(-1)
         else:
             slot_of_flat[i2] = cutlass.Int32(-1)
         i2 = i2 + stride
 
-    cute.arch.barrier()
     cute.arch.fence_acq_rel_gpu()
+    cute.arch.barrier()
     if tidx == cutlass.Int32(0):
         arrived = cute.arch.atomic_add(g_scratch.iterator + num_groups, cutlass.Int32(1), sem="acq_rel", scope="gpu")
         if arrived == gdim - cutlass.Int32(1):
@@ -784,18 +791,18 @@ def moe_build_routing_multi_sm120_kernel(
         g3 = tidx
         while g3 < num_groups:
             total = g_scratch[g3]
-            masked_m[g3] = total
+            rows_clamped = total
+            if rows_clamped < cutlass.Int32(0):
+                rows_clamped = cutlass.Int32(0)
+            if rows_clamped > m_cap:
+                rows_clamped = m_cap
+            masked_m[g3] = rows_clamped
             if num_ps > cutlass.Int32(0):
-                rows_clamped = total
-                if rows_clamped < cutlass.Int32(0):
-                    rows_clamped = cutlass.Int32(0)
-                if rows_clamped > m_cap:
-                    rows_clamped = m_cap
                 _emit_problem_shapes(
                     problem_shapes, g3, num_groups, rows_clamped, num_ps,
                     ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
                 )
-            s_base[g3] = total
+            s_base[g3] = rows_clamped
             g_scratch[g3] = cutlass.Int32(0)
             if has_slots != cutlass.Int32(0):
                 slot_to_expert[g3] = cutlass.Int32(-1)
@@ -1413,10 +1420,9 @@ def moe_build_sorted_sm120_kernel(
     cute.arch.barrier()
 
     p_actual = s_p_actual[0]
-    num_blocks = p_max // block_m
-    b = tidx
-    while b < num_blocks:
-        r0 = b * block_m
+    r_idx = tidx
+    while r_idx < p_max:
+        r0 = (r_idx // block_m) * block_m
         eid_out = cutlass.Int32(-1)
         if r0 < p_actual:
             lo = cutlass.Int32(0)
@@ -1428,8 +1434,8 @@ def moe_build_sorted_sm120_kernel(
                 else:
                     hi = mid - cutlass.Int32(1)
             eid_out = lo
-        sorted_expert_ids[r0] = eid_out
-        b = b + cutlass.Int32(_ROUTING_THREADS)
+        sorted_expert_ids[r_idx] = eid_out
+        r_idx = r_idx + cutlass.Int32(_ROUTING_THREADS)
 
     i2 = tidx
     while i2 < num_pairs:

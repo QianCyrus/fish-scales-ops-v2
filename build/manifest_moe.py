@@ -297,7 +297,6 @@ _MOE_GROUPED_FIELDS = (
     "decode_m_gate",
     "group_order",
     "group_block",
-    "scatter_warp",
     "batch_invariant",
     "force_route",
     "pdl_enabled",

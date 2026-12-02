@@ -5,10 +5,22 @@ device attributes during CUDA graph capture once resolved.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from typing import Optional
 
 import torch
+
+
+def device_guard(device):
+    """Return a torch.cuda.device guard for CUDA devices, or a no-op context on CPU."""
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return contextlib.nullcontext()
+        return torch.cuda.device(device)
+    if isinstance(device, int) and device >= 0:
+        return torch.cuda.device(device)
+    return contextlib.nullcontext()
 
 
 @dataclasses.dataclass
@@ -31,14 +43,14 @@ class DeviceContext:
 
     def get_side_stream(self) -> torch.cuda.Stream:
         if self._side_stream is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "moe_block_mxfp8_sm120 wants to run the shared expert on a side stream, and the "
-                    "first call of the process creates that stream, which cannot happen inside a CUDA "
-                    "graph capture. Call the block once eagerly before capturing, or pass "
-                    "overlap_shared=False (FSO_MOE_BLOCK_OVERLAP=0 disables it process-wide)."
-                )
             with torch.cuda.device(self.device_index):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "moe_block_mxfp8_sm120 wants to run the shared expert on a side stream, and the "
+                        "first call of the process creates that stream, which cannot happen inside a CUDA "
+                        "graph capture. Call the block once eagerly before capturing, or pass "
+                        "overlap_shared=False (FSO_MOE_BLOCK_OVERLAP=0 disables it process-wide)."
+                    )
                 self._side_stream = torch.cuda.Stream(device=self.device_index)
         return self._side_stream
 

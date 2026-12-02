@@ -21,11 +21,23 @@ from .loader import get_tuning_table
 _BI_FORCE_WARNED = False
 
 
-def resolve_force_and_bi(family_cfg: dict[str, Any], force_override: int = -1) -> tuple[int, int]:
-    """Enforce precedence: batch_invariant wins over force_route with one stderr warning."""
+def resolve_force_and_bi(
+    family_cfg: dict[str, Any],
+    force_override: int = -1,
+    *,
+    arch_major: int = 12,
+) -> tuple[int, int]:
+    """Enforce precedence: batch_invariant wins over force_route with one stderr warning.
+
+    0.3.0 parity note: FSO_BATCH_INVARIANT=1 is active on sm_90 only in 0.3.0
+    (warning-only no-op on sm_100/sm_120, checked by test_batch_invariance.py).
+    Setting `"batch_invariant": 1` in tuned/sm120a.json enables batch-invariant
+    routing across all sm_120 families immediately without code changes.
+    """
     global _BI_FORCE_WARNED
     cfg = get_config()
-    bi = 1 if cfg.batch_invariant else int(family_cfg.get("batch_invariant", 0))
+    bi_env = cfg.batch_invariant and (arch_major == 9)
+    bi = 1 if (bi_env or int(family_cfg.get("batch_invariant", 0)) != 0) else 0
     force = force_override if force_override >= 0 else int(family_cfg.get("force_route", -1))
     if bi and force >= 0:
         if not _BI_FORCE_WARNED:
@@ -94,9 +106,11 @@ def select_dense_family(m: int, n: int, k: int, bf16x: bool, quantized: bool, ct
     if quantized:
         return "sm120.mxfp8"
     cfg = get_config()
-    if cfg.has_cascade_force or cfg.smallm_route == "off":
+    tuning = get_tuning_table()
+    bi, _ = resolve_force_and_bi(tuning["families"]["dense_mxfp8"], arch_major=ctx.sm_major)
+    if bi != 0 or cfg.has_cascade_force or cfg.smallm_route == "off":
         return "sm120.mxfp8"
-    host_sel = get_tuning_table()["host_family_select"]
+    host_sel = tuning["host_family_select"]
     m_max = int(host_sel["smallm_m_max"])
     if m < 1 or m > m_max:
         return "sm120.mxfp8"

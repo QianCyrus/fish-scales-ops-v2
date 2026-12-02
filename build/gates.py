@@ -98,7 +98,7 @@ def gate_host_routing_lint() -> tuple[bool, str]:
     tree = ast.parse(routing_py.read_text(encoding="utf-8"), filename=str(routing_py))
     violations: list[str] = []
     forbidden_names = {"M", "N", "K", "m", "n", "k"}
-    allowed_funcs = {"select_dense_family", "is_smallm_family"}
+    allowed_funcs = {"select_dense_family"}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef):
             if node.name in allowed_funcs:
@@ -135,7 +135,9 @@ def gate_binary_cubins() -> tuple[bool, str]:
         if cand.exists():
             cuobjdump = str(cand)
     if cuobjdump is None:
-        return True, "SKIP (cuobjdump not found on this host)"
+        if os.environ.get("FSO_ALLOW_MISSING_CUOBJDUMP") == "1" or "--allow-missing-cuobjdump" in sys.argv:
+            return True, "SKIP (cuobjdump not found; allowed via flag)"
+        return False, "cuobjdump not found in PATH or CUDA_HOME/bin (pass --allow-missing-cuobjdump to skip on CPU-only dev host)"
 
     meta = json.loads(META_PATH.read_text(encoding="utf-8"))
     lines: list[str] = []
