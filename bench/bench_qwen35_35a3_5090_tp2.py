@@ -36,6 +36,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -294,9 +295,22 @@ def bench_moe_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[D
     # 8 copies * 415 MB = 3.3 GiB (fits comfortably in 32 GiB RTX 5090). Cap max_copies=16 (~6.6 GiB).
     ex_pool = [ex0]
 
+    def _clone_layout(t: torch.Tensor) -> torch.Tensor:
+        if t.is_contiguous():
+            return t.clone()
+        return t.contiguous().clone()
+
     def get_ex_pool(r: int):
         while len(ex_pool) < r:
-            ex_pool.append(fso.moe.prepare_experts(w13_base, w2_base, format="mxfp8"))
+            ex_pool.append(
+                dataclasses.replace(
+                    ex0,
+                    w13=_clone_layout(ex0.w13),
+                    sw13=_clone_layout(ex0.sw13),
+                    w2=_clone_layout(ex0.w2),
+                    sw2=_clone_layout(ex0.sw2),
+                )
+            )
         return ex_pool[:r]
 
     # 1A: Uniform EP=2
@@ -475,16 +489,13 @@ def bench_dense_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List
 
 
 def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[Dict[str, Any]]:
-    from fish_scales_ops.attention.backends import sm120_mxfp8 as fwd_bk
-    from fish_scales_ops.attention.backends import sm120_mxfp8_decode as dec_bk
-    from fish_scales_ops.attention.backends import sm120_mxfp8_paged_prefill as pp_bk
-
+    attn = fso.attention
     records: List[Dict[str, Any]] = []
     Hq, Hkv, D, PS = ATTN_HQ_TP2, ATTN_HKV_TP2, ATTN_D, ATTN_PAGE_SIZE
     scale = 1.0 / math.sqrt(D)
     print(f"\n=== [Suite 3] Qwen3.5-35B-A3B Full-Attention TP=2 (H_q={Hq}, H_kv={Hkv}, D={D}, PS={PS}, 10 layers) [{tag}] ===", flush=True)
 
-    # 3A: Contiguous causal prefill
+    # 3A: Contiguous causal prefill (Cold-L2 KV rotated)
     ss = [1024, 2048, 4096, 8192] if quick else ATTN_PREFILL_S
     print("  --- 3A. Prefill Contiguous Causal (B=1) ---", flush=True)
     for S in ss:
@@ -492,11 +503,10 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         q = torch.randn(1, S, Hq, D, device=dev, dtype=torch.bfloat16) * 0.5
         k = torch.randn(1, S, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
         v = torch.randn(1, S, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
-        qf, qs = fwd_bk.quantize_qkv_mxfp8(q)
-        kf, ks = fwd_bk.quantize_qkv_mxfp8(k)
-        vf, vs = fwd_bk.quantize_qkv_mxfp8(v)
-        out = fwd_bk.mxfp8_fwd(qf, qs, kf, ks, vf, vs, softmax_scale=scale, causal=True)
-        # BF16 SDPA ref
+        qf, qs = attn.pre_quantize_q(q)
+        kf0, ks0 = attn.pre_quantize_k(k)
+        vf0, vs0 = attn.pre_quantize_v(v)
+        out = attn.mxfp8_fwd(qf, qs, kf0, ks0, vf0, vs0, softmax_scale=scale, causal=True)
         q_r = q.transpose(1, 2)
         k_r = k.transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
         v_r = v.transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
@@ -504,134 +514,135 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         torch.cuda.synchronize()
         cos, rel_l2 = metrics_vs_ref(out, ref)
 
-        us = time_graph_cold([lambda: fwd_bk.mxfp8_fwd(qf, qs, kf, ks, vf, vs, softmax_scale=scale, causal=True)], warmup=5, iters=25, repeats=3)
-        us_sdpa = time_graph_cold([lambda: F.scaled_dot_product_attention(q_r, k_r, v_r, is_causal=True, scale=scale)], warmup=5, iters=25, repeats=3)
-        flops = 2.0 * Hq * S * S * D  # causal = 0.5 * 4 * Hq * S^2 * D
+        kv_bytes = kf0.nbytes + ks0.nbytes + vf0.nbytes + vs0.nbytes
+        R = weight_copies(kv_bytes, min_r=2, max_r=32)
+        kvs = [(kf0, ks0, vf0, vs0)] + [(kf0.clone(), ks0.clone(), vf0.clone(), vs0.clone()) for _ in range(R - 1)]
+        fns = [lambda kf=a, ks=b_, vf=c, vs=d_: attn.mxfp8_fwd(qf, qs, kf, ks, vf, vs, softmax_scale=scale, causal=True) for a, b_, c, d_ in kvs]
+        us = time_graph_cold(fns, warmup=5, iters=25 if S <= 4096 else 10, repeats=3)
+        us_sdpa = time_graph_cold([lambda: F.scaled_dot_product_attention(q_r, k_r, v_r, is_causal=True, scale=scale)], warmup=5, iters=25 if S <= 4096 else 10, repeats=3)
+        flops = 2.0 * Hq * S * S * D
         tf = flops / (us * 1e-6) / 1e12
         rec = {
             "suite": "attn_prefill_tp2", "tag": tag, "name": f"attn_pf_d256_S{S}",
-            "S": S, "us": round(us, 3), "sdpa_us": round(us_sdpa, 3),
+            "S": S, "R": R, "us": round(us, 3), "sdpa_us": round(us_sdpa, 3),
             "vs_sdpa": round(us_sdpa / us, 3),
             "tflops": round(tf, 2), "mfu_pct": round(100.0 * tf / PEAK_FP8_TFLOPS, 2),
             "cos": round(cos, 6), "rel_l2": round(rel_l2, 5),
         }
         records.append(rec)
         emit(rec, fh)
-        print(f"    S={S:4d}: {us:7.2f} us (sdpa {us_sdpa:7.2f} us, {us_sdpa/us:4.2f}x) | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | cos={cos:.5f}", flush=True)
+        print(f"    S={S:4d} (R={R:2d}): {us:7.2f} us (sdpa {us_sdpa:7.2f} us, {us_sdpa/us:4.2f}x) | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | cos={cos:.5f}", flush=True)
+        del kvs, q, k, v, q_r, k_r, v_r
+        torch.cuda.empty_cache()
 
-    # 3B: Paged Prefill / Extend (ragged)
+    # 3B: Paged Prefill / Extend (ragged, page_size=32)
     print("  --- 3B. Paged Prefill / Extend Causal (page_size=32) ---", flush=True)
     for label, B, Sq, kv_hist in ATTN_PAGED_PREFILL_CASES:
         torch.manual_seed(B * 101 + Sq + kv_hist)
         kv_len = kv_hist + Sq
         pages_per_req = (kv_len + PS - 1) // PS
-        num_pages = B * pages_per_req
+        s_pad = pages_per_req * PS
         q_cat = torch.randn(B * Sq, Hq, D, device=dev, dtype=torch.bfloat16) * 0.5
-        qf, qs = pp_bk.quantize_q_ragged_mxfp8(q_cat)
-        k_pool = torch.empty(num_pages, PS, Hkv, D, device=dev, dtype=torch.float8_e4m3fn)
-        k_sc = torch.empty(num_pages, PS, Hkv, D // 32, device=dev, dtype=torch.uint8)
-        v_pool = torch.empty(num_pages, PS, Hkv, D, device=dev, dtype=torch.float8_e4m3fn)
-        v_sc = torch.empty(num_pages, PS, Hkv, D // 32, device=dev, dtype=torch.uint8)
-        ks_ref, vs_ref = [], []
-        for b in range(B):
-            kb = torch.randn(1, kv_len, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
-            vb = torch.randn(1, kv_len, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
-            ks_ref.append(kb[0]); vs_ref.append(vb[0])
-            kfb, ksb = fwd_bk.quantize_qkv_mxfp8(kb)
-            vfb, vsb = fwd_bk.quantize_qkv_mxfp8(vb)
-            pad = pages_per_req * PS - kv_len
-            if pad > 0:
-                kfb = F.pad(kfb, (0, 0, 0, 0, 0, pad))
-                ksb = F.pad(ksb, (0, 0, 0, 0, 0, pad))
-                vfb = F.pad(vfb, (0, 0, 0, 0, 0, pad))
-                vsb = F.pad(vsb, (0, 0, 0, 0, 0, pad))
-            k_pool[b * pages_per_req : (b + 1) * pages_per_req] = kfb.view(pages_per_req, PS, Hkv, D)
-            k_sc[b * pages_per_req : (b + 1) * pages_per_req] = ksb.view(pages_per_req, PS, Hkv, D // 32)
-            v_pool[b * pages_per_req : (b + 1) * pages_per_req] = vfb.view(pages_per_req, PS, Hkv, D)
-            v_sc[b * pages_per_req : (b + 1) * pages_per_req] = vsb.view(pages_per_req, PS, Hkv, D // 32)
+        qf, qs = attn.quantize_q_ragged(q_cat, Hq)
+        k_list = [torch.randn(kv_len, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5 for _ in range(B)]
+        v_list = [torch.randn(kv_len, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5 for _ in range(B)]
 
+        padded_k, padded_v = [], []
+        for kb, vb in zip(k_list, v_list):
+            if s_pad > kv_len:
+                kb = torch.cat([kb, torch.zeros(s_pad - kv_len, Hkv, D, dtype=kb.dtype, device=dev)], dim=0)
+                vb = torch.cat([vb, torch.zeros(s_pad - kv_len, Hkv, D, dtype=vb.dtype, device=dev)], dim=0)
+            padded_k.append(kb.reshape(1, s_pad, Hkv, D))
+            padded_v.append(vb.reshape(1, s_pad, Hkv, D))
+        all_k = torch.cat([kf.reshape(-1, Hkv, D) for kf in padded_k], dim=0)
+        all_v = torch.cat([vf.reshape(-1, Hkv, D) for vf in padded_v], dim=0)
+        k_cs = attn.compute_k_chan_scale(all_k)
+        v_cs = attn.compute_v_chan_scale(all_v)
+        k_caches, v_caches = [], []
+        for kf, vf in zip(padded_k, padded_v):
+            kq, _, vq, _ = attn.quantize_kv_to_paged(kf, vf, PS, k_chan_scale=k_cs, v_chan_scale=v_cs)
+            k_caches.append(kq.squeeze(0))
+            v_caches.append(vq.squeeze(0))
+        kp0 = torch.cat(k_caches, dim=0).contiguous()
+        vp0 = torch.cat(v_caches, dim=0).contiguous()
         qo_indptr = torch.arange(0, B + 1, device=dev, dtype=torch.int32) * Sq
         kv_indptr = torch.arange(0, B + 1, device=dev, dtype=torch.int32) * pages_per_req
-        kv_indices = torch.arange(0, num_pages, device=dev, dtype=torch.int32)
+        kv_indices = torch.arange(0, kp0.size(0), device=dev, dtype=torch.int32)
         last_len = kv_len - (pages_per_req - 1) * PS
         kv_last = torch.full((B,), last_len, device=dev, dtype=torch.int32)
 
-        out = pp_bk.mxfp8_paged_prefill_fwd(
-            qf, qs, k_pool, k_sc, v_pool, v_sc,
+        out = attn.mxfp8_paged_prefill_fwd(
+            qf, qs, kp0, k_cs, vp0, v_cs,
             qo_indptr, kv_indices, kv_indptr, kv_last,
             softmax_scale=scale, causal=True,
         )
-        # Check cosine on req 0
         q0 = q_cat[:Sq].unsqueeze(0).transpose(1, 2)
-        k0 = ks_ref[0].unsqueeze(0).transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
-        v0 = vs_ref[0].unsqueeze(0).transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
-        # Causal mask with offset kv_hist
+        k0 = k_list[0].unsqueeze(0).transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
+        v0 = v_list[0].unsqueeze(0).transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
         qi = torch.arange(Sq, device=dev)[:, None] + kv_hist
         ki = torch.arange(kv_len, device=dev)[None, :]
-        mask = ki <= qi
-        ref0 = F.scaled_dot_product_attention(q0, k0, v0, attn_mask=mask, scale=scale).transpose(1, 2)[0]
+        ref0 = F.scaled_dot_product_attention(q0, k0, v0, attn_mask=(ki <= qi), scale=scale).transpose(1, 2)[0]
+        torch.cuda.synchronize()
         cos, rel_l2 = metrics_vs_ref(out[:Sq], ref0)
 
-        us = time_graph_cold(
-            [lambda: pp_bk.mxfp8_paged_prefill_fwd(
-                qf, qs, k_pool, k_sc, v_pool, v_sc,
+        kv_bytes = kp0.nbytes + vp0.nbytes + k_cs.nbytes + v_cs.nbytes
+        R = weight_copies(kv_bytes, min_r=2, max_r=32)
+        pools = [(kp0, vp0)] + [(kp0.clone(), vp0.clone()) for _ in range(R - 1)]
+        fns = [
+            lambda kp=kp, vp=vp: attn.mxfp8_paged_prefill_fwd(
+                qf, qs, kp, k_cs, vp, v_cs,
                 qo_indptr, kv_indices, kv_indptr, kv_last,
                 softmax_scale=scale, causal=True,
-            )],
-            warmup=5, iters=25, repeats=3,
-        )
-        # Effective causal tokens attended per query = kv_hist + Sq/2
+            )
+            for kp, vp in pools
+        ]
+        us = time_graph_cold(fns, warmup=5, iters=25, repeats=3)
         flops = 4.0 * B * Hq * Sq * (kv_hist + 0.5 * Sq) * D
         tf = flops / (us * 1e-6) / 1e12
         rec = {
             "suite": "attn_paged_prefill_tp2", "tag": tag, "name": label,
-            "B": B, "Sq": Sq, "kv_len": kv_len, "us": round(us, 3),
+            "B": B, "Sq": Sq, "kv_len": kv_len, "R": R, "us": round(us, 3),
             "tflops": round(tf, 2), "mfu_pct": round(100.0 * tf / PEAK_FP8_TFLOPS, 2),
             "cos": round(cos, 6), "rel_l2": round(rel_l2, 5),
         }
         records.append(rec)
         emit(rec, fh)
-        print(f"    {label:20s}: {us:7.2f} us | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | cos={cos:.5f}", flush=True)
+        print(f"    {label:20s} (R={R:2d}): {us:7.2f} us | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | cos={cos:.5f}", flush=True)
+        del pools, k_list, v_list, padded_k, padded_v, all_k, all_v
+        torch.cuda.empty_cache()
 
     # 3C: Paged Decode (S_q=1, cold KV cache rotated >= 2*L2)
     dec_cases = [(1, 4096), (8, 4096), (32, 4096), (64, 4096), (64, 8192)] if quick else ATTN_DECODE_CASES
     print("  --- 3C. Paged Decode (S_q=1, page_size=32, Cold KV) ---", flush=True)
     for B, kv_len in dec_cases:
         torch.manual_seed(B * 37 + kv_len)
-        pages_per_req = (kv_len + PS - 1) // PS
-        num_pages = B * pages_per_req
-        kv_bytes = int(2 * B * kv_len * Hkv * D * (1.0 + 1.0 / 32.0))
-        R = weight_copies(kv_bytes, min_r=2, max_r=64)
+        num_pages = (kv_len + PS - 1) // PS
+        q_b = torch.randn(B, Hq, D, device=dev, dtype=torch.bfloat16) * 0.5
+        k_b = torch.randn(B, num_pages * PS, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
+        v_b = torch.randn(B, num_pages * PS, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
 
-        q = torch.randn(B, Hq, D, device=dev, dtype=torch.bfloat16) * 0.5
-        qf, qs = dec_bk.quantize_q_decode_mxfp8(q)
+        k_cache, kcs0, v_cache, vcs0 = attn.quantize_kv_to_paged(k_b, v_b, PS)
+        kp0 = k_cache.reshape(B * num_pages, PS, Hkv, D).contiguous()
+        vp0 = v_cache.reshape(B * num_pages, D, Hkv, PS).contiguous()
+        qf, qs = attn.quantize_q_grouped(q_b, Hkv)
+        block_table = torch.arange(B * num_pages, device=dev, dtype=torch.int32).view(B, num_pages).contiguous()
         seq_lens = torch.full((B,), kv_len, device=dev, dtype=torch.int32)
-        block_table = torch.arange(num_pages, device=dev, dtype=torch.int32).view(B, pages_per_req)
 
-        # Build R cold KV pools
-        k_base = torch.randn(B, pages_per_req * PS, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
-        v_base = torch.randn(B, pages_per_req * PS, Hkv, D, device=dev, dtype=torch.bfloat16) * 0.5
-        kf0, ks0 = fwd_bk.quantize_qkv_mxfp8(k_base)
-        vf0, vs0 = fwd_bk.quantize_qkv_mxfp8(v_base)
-        kp0 = kf0.view(num_pages, PS, Hkv, D).contiguous()
-        ksc0 = ks0.view(num_pages, PS, Hkv, D // 32).contiguous()
-        vp0 = vf0.view(num_pages, PS, Hkv, D).contiguous()
-        vsc0 = vs0.view(num_pages, PS, Hkv, D // 32).contiguous()
-
-        pools = [(kp0, ksc0, vp0, vsc0)]
-        for _ in range(R - 1):
-            pools.append((kp0.clone(), ksc0.clone(), vp0.clone(), vsc0.clone()))
-
-        out = dec_bk.mxfp8_decode_paged_fwd(qf, qs, kp0, ksc0, vp0, vsc0, block_table, seq_lens, softmax_scale=scale)
-        q_r = q.unsqueeze(2)  # [B, Hq, 1, D]
-        k_r = k_base[:, :kv_len].transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
-        v_r = v_base[:, :kv_len].transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
+        out = attn.mxfp8_decode_paged_fwd(qf, qs, kp0, kcs0, vp0, vcs0, block_table, seq_lens, softmax_scale=scale)
+        q_r = q_b.unsqueeze(2)
+        k_r = k_b[:, :kv_len].transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
+        v_r = v_b[:, :kv_len].transpose(1, 2).repeat_interleave(Hq // Hkv, dim=1)
         ref = F.scaled_dot_product_attention(q_r, k_r, v_r, scale=scale).squeeze(2)
         torch.cuda.synchronize()
         cos, rel_l2 = metrics_vs_ref(out, ref)
+        del k_b, v_b, k_cache, v_cache, q_b, q_r, k_r, v_r
+        torch.cuda.empty_cache()
 
+        kv_bytes = kp0.nbytes + vp0.nbytes + kcs0.nbytes + vcs0.nbytes
+        R = weight_copies(kv_bytes, min_r=2, max_r=64)
+        pools = [(kp0, kcs0, vp0, vcs0)] + [(kp0.clone(), kcs0.clone(), vp0.clone(), vcs0.clone()) for _ in range(R - 1)]
         fns = [
-            lambda kp=kp, ksc=ksc, vp=vp, vsc=vsc: dec_bk.mxfp8_decode_paged_fwd(
+            lambda kp=kp, ksc=ksc, vp=vp, vsc=vsc: attn.mxfp8_decode_paged_fwd(
                 qf, qs, kp, ksc, vp, vsc, block_table, seq_lens, softmax_scale=scale,
             )
             for kp, ksc, vp, vsc in pools
@@ -647,7 +658,7 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         records.append(rec)
         emit(rec, fh)
         print(f"    B={B:2d} KV={kv_len:5d} (R={R:2d}): {us:6.2f} us | {gbps:6.0f} GB/s ({100*gbps/PEAK_DRAM_GBPS:4.1f}% MBU) | cos={cos:.5f}", flush=True)
-        del pools, k_base, v_base
+        del pools
         torch.cuda.empty_cache()
     return records
 
