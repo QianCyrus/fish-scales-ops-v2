@@ -17,11 +17,15 @@ from cutlass._mlir.dialects import llvm
 
 from kernels.common.mma_sm120 import f32_to_bf16_u16
 from kernels.common.quant_math import (
-    e8m0_from_amax,
+    add_rn_f32x2,
+    e8m0_from_amax_ue8m0,
     fabs_f32,
+    fma_rn_f32x2,
     fmax_f32,
     fp8x4_from_floats,
+    fp8x4_from_scaled_f32,
     mul_rn_f32,
+    mul_rn_f32x2,
     shfl_bfly_f32,
     u32_as_float,
 )
@@ -181,6 +185,125 @@ def gelu_erf_f32(v: cutlass.Float32) -> cutlass.Float32:
     return mul_rn_f32(half_v, one_plus_e)
 
 
+@dsl_user_op
+def erff_libdevice_f32x2(a0: cutlass.Float32, a1: cutlass.Float32, *, loc=None, ip=None):
+    """Blackwell sm_120a 2-wide packed CUDA 13.0 libdevice __nv_erff (0-ULP bit-exact, 2x throughput).
+
+    Matches fish-scales-ops 0.3.0 dense_epi_math.cuh dense_erff_pair bit for bit across all fp32 inputs.
+    """
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [
+            cutlass.Float32(a0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(a1).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .f32 t0, t1, nt0, nt1, e0, e1, ne0, ne1, r0s, r1s, r0l, r1l, o0, o1, c0, c1;\n"
+        "  .reg .b64 pa, pt, pnt, pxs, prs, prl, pne, pone, pome, pk;\n"
+        "  .reg .pred pl0, pl1;\n"
+        "  abs.f32 t0, $2;\n"
+        "  abs.f32 t1, $3;\n"
+        "  setp.ge.f32 pl0, t0, 0f3F8060FE;\n"
+        "  setp.ge.f32 pl1, t1, 0f3F8060FE;\n"
+        "  mov.b64 pa, {$2, $3};\n"
+        "  mov.b64 pt, {t0, t1};\n"
+        "  mul.rn.f32x2 pxs, pa, pa;\n"
+        "  mov.b64 pk, 0x38B1E96A38B1E96A;\n"
+        "  mov.b64 prs, 0xBA574D20BA574D20;\n"
+        "  fma.rn.f32x2 prs, pk, pxs, prs;\n"
+        "  mov.b64 pk, 0x3BAAD5EA3BAAD5EA;\n"
+        "  fma.rn.f32x2 prs, prs, pxs, pk;\n"
+        "  mov.b64 pk, 0xBCDC1BE7BCDC1BE7;\n"
+        "  fma.rn.f32x2 prs, prs, pxs, pk;\n"
+        "  mov.b64 pk, 0x3DE718AF3DE718AF;\n"
+        "  fma.rn.f32x2 prs, prs, pxs, pk;\n"
+        "  mov.b64 pk, 0xBEC093ACBEC093AC;\n"
+        "  fma.rn.f32x2 prs, prs, pxs, pk;\n"
+        "  mov.b64 pk, 0x3E0375D33E0375D3;\n"
+        "  fma.rn.f32x2 prs, prs, pxs, pk;\n"
+        "  fma.rn.f32x2 prs, prs, pa, pa;\n"
+        "  mov.b64 {r0s, r1s}, prs;\n"
+        "  mov.b64 pk, 0x38EB4C3A38EB4C3A;\n"
+        "  mov.b64 prl, 0xBAAE005BBAAE005B;\n"
+        "  fma.rn.f32x2 prl, pk, pt, prl;\n"
+        "  mov.b64 pk, 0x3C09919F3C09919F;\n"
+        "  fma.rn.f32x2 prl, prl, pt, pk;\n"
+        "  mov.b64 pk, 0xBD24D99ABD24D99A;\n"
+        "  fma.rn.f32x2 prl, prl, pt, pk;\n"
+        "  mov.b64 pk, 0x3E2355193E235519;\n"
+        "  fma.rn.f32x2 prl, prl, pt, pk;\n"
+        "  mov.b64 pk, 0x3F69B4F93F69B4F9;\n"
+        "  fma.rn.f32x2 prl, prl, pt, pk;\n"
+        "  mov.b64 pk, 0x3F210A143F210A14;\n"
+        "  fma.rn.f32x2 prl, prl, pt, pk;\n"
+        "  neg.f32 nt0, t0;\n"
+        "  neg.f32 nt1, t1;\n"
+        "  mov.b64 pnt, {nt0, nt1};\n"
+        "  fma.rn.f32x2 prl, prl, pnt, pnt;\n"
+        "  mov.b64 {r0l, r1l}, prl;\n"
+        "  ex2.approx.ftz.f32 e0, r0l;\n"
+        "  ex2.approx.ftz.f32 e1, r1l;\n"
+        "  neg.f32 ne0, e0;\n"
+        "  neg.f32 ne1, e1;\n"
+        "  mov.b64 pne, {ne0, ne1};\n"
+        "  mov.b64 pone, 0x3F8000003F800000;\n"
+        "  add.rn.f32x2 pome, pone, pne;\n"
+        "  mov.b64 {o0, o1}, pome;\n"
+        "  copysign.f32 c0, $2, o0;\n"
+        "  copysign.f32 c1, $3, o1;\n"
+        "  selp.f32 $0, c0, r0s, pl0;\n"
+        "  selp.f32 $1, c1, r1s, pl1;\n"
+        "}",
+        "=f,=f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def gelu_erf_f32x2(v0: cutlass.Float32, v1: cutlass.Float32):
+    """Blackwell sm_120a 2-wide packed erf-GELU (0-ULP bit-exact with dense_gelu_erf)."""
+    s12 = u32_as_float(cutlass.Uint32(0x3F3504F3))
+    arg0, arg1 = mul_rn_f32x2(v0, v1, s12, s12)
+    e0, e1 = erff_libdevice_f32x2(arg0, arg1)
+    one0, one1 = add_rn_f32x2(cutlass.Float32(1.0), cutlass.Float32(1.0), e0, e1)
+    hv0, hv1 = mul_rn_f32x2(cutlass.Float32(0.5), cutlass.Float32(0.5), v0, v1)
+    return mul_rn_f32x2(hv0, hv1, one0, one1)
+
+
+@cute.jit
+def apply_dense_epilogue_pair(
+    acc0: cutlass.Float32,
+    acc1: cutlass.Float32,
+    has_bias: cutlass.Int32,
+    bias0: cutlass.Float32,
+    bias1: cutlass.Float32,
+    has_res: cutlass.Int32,
+    res0: cutlass.Float32,
+    res1: cutlass.Float32,
+    act_code: cutlass.Int32,
+):
+    """2-wide packed dense epilogue (0-ULP exact; scalar residual add avoids ptxas FFMA2 contraction)."""
+    v0 = acc0
+    v1 = acc1
+    if has_bias != cutlass.Int32(0):
+        v0, v1 = add_rn_f32x2(v0, v1, bias_term_f32(bias0), bias_term_f32(bias1))
+    if act_code == cutlass.Int32(1):
+        v0, v1 = gelu_erf_f32x2(v0, v1)
+    if has_res != cutlass.Int32(0):
+        # Scalar add.rn.f32 prevents ptxas from contracting mul.rn.f32x2 + add.rn.f32x2 into FFMA2!
+        v0 = add_rn_f32(v0, res0)
+        v1 = add_rn_f32(v1, res1)
+    return v0, v1
+
+
 @cute.jit
 def apply_dense_epilogue(
     acc: cutlass.Float32,
@@ -257,19 +380,9 @@ def quantize_8f32_to_fp8x8(
     ax = fmax_f32(ax, shfl_bfly_f32(ax, cutlass.Int32(1)))
     ax = fmax_f32(ax, shfl_bfly_f32(ax, cutlass.Int32(2)))
     amax = fmax_f32(ax, cutlass.Float32(1e-10))
-    qs, byte_v, _ = e8m0_from_amax(amax, cutlass.Int32(1))
-    c0 = fp8x4_from_floats(
-        mul_rn_f32(f0, qs),
-        mul_rn_f32(f1, qs),
-        mul_rn_f32(f2, qs),
-        mul_rn_f32(f3, qs),
-    )
-    c1 = fp8x4_from_floats(
-        mul_rn_f32(f4, qs),
-        mul_rn_f32(f5, qs),
-        mul_rn_f32(f6, qs),
-        mul_rn_f32(f7, qs),
-    )
+    qs, byte_v, _ = e8m0_from_amax_ue8m0(amax)
+    c0 = fp8x4_from_scaled_f32(f0, f1, f2, f3, qs)
+    c1 = fp8x4_from_scaled_f32(f4, f5, f6, f7, qs)
     return c0, c1, byte_v
 
 
@@ -315,6 +428,97 @@ def cp_async16(
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async4_ca(
+    smem_addr: cutlass.Uint32,
+    gmem_addr: cutlass.Uint64,
+    src_bytes: cutlass.Int32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """4-byte async global->shared copy cached in L1/L2 (zero-fills when src_bytes == 0), ideal for UE8M0 scales."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(src_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ldg128_nc(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """128-bit cached non-coherent global load (ld.global.nc.v4.u32)."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ldg128_nc_noalloc(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """128-bit streaming global load bypassing L1 allocation (ld.global.nc.L1::no_allocate.v4.u32)."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def ldmatrix_x2(smem_addr: cutlass.Uint32, *, loc=None, ip=None):
+    """ldmatrix.sync.aligned.m8n8.x2.shared.b16 -> (r0, r1) uint32."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {$0, $1}, [$2];",
+        "=r,=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
 
 
