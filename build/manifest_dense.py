@@ -48,12 +48,15 @@ def _dense_mxfp8_quant_args(cute, cutlass):
 
 def _dense_mxfp8_splitk_args(cute, cutlass):
     i32 = cutlass.Int32(0)
+    m_sym = cute.sym_int()
+    n_sym = cute.sym_int(divisibility=128)
+    k_sym = cute.sym_int(divisibility=128)
     return (
-        _fake_1d(cute, cutlass.Uint8, 16),
-        _fake_1d(cute, cutlass.Uint8, 16),
-        _fake_1d(cute, cutlass.Int32, 4),
-        _fake_1d(cute, cutlass.Int32, 4),
-        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Float32, 16),
         i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
@@ -201,6 +204,46 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_dense_mxfp8_quant_args,
     ),
     KernelSpec(
+        name="dense_mxfp8_bf16_160x128_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_bf16_160x128_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_bf16_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_bf16_128x64_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_bf16_128x64_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=128,
+        make_fake_args=_dense_mxfp8_bf16_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_bf16_64x64_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_bf16_64x64_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=128,
+        make_fake_args=_dense_mxfp8_bf16_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_bf16_32x64_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_bf16_32x64_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=128,
+        make_fake_args=_dense_mxfp8_bf16_args,
+    ),
+    KernelSpec(
         name="dense_mxfp8_splitk_sm120",
         module="kernels.sm120.dense_mxfp8",
         fn="dense_mxfp8_splitk_sm120",
@@ -282,13 +325,33 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_dense_smallm_prequant_m8_args,
     ),
     KernelSpec(
+        name="dense_smallm_bf16x_m16_rt2_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_bf16x_m16_rt2_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_bf16x_m8_args,
+    ),
+    KernelSpec(
+        name="dense_smallm_prequant_m16_rt2_sm120",
+        module="kernels.sm120.dense_smallm",
+        fn="dense_smallm_prequant_m16_rt2_sm120",
+        family="dense",
+        tuning_family="dense_smallm",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_smallm_prequant_m8_args,
+    ),
+    KernelSpec(
         name="dense_smallm_bf16x_sm120",
         module="kernels.sm120.dense_smallm",
         fn="dense_smallm_bf16x_sm120",
         family="dense",
         tuning_family="dense_smallm",
         route_fields=("pdl_enabled",),
-        reg_cap=128,
+        reg_cap=224,
         make_fake_args=_dense_smallm_bf16x_args,
     ),
     KernelSpec(
@@ -298,7 +361,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         family="dense",
         tuning_family="dense_smallm",
         route_fields=("pdl_enabled",),
-        reg_cap=128,
+        reg_cap=224,
         make_fake_args=_dense_smallm_prequant_args,
     ),
     # Block-FP8 (1x128 x 128x128) + BF16 dense GEMM kernels
