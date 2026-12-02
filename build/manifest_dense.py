@@ -18,8 +18,8 @@ def _dense_mxfp8_bf16_args(cute, cutlass):
     return (
         _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
         _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
-        _fake_1d(cute, cutlass.Int32, 4),
-        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_1d(cute, cutlass.Uint16, 2),
@@ -36,8 +36,8 @@ def _dense_mxfp8_quant_args(cute, cutlass):
     return (
         _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
         _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
-        _fake_1d(cute, cutlass.Int32, 4),
-        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_1d(cute, cutlass.Uint8, 8),
         _fake_1d(cute, cutlass.Int32, 4),

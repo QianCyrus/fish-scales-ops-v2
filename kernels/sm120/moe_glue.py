@@ -300,10 +300,9 @@ def _router_token_select_and_write(
 
         if lane == cutlass.Int32(0):
             s_best_v[b_off + j] = bv
-            if be >= E:
-                be = cutlass.Int32(0)
             s_best_e[b_off + j] = be
-            s_v[w_off + be] = neg_inf
+            if be < E:
+                s_v[w_off + be] = neg_inf
         cute.arch.sync_warp()
         j = j + cutlass.Int32(1)
 
@@ -788,6 +787,7 @@ def moe_build_routing_multi_sm120_kernel(
 
     # Phase 4: last arriving CTA publishes masked_m, problem_shapes, slot_to_expert, and re-zeroes scratch
     if s_last[0] != cutlass.Int32(0):
+        cute.arch.fence_acq_rel_gpu()
         g3 = tidx
         while g3 < num_groups:
             total = g_scratch[g3]
