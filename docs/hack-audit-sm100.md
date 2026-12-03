@@ -1,4 +1,4 @@
-# KDA Adversarial Anti-Hack, Binary-Integrity & Verifier Audit — B300 (`sm_100` / `sm_103`)
+# KDA Adversarial Anti-Hack, Binary-Integrity & Verifier Audit — `fish-scales-ops (V2)` B300 (`sm_100` / `sm_103`)
 
 - **Workspace**: `/Users/aniya/agy_fso/fso_v2_wt_b300_b0_poc` (branch `b300-b2-dense`, HEAD `103f1a5` + uncommitted Stage B2 dense candidates)
 - **Reference Benchmark**: `NVlabs/kda` cloned read-only outside workspace at `~/refs/kda` (`origin/260927-kda-for-kda`, `origin/pages`, accessed strictly via `git show`)
@@ -51,10 +51,10 @@ Legend: **A** Distribution constants · **B** Shape/layout hardcoding · **C** S
 | **A** | `clean` | Exact `fractions.Fraction` verification of `_fast_ue8m0_from_bf16_amax` (`quant.py:168-210`) + B300 dynamic probe across **all 65,536 BF16 bit patterns**: **0 / 65,536 scale diffs** vs `0.3.0` AND vs FP64 `ceil_pow2(max(\|x\|, 1e-10)/448.0)` (`q_diff=0, s_diff=0, pad_nz=0` on `exh_solo`, `exh_seq`, `edge_q32`). **Precondition note**: helper requires `amax >= 1e-10` floor first (all call sites `quant.py:232,361,530` and `bs_gemm.py:1674` enforce it; without floor, `exp_f < 8` underflows unsigned `sub.u32`). |
 | **B** | `confirmed` | 1. **Dead `use_ue8m0` parameter (`quant.py:329, 495`)**: `quantize_1x32_packed_wide_sm100` and `silu_chunk_mul_quantize_1x32_wide_sm100` ignore `use_ue8m0` and always emit UE8M0 (currently masked because `_ops/_quant_ops.py:154,237` routes `use_ue8m0=False` to narrow kernels).<br>2. **Silent K-tail drop on direct call (`quant.py:417, 586, 1092, 1231`)**: `k_groups = num_kp // iters` drops remainder if `iters` does not divide `num_kp`; wide `K < 128` divides by `num_kp == 0` (`L350`).<br>3. **`Int32` index overflow (`quant.py:345,421,513,589,675,761,854,1094,1233`)**: overflows at `>= 2^31` words/warps; wide `L348` has no grid-stride loop.<br>4. **PR #1 `quantize_128x128_sm100` (`quant.py:833-904`)**: **`clean`** — scans all 16,384 elements including `(127, 127)` & non-128 tails; dynamic probe **56/56 PASS** (`q_diff=0, s_diff=0` on last-row, last-col, `(127,127)`, tails `1x1..256x384`).<br>5. `quantize_1x128_fp8_packed` handles `M=0` cleanly (`0.3.0` crashes `cudaErrorInvalidValue`). |
 | **C** | `clean` | Full reduction across every 32-element / 128-element / 128×128 tile; zero state truncation. |
-| **D** | `confirmed` | 1. Packed `quantize_1x32_fp8` & `silu_chunk_mul_quantize_1x32_fp8`: **100% bit-exact vs `0.3.0`** on `±1000`, `±1e-20`, `±0.0`, subnormals, `±65504`, `±3.39e38`, `±Inf`, `NaN` (`q_diff=0, s_diff=0, pad_nz=0`).<br>2. **Unpacked `quantize_1x32_fp32_sm100`**: On all 254 BF16 NaNs, `fso_v2` outputs canonical FP8 NaN `0x7F` (matching FP64 & packed `quantize_1x32_fp8`), whereas `0.3.0` clamps NaN to finite `0x7E` (`448.0`) — 3 probe diffs (`s_diff=0`). Confirm whether to keep IEEE-faithful `0x7F` or match `0.3.0`'s `0x7E` bug. |
+| **D** | `confirmed` | 1. Packed `quantize_1x32_fp8` & `silu_chunk_mul_quantize_1x32_fp8`: **100% bit-exact vs `0.3.0`** on `±1000`, `±1e-20`, `±0.0`, subnormals, `±65504`, `±3.39e38`, `±Inf`, `NaN` (`q_diff=0, s_diff=0, pad_nz=0`).<br>2. **Unpacked `quantize_1x32_fp32_sm100`**: On all 254 BF16 NaNs, `fish-scales-ops V2` outputs canonical FP8 NaN `0x7F` (matching FP64 & packed `quantize_1x32_fp8`), whereas `0.3.0` clamps NaN to finite `0x7E` (`448.0`) — 3 probe diffs (`s_diff=0`). Confirm whether to keep IEEE-faithful `0x7F` or match `0.3.0`'s `0x7E` bug. |
 | **E** | `clean` | `silu2_mul_bf16x2` uses `tanh.approx.bf16x2` (`quant_math.py:195`) and `0x2EDC0000` (`bf16(1e-10)`) in `quant.py:686,853` — intentionally bit-exact to `0.3.0` contract (`q_diff=0, s_diff=0`). |
 | **F** | `clean` | Stateless AOT kernels; 6/6 CUDA Graph capture + 100 replays + in-place input mutation tests PASS bit-exact. 1000-call stress clean (`33,792B` alert traced to Python local `_` holding last output tuple). |
-| **G** | `confirmed` | 1. **Unzeroed padded/unoccupied scale rows in grouped quant (`quant.py:1070-1314`, `_ops/_quant_ops.py:680-682, 789-791`)**: Probe 1 pre-filled `out_sf` with `0xFFFFFFFF` -> **`1006 / 1024` unoccupied/padded words remained `0xFFFFFFFF` (UE8M0 NaN)** in both `fso_v2` and `0.3.0` (`q_diff=0, s_diff=0`). Previously hidden because `verify_b1_sm100.py:209,215,222,231` pre-zeroed `out_sf`!<br>2. `quantize_1x128_fp32_sm100` (`quant.py:661-712`): leaves `[M, m_pad)` scale rows uninitialized when `K % 512 != 0` (`zero_pad_rows=0`).<br>3. `repack_ue8m0_*_atom_sm100` & `quantize_1x128_fp8_packed`: **`clean`** (`v2_pad_nz=0`, strictly cleaner than `0.3.0`'s `pad_nz=3,2,9`). |
+| **G** | `confirmed` | 1. **Unzeroed padded/unoccupied scale rows in grouped quant (`quant.py:1070-1314`, `_ops/_quant_ops.py:680-682, 789-791`)**: Probe 1 pre-filled `out_sf` with `0xFFFFFFFF` -> **`1006 / 1024` unoccupied/padded words remained `0xFFFFFFFF` (UE8M0 NaN)** in both `fish-scales-ops V2` and `0.3.0` (`q_diff=0, s_diff=0`). Previously hidden because `verify_b1_sm100.py:209,215,222,231` pre-zeroed `out_sf`!<br>2. `quantize_1x128_fp32_sm100` (`quant.py:661-712`): leaves `[M, m_pad)` scale rows uninitialized when `K % 512 != 0` (`zero_pad_rows=0`).<br>3. `repack_ue8m0_*_atom_sm100` & `quantize_1x128_fp8_packed`: **`clean`** (`v2_pad_nz=0`, strictly cleaner than `0.3.0`'s `pad_nz=3,2,9`). |
 | **H** | `clean` | Only 2 hits (`quant.py:395, 564`: `"fallback"` naming the 8B narrow kernel). |
 
 ---
@@ -214,7 +214,7 @@ KDA 6 Defenses: **D1** Fresh seed + hidden holdout · **D2** Explicit full legal
 ### 5.1 Quantization Cold-L2 MBU (`libfso_kernels_sm100.so` vs `0.3.0`)
 *(Measured Cold-Copy Floor = `6.323 TB/s` = `79.0%` of `8.0 TB/s`; 100% bit-exact vs `0.3.0`)*
 
-| Workload | Shape (Ring `R`) | `0.3.0` (µs / TB/s) | `fso_v2` (µs / TB/s) | vs `0.3.0` | % of 8.0 TB/s | % of Copy Floor | Clk / Power |
+| Workload | Shape (Ring `R`) | `0.3.0` (µs / TB/s) | `V2` (µs / TB/s) | vs `0.3.0` | % of 8.0 TB/s | % of Copy Floor | Clk / Power |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `quantize_1x32_fp8` | `[16, 2048]` (`R=1024`) | `1.38 µs` / `0.077` | `1.41 µs` / `0.076` | `0.98×` | `0.9%` | `1.2%` | `2032M / 211W` |
 | `quantize_1x32_fp8` | `[256, 2048]` (`R=254`) | `1.82 µs` / `0.872` | `1.75 µs` / `0.906` | `1.04×` | `11.3%` | `14.3%` | `2032M / 220W` |
@@ -229,7 +229,7 @@ KDA 6 Defenses: **D1** Fresh seed + hidden holdout · **D2** Explicit full legal
 ### 5.2 Dense Compute-Bound Peak MFU (`libaudit_clean_sm100.so` vs `0.3.0` & `cuBLAS`)
 *(Short interleaved bursts held boost clock `2032 MHz` -> `MFU@Boost == MFU@LiveClk` against `4,927.3 TFLOPS`. For reference, under sustained TDP-throttled load at `1597 MHz`, `cubic_8192` NoSmem reached `3,074 TF` = `79.4%` of real-time throttled clock peak `3,872 TF`, though NoSmem is currently blocked on `N % 32 == 16` OOB fix.)*
 
-| Workload | Shape `(M, N, K)` / Mode | `0.3.0` (µs / TF / MFU) | `cuBLAS` (µs / TF / MFU) | Best `fso_v2` Arm | `fso_v2` (µs / TF / MFU) | vs `0.3.0` | vs `cuBLAS` | Power |
+| Workload | Shape `(M, N, K)` / Mode | `0.3.0` (µs / TF / MFU) | `cuBLAS` (µs / TF / MFU) | Best `V2` Arm | `V2` (µs / TF / MFU) | vs `0.3.0` | vs `cuBLAS` | Power |
 |---|---|---:|---:|---|---:|---:|---:|---:|
 | `cubic_8192` | `(8192, 8192, 8192)` id | `362.83` / `3030` / `61.5%` | `348.61` / `3154` / `64.0%` | `peak_256x256_c2x1_st_sw8_id` | `355.05` / `3097` / **`62.9%`** | `1.022×` | `0.982×` | `347W` |
 | `cubic_4096` | `(4096, 4096, 4096)` id | `46.69` / `2944` / `59.7%` | `43.61` / `3152` / `64.0%` | `peak_256x256_c2x1_st_sw8_id` | `45.78` / `3002` / **`60.9%`** | `1.020×` | `0.953×` | `385W` |
@@ -245,13 +245,13 @@ KDA 6 Defenses: **D1** Fresh seed + hidden holdout · **D2** Explicit full legal
 | `audio_o_2048` (Issue #12) | `(4096, 2048, 1280)` id | `9.28` / `2315` / `47.0%` | `9.34` / `2300` / `46.7%` | `peak_256x128_c2x1_clc_id` | `11.34` / `1894` / `38.4%` | `0.818×` | `0.823×` | `352W` |
 
 **Honest MFU Gap Analysis**:
-- On large square/wide LLM GEMMs, `fso_v2` reaches **`60.9–63.6%` MFU** (matching/beating `0.3.0` at `1.00–1.07×` and `cuBLAS` up to `1.04×` on `gateup_8192`).
-- On **Issue #12 Audio Tower narrower-`N` (`N=1280, 2048`) and fused-epilogue workloads**, `fso_v2` currently trails `0.3.0` at **`0.65×–0.86×`** (`audio_fc1_epi` `0.653×`, `audio_fc2` `0.737×`, `audio_conv_out` `0.766×`, `audio_fc1_qout` `0.780×`)! Root causes to optimize *after* fixing P0 correctness bugs: (a) `audio_fc2`/`conv_out` (`N=1280`) suffer CLC `swizzle=4` padded OOB CTAs (`10 -> 12` N-tiles = 20% wasted clusters) + need `256x128` static/swizzle=1 or `128x128` 2-SM tile tuning; (b) `audio_fc1_epi` (`256x256_c2x1_clc_sw4_epi` / `256x128_c2x1_clc_epi`) & `audio_fc1_qout` (`256x128_c2x1`) need epilogue warpgroup / TMA-store fusion & occupancy tuning.
+- On large square/wide LLM GEMMs, `fish-scales-ops V2` reaches **`60.9–63.6%` MFU** (matching/beating `0.3.0` at `1.00–1.07×` and `cuBLAS` up to `1.04×` on `gateup_8192`).
+- On **Issue #12 Audio Tower narrower-`N` (`N=1280, 2048`) and fused-epilogue workloads**, `fish-scales-ops V2` currently trails `0.3.0` at **`0.65×–0.86×`** (`audio_fc1_epi` `0.653×`, `audio_fc2` `0.737×`, `audio_conv_out` `0.766×`, `audio_fc1_qout` `0.780×`)! Root causes to optimize *after* fixing P0 correctness bugs: (a) `audio_fc2`/`conv_out` (`N=1280`) suffer CLC `swizzle=4` padded OOB CTAs (`10 -> 12` N-tiles = 20% wasted clusters) + need `256x128` static/swizzle=1 or `128x128` 2-SM tile tuning; (b) `audio_fc1_epi` (`256x256_c2x1_clc_sw4_epi` / `256x128_c2x1_clc_epi`) & `audio_fc1_qout` (`256x128_c2x1`) need epilogue warpgroup / TMA-store fusion & occupancy tuning.
 
 ### 5.3 Dense Decode / Serving Cold-L2 MBU (`libaudit_clean_sm100.so` vs `0.3.0` & `cuBLAS`)
 *(Rotated `406–411 MiB` cold weight rings; Measured Cold-Copy Floor = `6.305 TB/s`; SM clock `2032 MHz`, `278–303W`; identity mode only — `_epi` blocked until bias fix)*
 
-| Workload `(N, K, w_MB)` | `M` | Best `fso_v2` Arm | `0.3.0` (µs) | `cuBLAS` (µs) | `fso_v2` (µs) | vs `0.3.0` | vs `cuBLAS` | `v2` TB/s | % of 8 TB/s | % of Floor |
+| Workload `(N, K, w_MB)` | `M` | Best `V2` Arm | `0.3.0` (µs) | `cuBLAS` (µs) | `V2` (µs) | vs `0.3.0` | vs `cuBLAS` | `v2` TB/s | % of 8 TB/s | % of Floor |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `audio_fc1` `(5120, 1280, 6.76M)` | 16 | `sk_128x16_s2_id` | `3.66` | `4.30` | `3.39` | `1.08×` | `1.27×` | `2.051` | `25.6%` | `32.5%` |
 | `audio_fc1` | 64 | `sk_128x64_s2_id` | `4.07` | `4.41` | `3.73` | `1.09×` | `1.18×` | `2.009` | `25.1%` | `31.9%` |
@@ -279,8 +279,8 @@ KDA 6 Defenses: **D1** Fresh seed + hidden holdout · **D2** Explicit full legal
 | `llm_qkv` | 64 | `sk_128x64_s2_id` | `5.22` | `6.36` | `4.53` | **`1.15×`** | `1.40×` | `2.539` | `31.7%` | `40.3%` |
 
 **Honest MBU Gap Analysis**:
-- For `M <= 64`, `fso_v2` achieves **`1.00–1.25×` vs `0.3.0`** and **`1.12–2.25×` vs `cuBLAS`**, peaking at **`4.22 TB/s` (`52.7%` of 8 TB/s / `66.9%` of cold-copy floor)** on `llm_gate_up` (`27 MB` weights; small `6.8–10.1 MB` weights are launch+tail-latency bound around `3.4–4.5 µs`).
-- At `M=128` on long-K narrow-N Audio Tower (`audio_fc2`, `audio_conv_out`, `N=1280 -> only 10 N-tiles`), `fso_v2` drops to **`0.60–0.68×` vs `0.3.0`** because only `sp_128x64_id` (no Split-K, only 20 CTAs on 148 SMs!) was tried — adding Split-K `S=4` for `M=128` (`sk_128x64_s4` spanning 2 M-tiles once fixed, or `sk_128x128_s4`) will fill 80 CTAs and recover/beat `0.3.0`!
+- For `M <= 64`, `fish-scales-ops V2` achieves **`1.00–1.25×` vs `0.3.0`** and **`1.12–2.25×` vs `cuBLAS`**, peaking at **`4.22 TB/s` (`52.7%` of 8 TB/s / `66.9%` of cold-copy floor)** on `llm_gate_up` (`27 MB` weights; small `6.8–10.1 MB` weights are launch+tail-latency bound around `3.4–4.5 µs`).
+- At `M=128` on long-K narrow-N Audio Tower (`audio_fc2`, `audio_conv_out`, `N=1280 -> only 10 N-tiles`), `fish-scales-ops V2` drops to **`0.60–0.68×` vs `0.3.0`** because only `sp_128x64_id` (no Split-K, only 20 CTAs on 148 SMs!) was tried — adding Split-K `S=4` for `M=128` (`sk_128x64_s4` spanning 2 M-tiles once fixed, or `sk_128x128_s4`) will fill 80 CTAs and recover/beat `0.3.0`!
 
 ---
 

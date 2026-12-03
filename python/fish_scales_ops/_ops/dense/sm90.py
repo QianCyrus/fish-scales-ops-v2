@@ -1,6 +1,6 @@
-"""Isolated sm_90 (H200) dense block-FP8 GEMM launcher & router.
+"""Isolated sm_90 (H200) dense block-FP8 GEMM launcher & router (migrated from _dense_sm90.py).
 
-Strictly separate from sm_120 dense paths. Enforces:
+Enforces:
   - FSO_BATCH_INVARIANT=1 > FSO_SM90_DENSE_SPLITK=force precedence (with exact
     0.3.0 one-time stderr line)
   - Exact 0.3.0 1-WG & 2-WG in-cluster DSMEM split-K bands
@@ -17,36 +17,17 @@ from typing import Optional
 
 import torch
 
-from .._core.config import get_config, log_stderr
-from .._core.device_ctx import DeviceContext, device_guard
-from .._core.fast_divmod import fast_divmod_u32_params
-from .._core.loader import get_kernel, get_tuning_table
+from ..._core.buffers import dummy_u16
+from ..._core.config import get_config, log_stderr
+from ..._core.device_ctx import DeviceContext, device_guard
+from ..._core.fast_divmod import fast_divmod_u32_params
+from ..._core.loader import get_kernel, get_tuning_table
+from .._align import require_bf16_vector_aligned
+from .._quant_ops import quantize_1x128_contract, quantize_128x128
+from .base import DenseBase
 
-_KERNEL_CACHE: dict[str, object] = {}
-_DUMMY_U16_CACHE: dict[int, torch.Tensor] = {}
 _SPLITK_MODE_RESOLVED: Optional[str] = None
 _SPLITK_S_RESOLVED: Optional[int] = None
-
-
-def _cached_kernel(name: str):
-    fn = _KERNEL_CACHE.get(name)
-    if fn is None:
-        fn = get_kernel(name, arch_major=9)
-        _KERNEL_CACHE[name] = fn
-    return fn
-
-
-def _dummy_u16(device: torch.device) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    t = _DUMMY_U16_CACHE.get(idx)
-    if t is not None:
-        return t
-    with device_guard(device):
-        if torch.cuda.is_current_stream_capturing():
-            return torch.empty((1,), dtype=torch.uint16, device=device)
-        t = torch.empty((1,), dtype=torch.uint16, device=device)
-    _DUMMY_U16_CACHE[idx] = t
-    return t
 
 
 def _sm90_splitk_mode() -> str:
@@ -493,10 +474,6 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
     return best
 
 
-# -----------------------------------------------------------------------------
-# Main Launch Entry
-# -----------------------------------------------------------------------------
-
 def launch_sm90_dense_fp8(
     x_fp8: torch.Tensor,
     w_fp8: torch.Tensor,
@@ -524,8 +501,8 @@ def launch_sm90_dense_fp8(
 
     sa_col, sx_flat = _sm90_sa_views(sx, m_pad, kb)
     sw_flat = sw.contiguous().view(-1)
-    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else _dummy_u16(dev)
-    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else _dummy_u16(dev)
+    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
+    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
     y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
 
     cfg = get_config()
@@ -542,7 +519,7 @@ def launch_sm90_dense_fp8(
         grid_x = tiles_w * splits
         log_stderr(f"sm90.dense route=splitk2 k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
-            _cached_kernel(kname)(
+            get_kernel(kname, 9)(
                 w_fp8, x_fp8, sw_flat, sx_flat, b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 1, 0, 0, 0,
@@ -558,7 +535,7 @@ def launch_sm90_dense_fp8(
         grid_x = tiles_w * splits
         log_stderr(f"sm90.dense route=splitk1 k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
-            _cached_kernel(kname)(
+            get_kernel(kname, 9)(
                 w_fp8, x_fp8, sw_flat, sx_flat, b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 1, 0, 0, 0,
@@ -578,7 +555,7 @@ def launch_sm90_dense_fp8(
         tt_mul, tt_sh1, tt_sh2 = fast_divmod_u32_params(tiles_t)
         log_stderr(f"sm90.dense route=swapab k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
-            _cached_kernel(kname)(
+            get_kernel(kname, 9)(
                 w_fp8, x_fp8, sw_flat, sx_flat, b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 tiles_t, tt_mul, tt_sh1, tt_sh2,
@@ -626,7 +603,7 @@ def launch_sm90_dense_fp8(
 
     log_stderr(f"sm90.dense route=normal k={kname} M={M} N={N} K={K} grid={grid_x} swz={swz_log2}")
     with device_guard(dev):
-        _cached_kernel(kname)(
+        get_kernel(kname, 9)(
             x_fp8, w_fp8, sa_col, sw_flat, b_u16, r_u16, y,
             M, N, K, grid_x, swz_log2,
             grp_tiles, grp_mul, grp_sh1, grp_sh2,
@@ -634,3 +611,91 @@ def launch_sm90_dense_fp8(
             has_bias, has_res, act_code,
         )
     return y
+
+
+class DenseSM90(DenseBase):
+    """Hopper (sm_90a) dense block-FP8 GEMM launcher."""
+
+    def linear_fp8(
+        self,
+        x_fp8: torch.Tensor,
+        w_fp8: torch.Tensor,
+        sx: torch.Tensor,
+        sw: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        residual: Optional[torch.Tensor],
+        has_bias: int,
+        has_res: int,
+        act_code: int,
+        M: int,
+        N: int,
+        K: int,
+    ) -> torch.Tensor:
+        op = "fish_scales_ops::linear_fp8"
+        dev = x_fp8.device
+        if sx.dtype != torch.float32 or sw.dtype != torch.float32:
+            raise ValueError(
+                "linear_fp8 on sm_90 takes FP32 scales from quantize_1x128_fp8 / quantize_128x128_fp8; "
+                f"got sx {sx.dtype} and sw {sw.dtype}. The int32 pre-packed scales are the Blackwell "
+                "(sm_100/103, sm_120/121) layout."
+            )
+        if w_fp8.device != dev or sx.device != dev or sw.device != dev:
+            raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        m_pad = ((M + 3) // 4) * 4
+        n_blocks = (N + 127) // 128
+        k_blocks_in = int(sx.shape[1]) if sx.dim() == 2 else -1
+        if sx.dim() != 2 or int(sx.shape[0]) != m_pad or k_blocks_in != K // 128:
+            raise RuntimeError(f"sx must have shape [{m_pad}, {K // 128}]; got {list(sx.shape)}")
+        if sw.dim() != 2 or int(sw.shape[0]) != n_blocks or int(sw.shape[1]) != k_blocks_in:
+            raise RuntimeError(f"sw must have shape [{n_blocks}, {k_blocks_in}]; got {list(sw.shape)}")
+        return launch_sm90_dense_fp8(
+            x_fp8, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K, self.ctx
+        )
+
+    def linear_qx(
+        self,
+        x_bf16: torch.Tensor,
+        w_fp8: torch.Tensor,
+        sw: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
+        act: int = 0,
+    ) -> torch.Tensor:
+        op = "fish_scales_ops::linear_qx"
+        M, N, K, has_bias, has_res, act_code = self._validate_linear_qx_operands(
+            op, x_bf16, w_fp8, sw, bias, residual, act
+        )
+        dev = x_bf16.device
+        if w_fp8.device != dev or sw.device != dev:
+            raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        x_q, sx = quantize_1x128_contract(x_bf16)
+        return launch_sm90_dense_fp8(
+            x_q, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K, self.ctx
+        )
+
+    def linear_bf16(
+        self,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        M: int,
+        N: int,
+        K: int,
+    ) -> torch.Tensor:
+        op = "fish_scales_ops::linear_bf16"
+        require_bf16_vector_aligned(x, M, K, 4, op, "x")
+        dev = x.device
+        if w.device != dev:
+            raise RuntimeError(f"{op}: x and w must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+        if K % 128 != 0:
+            raise RuntimeError(f"{op}: K must be a multiple of 128 on sm_90; got K={K}")
+        x_q, sx = quantize_1x128_contract(x)
+        w_q, sw = quantize_128x128(w, False)
+        return launch_sm90_dense_fp8(x_q, w_q, sx, sw, None, None, 0, 0, 0, M, N, K, self.ctx)

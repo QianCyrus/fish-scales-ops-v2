@@ -14,7 +14,7 @@ Run under shared GPU lock on GPUs 2 & 3:
     LOCK=/home/locks/gpu.lock
     [ -w /home/locks ] || [ -e "$LOCK" ] || LOCK=/home/aniya/locks/gpu.lock
     flock "$LOCK" ~/bin/gpulock "agy: p2p-comm-bench" --gpus 2,3 -- \
-        env PYTHONPATH=~/fso_v2_wt_p2p_comm/python python3 bench/bench_p2p_comm_5090.py
+        env PYTHONPATH=python python3 bench/bench_p2p_comm_5090.py
 """
 from __future__ import annotations
 

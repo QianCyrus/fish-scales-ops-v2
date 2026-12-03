@@ -41,7 +41,7 @@ All 5 Stage H4 verification suites (`[H4.1]`–`[H4.5]`) **PASSED** on the final
 
 ---
 
-## 4. H200 Full-Stack Performance & Cold-Start Summary (`fso_v2` AOT vs `0.3.0` NVRTC JIT)
+## 4. H200 Full-Stack Performance & Cold-Start Summary (`fish-scales-ops V2` AOT vs `0.3.0` NVRTC JIT)
 
 ### 4.1 Official H200 Bench-Kit (All 13 Steps: 4 Dense + 9 MoE)
 
@@ -56,7 +56,7 @@ All 5 Stage H4 verification suites (`[H4.1]`–`[H4.5]`) **PASSED** on the final
 
 ### 4.2 Post-Hardening Cold-L2 Spot-Check (117-Cubin Final `.so` vs `0.3.0`)
 
-| Cell | `0.3.0` (`us`) | `fso_v2` Hardened (`us`) | Δ vs `0.3.0` | Layer TF (Spec MFU) | Cold-L2 `w_bw` (CF MBU) |
+| Cell | `0.3.0` (`us`) | `fish-scales-ops V2` Hardened (`us`) | Δ vs `0.3.0` | Layer TF (Spec MFU) | Cold-L2 `w_bw` (CF MBU) |
 |---|---:|---:|---:|---:|---:|
 | `fso_30a3 M=1` | 20.09 | **20.10** | `+0.07%` | 3.8 TF (0.2%) | 1878.1 GB/s (45.3%) |
 | `fso_30a3 M=64` | 150.82 | **149.34** | **`-0.98%`** | 32.4 TF (1.6%) | **3949.5 GB/s (95.3%)** |

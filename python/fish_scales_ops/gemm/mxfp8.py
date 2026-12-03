@@ -5,26 +5,33 @@ import dataclasses
 
 import torch
 
-from .._arch import sm_major
 from .._core.config import get_config
-from .._core.device_ctx import current_device_ctx
+from .._core.device_ctx import current_device_ctx, get_device_ctx
 from .._core.loader import get_tuning_table
 from .._core.routing import resolve_force_and_bi
 from .._core.workspace import caching_allocator_upper_bound
 from . import _epilogue
 
 
+def _tensor_sm_major(t=None) -> int:
+    if isinstance(t, torch.Tensor) and t.is_cuda:
+        return get_device_ctx(t.device).sm_major
+    return current_device_ctx().sm_major
+
+
 def _sm_count(device=None) -> int:
     return max(1, current_device_ctx(device).sm_count)
 
 
-def _require_mxfp8_arch() -> None:
-    if sm_major() not in (10, 12):
+def _require_mxfp8_arch(t=None) -> int:
+    major = _tensor_sm_major(t)
+    if major not in (10, 12):
         raise NotImplementedError(
             "linear_mxfp8 / quantize_1x32_fp8 need sm_100/sm_103 (B200/B300) "
             "or sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use "
             "linear_fp8 + quantize_1x128_fp8 / quantize_128x128_fp8."
         )
+    return major
 
 
 _require_sm120 = _require_mxfp8_arch
@@ -58,7 +65,7 @@ def linear_mxfp8(
     residual: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor:
-    _require_mxfp8_arch()
+    major = _require_mxfp8_arch(x_fp8)
     _require_prequant_aligned("linear_mxfp8", "x_fp8", x_fp8)
     _require_prequant_aligned("linear_mxfp8", "sx", sx)
     if x_fp8.numel() > 0:
@@ -76,7 +83,7 @@ def linear_mxfp8(
             residual=residual,
             activation=activation,
         )
-        if sm_major() == 10:
+        if major == 10:
             _epilogue.require("sm100.mxfp8", epilogue, "linear_mxfp8")
         else:
             r = torch.ops.fish_scales_ops.sm120_smallm_rules(
@@ -93,23 +100,25 @@ def linear_mxfp8(
 
 
 def quantize_1x32_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_mxfp8_arch()
+    _require_mxfp8_arch(x)
     return torch.ops.fish_scales_ops.quantize_1x32_packed(x.contiguous(), True)
 
 
 def silu_chunk_mul_quantize_1x32_fp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_mxfp8_arch()
+    _require_mxfp8_arch(gu)
     return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32(gu.contiguous(), True)
 
 
-def _require_grouped_arch() -> None:
-    if sm_major() not in (10, 12):
+def _require_grouped_arch(t=None) -> int:
+    major = _tensor_sm_major(t)
+    if major not in (10, 12):
         raise NotImplementedError(
             "the grouped MXFP8 (MoE) path needs sm_100/sm_103 (B200/B300) or "
             "sm_120/121 (RTX 5090 / RTX PRO 6000). On sm_90 (Hopper) use the "
             "block-FP8 grouped surface (linear_fp8_grouped_masked / "
             "moe_layer_fp8_sm90) — Hopper has no MXFP8 hardware."
         )
+    return major
 
 
 _require_sm120_grouped = _require_grouped_arch
@@ -126,7 +135,7 @@ def linear_mxfp8_grouped_masked(
     slot_to_expert: torch.Tensor | None = None,
     problem_shapes: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    _require_grouped_arch()
+    _require_grouped_arch(a_fp8)
     return torch.ops.fish_scales_ops.linear_mxfp8_grouped_masked(
         a_fp8, w_fp8, sa, sw, masked_m, expected_m, max_active_groups, slot_to_expert, problem_shapes
     )
@@ -143,10 +152,11 @@ def linear_mxfp8_grouped_masked_swiglu(
     slot_to_expert: torch.Tensor | None = None,
     problem_shapes: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if sm_major() not in (10, 12):
+    major = _tensor_sm_major(a_fp8)
+    if major not in (10, 12):
         raise NotImplementedError(
             f"linear_mxfp8_grouped_masked_swiglu needs sm_100/sm_103 (B200 / B300) or sm_120/121; this device "
-            f"is sm_{sm_major()}0, which has no MXFP8 hardware. On sm_90 use the block-FP8 grouped surface."
+            f"is sm_{major}0, which has no MXFP8 hardware. On sm_90 use the block-FP8 grouped surface."
         )
     return torch.ops.fish_scales_ops.linear_mxfp8_grouped_masked_swiglu(
         a_fp8, w13_fp8, sa, sw13, masked_m, expected_m, max_active_groups, slot_to_expert, problem_shapes
@@ -227,10 +237,11 @@ def interleave_w13_fp8(
     w13_fp8: torch.Tensor,
     sw13: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if sm_major() not in (10, 12):
+    major = _tensor_sm_major(w13_fp8)
+    if major not in (10, 12):
         raise NotImplementedError(
             f"interleave_w13_fp8 targets the fused FC1 weight layout of sm_100/sm_103 and sm_120/121; "
-            f"this device is sm_{sm_major()}0, which has no fused FC1 and no use for the interleaved order."
+            f"this device is sm_{major}0, which has no fused FC1 and no use for the interleaved order."
         )
     if w13_fp8.dim() != 3:
         raise ValueError("w13_fp8 must be [G, 2*I, K]")
@@ -246,7 +257,7 @@ def interleave_w13_fp8(
     perm = _w13_interleave_perm(two_inter, w13_fp8.device)
     w_out = w13_fp8.index_select(1, perm).contiguous()
 
-    if sm_major() == 12:
+    if major == 12:
         s_out = sw13.reshape(g, num_kp, two_inter).index_select(2, perm.to(sw13.device)).contiguous()
         return w_out, s_out.reshape(sw13.shape)
 
@@ -259,7 +270,7 @@ def interleave_w13_fp8(
 
 
 def _ue8m0_scale_handle(sf: torch.Tensor, row_perm: torch.Tensor | None = None) -> torch.Tensor:
-    _require_grouped_arch()
+    major = _require_grouped_arch(sf)
     if sf.dtype != torch.uint8 or sf.dim() != 3 or int(sf.shape[2]) % 4 != 0:
         raise ValueError(
             f"_ue8m0_scale_handle: sf must be uint8 [G, N, K/32] with K % 128 == 0, got {sf.dtype} {list(sf.shape)}"
@@ -271,7 +282,7 @@ def _ue8m0_scale_handle(sf: torch.Tensor, row_perm: torch.Tensor | None = None) 
     words = s.view(torch.int32)
     if row_perm is not None:
         words = words.index_select(1, row_perm.to(device=words.device, dtype=torch.long))
-    if sm_major() == 12:
+    if major == 12:
         return words.transpose(1, 2).contiguous()
     n_pad = (n + 127) // 128 * 128
     out = torch.zeros(g, n_pad * kb, dtype=torch.int32, device=sf.device)
@@ -287,7 +298,7 @@ def quantize_1x32_grouped_gather_fp8(
     num_groups: int,
     m_cap: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_grouped_arch()
+    _require_grouped_arch(x)
     return torch.ops.fish_scales_ops.quantize_1x32_grouped_gather(
         x.contiguous(), slot_of_flat, topk, num_groups, m_cap, True
     )
@@ -298,19 +309,24 @@ def silu_chunk_mul_quantize_1x32_grouped_fp8(
     slot_of_flat: torch.Tensor,
     pairwise: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_grouped_arch()
-    if pairwise and sm_major() not in (10, 12):
+    major = _require_grouped_arch(gu)
+    if pairwise and major not in (10, 12):
         raise NotImplementedError(
             f"silu_chunk_mul_quantize_1x32_grouped_fp8(pairwise=True) targets the interleaved gate_up "
             f"layout of the architectures that have a fused FC1 (sm_100/sm_103 and sm_120/121); this "
-            f"device is sm_{sm_major()}0."
+            f"device is sm_{major}0."
         )
     return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, pairwise)
 
 
-def moe_layer_fused_combine_engages_sm120(m: int, topk: int, hidden: int) -> bool:
-    slab_bytes = int(get_tuning_table()["host_family_select"]["fused_combine_slab_bytes"])
+def _fused_combine_engages(m: int, topk: int, hidden: int, arch_major: int | None) -> bool:
+    maj = arch_major if arch_major in (9, 10, 12) else None
+    slab_bytes = int(get_tuning_table(maj)["host_family_select"]["fused_combine_slab_bytes"])
     return m * topk * hidden * 2 >= slab_bytes
+
+
+def moe_layer_fused_combine_engages_sm120(m: int, topk: int, hidden: int) -> bool:
+    return _fused_combine_engages(m, topk, hidden, current_device_ctx().sm_major)
 
 
 def linear_mxfp8_grouped_masked_combine(
@@ -325,10 +341,10 @@ def linear_mxfp8_grouped_masked_combine(
     expected_m: int,
     max_active_groups: int = 0,
 ) -> torch.Tensor:
-    _require_grouped_arch()
-    if sm_major() != 12:
+    major = _require_grouped_arch(a_fp8)
+    if major != 12:
         raise NotImplementedError(
-            f"linear_mxfp8_grouped_masked_combine is the sm_120/121 fused-combine FC2; this device is sm_{sm_major()}0."
+            f"linear_mxfp8_grouped_masked_combine is the sm_120/121 fused-combine FC2; this device is sm_{major}0."
         )
     return torch.ops.fish_scales_ops.linear_mxfp8_grouped_masked_combine(
         a_fp8, w2_fp8, sa, sw2, masked_m, row_map, weight_of_slot, out, int(expected_m), int(max_active_groups)
@@ -344,7 +360,7 @@ def quantize_1x32_grouped_gather_out_fp8(
     x_q: torch.Tensor,
     packed: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_grouped_arch()
+    _require_grouped_arch(x)
     torch.ops.fish_scales_ops.quantize_1x32_grouped_gather_out(
         x.contiguous(), slot_of_flat, int(topk), int(num_groups), int(m_cap), True, x_q, packed
     )
@@ -358,12 +374,12 @@ def silu_chunk_mul_quantize_1x32_grouped_out_fp8(
     sd: torch.Tensor,
     pairwise: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_grouped_arch()
-    if pairwise and sm_major() not in (10, 12):
+    major = _require_grouped_arch(gu)
+    if pairwise and major not in (10, 12):
         raise NotImplementedError(
             f"silu_chunk_mul_quantize_1x32_grouped_out_fp8(pairwise=True) targets the interleaved gate_up "
             f"layout of the architectures that have a fused FC1 (sm_100/sm_103 and sm_120/121); this "
-            f"device is sm_{sm_major()}0."
+            f"device is sm_{major}0."
         )
     torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, pairwise, dq, sd)
     return dq, sd
@@ -387,7 +403,7 @@ def linear_mxfp8_grouped_compact(
     slot_sched: torch.Tensor | None = None,
     slot_tiles: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    _require_grouped_arch()
+    _require_grouped_arch(a_fp8)
     torch.ops.fish_scales_ops.linear_mxfp8_grouped_compact(
         a_fp8, w_fp8, sa, sw, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups),
         slot_to_expert, problem_shapes, ptr_arrays, d, slot_sched, slot_tiles,
@@ -414,7 +430,7 @@ def linear_mxfp8_grouped_compact_swiglu(
     slot_sched: torch.Tensor | None = None,
     slot_tiles: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_grouped_arch()
+    _require_grouped_arch(a_fp8)
     torch.ops.fish_scales_ops.linear_mxfp8_grouped_compact_swiglu(
         a_fp8, w13_fp8, sa, sw13, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups),
         slot_to_expert, problem_shapes, ptr_arrays, dq, sd, slot_sched, slot_tiles,
@@ -436,10 +452,10 @@ def linear_mxfp8_grouped_compact_combine(
     max_active_groups: int,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    _require_grouped_arch()
-    if sm_major() != 12:
+    major = _require_grouped_arch(a_fp8)
+    if major != 12:
         raise NotImplementedError(
-            f"linear_mxfp8_grouped_compact_combine is the sm_120/121 fused-combine FC2; this device is sm_{sm_major()}0."
+            f"linear_mxfp8_grouped_compact_combine is the sm_120/121 fused-combine FC2; this device is sm_{major}0."
         )
     torch.ops.fish_scales_ops.linear_mxfp8_grouped_compact_combine(
         a_fp8, w2_fp8, sa, sw2, masked_m, blk0, row_map, weight_of_slot, int(m_cap), int(expected_m),
@@ -583,24 +599,24 @@ def quantize_moe_weights_1x32_fp8(
     w: torch.Tensor,
     w13_interleave: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_grouped_arch()
+    major = _require_grouped_arch(w)
     if w.dim() != 3:
         raise ValueError("w must be [G, N, K]")
     G, N, K = w.shape
     if N % 128 != 0 or K % 128 != 0:
         raise ValueError("N and K must be multiples of 128")
     if w13_interleave:
-        if sm_major() not in (10, 12):
+        if major not in (10, 12):
             raise NotImplementedError(
                 f"quantize_moe_weights_1x32_fp8(w13_interleave=True) targets the fused FC1 of sm_100/sm_103 and "
-                f"sm_120/121; this device is sm_{sm_major()}0, which has no fused FC1."
+                f"sm_120/121; this device is sm_{major}0, which has no fused FC1."
             )
         if (N // 2) % 128 != 0:
             raise ValueError("w13_interleave needs N = 2*I with I a multiple of 128")
         w = w.index_select(1, _w13_interleave_perm(N, w.device))
     kp = K // 128
     w_fp8 = torch.empty(G, N, K, device=w.device, dtype=torch.float8_e4m3fn)
-    if sm_major() == 10:
+    if major == 10:
         sw = torch.empty(G, N * kp, device=w.device, dtype=torch.int32)
         for g in range(G):
             q, s = torch.ops.fish_scales_ops.quantize_1x32_packed(w[g].contiguous(), True)
@@ -677,8 +693,10 @@ def _compact_tiles_cap(pairs: int, num_groups: int) -> int:
 def _mxfp8_layer_plan(
     m: int, topk: int, num_experts: int, n_w: int, hidden_size: int, inter: int,
     w13_interleaved: bool, fused_combine: bool,
+    arch_major: int | None = None,
 ) -> _Mxfp8LayerPlan:
     ops = torch.ops.fish_scales_ops
+    major = arch_major if arch_major is not None else current_device_ctx().sm_major
     m_cap = (m + 3) // 4 * 4
     rows = m * topk
     expected_m = max(1, (rows + num_experts - 1) // num_experts)
@@ -689,7 +707,7 @@ def _mxfp8_layer_plan(
         ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, expected_m)
     )
     want_slots = want_ps_fc1 = want_ps_fc2 = scatter = fused_slot = False
-    if sm_major() == 10:
+    if major == 10:
         slot_fc1 = bool(
             ops.mxfp8_grouped_slot_possible(
                 m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, expected_m
@@ -716,8 +734,9 @@ def _mxfp8_layer_plan(
             and cfg.moe_slot_fused and slot_fc1 and slot_fc2
         )
     else:
-        bi, _ = resolve_force_and_bi(get_tuning_table()["families"]["moe_grouped"], arch_major=sm_major())
-        scatter = (bi == 0) and bool(fused_combine) and moe_layer_fused_combine_engages_sm120(m, topk, hidden_size)
+        maj_tbl = major if major in (9, 10, 12) else None
+        bi, _ = resolve_force_and_bi(get_tuning_table(maj_tbl)["families"]["moe_grouped"], arch_major=major)
+        scatter = (bi == 0) and bool(fused_combine) and _fused_combine_engages(m, topk, hidden_size, major)
     num_blocks = moe_compact_num_blocks(m, topk, num_experts) if compact else 0
     r = 128 * (num_blocks + 1) if compact else 0
     want_tiles = bool(compact and want_slots and m_cap > _SLOT_TOKEN_TILE)
@@ -727,8 +746,12 @@ def _mxfp8_layer_plan(
     )
 
 
-def _mxfp8_plan_bytes(plan: _Mxfp8LayerPlan, m: int, topk: int, num_experts: int, hidden: int, inter: int) -> int:
+def _mxfp8_plan_bytes(
+    plan: _Mxfp8LayerPlan, m: int, topk: int, num_experts: int, hidden: int, inter: int,
+    arch_major: int | None = None,
+) -> int:
     a = caching_allocator_upper_bound
+    major = arch_major if arch_major is not None else current_device_ctx().sm_major
     if plan.compact:
         g, r = num_experts, plan.rows
         n_ps = int(plan.want_ps_fc1) + int(plan.want_ps_fc2)
@@ -750,7 +773,7 @@ def _mxfp8_plan_bytes(plan: _Mxfp8LayerPlan, m: int, topk: int, num_experts: int
         total += a(2 * m * hidden)
         return total
     g, mc = num_experts, plan.m_cap
-    m_sf = (mc + 127) // 128 * 128 if sm_major() == 10 else mc
+    m_sf = (mc + 127) // 128 * 128 if major == 10 else mc
     total = a(4 * g) + a(4 * g * mc) + a(4 * m * topk)
     if plan.want_slots:
         total += a(4 * g)
@@ -779,7 +802,7 @@ def moe_layer_transient_bytes_mxfp8(
     w13_interleaved: bool,
     fused_combine: bool = False,
 ) -> int:
-    _require_grouped_arch()
+    major = _require_grouped_arch()
     for name, v in (("tokens", tokens), ("num_experts", num_experts), ("topk", topk), ("hidden", hidden), ("inter", inter)):
         if not isinstance(v, int) or isinstance(v, bool) or v < 0:
             raise ValueError(f"moe_layer_transient_bytes_mxfp8: {name} must be a non-negative int, got {v!r}")
@@ -790,8 +813,10 @@ def moe_layer_transient_bytes_mxfp8(
             "moe_layer_transient_bytes_mxfp8: needs num_experts >= 1, topk >= 1 and hidden and inter "
             f"multiples of 128, got num_experts={num_experts}, topk={topk}, hidden={hidden}, inter={inter}"
         )
-    plan = _mxfp8_layer_plan(tokens, topk, num_experts, 2 * inter, hidden, inter, w13_interleaved, fused_combine)
-    return _mxfp8_plan_bytes(plan, tokens, topk, num_experts, hidden, inter)
+    plan = _mxfp8_layer_plan(
+        tokens, topk, num_experts, 2 * inter, hidden, inter, w13_interleaved, fused_combine, arch_major=major
+    )
+    return _mxfp8_plan_bytes(plan, tokens, topk, num_experts, hidden, inter, arch_major=major)
 
 
 def _moe_layer_mxfp8_compact(
@@ -807,7 +832,7 @@ def _moe_layer_mxfp8_compact(
     inter = int(w2_fp8.shape[2])
     r = plan.rows
     dev = hidden.device
-    sm100 = sm_major() == 10
+    sm100 = _tensor_sm_major(hidden) == 10
     fp8 = torch.float8_e4m3fn
 
     def scale_shape(k: int) -> tuple[int, ...]:
@@ -931,7 +956,10 @@ def _moe_layer_mxfp8(
     n_w = int(w13_fp8.shape[1])
     hidden_size = int(hidden.shape[1])
     inter = int(w2_fp8.shape[2])
-    plan = _mxfp8_layer_plan(m, topk, num_experts, n_w, hidden_size, inter, w13_interleaved, fused_combine)
+    major = _tensor_sm_major(hidden)
+    plan = _mxfp8_layer_plan(
+        m, topk, num_experts, n_w, hidden_size, inter, w13_interleaved, fused_combine, arch_major=major
+    )
     if plan.compact:
         return _moe_layer_mxfp8_compact(
             hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan,
@@ -940,7 +968,7 @@ def _moe_layer_mxfp8(
     slot_to_expert = None
     ps_fc1 = None
     ps_fc2 = None
-    if sm_major() == 10:
+    if major == 10:
         nk = (
             ([n_w, hidden_size] if plan.want_ps_fc1 else [])
             + ([hidden_size, inter] if plan.want_ps_fc2 else [])
@@ -1009,10 +1037,10 @@ def moe_layer_mxfp8_sm120(
     w13_interleaved: bool = False,
     fused_combine: bool = False,
 ) -> torch.Tensor:
-    _require_grouped_arch()
-    if sm_major() != 12:
+    major = _require_grouped_arch(hidden)
+    if major != 12:
         raise NotImplementedError(
-            f"moe_layer_mxfp8_sm120 is the sm_120/121 grouped MXFP8 MoE layer; this device is sm_{sm_major()}0."
+            f"moe_layer_mxfp8_sm120 is the sm_120/121 grouped MXFP8 MoE layer; this device is sm_{major}0."
         )
     if hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
         raise ValueError("hidden must be bf16 [M, HIDDEN]")
@@ -1092,10 +1120,10 @@ def moe_block_mxfp8_sm120(
     overlap_shared: bool | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    _require_grouped_arch()
-    if sm_major() != 12:
+    major = _require_grouped_arch(hidden)
+    if major != 12:
         raise NotImplementedError(
-            f"moe_block_mxfp8_sm120 is the sm_120/121 MoE block; this device is sm_{sm_major()}0."
+            f"moe_block_mxfp8_sm120 is the sm_120/121 MoE block; this device is sm_{major}0."
         )
     if hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
         raise ValueError("hidden must be bf16 [M, HIDDEN]")

@@ -1,4 +1,4 @@
-# Adversarial Kernel & Verifier Hack-Audit Report — H200 (`sm_90a`)
+# Adversarial Kernel & Verifier Hack-Audit Report — `fish-scales-ops (V2)` H200 (`sm_90a`)
 
 - **Target Worktree**: `/Users/aniya/agy_fso/fso_v2_wt_h200_h0_poc` (branch `h200-h2-dense`, `HEAD` = `09d8f06` + uncommitted H2 Round 5b dense changes, 97 AOT `sm_90a` cubins)
 - **Baseline Compared**: `fish-scales-ops 0.3.0` (`aniya-dev:~/fish-scales-ops/python`) + independent FP64 / FP32 references

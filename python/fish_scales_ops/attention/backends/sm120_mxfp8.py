@@ -24,32 +24,21 @@ def mxfp8_fwd(
     causal: bool = False,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    _require_sm120("mxfp8_fwd")
-    assert q_fp8.dtype == torch.float8_e4m3fn, "q_fp8 must be float8_e4m3fn"
-    assert k_fp8.dtype == torch.float8_e4m3fn, "k_fp8 must be float8_e4m3fn"
-    assert v_fp8.dtype == torch.float8_e4m3fn, "v_fp8 must be float8_e4m3fn"
-    assert q_scales.dtype == torch.uint8 and k_scales.dtype == torch.uint8
-    assert v_scales.dtype == torch.uint8
-
-    B, Sq, H_q, D = q_fp8.shape
-    Sk = k_fp8.size(1)
-    H_kv = k_fp8.size(2)
-    assert k_fp8.shape == (B, Sk, H_kv, D), "K must be [B,Sk,H_kv,D]"
-    assert v_fp8.shape == (B, D, H_kv, Sk), "V must be [B,D,H_kv,Sk] (pre-transposed)"
-    assert H_q % H_kv == 0, f"H_q ({H_q}) must be a multiple of H_kv ({H_kv}) for GQA"
-    if D not in _BC_BY_D:
-        raise RuntimeError(f"SM120 MXFP8 kernel supports head_dim in {sorted(_BC_BY_D)} (got D={D})")
-    bc = _BC_BY_D[D]
-    assert Sq % 64 == 0 and Sk % bc == 0, f"D={D} requires Sq%64==0 and Sk%{bc}==0 (got Sq={Sq}, Sk={Sk})"
-
+    _require_sm120("mxfp8_fwd", q_fp8)
     if softmax_scale is None:
-        softmax_scale = 1.0 / math.sqrt(D)
+        if q_fp8.dim() != 4:
+            raise RuntimeError("q/k/v must be 4D")
+        softmax_scale = 1.0 / math.sqrt(int(q_fp8.size(3)))
 
     o = torch.ops.fish_scales_ops.mxfp8_attn_fwd(
-        q_fp8.contiguous(), q_scales.contiguous(),
-        k_fp8.contiguous(), k_scales.contiguous(),
-        v_fp8.contiguous(), v_scales.contiguous(),
-        float(softmax_scale), bool(causal),
+        q_fp8,
+        q_scales,
+        k_fp8,
+        k_scales,
+        v_fp8,
+        v_scales,
+        float(softmax_scale),
+        bool(causal),
     )
     if out is not None:
         out.copy_(o)

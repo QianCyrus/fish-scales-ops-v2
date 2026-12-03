@@ -1,4 +1,4 @@
-"""AOT kernel manifest for fso_v2 (RTX 5090 / sm_120a).
+"""AOT kernel manifest for fish-scales-ops V2 (RTX 5090 / sm_120a).
 
 Each entry declares:
 - name: exported TVM-FFI C symbol name in libfso_kernels_sm120a.so

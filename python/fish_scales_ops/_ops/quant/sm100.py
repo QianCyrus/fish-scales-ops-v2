@@ -1,0 +1,247 @@
+"""Blackwell datacenter (sm_100 / sm_103) quantization & scale-repack backend."""
+from __future__ import annotations
+
+import torch
+
+from ..._core.device_ctx import device_guard
+from ..._core.loader import get_kernel
+from ..._core.routing import quant_gather_scatter_mode
+from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid
+
+
+class QuantSM100(QuantBase):
+    """Blackwell datacenter (sm_100f / sm_103a) MXFP8 & BSFP8 quantization backend."""
+
+    _ARCH_SUFFIX: str = "sm100"
+
+    def _launch_1x32_packed(
+        self,
+        wide_kname: str,
+        narrow_kname: str,
+        inp: torch.Tensor,
+        x_q: torch.Tensor,
+        M: int,
+        k_or_inter: int,
+        use_ue8m0: bool,
+    ) -> torch.Tensor:
+        k_blocks_out = k_or_inter >> 7
+        m_pad = (M + 127) & ~127
+        dev = inp.device
+        packed = torch.empty((m_pad * k_blocks_out,), dtype=torch.int32, device=dev)
+        if M > 0:
+            if use_ue8m0 and (inp.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0:
+                grid_x = ((m_pad * k_blocks_out * 8) + 255) >> 8
+                with device_guard(dev):
+                    get_kernel(wide_kname, 10)(
+                        inp.view(-1).view(torch.uint32),
+                        x_q.view(-1).view(torch.uint32),
+                        packed,
+                        M,
+                        k_or_inter,
+                        m_pad,
+                        1 if use_ue8m0 else 0,
+                        grid_x,
+                        self.pdl,
+                    )
+            else:
+                iters = 2 if ((k_blocks_out & 1) == 0) else 1
+                grid_x = fast_grid(m_pad * (k_blocks_out // iters), self.flat_cap, self.stride_cap)
+                with device_guard(dev):
+                    get_kernel(narrow_kname, 10)(
+                        inp.view(-1).view(torch.int64),
+                        x_q.view(-1).view(torch.int32),
+                        packed,
+                        M,
+                        k_or_inter,
+                        m_pad,
+                        1 if use_ue8m0 else 0,
+                        iters,
+                        grid_x,
+                        self.pdl,
+                    )
+        return packed
+
+    def quantize_1x32_packed(
+        self,
+        x_c: torch.Tensor,
+        M: int,
+        K: int,
+        out_shape: torch.Size | tuple[int, ...],
+        use_ue8m0: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_q = torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=x_c.device)
+        packed = self._launch_1x32_packed(
+            "quantize_1x32_packed_wide_sm100",
+            "quantize_1x32_packed_narrow_sm100",
+            x_c,
+            x_q,
+            M,
+            K,
+            use_ue8m0,
+        )
+        return x_q, packed
+
+    def silu_chunk_mul_quantize_1x32(
+        self,
+        gu_c: torch.Tensor,
+        M: int,
+        inter: int,
+        out_shape: tuple[int, ...],
+        use_ue8m0: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_q = torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=gu_c.device)
+        packed = self._launch_1x32_packed(
+            "silu_chunk_mul_quantize_1x32_wide_sm100",
+            "silu_chunk_mul_quantize_1x32_narrow_sm100",
+            gu_c,
+            x_q,
+            M,
+            inter,
+            use_ue8m0,
+        )
+        return x_q, packed
+
+    def quantize_1x128_packed(self, x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        dev = x.device
+        K = x.size(-1)
+        M = x.size(0) if x.dim() == 2 else (x.numel() // K)
+        k_blocks_in = K >> 7
+        k_words = (k_blocks_in + 3) >> 2
+        x_q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev)
+
+        m_pad128 = (M + 127) & ~127
+        packed = torch.empty((m_pad128 * k_blocks_in,), dtype=torch.int32, device=dev)
+        if M > 0:
+            x_use = x if ((x.data_ptr() & 7) == 0) else x.clone()
+            bf16_floor = 0 if ((K & 511) == 0) else 1
+            grid_x = fast_grid(m_pad128 * k_words, self.flat_cap, self.stride_cap)
+            with device_guard(dev):
+                get_kernel("quantize_1x128_packed_sm100", 10)(
+                    x_use.view(-1).view(torch.int64),
+                    x_q.view(-1).view(torch.int32),
+                    packed,
+                    M,
+                    K,
+                    m_pad128,
+                    1 if use_ue8m0 else 0,
+                    bf16_floor,
+                    grid_x,
+                    self.pdl,
+                )
+        return x_q, packed
+
+    def repack_fp8_act_scales(self, sx_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
+        m_pad = int(sx_f32.shape[0])
+        k_blocks_in = int(sx_f32.shape[1])
+        if m_pad % 4 != 0:
+            raise RuntimeError("sx_f32.size(0) must be a multiple of 4")
+        if check:
+            check_scales_are_ue8m0(sx_f32, "repack_fp8_act_scales: activation scales")
+
+        m_pad128 = ceil_div(m_pad, 128) * 128
+        packed = torch.empty((m_pad128 * k_blocks_in,), dtype=torch.int32, device=sx_f32.device)
+        if m_pad128 > 0 and k_blocks_in > 0:
+            total = m_pad128 * k_blocks_in
+            grid_x = min(ceil_div(total, 256), self.sm_count * 24)
+            fn = get_kernel("repack_ue8m0_1x128_atom_sm100", 10)
+            with device_guard(sx_f32.device):
+                fn(
+                    packed,
+                    sx_f32.contiguous().reshape(-1),
+                    m_pad,
+                    m_pad,
+                    m_pad128,
+                    k_blocks_in,
+                    grid_x,
+                )
+        return packed
+
+    def repack_fp8_wgt_scales(self, sw_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
+        n_blocks_in = int(sw_f32.shape[0])
+        k_blocks_in = int(sw_f32.shape[1])
+        if check:
+            check_scales_are_ue8m0(sw_f32, "repack_fp8_wgt_scales: weight scales")
+
+        n = n_blocks_in * 128
+        packed = torch.empty((n * k_blocks_in,), dtype=torch.int32, device=sw_f32.device)
+        if n > 0 and k_blocks_in > 0:
+            total = n * k_blocks_in
+            grid_x = min(ceil_div(total, 256), self.sm_count * 24)
+            fn = get_kernel("repack_ue8m0_128x128_atom_sm100", 10)
+            with device_guard(sw_f32.device):
+                fn(
+                    packed,
+                    sw_f32.contiguous().reshape(-1),
+                    n,
+                    n_blocks_in,
+                    n,
+                    k_blocks_in,
+                    grid_x,
+                )
+        return packed
+
+    def alloc_grouped_gather_outputs(
+        self,
+        num_groups: int,
+        m_cap: int,
+        K: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kp = K // 128
+        x_q = torch.empty((num_groups, m_cap, K), dtype=torch.float8_e4m3fn, device=device)
+        m_cap_pad128 = ceil_div(m_cap, 128) * 128
+        packed = torch.zeros((num_groups, m_cap_pad128 * kp), dtype=torch.int32, device=device)
+        return x_q, packed
+
+    def _launch_grouped_gather_fast(
+        self,
+        x: torch.Tensor,
+        slot_of_flat: torch.Tensor,
+        n_pairs: int,
+        M: int,
+        topk: int,
+        num_groups: int,
+        m_cap: int,
+        K: int,
+        num_kp: int,
+        use_ue8m0: bool,
+        x_q: torch.Tensor,
+        packed: torch.Tensor,
+    ) -> bool:
+        if not (use_ue8m0 and (x.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0):
+            return False
+        scatter_mode = quant_gather_scatter_mode(M, topk, num_kp, self.ctx, warps_per_cta=32)
+        work_groups = (M * num_kp) if scatter_mode else (n_pairs * num_kp)
+        ctas = max(1, (work_groups + 15) >> 4)
+        grid_x = min(ctas, self.sm_count * 32)
+        fn = get_kernel("quantize_1x32_grouped_gather_wide_sm100", 10)
+        with device_guard(x.device):
+            fn(
+                x.view(-1).view(torch.uint32),
+                slot_of_flat.reshape(-1),
+                x_q.view(-1).view(torch.uint32),
+                packed.reshape(-1),
+                n_pairs,
+                M,
+                topk,
+                num_groups,
+                m_cap,
+                K,
+                scatter_mode,
+                grid_x,
+                self.pdl,
+            )
+        return True
+
+    def alloc_silu_grouped_outputs(
+        self,
+        G: int,
+        m_cap: int,
+        inter: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kp = inter // 128
+        dq = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=device)
+        m_cap_pad128 = ceil_div(m_cap, 128) * 128
+        sd = torch.zeros((G, m_cap_pad128 * kp), dtype=torch.int32, device=device)
+        return dq, sd

@@ -1,10 +1,10 @@
-"""Stage B1 verification: bit-exact parity + CUDA-Graph HBM3e MBU benchmark (0.3.0 vs fso_v2 on B300).
+"""Stage B1 verification: bit-exact parity + CUDA-Graph HBM3e MBU benchmark (0.3.0 vs fish-scales-ops V2 on B300).
 
 Usage (run under gpulock on B300):
   1. Generate 0.3.0 reference outputs + timings:
        PYTHONPATH=~/fish-scales-ops/python python3 -u tools/verify_b1_sm100.py --mode ref --out /tmp/b1_ref.pt
-  2. Verify fso_v2 bit-exact parity + A/B MBU benchmark:
-       PYTHONPATH=~/fso_v2_b300/python python3 -u tools/verify_b1_sm100.py --mode check --ref /tmp/b1_ref.pt
+  2. Verify fish-scales-ops V2 bit-exact parity + A/B MBU benchmark:
+       PYTHONPATH=python python3 -u tools/verify_b1_sm100.py --mode check --ref /tmp/b1_ref.pt
 """
 from __future__ import annotations
 
@@ -391,7 +391,7 @@ def main():
                 failed.append(k)
         total = passed + len(failed)
         print(f"\n[verify_b1] PARITY: {passed}/{total} PASSED (all quant/repack/gather/silu/combine/routing-meta BIT-EXACT; topk_w <= 1e-6), {len(failed)} FAILED")
-        print("\n[verify_b1] CUDA-GRAPH HBM3e MBU & LATENCY (0.3.0 vs fso_v2):")
+        print("\n[verify_b1] CUDA-GRAPH HBM3e MBU & LATENCY (0.3.0 vs fish-scales-ops V2):")
         print(f"  {'case':20s} | {'0.3.0 us':>9s} | {'v2 us':>9s} | {'speedup':>8s} | {'0.3.0 TB/s':>10s} | {'v2 TB/s':>9s} | {'v2 MBU':>7s}")
         for k, rv in ref_bench.items():
             vv = bench[k]

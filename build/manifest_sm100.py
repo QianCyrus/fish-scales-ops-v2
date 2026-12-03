@@ -1,4 +1,4 @@
-"""AOT kernel manifest for fso_v2 on Blackwell datacenter (B200/B300, sm_100f / sm_103a).
+"""AOT kernel manifest for fish-scales-ops V2 on Blackwell datacenter (B200/B300, sm_100f / sm_103a).
 
 Stage B1: Complete SM100 quantization, scale-repack (1-D Sm1xx atom layout), and
 MoE glue (router top-k, masked/compact routing with SM100 slot_sched, sorted, combine).

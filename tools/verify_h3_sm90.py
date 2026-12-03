@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive Stage H3 live H200 (sm_90a) verifier for fso_v2 MoE grouped FP8 ops.
+"""Comprehensive Stage H3 live H200 (sm_90a) verifier for fish-scales-ops (V2) MoE grouped FP8 ops.
 
 Runs:
   [H3.1] All 11 frozen contracts/0.3.0/tests/ sm_90 MoE contract suites:

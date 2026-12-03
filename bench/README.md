@@ -1,6 +1,6 @@
 # RTX 5090 (`sm_120`) MFU & Cold-DRAM MBU Benchmark Kit
 
-Production benchmark and A/B diff suite for comparing `fso_v2` against `fish-scales-ops 0.3.0` on NVIDIA GeForce RTX 5090 (`sm_120`, 170 SMs).
+Production benchmark and A/B diff suite for comparing `fish-scales-ops` (`V2`) against `fish-scales-ops 0.3.0` on NVIDIA GeForce RTX 5090 (`sm_120`, 170 SMs).
 
 ## Reference Ceilings & Measurement Rigor
 
@@ -15,7 +15,7 @@ Production benchmark and A/B diff suite for comparing `fso_v2` against `fish-sca
 2. **Strict L2-Hot Separation (`--l2-hot`)**: runs single-copy (`R = 1`) CUDA Graph replay and **always** records `mbu_pct_dram: null` (rendered as `—` in `perf_report.py`), so L2-resident bandwidth is never misreported as GDDR7 DRAM MBU.
 3. **Post-Timing CUDA Graph Replay Verification (`--verify-replay`)**: after timing completes, mutates captured input buffers **in-place** with fresh random data (including MoE `topk_ids` and `topk_w`), replays the exact same captured graph, asserts the output genuinely changed (defeating cached-output / stale-pointer bugs), and asserts strict elementwise parity against fresh eager execution.
 4. **Live SM Clock Sampling**: samples `nvidia-smi --query-gpu=clocks.sm` during every cell's timed replay window and records median `sm_clock_mhz`; `perf_report.py diff` warns if median base vs candidate SM clock drifts by `> 30 MHz`.
-5. **Subprocess Isolation & Strict `--fso-path` Pinning**: every cell runs in a fresh worker process with `PYTHONPATH=<fso-path>` and verifies `fish_scales_ops.__file__` resolves under `--fso-path`. Works identically on `/home/aniya/fso_v2/python` and `/home/aniya/fso-030-kit/python`.
+5. **Subprocess Isolation & Strict `--fso-path` Pinning**: every cell runs in a fresh worker process with `PYTHONPATH=<fso-path>` and verifies `fish_scales_ops.__file__` resolves under `--fso-path`. Works identically on `fish-scales-ops V2` (`./python`) and `0.3.0` (`/home/aniya/fso-030-kit/python`).
 
 ---
 
@@ -41,13 +41,13 @@ flock "$LOCK" ~/bin/gpulock "bench-fso-030" --gpus 2 -- \
   --out /tmp/sm120_030.jsonl
 ```
 
-### 3. Benchmark `fso_v2` Candidate (same protocol, identical cells)
+### 3. Benchmark `fish-scales-ops` V2 Candidate (same protocol, identical cells)
 
 ```bash
 LOCK=/home/locks/gpu.lock; [ -w /home/locks ] || [ -e "$LOCK" ] || LOCK=/home/aniya/locks/gpu.lock
 flock "$LOCK" ~/bin/gpulock "bench-fso-v2" --gpus 2 -- \
   /home/aniya/issue6/rootfs/opt/venv/bin/python bench/run_perf_sm120.py \
-  --fso-path /home/aniya/fso_v2/python \
+  --fso-path ./python \
   --suites quant,dense,moe,attention,cubic \
   --cold-dram --verify-replay \
   --out /tmp/sm120_v2.jsonl
@@ -58,7 +58,7 @@ To record **both** cold-DRAM and L2-hot graph numbers in one pass (including `40
 ```bash
 flock "$LOCK" ~/bin/gpulock "bench-fso-v2-both" --gpus 2 -- \
   /home/aniya/issue6/rootfs/opt/venv/bin/python bench/run_perf_sm120.py \
-  --fso-path /home/aniya/fso_v2/python \
+  --fso-path ./python \
   --suites quant,dense,moe,attention,cubic \
   --cold-dram --l2-hot --verify-replay \
   --out /tmp/sm120_v2_both.jsonl
@@ -70,7 +70,7 @@ flock "$LOCK" ~/bin/gpulock "bench-fso-v2-both" --gpus 2 -- \
 # Single-run summary
 python3 bench/perf_report.py summary /tmp/sm120_v2.jsonl --markdown
 
-# Side-by-side 0.3.0 vs fso_v2 GitHub Markdown diff with per-suite geomeans
+# Side-by-side 0.3.0 vs fish-scales-ops V2 GitHub Markdown diff with per-suite geomeans
 python3 bench/perf_report.py diff /tmp/sm120_030.jsonl /tmp/sm120_v2.jsonl --markdown
 
 # Filter to one suite or cold_dram regime only, with CI regression gate (>= 0.98x)

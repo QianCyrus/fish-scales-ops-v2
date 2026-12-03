@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""H0 Toolchain & Performance PoC for fso_v2 on NVIDIA H200 (sm_90a).
+"""H0 Toolchain & Performance PoC for fish-scales-ops (V2) on NVIDIA H200 (sm_90a).
 
 Covers all 8 PoC items from Stage 2 Plan §10:
   1. CuTe-DSL FP8 WGMMA (MmaF8Op) + TMA + DeepGEMM promotion (1x128 act, 128x128 wgt,
@@ -3108,7 +3108,7 @@ print('POC8_DIRECT_CAPTURE_OK')
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", choices=("cpu", "gpu"), required=True)
-    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/fso_v2_poc_sm90"))
+    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/fso_poc_sm90"))
     ap.add_argument("--fso030", type=str, default=None)
     args = ap.parse_args()
     if args.stage == "cpu":

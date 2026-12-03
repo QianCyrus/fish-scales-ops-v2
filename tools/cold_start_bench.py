@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cold-start benchmark for fish-scales-ops on H200 (sm_90): 0.3.0 JIT vs fso_v2 AOT.
+"""Cold-start benchmark for fish-scales-ops on H200 (sm_90): 0.3.0 JIT vs fish-scales-ops V2 AOT.
 
 Measures two cold-start scenarios (Stage 2 Plan §8.3):
   1. Single-shape first call in a fresh Python subprocess (cold disk JIT cache for 0.3.0

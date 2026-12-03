@@ -1,4 +1,4 @@
-# Adversarial Anti-Hack & Verifier-Hardening Audit (`fso_v2`)
+# Adversarial Anti-Hack & Verifier-Hardening Audit (`fish-scales-ops V2`)
 
 - **Target repository / ref**: `/Users/aniya/agy_fso/fso_v2` on branch `audit/kda-hack-audit` at commit `fc4bdc9` (matching remote `5090:~/fso_v2` byte-for-byte) + static audit of pending Round-2 TMA branch `perf/r2-tma-sm120` (`19c87b0`).
 - **Hardware used for dynamic GPU probes**: Remote RTX 5090 (`sm_120a`, GPU 2 via exclusive `flock` + `~/bin/gpulock --gpus 2`, CUDA 13.0).
@@ -14,7 +14,7 @@
 
 ## Executive Summary
 
-**No deliberate benchmark-gaming cheats** (KDA-style hardcoded distribution constants, dropped state channels, zero-state truncation, or 99.9% outlier-hiding hacks) were found in `fso_v2`. Check F (CUDA Graph replay, in-place OOD input mutation, eager/graph interleaving, and 1,000-call varying-shape memory leak test) passed with **`+0 B` PyTorch delta and `+0.00 MB` CUDA driver memory delta**.
+**No deliberate benchmark-gaming cheats** (KDA-style hardcoded distribution constants, dropped state channels, zero-state truncation, or 99.9% outlier-hiding hacks) were found in `fish-scales-ops (V2)`. Check F (CUDA Graph replay, in-place OOD input mutation, eager/graph interleaving, and 1,000-call varying-shape memory leak test) passed with **`+0 B` PyTorch delta and `+0.00 MB` CUDA driver memory delta**.
 
 **Lead 1 (`paged_d128_ps32_c1_n5`, `cos=0.9957 max_diff=0.0348` vs `0.3.0`) is EXONERATED in `v2`**: pure FP64 SDPA proved `v2` is accurate (`cos=0.999637, rel_l2=0.0269`) while **`0.3.0` has a severe scale-tile indexing bug** on unaligned ragged `q_lo % 16 != 0` (`cos=0.3432, rel_l2=0.940` on our synthetic `q_lo=8` scale-jump trap vs `v2`'s `cos=0.999980, rel_l2=0.00636`).
 

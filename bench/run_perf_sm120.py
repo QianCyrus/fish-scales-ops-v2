@@ -2,7 +2,7 @@
 """RTX 5090 (sm_120) MFU & Cold-DRAM MBU benchmark harness for fish-scales-ops.
 
 Works identically against both fish-scales-ops 0.3.0 (/home/aniya/fso-030-kit/python)
-and fso_v2 (/home/aniya/fso_v2/python) via --fso-path, isolating every cell in a
+and fish-scales-ops V2 (./python) via --fso-path, isolating every cell in a
 fresh worker subprocess with strict PYTHONPATH pinning.
 
 Measurement rigor (RTX 5090 / sm_120 whitepaper ceilings):
@@ -22,10 +22,10 @@ Measurement rigor (RTX 5090 / sm_120 whitepaper ceilings):
 
 Usage:
   python3 bench/run_perf_sm120.py \\
-      --fso-path /home/aniya/fso_v2/python \\
+      --fso-path ./python \\
       --suites quant,dense,moe,attention,cubic \\
       --cold-dram --verify-replay \\
-      --out /tmp/fso_v2_sm120.jsonl
+      --out /tmp/fso_sm120.jsonl
 """
 from __future__ import annotations
 
@@ -1634,7 +1634,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--fso-path",
         type=str,
         default=None,
-        help="Path to fish_scales_ops Python root (e.g. /home/aniya/fso_v2/python or /home/aniya/fso-030-kit/python).",
+        help="Path to fish_scales_ops Python root (e.g. ./python or /home/aniya/fso-030-kit/python).",
     )
     ap.add_argument("--out", type=str, default=None, help="Output JSONL path.")
     ap.add_argument(

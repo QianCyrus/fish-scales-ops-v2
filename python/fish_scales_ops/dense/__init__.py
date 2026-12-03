@@ -9,13 +9,18 @@ import warnings
 
 import torch
 
-from .._arch import sm_major
-from .._core.device_ctx import get_device_ctx
+from .._core.device_ctx import current_device_ctx, get_device_ctx
 from .._env import env_flag
 from ..gemm import _epilogue
 from ..gemm.fp8 import _sm90_act_scale, linear_fp8, quantize_128x128_fp8
 from ..gemm.mxfp8 import _sm_count, _ue8m0_scale_handle, linear_mxfp8, quantize_1x32_fp8
-from ..moe import _arch_label, _arch_major, _build_line, _device_arch, _sm90_jit_compiler_line
+from ..moe import _arch_label, _arch_major, _build_line, _sm90_jit_compiler_line
+
+
+def _dev_ctx(t=None):
+    if isinstance(t, torch.Tensor) and t.is_cuda:
+        return get_device_ctx(t.device)
+    return current_device_ctx()
 
 __all__ = [
     "FORMATS",
@@ -67,12 +72,12 @@ def supported(format, arch=None) -> bool:
     majors = _SERVED.get(format.strip().lower())
     if majors is None:
         return False
-    major = sm_major() if arch is None else _arch_major(arch)
+    major = current_device_ctx().sm_major if arch is None else _arch_major(arch)
     return major in majors
 
 
 def describe() -> str:
-    ctx = get_device_ctx()
+    ctx = current_device_ctx()
     arch = ctx.arch
     major = arch // 10
     name = f" ({ctx.name})" if arch > 0 and ctx.name else ""
@@ -158,8 +163,9 @@ class DenseWeight:
         )
 
 
-def _format_error(format, where: str) -> Exception:
-    served_here = [f for f in FORMATS if supported(f)]
+def _format_error(format, where: str, major: int | None = None) -> Exception:
+    maj = current_device_ctx().sm_major if major is None else major
+    served_here = [f for f in FORMATS if maj in _SERVED[f]]
     here = (
         f"this device ({where}) serves {', '.join(repr(f) for f in served_here)}"
         if served_here
@@ -335,14 +341,15 @@ def _complete_handle(dw: DenseWeight) -> DenseWeight:
 
 
 def prepare_weight(w, *, format, scale=None) -> DenseWeight:
-    arch = _device_arch()
+    dev_ctx = _dev_ctx(w)
+    arch = dev_ctx.arch
+    major = dev_ctx.sm_major
     where = _arch_label(arch)
     if not isinstance(format, str) or format.strip().lower() not in FORMATS:
-        raise _format_error(format, where)
+        raise _format_error(format, where, major=major)
     fmt = format.strip().lower()
-    if not supported(fmt):
+    if major not in _SERVED[fmt]:
         raise _arch_error(fmt, arch)
-    major = arch // 10
     ctx = f"fso.dense.prepare_weight (format {fmt!r}, {where})"
     if not isinstance(w, torch.Tensor):
         raise ValueError(f"{ctx}: w must be a tensor, got {type(w).__name__}")
@@ -350,12 +357,6 @@ def prepare_weight(w, *, format, scale=None) -> DenseWeight:
         raise ValueError(f"{ctx}: w must be 2-D [N, K] (out_features, in_features), got shape {tuple(w.shape)}")
     if not w.is_cuda:
         raise ValueError(f"{ctx}: w must be on the CUDA device that will serve it, got {w.device}")
-    dev_major = get_device_ctx(w.device).sm_major
-    if dev_major != major:
-        raise ValueError(
-            f"{ctx}: the weight is on {w.device}, an sm_{dev_major}x device, while fish_scales_ops "
-            f"dispatches on device 0 ({where}); mixed architectures in one process are not supported"
-        )
     n, k = int(w.shape[0]), int(w.shape[1])
     if n < 1 or k < 1:
         raise ValueError(f"{ctx}: w is empty, shape {tuple(w.shape)}")
@@ -516,8 +517,9 @@ def _contract_want(major: int, m: int, k: int) -> str:
 
 
 def activation_contract() -> dict:
-    arch = _device_arch()
-    major = arch // 10
+    dev_ctx = current_device_ctx()
+    arch = dev_ctx.arch
+    major = dev_ctx.sm_major
     if major not in (9, 10, 12):
         raise NotImplementedError(
             f"fso.dense.activation_contract: this device ({_arch_label(arch)}) has no dense "
@@ -732,9 +734,10 @@ def _gemm_quantized(major: int, kind: str, x, weight, scale, x_scale, epilogue, 
            "Tensor? residual=None, str? activation=None) -> Tensor",
 )
 def _dense_linear_op(x, weight, scale, kind, bias=None, x_scale=None, residual=None, activation=None):
-    major = sm_major()
+    dev_ctx = _dev_ctx(weight)
+    major = dev_ctx.sm_major
     _batch_invariant_note(major)
-    where = _arch_label(_device_arch())
+    where = _arch_label(dev_ctx.arch)
     op = f"fish_scales_ops::dense_linear ({where}, kind {kind!r})"
     _check_operands(op, x, weight, x_scale)
     m, n, k = int(x.shape[0]), int(weight.shape[0]), int(x.shape[1])
@@ -771,9 +774,10 @@ def _dense_linear_fake(x, weight, scale, kind, bias=None, x_scale=None, residual
            "str? activation=None) -> (Tensor, Tensor)",
 )
 def _dense_linear_quantized_op(x, weight, scale, kind, bias=None, x_scale=None, activation=None):
-    major = sm_major()
+    dev_ctx = _dev_ctx(weight)
+    major = dev_ctx.sm_major
     _batch_invariant_note(major)
-    where = _arch_label(_device_arch())
+    where = _arch_label(dev_ctx.arch)
     op = f"fish_scales_ops::dense_linear_quantized ({where}, kind {kind!r})"
     _check_operands(op, x, weight, x_scale)
     m, n, k = int(x.shape[0]), int(weight.shape[0]), int(x.shape[1])
@@ -795,7 +799,7 @@ def _dense_linear_quantized_op(x, weight, scale, kind, bias=None, x_scale=None, 
         x = _x_bf16_storage(x)
     if m == 0:
         return (x.new_empty((0, n), dtype=torch.float8_e4m3fn), _empty_act_scale(major, 0, n, x.device))
-    _route_require(major, m, n, k, epilogue, op)
+    _route_require(major, m, n, k, epilogue, op, device=weight.device)
     return _gemm_quantized(major, kind, x, weight, scale, x_scale, epilogue, op)
 
 
@@ -807,12 +811,13 @@ def _dense_linear_quantized_fake(x, weight, scale, kind, bias=None, x_scale=None
             f"{x.dim()}-D and {weight.dim()}-D tensors"
         )
     m, n = x.shape[0], weight.shape[0]
-    return (x.new_empty((m, n), dtype=torch.float8_e4m3fn), _empty_act_scale(sm_major(), m, int(n), x.device))
+    return (x.new_empty((m, n), dtype=torch.float8_e4m3fn), _empty_act_scale(_dev_ctx(x).sm_major, m, int(n), x.device))
 
 
 def _quantize_activation_checks(x, op: str) -> int:
-    major = sm_major()
-    arch = _device_arch()
+    dev_ctx = _dev_ctx(x)
+    major = dev_ctx.sm_major
+    arch = dev_ctx.arch
     if major not in (9, 10, 12):
         raise NotImplementedError(
             f"{op}: this device ({_arch_label(arch)}) has no dense route and no activation "
@@ -837,7 +842,7 @@ def _quantize_activation_checks(x, op: str) -> int:
     schema="(Tensor x) -> (Tensor, Tensor)",
 )
 def _dense_quantize_activation_op(x):
-    op = f"fish_scales_ops::dense_quantize_activation ({_arch_label(_device_arch())})"
+    op = f"fish_scales_ops::dense_quantize_activation ({_arch_label(_dev_ctx(x).arch)})"
     major = _quantize_activation_checks(x, op)
     k = int(x.shape[-1])
     x2 = _x_bf16_storage(x.reshape(-1, k))
@@ -856,7 +861,7 @@ def _dense_quantize_activation_op(x):
 def _dense_quantize_activation_fake(x):
     k = x.shape[-1]
     m = math.prod(x.shape[:-1]) if x.dim() > 1 else 1
-    return (x.new_empty((m, k), dtype=torch.float8_e4m3fn), _empty_act_scale(sm_major(), m, int(k), x.device))
+    return (x.new_empty((m, k), dtype=torch.float8_e4m3fn), _empty_act_scale(_dev_ctx(x).sm_major, m, int(k), x.device))
 
 
 def _trim_none(*args) -> tuple:
@@ -872,7 +877,7 @@ def _check_handle(weight, where: str, ctx: str) -> None:
             f"{ctx} ({where}): weight must be the DenseWeight handle from "
             f"fso.dense.prepare_weight, got {type(weight).__name__}"
         )
-    arch = _device_arch()
+    arch = _dev_ctx(weight.weight).arch
     if weight.arch // 10 != arch // 10:
         raise ValueError(
             f"{ctx}: the weight was prepared on sm_{weight.arch} and this device is "
@@ -923,7 +928,9 @@ def _flatten_x(x, weight, x_scale, where: str, ctx: str):
 
 
 def linear(x, weight, *, bias=None, x_scale=None, residual=None, activation=None) -> torch.Tensor:
-    where = _arch_label(_device_arch())
+    where = _arch_label(
+        _dev_ctx(weight.weight).arch if isinstance(weight, DenseWeight) else current_device_ctx().arch
+    )
     _check_handle(weight, where, "fso.dense.linear")
     x2, lead = _flatten_x(x, weight, x_scale, where, "fso.dense.linear")
     r2 = None
@@ -948,7 +955,9 @@ def linear(x, weight, *, bias=None, x_scale=None, residual=None, activation=None
 
 
 def linear_quantized(x, weight, *, bias=None, x_scale=None, activation=None):
-    where = _arch_label(_device_arch())
+    where = _arch_label(
+        _dev_ctx(weight.weight).arch if isinstance(weight, DenseWeight) else current_device_ctx().arch
+    )
     _check_handle(weight, where, "fso.dense.linear_quantized")
     x2, _ = _flatten_x(x, weight, x_scale, where, "fso.dense.linear_quantized")
     return torch.ops.fish_scales_ops.dense_linear_quantized(

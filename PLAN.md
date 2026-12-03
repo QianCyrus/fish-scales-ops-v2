@@ -1,4 +1,4 @@
-# fso_v2 计划书 · 第一阶段：RTX 5090（sm_120）
+# fish-scales-ops (V2) 计划书 · 第一阶段：RTX 5090（sm_120）
 
 | 项 | 内容 |
 |---|---|
@@ -6,7 +6,7 @@
 | 基线版本 | fish-scales-ops 0.3.0（master `a2f2334`，2026-11-09） |
 | 目标 | 用 CuTe DSL + AOT 从零重写；第一阶段只做 RTX 5090（sm_120） |
 | 硬约束 | 对外接口与 0.3.0 完全一致；在相同 workload 下，性能不低于 0.3.0 |
-| 工作目录 | `~/fso_v2`（本地同步镜像 `/Users/aniya/agy_fso/fso_v2`） |
+| 工作目录 | `fish-scales-ops`（分支 `V2`） |
 
 > 本计划书按用户定稿存档，严格指导 Phase 0 – Phase 7 全流程执行。
 > 核心四项决定：

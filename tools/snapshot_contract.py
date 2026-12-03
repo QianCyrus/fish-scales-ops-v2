@@ -8,8 +8,8 @@ Usage:
     # Against 0.3.0 on RTX 5090 (also records arch_matrix_sm120.json):
     PYTHONPATH=~/fso-030-kit/python python3 tools/snapshot_contract.py --write contracts/0.3.0 --probe-gpu
 
-    # Verify v2 against frozen 0.3.0 snapshots (CPU-only gate):
-    PYTHONPATH=~/fso_v2/python python3 tools/snapshot_contract.py --check contracts/0.3.0
+    # Verify fish-scales-ops (V2) against frozen 0.3.0 snapshots (CPU-only gate):
+    PYTHONPATH=python python3 tools/snapshot_contract.py --check contracts/0.3.0
 """
 from __future__ import annotations
 

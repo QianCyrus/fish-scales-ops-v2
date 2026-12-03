@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline CPU-only multi-arch AOT builder for fso_v2 (sm_90a / sm_100f / sm_103a / sm_120a).
+"""Offline CPU-only multi-arch AOT builder for fish-scales-ops V2 (sm_90a / sm_100f / sm_103a / sm_120a).
 
 Compiles every kernel declared in the target arch manifest in parallel into its
 own PIC object file (.o) + .cubin + .ptx using content-hash caching, links them

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive Stage H2 live H200 (sm_90a) verifier for fso_v2 dense GEMM ops.
+"""Comprehensive Stage H2 live H200 (sm_90a) verifier for fish-scales-ops (V2) dense GEMM ops.
 
 Runs:
   [H2.1] Frozen contracts/0.3.0/tests/test_fp8_quantization.py (ALL 6/6 functions)

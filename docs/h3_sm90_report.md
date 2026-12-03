@@ -29,7 +29,7 @@ Stage H3 adds **21 new MoE WGMMA cubins** across 5 families in `kernels/sm90/moe
 
 1. **`TWO_SETS` + `K_CHUNK=4+2+peek` Contiguous FC2 (`moe_grouped_contig_64x128_s8_sm90`) & `_sm90_fc2_swap` Default Switch**:
    - In `0.3.0`, `_sm90_fc2_swap(use_swap=False)` defaulted to `True` (`swapab64`) because `0.3.0`'s non-swap `contig64` lacked `TWO_SETS` ping-pong overlap.
-   - Our `fso_v2` `moe_grouped_contig_64x128_s8_sm90` (`TWO_SETS=True`, `K_CHUNK=4 + K_CHUNK=2 + peek` zero-latency mbarrier fast path) beats `0.3.0`'s best FC2 (`swapab64`) at **every single prefill shape** (`35a3 M=8192`: `244.5 vs 317.6 us`, **`-23.0%`**; `30a3 M=8192`: `293.4 vs 440.5 us`, **`-33.4%`**) while producing **100% bit-identical** layer outputs.
+   - Our `fish-scales-ops (V2)` `moe_grouped_contig_64x128_s8_sm90` (`TWO_SETS=True`, `K_CHUNK=4 + K_CHUNK=2 + peek` zero-latency mbarrier fast path) beats `0.3.0`'s best FC2 (`swapab64`) at **every single prefill shape** (`35a3 M=8192`: `244.5 vs 317.6 us`, **`-23.0%`**; `30a3 M=8192`: `293.4 vs 440.5 us`, **`-33.4%`**) while producing **100% bit-identical** layer outputs.
    - Combined with `moe_contig_2wg_swiglu_64x128_s5_sm90` (`-13.0%` faster than `0.3.0` at `M=8192`), switching `_sm90_fc2_swap(False)` default to `False` (keeping `FSO_FC2_SWAP=0/1` explicit overrides verbatim) lifted prefill across **20/20** Cold-L2 A/B shapes (`-0.7%` to **`-12.3%`**) with zero numerical delta.
 2. **Ablation-Verified Pipeline Discipline**:
    - Verified empirically that 2-WG kernels (`2wg_swiglu`) perform best with **single-accumulator + `peek` + `unroll=4`** (two math WGs sharing one SM Tensor Core already hide FMA latency; `TWO_SETS` raised register footprint `128 -> 192` and regressed `+5.3%..+7.7%`).
@@ -66,7 +66,7 @@ Stage H3 adds **21 new MoE WGMMA cubins** across 5 families in `kernels/sm90/moe
 
 ### 3.2 Selected `fso_30a3` & `fso_35a3` Roofline Progression
 
-| Suite | `M` | `0.3.0` (`us`) | `fso_v2` (`us`) | Δ vs `0.3.0` | Layer TFLOP/s (Spec MFU) | Cold-L2 `w_bw` (Spec / CF MBU) | `cos` |
+| Suite | `M` | `0.3.0` (`us`) | `fish-scales-ops V2` (`us`) | Δ vs `0.3.0` | Layer TFLOP/s (Spec MFU) | Cold-L2 `w_bw` (Spec / CF MBU) | `cos` |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `fso_30a3` | 16 | 103.77 | **100.47** | **`-3.18%`** | 12.0 TF (0.6%) | **3851.1 GB/s** (80.2% / **92.9%**) | 0.9979 |
 | `fso_30a3` | 64 | 150.82 | **148.25** | **`-1.71%`** | 32.6 TF (1.6%) | **3978.5 GB/s** (82.9% / **96.0%**) | 0.9979 |
@@ -81,7 +81,7 @@ Stage H3 adds **21 new MoE WGMMA cubins** across 5 families in `kernels/sm90/moe
 
 ### 3.3 Cold-Start & First-Call CUDA Graph Capture (`docs/h3_cold_start_v2_all.json` vs `docs/h0_cold_start_030.json`)
 
-| Scenario | `0.3.0` (NVRTC JIT) | `fso_v2` (AOT) | Speedup |
+| Scenario | `0.3.0` (NVRTC JIT) | `fish-scales-ops V2` (AOT) | Speedup |
 |---|---:|---:|---:|
 | Single MoE first call (`moe_35a3_m1`) | 1434.48 ms | **773.01 ms** | **1.86×** |
 | Single MoE first call (`moe_35a3_m64`) | 1595.67 ms | **767.42 ms** | **2.08×** |

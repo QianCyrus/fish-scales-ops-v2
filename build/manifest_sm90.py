@@ -1,4 +1,4 @@
-"""AOT kernel manifest for fso_v2 on NVIDIA H200 (Hopper / sm_90a).
+"""AOT kernel manifest for fish-scales-ops V2 on NVIDIA H200 (Hopper / sm_90a).
 
 Every kernel listed here lives strictly under `kernels/sm90/` with zero
 cross-architecture imports from `kernels/sm120/` or `kernels/common/`.

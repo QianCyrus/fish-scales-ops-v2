@@ -4,11 +4,13 @@ set -uo pipefail
 export PATH="/home/aniya/issue6/rootfs/usr/local/cuda-13.0/bin:/home/aniya/issue6/rootfs/opt/venv/bin:${PATH}"
 export CUDA_HOME="/home/aniya/issue6/rootfs/usr/local/cuda-13.0"
 export LD_LIBRARY_PATH="/home/aniya/issue6/rootfs/opt/venv/lib/python3.12/site-packages/nvidia/cuda_runtime/lib:/home/aniya/issue6/rootfs/usr/local/cuda-13.0/lib64"
-export PYTHONPATH="/home/aniya/fso_v2/python"
+# End-to-end verification suite for fish-scales-ops (V2) on RTX 5090
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${REPO_DIR}/python"
 PY="/home/aniya/issue6/rootfs/opt/venv/bin/python"
 REF_PY="/home/aniya/fso-030-kit/python"
 
-cd /home/aniya/fso_v2
+cd "${REPO_DIR}"
 FAIL=0
 
 run_t() {

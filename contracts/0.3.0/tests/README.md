@@ -4,7 +4,7 @@ Source: `fish-scales-ops` `0.3.0` (`a2f2334`, 49 files in `tests/gemm/unit/` + 4
 
 Tests copied into this directory are **read-only contract tests** (Category A + Category B) and must not be modified.
 
-## Category A — Contract Tests (28 files, run verbatim against `fso_v2` on RTX 5090)
+## Category A — Contract Tests (28 files, run verbatim against `fish-scales-ops V2` on RTX 5090)
 
 ### GEMM / Dense / MoE / Surface (24 files)
 - `test_public_surface.py` — pinned public surface, `__all__`, `fso.gemm` deprecation path, 4 custom op schemas, `CALLER_FAKED` / `INTERNAL_FAKED` Meta/Fake isolation, CPU-only `-W error::DeprecationWarning` import.
@@ -42,7 +42,7 @@ Tests copied into this directory are **read-only contract tests** (Category A + 
 - `test_dense_v1.py` — `fso.dense` interface v1 (`linear_quantized`, `quantize_activation`, `activation_contract`, `bias`/`residual`/`gelu_erf`, bit-exact `linear(xq, w, x_scale=sx) == linear(x, w)`). Mostly public contract; minor internal route sub-checks.
 - `test_env_knobs.py` — `fish_scales_ops._env.env_flag` boolean semantics (public/contract) + `sm_100` CuTe-DSL notice checks (internal/sm100-only).
 
-## Category C — Implementation / Non-Target Architecture Tests (13 files, NOT run directly on `fso_v2`)
+## Category C — Implementation / Non-Target Architecture Tests (13 files, NOT run directly on `fish-scales-ops V2`)
 
 ### 0.3.0 SM120 Internal Implementation Tests (4 files)
 - `test_sm120_pack_pool_growth.py` — tests 0.3.0's `thread_local` `Sm120BfPackPool` (removed in v2; replaced by caching allocator).
@@ -55,7 +55,7 @@ Tests copied into this directory are **read-only contract tests** (Category A + 
 - `test_jit_nvrtc_pin_sm90.py` — tests 0.3.0 bundled NVRTC 13.0.88 pin (v2 does not bundle NVRTC).
 - `test_dense_dg2_sm90.py` — tests 0.3.0 DeepGEMM v2 (`sm90_fp8_gemm_1d2d`) internal tile dispatch.
 - `test_fp8_grouped_sm90.py` — compares 0.3.0 grouped masked GEMM bitwise against pip `deep_gemm`.
-- `test_stage_release_audit_sm90.py` — disassembles JIT-dumped cubins for unwaited `LDS` before `SYNCS.ARRIVE`; its exact SASS audit logic is ported into `fso_v2`'s AOT binary gate (`build/gates.py`) for `sm_90a` cubins.
+- `test_stage_release_audit_sm90.py` — disassembles JIT-dumped cubins for unwaited `LDS` before `SYNCS.ARRIVE`; its exact SASS audit logic is ported into `fish-scales-ops V2`'s AOT binary gate (`build/gates.py`) for `sm_90a` cubins.
 
 ### 0.3.0 Wheel Packaging Internal Test (1 file)
 - `test_wheel_layout.py` — asserts 0.3.0 internal bundle paths (`_nvrtc/`, `_jit_include/`, `_dsl/`). Its public assertions (`build_info()` 14 keys, `describe()` line 2 format, `torch` version mismatch `ImportError`) are ported into `tests/test_packaging_contract.py`.
@@ -84,14 +84,14 @@ Tests copied into this directory are **read-only contract tests** (Category A + 
 - `test_fp8_fused_fc1_swapab_sm90.py` — bitwise parity of `linear_fp8_grouped_contiguous_swapab_swiglu` vs unfused (`FSO_SWAP_BN`, `FSO_FC1_FUSED`, `FSO_SWAPAB_SPLIT`).
 - `test_fp8_contiguous_2wg_sm90.py` — bitwise parity of `linear_fp8_grouped_contiguous_2wg` vs `linear_fp8_grouped_contiguous`.
 
-### SM90 Category C — Implementation Tests (5 files, NOT run against `fso_v2`)
+### SM90 Category C — Implementation Tests (5 files, NOT run against `fish-scales-ops V2`)
 - `test_jit_cache_sm90.py`, `test_jit_nvrtc_pin_sm90.py`, `test_dense_dg2_sm90.py`, `test_fp8_grouped_sm90.py`, `test_stage_release_audit_sm90.py`.
 
 ---
 
 # 0.3.0 Test Classification for B300 (`sm_100` / `sm_103`)
 
-## Category A — Contract Tests (15 files, run verbatim against `fso_v2` on B300)
+## Category A — Contract Tests (15 files, run verbatim against `fish-scales-ops V2` on B300)
 - `test_public_surface.py` — non-`sm_120` attention refusals naming `flash_attn_fwd`, Blackwell scale repack ops available, 59 op schemas, `CALLER_FAKED` / `INTERNAL_FAKED` isolation.
 - `test_cuda_graph.py` — CUDA graph capture & replay bit-exactness with in-place mutation.
 - `test_moe_unified.py` — `fso.moe` unified surface (`prepare_experts`, `layer`, `supported`, `describe`) + bit-exact parity vs split ops (`torch.equal`).
@@ -115,7 +115,7 @@ Tests copied into this directory are **read-only contract tests** (Category A + 
 - `test_mxfp8_compact_sm100.py` — compact grouped MXFP8 correctness, `fc1fc2` fused parity, `slotx`, `chain` are contract; uses `FSO_GROUPED_SLOT`, `FSO_FORCE_TILE`, and `fish_scales_ops.gemm.mxfp8._sm100_atom_word_index` (exported by v2).
 - `test_batch_invariance.py` — on `sm_100/sm_103`, checks single `RuntimeWarning` and unchanged outputs (contract).
 
-## Category C — Implementation / Non-SM100 Tests (NOT run directly on `fso_v2` on B300)
+## Category C — Implementation / Non-SM100 Tests (NOT run directly on `fish-scales-ops V2` on B300)
 - `test_mxfp8_decode_sm100.py` — imports 0.3.0 private `_sm100_decode` / `_sm100_dispatch` / `_sm100_dsl` / `_sm100_smm` tactic configs.
 - `test_sm100_workspace_growth.py` — checks 0.3.0 C++ cascade two-launch split-K workspace pool stderr messages; its underlying contract (per-call stream-scoped caching allocator workspace under capture) is tested in v2's own B300 test suite.
 - `test_wheel_layout.py` — checks 0.3.0 internal `_dsl/` / `_nvrtc/` bundle layout.

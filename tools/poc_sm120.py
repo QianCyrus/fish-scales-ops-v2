@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0 Toolchain PoC for fso_v2 on RTX 5090 (sm_120a).
+"""Phase 0 Toolchain PoC for fish-scales-ops (V2) on RTX 5090 (sm_120a).
 
 Covers all 10 PoC items from PLAN.md §12:
   1. SM120 block-scaled MXFP8 MMA (MmaMXF8Op + inline PTX fallback probe) -> regs/spill/perf vs 0.3.0
@@ -15,13 +15,13 @@ Covers all 10 PoC items from PLAN.md §12:
 
 Usage:
   # Stage 1: CPU-only AOT compile & binary inspection (no GPU needed)
-  CUDA_VISIBLE_DEVICES="" CUTE_DSL_ARCH=sm_120a python3 tools/poc_sm120.py --stage cpu --work-dir /tmp/fso_v2_poc
+  CUDA_VISIBLE_DEVICES="" CUTE_DSL_ARCH=sm_120a python3 tools/poc_sm120.py --stage cpu --work-dir /tmp/fso_poc
 
   # Stage 2: Single-GPU runtime PoCs (items 1, 2, 4, 5, 6, 7, 8)
-  python3 tools/poc_sm120.py --stage gpu --work-dir /tmp/fso_v2_poc --fso030 ~/fso-030-kit/python
+  python3 tools/poc_sm120.py --stage gpu --work-dir /tmp/fso_poc --fso030 ~/fso-030-kit/python
 
   # Stage 3: Multi-GPU PoC (item 9, requires 2 visible GPUs)
-  python3 tools/poc_sm120.py --stage multigpu --work-dir /tmp/fso_v2_poc
+  python3 tools/poc_sm120.py --stage multigpu --work-dir /tmp/fso_poc
 """
 import argparse
 import ctypes
@@ -665,7 +665,7 @@ def run_stage_multigpu(work_dir: pathlib.Path) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", choices=("cpu", "gpu", "multigpu"), required=True)
-    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/fso_v2_poc"))
+    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/fso_poc"))
     ap.add_argument("--fso030", type=str, default=None)
     args = ap.parse_args()
     if args.stage == "cpu":

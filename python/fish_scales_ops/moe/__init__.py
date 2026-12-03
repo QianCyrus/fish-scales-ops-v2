@@ -6,8 +6,7 @@ import dataclasses
 
 import torch
 
-from .._arch import sm_major
-from .._core.device_ctx import get_device_ctx
+from .._core.device_ctx import current_device_ctx, device_guard
 from .._env import env_flag
 from ..gemm.fp8 import moe_layer_fp8_sm90, moe_layer_transient_bytes_sm90
 from ..gemm.mxfp8 import (
@@ -38,8 +37,8 @@ _UNSERVED = (
 _CONVERT_BUDGET_BYTES = 256 * 1024 * 1024
 
 
-def _device_arch() -> int:
-    return get_device_ctx().arch
+def _device_arch(device=None) -> int:
+    return current_device_ctx(device).arch
 
 
 def _arch_label(arch: int) -> str:
@@ -106,12 +105,12 @@ def supported(format, arch=None) -> bool:
     majors = _SERVED.get(format.strip().lower())
     if majors is None:
         return False
-    major = sm_major() if arch is None else _arch_major(arch)
+    major = current_device_ctx().sm_major if arch is None else _arch_major(arch)
     return major in majors
 
 
 def describe() -> str:
-    ctx = get_device_ctx()
+    ctx = current_device_ctx()
     arch = ctx.arch
     major = arch // 10
     name = f" ({ctx.name})" if arch > 0 and ctx.name else ""
@@ -193,8 +192,8 @@ class MoeExperts:
         )
 
 
-def _format_error(format, where: str) -> Exception:
-    served_here = [f for f in FORMATS if supported(f)]
+def _format_error(format, where: str, arch: int | None = None) -> Exception:
+    served_here = [f for f in FORMATS if supported(f, arch=arch)]
     here = (
         f"this device ({where}) serves {', '.join(repr(f) for f in served_here)}"
         if served_here
@@ -385,89 +384,87 @@ def _prepare_mxfp8_checkpoint(w13, w2, sw13, sw2, arch: int, e: int, h: int, i: 
 
 
 def prepare_experts(w13, w2, *, format, sw13=None, sw2=None) -> MoeExperts:
-    arch = _device_arch()
+    target_dev = (
+        w13.device if isinstance(w13, torch.Tensor) and w13.is_cuda
+        else (w2.device if isinstance(w2, torch.Tensor) and w2.is_cuda else None)
+    )
+    arch = _device_arch(target_dev)
     where = _arch_label(arch)
     if not isinstance(format, str) or format.strip().lower() not in FORMATS:
-        raise _format_error(format, where)
+        raise _format_error(format, where, arch=arch)
     fmt = format.strip().lower()
-    if not supported(fmt):
+    if not supported(fmt, arch=arch):
         raise _arch_error(fmt, arch)
     e, h, i = _check_expert_tensors(w13, w2, fmt, where)
-    dev_major = get_device_ctx(w13.device).sm_major
-    if dev_major != arch // 10:
-        raise ValueError(
-            f"fso.moe.prepare_experts (format {fmt!r}): the experts are on {w13.device}, an "
-            f"sm_{dev_major}x device, while fish_scales_ops dispatches on device 0 ({where}); "
-            f"mixed architectures in one process are not supported"
-        )
 
-    if fmt == "bsfp8":
-        for name, t in (("w13", w13), ("w2", w2)):
-            if t.dtype != torch.float8_e4m3fn:
-                raise ValueError(
-                    f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} must be "
-                    f"float8_e4m3fn, got {t.dtype}; bf16 experts are format='mxfp8'"
+    with device_guard(w13.device):
+        if fmt == "bsfp8":
+            for name, t in (("w13", w13), ("w2", w2)):
+                if t.dtype != torch.float8_e4m3fn:
+                    raise ValueError(
+                        f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} must be "
+                        f"float8_e4m3fn, got {t.dtype}; bf16 experts are format='mxfp8'"
+                    )
+            want = {"sw13": (e, 2 * i // 128, h // 128), "sw2": (e, h // 128, i // 128)}
+            for name, t in (("sw13", sw13), ("sw2", sw2)):
+                if not isinstance(t, torch.Tensor):
+                    raise ValueError(
+                        f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} is required, "
+                        f"fp32 {list(want[name])} (one scale per 128x128 block)"
+                    )
+                if t.dtype != torch.float32 or tuple(t.shape) != want[name]:
+                    raise ValueError(
+                        f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} must be fp32 "
+                        f"{list(want[name])} (one scale per 128x128 block), got {t.dtype} {list(t.shape)}"
+                    )
+                if t.device != w13.device:
+                    raise ValueError(
+                        f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} is on {t.device}, "
+                        f"the weights on {w13.device}"
+                    )
+            w13_c = w13.detach().contiguous()
+            w2_c = w2.detach().contiguous()
+            s13_c = sw13.detach().contiguous()
+            s2_c = sw2.detach().contiguous()
+            if arch // 10 == 9:
+                return MoeExperts(
+                    "bsfp8", arch, e, h, i,
+                    *(_aligned_storage(t) for t in (w13_c, s13_c, w2_c, s2_c)),
+                    False,
                 )
-        want = {"sw13": (e, 2 * i // 128, h // 128), "sw2": (e, h // 128, i // 128)}
-        for name, t in (("sw13", sw13), ("sw2", sw2)):
-            if not isinstance(t, torch.Tensor):
-                raise ValueError(
-                    f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} is required, "
-                    f"fp32 {list(want[name])} (one scale per 128x128 block)"
-                )
-            if t.dtype != torch.float32 or tuple(t.shape) != want[name]:
-                raise ValueError(
-                    f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} must be fp32 "
-                    f"{list(want[name])} (one scale per 128x128 block), got {t.dtype} {list(t.shape)}"
-                )
-            if t.device != w13.device:
-                raise ValueError(
-                    f"fso.moe.prepare_experts (format 'bsfp8', {where}): {name} is on {t.device}, "
-                    f"the weights on {w13.device}"
-                )
-        w13_c = w13.detach().contiguous()
-        w2_c = w2.detach().contiguous()
-        s13_c = sw13.detach().contiguous()
-        s2_c = sw2.detach().contiguous()
-        if arch // 10 == 9:
-            return MoeExperts(
-                "bsfp8", arch, e, h, i,
-                *(_aligned_storage(t) for t in (w13_c, s13_c, w2_c, s2_c)),
-                False,
-            )
 
-        def src13(e0, e1):
-            return _dequantize_block_fp8(w13_c, s13_c, e0, e1)
+            def src13(e0, e1):
+                return _dequantize_block_fp8(w13_c, s13_c, e0, e1)
 
-        def src2(e0, e1):
-            return _dequantize_block_fp8(w2_c, s2_c, e0, e1)
-    else:
-        if _mxfp8_checkpoint_form(w13, w2, sw13, sw2, e, h, i, where):
-            return _prepare_mxfp8_checkpoint(w13, w2, sw13, sw2, arch, e, h, i)
-        w13_d = w13.detach()
-        w2_d = w2.detach()
+            def src2(e0, e1):
+                return _dequantize_block_fp8(w2_c, s2_c, e0, e1)
+        else:
+            if _mxfp8_checkpoint_form(w13, w2, sw13, sw2, e, h, i, where):
+                return _prepare_mxfp8_checkpoint(w13, w2, sw13, sw2, arch, e, h, i)
+            w13_d = w13.detach()
+            w2_d = w2.detach()
 
-        def src13(e0, e1):
-            return w13_d[e0:e1]
+            def src13(e0, e1):
+                return w13_d[e0:e1]
 
-        def src2(e0, e1):
-            return w2_d[e0:e1]
+            def src2(e0, e1):
+                return w2_d[e0:e1]
 
-    interleave = bool(mxfp8_grouped_swiglu_available(2 * i, h))
-    w13_q, s13_q = _quantize_mxfp8_chunked(e, src13, 2 * i * h, interleave)
-    w2_q, s2_q = _quantize_mxfp8_chunked(e, src2, h * i, False)
-    return MoeExperts("mxfp8", arch, e, h, i, w13_q, s13_q, w2_q, s2_q, interleave)
+        interleave = bool(mxfp8_grouped_swiglu_available(2 * i, h))
+        w13_q, s13_q = _quantize_mxfp8_chunked(e, src13, 2 * i * h, interleave)
+        w2_q, s2_q = _quantize_mxfp8_chunked(e, src2, h * i, False)
+        return MoeExperts("mxfp8", arch, e, h, i, w13_q, s13_q, w2_q, s2_q, interleave)
 
 
 # Kept with exact attribute names for contracts/0.3.0/tests/test_env_knobs.py compatibility.
 _fused_combine_env: bool | None = None
 
 
-def _fused_combine_allowed() -> bool:
+def _fused_combine_allowed(device=None) -> bool:
     global _fused_combine_env
     if _fused_combine_env is None:
         _fused_combine_env = env_flag("FSO_MOE_FUSED_COMBINE")
-    return _fused_combine_env and sm_major() == 12
+    return _fused_combine_env and current_device_ctx(device).sm_major == 12
 
 
 def _bf16_storage(t: torch.Tensor) -> torch.Tensor:
@@ -496,8 +493,10 @@ def _require_experts_aligned(kind, w13, sw13, w2, sw2, where: str) -> None:
            "Tensor topk_w, Tensor? bias, Tensor? bias_scale, str kind, bool w13_interleaved) -> Tensor",
 )
 def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale, kind, w13_interleaved):
-    major = sm_major()
-    arch = _device_arch()
+    dev = hidden.device if hidden.is_cuda else (w13.device if w13.is_cuda else None)
+    ctx = current_device_ctx(dev)
+    major = ctx.sm_major
+    arch = ctx.arch
     if int(hidden.shape[0]) > 0 and ((kind == "bsfp8" and major == 9) or (kind == "mxfp8" and major in (10, 12))):
         _require_experts_aligned(kind, w13, sw13, w2, sw2, _arch_label(arch))
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
@@ -526,12 +525,13 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
             )
         if int(hidden.shape[0]) == 0:
             return hidden.new_empty(hidden.shape)
-        y = moe_layer_fp8_sm90(hidden, w13, sw13, w2, sw2, topk_ids, topk_w)
-        if bias is not None:
-            if bias_scale is None:
-                y.add_(bias)
-            else:
-                y.addcmul_(bias, bias_scale.unsqueeze(1))
+        with device_guard(dev):
+            y = moe_layer_fp8_sm90(hidden, w13, sw13, w2, sw2, topk_ids, topk_w)
+            if bias is not None:
+                if bias_scale is None:
+                    y.add_(bias)
+                else:
+                    y.addcmul_(bias, bias_scale.unsqueeze(1))
         return y
     if kind == "mxfp8":
         if major not in (10, 12):
@@ -542,11 +542,12 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
             )
         if bias is not None:
             bias = _bf16_storage(bias)
-        return _moe_layer_mxfp8(
-            hidden, w13, sw13, w2, sw2, topk_ids, topk_w,
-            bias=bias, bias_scale=bias_scale,
-            w13_interleaved=w13_interleaved, fused_combine=_fused_combine_allowed(),
-        )
+        with device_guard(dev):
+            return _moe_layer_mxfp8(
+                hidden, w13, sw13, w2, sw2, topk_ids, topk_w,
+                bias=bias, bias_scale=bias_scale,
+                w13_interleaved=w13_interleaved, fused_combine=_fused_combine_allowed(dev),
+            )
     raise ValueError(
         f"fish_scales_ops::moe_layer: unknown kind {kind!r} on {_arch_label(arch)}; "
         f"the kinds are 'bsfp8' and 'mxfp8', produced by fso.moe.prepare_experts"
@@ -559,7 +560,11 @@ def _moe_layer_fake(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_sca
 
 
 def layer(hidden, experts, topk_ids, topk_w, *, bias=None, bias_scale=None) -> torch.Tensor:
-    arch = _device_arch()
+    target_dev = (
+        hidden.device if isinstance(hidden, torch.Tensor) and hidden.is_cuda
+        else (experts.w13.device if isinstance(experts, MoeExperts) and experts.w13.is_cuda else None)
+    )
+    arch = _device_arch(target_dev)
     where = _arch_label(arch)
     if not isinstance(experts, MoeExperts):
         raise TypeError(
@@ -625,7 +630,8 @@ def layer(hidden, experts, topk_ids, topk_w, *, bias=None, bias_scale=None) -> t
 
 
 def transient_bytes(experts, tokens, topk) -> int:
-    arch = _device_arch()
+    target_dev = experts.w13.device if isinstance(experts, MoeExperts) and experts.w13.is_cuda else None
+    arch = _device_arch(target_dev)
     where = _arch_label(arch)
     if not isinstance(experts, MoeExperts):
         raise TypeError(
@@ -646,7 +652,8 @@ def transient_bytes(experts, tokens, topk) -> int:
         raise ValueError(f"fso.moe.transient_bytes ({where}): topk must be >= 1, got {topk}")
     if experts.kind == "bsfp8":
         return moe_layer_transient_bytes_sm90(tokens, experts.num_experts, topk, experts.hidden, experts.inter)
-    return moe_layer_transient_bytes_mxfp8(
-        tokens, experts.num_experts, topk, experts.hidden, experts.inter,
-        w13_interleaved=experts.w13_interleaved, fused_combine=_fused_combine_allowed(),
-    )
+    with device_guard(target_dev):
+        return moe_layer_transient_bytes_mxfp8(
+            tokens, experts.num_experts, topk, experts.hidden, experts.inter,
+            w13_interleaved=experts.w13_interleaved, fused_combine=_fused_combine_allowed(target_dev),
+        )

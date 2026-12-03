@@ -5,9 +5,20 @@ import os
 
 import torch
 
-from .._arch import sm_major
 from .._core.config import get_config
+from .._core.device_ctx import current_device_ctx, get_device_ctx
 from . import _epilogue
+
+
+def _tensor_sm_major(t=None) -> int:
+    if isinstance(t, torch.Tensor) and t.is_cuda:
+        return get_device_ctx(t.device).sm_major
+    return current_device_ctx().sm_major
+
+
+def _require_sm90_grouped(t, msg: str = "sm_90 (H200) grouped path only") -> None:
+    if _tensor_sm_major(t) != 9:
+        raise NotImplementedError(msg)
 
 
 def _sm90_act_scale(sx: torch.Tensor) -> torch.Tensor:
@@ -27,7 +38,7 @@ def linear_fp8(
     residual: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor:
-    major = sm_major()
+    major = _tensor_sm_major(x_fp8)
     if major == 9 and (sx.dtype != torch.float32 or sw.dtype != torch.float32):
         raise ValueError(
             "linear_fp8 on sm_90 takes FP32 scales from quantize_1x128_fp8 / quantize_128x128_fp8; "
@@ -62,12 +73,12 @@ def quantize_1x128_fp8(
     use_ue8m0: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if use_ue8m0 is None:
-        use_ue8m0 = sm_major() >= 10
+        use_ue8m0 = _tensor_sm_major(x) >= 10
     return torch.ops.fish_scales_ops.quantize_1x128(x.contiguous(), use_ue8m0)
 
 
-def _require_blackwell_scale_layout(name: str) -> None:
-    major = sm_major()
+def _require_blackwell_scale_layout(name: str, tensor=None) -> None:
+    major = _tensor_sm_major(tensor)
     if major < 10:
         raise NotImplementedError(
             f"{name} produces the int32 UE8M0 scale layout of the Blackwell GEMMs "
@@ -77,7 +88,7 @@ def _require_blackwell_scale_layout(name: str) -> None:
 
 
 def quantize_1x128_fp8_packed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    _require_blackwell_scale_layout("quantize_1x128_fp8_packed")
+    _require_blackwell_scale_layout("quantize_1x128_fp8_packed", x)
     return torch.ops.fish_scales_ops.quantize_1x128_packed(x.contiguous(), True)
 
 
@@ -86,17 +97,17 @@ def quantize_128x128_fp8(
     use_ue8m0: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if use_ue8m0 is None:
-        use_ue8m0 = sm_major() >= 10
+        use_ue8m0 = _tensor_sm_major(w) >= 10
     return torch.ops.fish_scales_ops.quantize_128x128(w.contiguous(), use_ue8m0)
 
 
 def repack_fp8_act_scales(sx_f32: torch.Tensor) -> torch.Tensor:
-    _require_blackwell_scale_layout("repack_fp8_act_scales")
+    _require_blackwell_scale_layout("repack_fp8_act_scales", sx_f32)
     return torch.ops.fish_scales_ops.repack_fp8_act_scales(sx_f32.contiguous())
 
 
 def repack_fp8_wgt_scales(sw_f32: torch.Tensor) -> torch.Tensor:
-    _require_blackwell_scale_layout("repack_fp8_wgt_scales")
+    _require_blackwell_scale_layout("repack_fp8_wgt_scales", sw_f32)
     return torch.ops.fish_scales_ops.repack_fp8_wgt_scales(sw_f32.contiguous())
 
 
@@ -111,7 +122,7 @@ def linear_qx(
 ) -> torch.Tensor:
     epilogue = None
     if bias is not None or residual is not None or activation is not None:
-        major = sm_major()
+        major = _tensor_sm_major(x_bf16)
         epilogue = _epilogue.make(
             "linear_qx",
             m=int(x_bf16.shape[0]) if x_bf16.dim() == 2 else -1,
@@ -141,91 +152,79 @@ def linear_qx(
 # ---------------------------------------------------------------------------
 
 def linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError(
-            "linear_fp8_grouped_masked is the sm_90 (H200) grouped path; "
-            "sm_120 uses the MXFP8 grouped path"
-        )
+    _require_sm90_grouped(
+        a_fp8,
+        "linear_fp8_grouped_masked is the sm_90 (H200) grouped path; sm_120 uses the MXFP8 grouped path",
+    )
     return torch.ops.fish_scales_ops.linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m)
 
 
 def quantize_1x128_grouped_gather_sm90(x, slot_of_flat, topk, num_groups, m_cap):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(x)
     return torch.ops.fish_scales_ops.quantize_1x128_grouped_gather_sm90(
         x.contiguous(), slot_of_flat, topk, num_groups, m_cap
     )
 
 
 def silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(gu)
     return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat)
 
 
 def linear_fp8_grouped_contiguous(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(a_fp8)
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m
     )
 
 
 def linear_fp8_grouped_contiguous_2wg(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(a_fp8)
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_2wg(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m
     )
 
 
 def linear_fp8_grouped_contiguous_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(a_fp8)
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swiglu(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m
     )
 
 
 def linear_fp8_grouped_contiguous_swapab(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(a_fp8)
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
     )
 
 
 def linear_fp8_grouped_contiguous_swapab_pair(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(a_fp8)
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab_pair(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
     )
 
 
 def linear_fp8_grouped_contiguous_swapab_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(a_fp8)
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab_swiglu(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
     )
 
 
 def quantize_1x128_sorted_gather_sm90(x, flat_to_sorted, p_max, topk):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(x)
     return torch.ops.fish_scales_ops.quantize_1x128_sorted_gather_sm90(x.contiguous(), flat_to_sorted, p_max, topk)
 
 
 def silu_chunk_mul_quantize_1x128_sorted_sm90(gu, flat_to_sorted):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(gu)
     return torch.ops.fish_scales_ops.silu_chunk_mul_quantize_1x128_sorted_sm90(gu, flat_to_sorted)
 
 
 def quantize_moe_weights_1x128_fp8_sm90(w):
-    if sm_major() != 9:
-        raise NotImplementedError("sm_90 (H200) grouped path only")
+    _require_sm90_grouped(w)
     if w.dim() != 3:
         raise ValueError("w must be [G, N, K]")
     G, N, K = w.shape
@@ -325,8 +324,7 @@ def _sm90_fc2_swap(use_swap: bool) -> bool:
 
 
 def moe_layer_fp8_sm90(hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w):
-    if sm_major() != 9:
-        raise NotImplementedError("moe_layer_fp8_sm90 is the sm_90 (H200) grouped path")
+    _require_sm90_grouped(hidden, "moe_layer_fp8_sm90 is the sm_90 (H200) grouped path")
     ops = torch.ops.fish_scales_ops
     M = int(hidden.shape[0])
     E = int(w13_fp8.shape[0])

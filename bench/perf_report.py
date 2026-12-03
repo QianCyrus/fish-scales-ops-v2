@@ -587,7 +587,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_diff = sub.add_parser("diff", help="Compare <base.jsonl> against <cand.jsonl> grouped by suite.")
     p_diff.add_argument("base", type=str, help="Baseline JSONL file (e.g. 0.3.0).")
-    p_diff.add_argument("cand", type=str, help="Candidate JSONL file (e.g. fso_v2).")
+    p_diff.add_argument("cand", type=str, help="Candidate JSONL file (e.g. fish-scales-ops V2).")
     p_diff.add_argument("--markdown", action="store_true", help="Emit pure GitHub-Flavored Markdown (default format).")
     p_diff.add_argument("--suite", type=str, default=None, help="Optional comma-separated suite filter.")
     p_diff.add_argument(

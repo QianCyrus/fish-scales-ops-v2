@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B0 Toolchain & Kernel PoC for fso_v2 on B300 (sm_100f / sm_103a).
+"""B0 Toolchain & Kernel PoC for fish-scales-ops (V2) on B300 (sm_100f / sm_103a).
 
 Covers all 8 PoC items from PLAN_B300 §10:
   1. Unified 4-CTA cluster-DSMEM dense kernel AOT export (unpacked Int32 RouteParams,
@@ -19,10 +19,10 @@ Covers all 8 PoC items from PLAN_B300 §10:
 
 Usage:
   # Stage 1 (CPU-only, no GPU lock):
-  CUDA_VISIBLE_DEVICES="" python3 tools/poc_sm100.py --stage cpu --work-dir /tmp/fso_v2_poc_sm100
+  CUDA_VISIBLE_DEVICES="" python3 tools/poc_sm100.py --stage cpu --work-dir /tmp/fso_poc_sm100
 
   # Stage 2 (B300 GPU under gpulock):
-  python3 tools/poc_sm100.py --stage gpu --work-dir /tmp/fso_v2_poc_sm100 --fso030 ~/fish-scales-ops/python
+  python3 tools/poc_sm100.py --stage gpu --work-dir /tmp/fso_poc_sm100 --fso030 ~/fish-scales-ops/python
 """
 from __future__ import annotations
 
@@ -842,7 +842,7 @@ print('NOCUTLASS_DIRECT_CAPTURE_OK', r)
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", choices=("cpu", "gpu"), required=True)
-    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/fso_v2_poc_sm100"))
+    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/tmp/fso_poc_sm100"))
     ap.add_argument("--fso030", type=str, default=os.path.expanduser("~/fish-scales-ops/python"))
     args = ap.parse_args()
     if args.stage == "cpu":

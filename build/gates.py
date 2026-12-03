@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated CPU-only and binary gates for fso_v2 (multi-arch: sm_90a / sm_100 / sm_120a).
+"""Automated CPU-only and binary gates for fish-scales-ops V2 (multi-arch: sm_90a / sm_100 / sm_120a).
 
 Runs without any GPU lock:
   Gate 1: Frozen 0.3.0 contract snapshot check (59 op schemas, 85 signatures, __all__, fake registrations)

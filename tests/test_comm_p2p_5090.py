@@ -5,7 +5,7 @@ Run under shared GPU lock on GPUs 2 & 3 (PHB pair):
     LOCK=/home/locks/gpu.lock
     [ -w /home/locks ] || [ -e "$LOCK" ] || LOCK=/home/aniya/locks/gpu.lock
     flock "$LOCK" ~/bin/gpulock "agy: p2p-comm-test" --gpus 2,3 -- \
-        env PYTHONPATH=~/fso_v2_wt_p2p_comm/python python3 tests/test_comm_p2p_5090.py
+        env PYTHONPATH=python python3 tests/test_comm_p2p_5090.py
 """
 from __future__ import annotations
 
