@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
 
-from ..._core.device_ctx import current_device_ctx, device_guard
+from ..._core.device_ctx import current_device_ctx
 from ..._core.loader import get_tuning_table
 from ..._core.routing import resolve_force_and_bi
 from . import _require_sm120
@@ -21,18 +22,50 @@ def _sm_count(device=None) -> int:
     return max(1, current_device_ctx(device).sm_count)
 
 
-def _auto_kv_split(B: int, H_kv: int, device=None) -> int:
+def _auto_kv_split(
+    B: int,
+    H_kv: int,
+    device=None,
+    *,
+    max_blocks: Optional[int] = None,
+    D: Optional[int] = None,
+) -> int:
     ctx = current_device_ctx(device)
     attn_cfg = get_tuning_table()["families"]["attention"]
-    bi, force = resolve_force_and_bi(attn_cfg, arch_major=ctx.sm_major)
+    env_split = -1
+    raw_split = os.environ.get("FSO_ATTN_DECODE_SPLIT")
+    if raw_split:
+        try:
+            v = int(raw_split)
+            if v >= 1:
+                env_split = v
+        except ValueError:
+            pass
+    bi, force = resolve_force_and_bi(attn_cfg, force_override=env_split, arch_major=ctx.sm_major)
     if bi != 0:
         return 1
     if force >= 1:
         return int(force)
     work_units = max(B * H_kv, 1)
     sm_count = max(1, ctx.sm_count)
+    # When work_units already covers >= 75% of SMs (each CTA has 2 cooperative warps),
+    # skip split-K reduction overhead completely (e.g., D=128 B=16 H_kv=8 -> 128 WUs -> 1555+ GB/s).
+    if work_units * 4 >= sm_count * 3:
+        return 1
     target_waves = max(1, int(attn_cfg["decode_split_target_waves"]))
     target = max(target_waves * sm_count // work_units, 1)
+    # Balance KV scan work (~max_blocks / s) against single-SM L2 reduction (~s * D):
+    # optimal s* = sqrt(c * max_blocks), capped to avoid L2 reduction dominance or empty splits.
+    is_d256 = (D == 256)
+    s_cap = 32 if is_d256 else 64
+    if max_blocks is not None and max_blocks > 0:
+        mb = int(max_blocks)
+        k_factor = 4 if is_d256 else 8
+        s_red = max(1, math.isqrt(k_factor * mb))
+        s_cap = min(s_cap, mb, s_red)
+    elif is_d256:
+        s_cap = 16
+    target = min(target, s_cap)
     s = 1
     while s * 2 <= target:
         s *= 2
@@ -94,7 +127,10 @@ def mxfp8_decode_paged_fwd(
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(D)
     if kv_split_k is None:
-        kv_split_k = _auto_kv_split(B, k_cache_fp8.size(2), device=q_fp8.device)
+        kv_split_k = _auto_kv_split(
+            B, k_cache_fp8.size(2), device=q_fp8.device,
+            max_blocks=int(block_table.size(1)), D=D,
+        )
     assert kv_split_k >= 1
 
     dev = q_fp8.device
@@ -146,7 +182,7 @@ class DecodePagedPlan:
             raise NotImplementedError(f"gqa_group={gqa_group} > 64 exceeds kernel M-row capacity (kBr=64)")
         dev = torch.device(device)
         if kv_split_k is None:
-            kv_split_k = _auto_kv_split(B, H_kv, device=dev)
+            kv_split_k = _auto_kv_split(B, H_kv, device=dev, max_blocks=max_blocks, D=D)
 
         self.B = B
         self.H_q = H_q
@@ -198,22 +234,9 @@ class DecodePagedPlan:
             )
 
         if self.kv_split_k > 1:
-            with device_guard(q_fp8.device):
-                capturing = torch.cuda.is_current_stream_capturing()
-            if capturing:
-                self._sync_counter.zero_()
-                target_counter = self.kv_split_k
-                self._expected_counter = 0
-                self._captured = True
-            elif self._captured:
-                self._sync_counter.zero_()
-                target_counter = self.kv_split_k
-            else:
-                if self._expected_counter + self.kv_split_k > (1 << 30):
-                    self._sync_counter.zero_()
-                    self._expected_counter = 0
-                self._expected_counter += self.kv_split_k
-                target_counter = self._expected_counter
+            # Negative target_counter enables in-kernel self-reset of _sync_counter[bhq] = 0
+            # by the winning split CTA, eliminating per-call zero_() kernels in eager & CUDA graphs.
+            target_counter = -int(self.kv_split_k)
         else:
             target_counter = 1
 

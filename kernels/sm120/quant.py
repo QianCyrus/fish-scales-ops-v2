@@ -2,33 +2,281 @@
 
 All kernels are AOT-compiled to .o/.cubin with --enable-tvm-ffi and
 use_tvm_ffi_env_stream=True (caller's active/captured CUDA stream).
-Zero runtime compilation; bit-exact with fish-scales-ops 0.3.0.
+Zero runtime compilation; 0-ULP bit-exact with fish-scales-ops 0.3.0.
 """
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir.dialects import llvm
 
+from kernels.common.epilogue import (
+    gather_scale_word_16lanes,
+    ldg128_nc,
+    shfl_down_u32,
+    stg64_u32,
+)
 from kernels.common.quant_math import (
+    abs_max_bf16x4_f32,
     byte_perm,
     e8m0_from_amax,
     fabs_f32,
     float_as_u32,
     fmax_f32,
     fp8_from_float,
-    fp8x4_from_floats,
     mul_rn_f32,
     pack_4bytes_from_lanes,
     reduce_max_8lanes,
     reduce_max_32lanes,
+    shfl_bfly_f32,
     silu2_mul_bf16x2,
     u32_as_float,
-    unpack_bf16x2_to_f32_pair,
-    unpack_u64_to_u32_pair,
 )
 from kernels.common.sync import pdl_prologue
 
 _THREADS = 256
 _WARPS = _THREADS // 32
+
+
+# =============================================================================
+# Local SM120 PTX / warp helpers (0-ULP bit-exact)
+# =============================================================================
+
+@dsl_user_op
+def _ldg64_nc(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """64-bit cached non-coherent global load (ld.global.nc.v2.u32) -> (lo32, hi32)."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _abs_max_bf16x8_f32(
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Float32:
+    """Exact max(|x0|..|x7|) on 4 packed bf16x2 words via sign-mask LOP3 + max.bf16x2 + prmt."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Uint32(w0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b32 a0, a1, a2, a3, m0, m1, mx, u0, u1, z;\n"
+        "  .reg .f32 f0, f1;\n"
+        "  and.b32 a0, $1, 0x7fff7fff;\n"
+        "  and.b32 a1, $2, 0x7fff7fff;\n"
+        "  and.b32 a2, $3, 0x7fff7fff;\n"
+        "  and.b32 a3, $4, 0x7fff7fff;\n"
+        "  max.bf16x2 m0, a0, a1;\n"
+        "  max.bf16x2 m1, a2, a3;\n"
+        "  max.bf16x2 mx, m0, m1;\n"
+        "  mov.b32 z, 0;\n"
+        "  prmt.b32 u0, mx, z, 0x1044;\n"
+        "  prmt.b32 u1, mx, z, 0x3244;\n"
+        "  mov.b32 f0, u0;\n"
+        "  mov.b32 f1, u1;\n"
+        "  max.f32 $0, f0, f1;\n"
+        "}",
+        "=f,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _fp8x4_from_bf16x4_scaled(
+    lo32: cutlass.Uint32,
+    hi32: cutlass.Uint32,
+    qs: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Uint32:
+    """Bit-exact unpack 4 bf16 -> fp32, scale via Blackwell mul.rn.f32x2, pack to e4m3x4."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Uint32(lo32).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(hi32).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(qs).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b32 z, u0, u1, u2, u3;\n"
+        "  .reg .b64 p01, p23, pqs, r01, r23;\n"
+        "  .reg .f32 s0, s1, s2, s3;\n"
+        "  .reg .b16 lo, hi;\n"
+        "  mov.b32 z, 0;\n"
+        "  prmt.b32 u0, $1, z, 0x1044;\n"
+        "  prmt.b32 u1, $1, z, 0x3244;\n"
+        "  prmt.b32 u2, $2, z, 0x1044;\n"
+        "  prmt.b32 u3, $2, z, 0x3244;\n"
+        "  mov.b64 p01, {u0, u1};\n"
+        "  mov.b64 p23, {u2, u3};\n"
+        "  mov.b64 pqs, {$3, $3};\n"
+        "  mul.rn.f32x2 r01, p01, pqs;\n"
+        "  mul.rn.f32x2 r23, p23, pqs;\n"
+        "  mov.b64 {s0, s1}, r01;\n"
+        "  mov.b64 {s2, s3}, r23;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, s1, s0;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, s3, s2;\n"
+        "  mov.b32 $0, {lo, hi};\n"
+        "}",
+        "=r,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _fp8x8_from_bf16x8_scaled(
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
+    qs: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Bit-exact unpack 8 bf16 -> fp32, scale via Blackwell mul.rn.f32x2, pack to (c0, c1) e4m3x8."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [
+            cutlass.Uint32(w0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(qs).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b32 z, u0, u1, u2, u3;\n"
+        "  .reg .b64 p01, p23, pqs, r01, r23;\n"
+        "  .reg .f32 s0, s1, s2, s3;\n"
+        "  .reg .b16 lo, hi;\n"
+        "  mov.b32 z, 0;\n"
+        "  mov.b64 pqs, {$6, $6};\n"
+        "  prmt.b32 u0, $2, z, 0x1044;\n"
+        "  prmt.b32 u1, $2, z, 0x3244;\n"
+        "  prmt.b32 u2, $3, z, 0x1044;\n"
+        "  prmt.b32 u3, $3, z, 0x3244;\n"
+        "  mov.b64 p01, {u0, u1};\n"
+        "  mov.b64 p23, {u2, u3};\n"
+        "  mul.rn.f32x2 r01, p01, pqs;\n"
+        "  mul.rn.f32x2 r23, p23, pqs;\n"
+        "  mov.b64 {s0, s1}, r01;\n"
+        "  mov.b64 {s2, s3}, r23;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, s1, s0;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, s3, s2;\n"
+        "  mov.b32 $0, {lo, hi};\n"
+        "  prmt.b32 u0, $4, z, 0x1044;\n"
+        "  prmt.b32 u1, $4, z, 0x3244;\n"
+        "  prmt.b32 u2, $5, z, 0x1044;\n"
+        "  prmt.b32 u3, $5, z, 0x3244;\n"
+        "  mov.b64 p01, {u0, u1};\n"
+        "  mov.b64 p23, {u2, u3};\n"
+        "  mul.rn.f32x2 r01, p01, pqs;\n"
+        "  mul.rn.f32x2 r23, p23, pqs;\n"
+        "  mov.b64 {s0, s1}, r01;\n"
+        "  mov.b64 {s2, s3}, r23;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, s1, s0;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, s3, s2;\n"
+        "  mov.b32 $1, {lo, hi};\n"
+        "}",
+        "=r,=r,r,r,r,r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _bfind_u32(val: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Uint32:
+    """Index of highest set bit (bfind.u32): equals log2(val) for powers of 2."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(val).ir_value(loc=loc, ip=ip)],
+        "bfind.u32 $0, $1;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@cute.jit
+def _divmod_u32(
+    num: cutlass.Uint32,
+    den: cutlass.Uint32,
+    is_pow2: cutlass.Int32,
+    shift: cutlass.Uint32,
+    mask: cutlass.Uint32,
+):
+    """Exact unsigned (num // den, num % den) with 2-cycle shift/mask fast path for power-of-2 den."""
+    q = cutlass.Uint32(0)
+    r = cutlass.Uint32(0)
+    if is_pow2 != cutlass.Int32(0):
+        q = num >> shift
+        r = num & mask
+    else:
+        q = num // den
+        r = num - q * den
+    return q, r
+
+
+@cute.jit
+def _reduce_max_4lanes(val: cutlass.Float32) -> cutlass.Float32:
+    """4-lane sub-warp exact max reduction (offsets 2, 1 stay inside each 4-lane group)."""
+    v = fmax_f32(val, shfl_bfly_f32(val, cutlass.Int32(2)))
+    v = fmax_f32(v, shfl_bfly_f32(v, cutlass.Int32(1)))
+    return v
+
+
+@cute.jit
+def _reduce_max_16lanes(val: cutlass.Float32) -> cutlass.Float32:
+    """16-lane half-warp exact max reduction (offsets 8, 4, 2, 1 stay inside [0..15] and [16..31])."""
+    v = fmax_f32(val, shfl_bfly_f32(val, cutlass.Int32(8)))
+    v = fmax_f32(v, shfl_bfly_f32(v, cutlass.Int32(4)))
+    v = fmax_f32(v, shfl_bfly_f32(v, cutlass.Int32(2)))
+    v = fmax_f32(v, shfl_bfly_f32(v, cutlass.Int32(1)))
+    return v
 
 
 # =============================================================================
@@ -49,33 +297,71 @@ def _quantize_1x32_fp32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule (CHANGELOG.md): standalone SM120 quantizers
+    # wait for predecessors but do NOT early-release dependents before weight/scale writes finish.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
-    k_blocks = K >> cutlass.Int32(5)
-    total_warps = cutlass.Int64(m_pad) * cutlass.Int64(k_blocks)
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w_start = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+    x_base = cutlass.Uint64(x_u16.iterator.toint())
+    out_base = cutlass.Uint64(out_u8.iterator.toint())
+    align_bad = (x_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if (K & cutlass.Int32(255)) == cutlass.Int32(0):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
 
-    w = w_start
-    while w < total_warps:
-        m = cutlass.Int32(w // cutlass.Int64(k_blocks))
-        kb = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_blocks))
-        sf_idx = cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)
-        if m >= M:
-            if lane == cutlass.Int32(0):
-                out_sf[sf_idx] = cutlass.Float32(0.0)
-        else:
-            elem_idx = cutlass.Int64(m) * cutlass.Int64(K) + cutlass.Int64((kb << cutlass.Int32(5)) + lane)
-            h_u16 = x_u16[elem_idx]
-            xv = u32_as_float(cutlass.Uint32(h_u16) << cutlass.Uint32(16))
-            amax = reduce_max_32lanes(fabs_f32(xv))
-            amax = fmax_f32(amax, cutlass.Float32(1e-10))
-            qs, _, ds = e8m0_from_amax(amax, use_ue8m0)
-            if lane == cutlass.Int32(0):
-                out_sf[sf_idx] = ds
-            out_u8[elem_idx] = fp8_from_float(mul_rn_f32(xv, qs))
-        w = w + n_warps
+    m_pad_u = cutlass.Uint32(m_pad)
+    m_pad_mask = m_pad_u - cutlass.Uint32(1)
+    m_pad_pow2 = cutlass.Int32(0)
+    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
+        m_pad_pow2 = cutlass.Int32(1)
+    m_pad_shift = _bfind_u32(m_pad_u)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
+
+    if vec16 != cutlass.Int32(0):
+        total_u = m_pad_u * cutlass.Uint32(K >> cutlass.Int32(8))
+        while w_u < total_u:
+            kg_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            m = cutlass.Int32(m_u)
+            kg = cutlass.Int32(kg_u)
+            if m >= M:
+                if (lane & cutlass.Int32(3)) == cutlass.Int32(0):
+                    kb = (kg << cutlass.Int32(3)) + (lane >> cutlass.Int32(2))
+                    out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Float32(0.0)
+            else:
+                elem = cutlass.Int64(m) * cutlass.Int64(K) + cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(elem << cutlass.Int64(1)))
+                my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                qs, _, ds = e8m0_from_amax(amax, use_ue8m0)
+                c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                stg64_u32(out_base + cutlass.Uint64(elem), c0, c1)
+                if (lane & cutlass.Int32(3)) == cutlass.Int32(0):
+                    kb = (kg << cutlass.Int32(3)) + (lane >> cutlass.Int32(2))
+                    out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = ds
+            w_u = w_u + n_warps_u
+    else:
+        total_u = m_pad_u * cutlass.Uint32(K >> cutlass.Int32(5))
+        while w_u < total_u:
+            kb_u = w_u // m_pad_u
+            m = cutlass.Int32(w_u - kb_u * m_pad_u)
+            kb = cutlass.Int32(kb_u)
+            sf_idx = cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+            if m >= M:
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Float32(0.0)
+            else:
+                elem_idx = cutlass.Int64(m) * cutlass.Int64(K) + cutlass.Int64((kb << cutlass.Int32(5)) + lane)
+                h_u16 = x_u16[elem_idx]
+                xv = u32_as_float(cutlass.Uint32(h_u16) << cutlass.Uint32(16))
+                amax = reduce_max_32lanes(fabs_f32(xv))
+                amax = fmax_f32(amax, cutlass.Float32(1e-10))
+                qs, _, ds = e8m0_from_amax(amax, use_ue8m0)
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = ds
+                out_u8[elem_idx] = fp8_from_float(mul_rn_f32(xv, qs))
+            w_u = w_u + n_warps_u
 
 
 @cute.jit
@@ -100,7 +386,7 @@ def quantize_1x32_fp32_sm120(
 
 
 # =============================================================================
-# 2. quantize_1x32_packed (int32 M-fastest scales, K % 128 == 0, coalesced LDG.64/STG.32)
+# 2. quantize_1x32_packed (int32 M-fastest scales, K % 128 == 0, LDG.128/STG.64)
 # =============================================================================
 
 @cute.kernel
@@ -118,57 +404,77 @@ def _quantize_1x32_packed_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule: do NOT early-release dependents (safe for prepare_weight & raw quant->gemm).
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
-    k_groups = num_kp // iters
-    k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
-    total_warps = m_pad * k_groups
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+    x_base = cutlass.Uint64(x_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i32.iterator.toint())
+    align_bad = (x_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if iters == cutlass.Int32(2):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
 
-    while w < total_warps:
-        m = w // k_groups
-        kg = w - m * k_groups
-        kp_base = kg * iters
+    # M-fastest warp assignment: 8 warps of a CTA write 8 consecutive m rows
+    # of the same kp slice, coalescing out_sf writes into 1 32B sector per kp.
+    m_pad_u = cutlass.Uint32(m_pad)
+    m_pad_mask = m_pad_u - cutlass.Uint32(1)
+    m_pad_pow2 = cutlass.Int32(0)
+    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
+        m_pad_pow2 = cutlass.Int32(1)
+    m_pad_shift = _bfind_u32(m_pad_u)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
-        if m >= M:
-            if lane == cutlass.Int32(0):
-                it = cutlass.Int32(0)
-                while it < iters:
-                    out_sf[cutlass.Int64(kp_base + it) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(0)
-                    it = it + cutlass.Int32(1)
-        else:
-            row_base = cutlass.Int64(m) * k_i64
-            it = cutlass.Int32(0)
-            while it < iters:
-                kp = kp_base + it
-                idx = row_base + cutlass.Int64((kp << cutlass.Int32(5)) + lane)
-                w64 = x_i64[idx]
-                lo32, hi32 = unpack_u64_to_u32_pair(w64)
-                x0, x1 = unpack_bf16x2_to_f32_pair(lo32)
-                x2, x3 = unpack_bf16x2_to_f32_pair(hi32)
-
-                my_ax = fmax_f32(
-                    fmax_f32(fabs_f32(x0), fabs_f32(x1)),
-                    fmax_f32(fabs_f32(x2), fabs_f32(x3)),
-                )
+    if vec16 != cutlass.Int32(0):
+        total_u = m_pad_u * cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        while w_u < total_u:
+            kg_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            m = cutlass.Int32(m_u)
+            kg = cutlass.Int32(kg_u)
+            if m >= M:
+                if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                    kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                    out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(0)
+            else:
+                elem = cutlass.Int64(m) * cutlass.Int64(K) + cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(elem << cutlass.Int64(1)))
+                my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                stg64_u32(out_base + cutlass.Uint64(elem), c0, c1)
+                packed_w = gather_scale_word_16lanes(byte_v)
+                if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                    kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                    out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(packed_w)
+            w_u = w_u + n_warps_u
+    else:
+        # Flat 1-kp-per-iter fallback (handles odd K/128 and unaligned pointers without nested unroll)
+        total_u = m_pad_u * cutlass.Uint32(num_kp)
+        k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
+        while w_u < total_u:
+            kp_u = w_u // m_pad_u
+            m = cutlass.Int32(w_u - kp_u * m_pad_u)
+            kp = cutlass.Int32(kp_u)
+            sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+            if m >= M:
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(0)
+            else:
+                idx = cutlass.Int64(m) * k_i64 + cutlass.Int64((kp << cutlass.Int32(5)) + lane)
+                lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(idx << cutlass.Int64(3)))
+                my_ax = abs_max_bf16x4_f32(lo32, hi32)
                 amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
                 qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
-                fp_word = fp8x4_from_floats(
-                    mul_rn_f32(x0, qs),
-                    mul_rn_f32(x1, qs),
-                    mul_rn_f32(x2, qs),
-                    mul_rn_f32(x3, qs),
-                )
+                fp_word = _fp8x4_from_bf16x4_scaled(lo32, hi32, qs)
                 out_i32[idx] = cutlass.Int32(fp_word)
-
                 packed_w = pack_4bytes_from_lanes(byte_v)
                 if lane == cutlass.Int32(0):
-                    out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = packed_w
-                it = it + cutlass.Int32(1)
-        w = w + n_warps
+                    out_sf[sf_idx] = packed_w
+            w_u = w_u + n_warps_u
 
 
 @cute.jit
@@ -194,7 +500,7 @@ def quantize_1x32_packed_sm120(
 
 
 # =============================================================================
-# 3. silu_chunk_mul_quantize_1x32 (dense SwiGLU + MXFP8 1x32 packed)
+# 3. silu_chunk_mul_quantize_1x32 (dense SwiGLU + MXFP8 1x32 packed, LDG.128/STG.64)
 # =============================================================================
 
 @cute.kernel
@@ -216,59 +522,82 @@ def _silu_chunk_mul_quantize_1x32_kernel(
 
     lane = tidx & cutlass.Int32(31)
     num_kp = inter >> cutlass.Int32(7)
-    k_groups = num_kp // iters
-    inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
-    gu_stride_i64 = inter_i64 << cutlass.Int64(1)
-    total_warps = m_pad * k_groups
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+    gu_base = cutlass.Uint64(gu_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i32.iterator.toint())
+    align_bad = (gu_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if iters == cutlass.Int32(2):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
 
-    while w < total_warps:
-        m = w // k_groups
-        kg = w - m * k_groups
-        kp_base = kg * iters
+    m_pad_u = cutlass.Uint32(m_pad)
+    m_pad_mask = m_pad_u - cutlass.Uint32(1)
+    m_pad_pow2 = cutlass.Int32(0)
+    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
+        m_pad_pow2 = cutlass.Int32(1)
+    m_pad_shift = _bfind_u32(m_pad_u)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
-        if m >= M:
-            if lane == cutlass.Int32(0):
-                it = cutlass.Int32(0)
-                while it < iters:
-                    out_sf[cutlass.Int64(kp_base + it) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(0)
-                    it = it + cutlass.Int32(1)
-        else:
-            gu_row = cutlass.Int64(m) * gu_stride_i64
-            out_row = cutlass.Int64(m) * inter_i64
-            it = cutlass.Int32(0)
-            while it < iters:
-                kp = kp_base + it
+    if vec16 != cutlass.Int32(0):
+        total_u = m_pad_u * cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        while w_u < total_u:
+            kg_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            m = cutlass.Int32(m_u)
+            kg = cutlass.Int32(kg_u)
+            if m >= M:
+                if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                    kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                    out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(0)
+            else:
+                col_elem = cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                row_inter = cutlass.Int64(m) * cutlass.Int64(inter)
+                gate_addr = gu_base + cutlass.Uint64(((row_inter << cutlass.Int64(1)) + col_elem) << cutlass.Int64(1))
+                up_addr = gate_addr + cutlass.Uint64(cutlass.Int64(inter) << cutlass.Int64(1))
+                g0, g1, g2, g3 = ldg128_nc(gate_addr)
+                u0, u1, u2, u3 = ldg128_nc(up_addr)
+                h01 = silu2_mul_bf16x2(g0, u0)
+                h23 = silu2_mul_bf16x2(g1, u1)
+                h45 = silu2_mul_bf16x2(g2, u2)
+                h67 = silu2_mul_bf16x2(g3, u3)
+                my_ax = _abs_max_bf16x8_f32(h01, h23, h45, h67)
+                amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                c0, c1 = _fp8x8_from_bf16x8_scaled(h01, h23, h45, h67, qs)
+                stg64_u32(out_base + cutlass.Uint64(row_inter + col_elem), c0, c1)
+                packed_w = gather_scale_word_16lanes(byte_v)
+                if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                    kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                    out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(packed_w)
+            w_u = w_u + n_warps_u
+    else:
+        total_u = m_pad_u * cutlass.Uint32(num_kp)
+        inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
+        while w_u < total_u:
+            kp_u = w_u // m_pad_u
+            m = cutlass.Int32(w_u - kp_u * m_pad_u)
+            kp = cutlass.Int32(kp_u)
+            sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+            if m >= M:
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(0)
+            else:
+                out_row = cutlass.Int64(m) * inter_i64
+                gu_row = out_row << cutlass.Int64(1)
                 col_i64 = cutlass.Int64((kp << cutlass.Int32(5)) + lane)
-                g_w64 = gu_i64[gu_row + col_i64]
-                u_w64 = gu_i64[gu_row + inter_i64 + col_i64]
-                g_lo, g_hi = unpack_u64_to_u32_pair(g_w64)
-                u_lo, u_hi = unpack_u64_to_u32_pair(u_w64)
+                g_lo, g_hi = _ldg64_nc(gu_base + cutlass.Uint64((gu_row + col_i64) << cutlass.Int64(3)))
+                u_lo, u_hi = _ldg64_nc(gu_base + cutlass.Uint64((gu_row + inter_i64 + col_i64) << cutlass.Int64(3)))
                 h01 = silu2_mul_bf16x2(g_lo, u_lo)
                 h23 = silu2_mul_bf16x2(g_hi, u_hi)
-                h0, h1 = unpack_bf16x2_to_f32_pair(h01)
-                h2, h3 = unpack_bf16x2_to_f32_pair(h23)
-
-                my_ax = fmax_f32(
-                    fmax_f32(fabs_f32(h0), fabs_f32(h1)),
-                    fmax_f32(fabs_f32(h2), fabs_f32(h3)),
-                )
+                my_ax = abs_max_bf16x4_f32(h01, h23)
                 amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
                 qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
-                fp_word = fp8x4_from_floats(
-                    mul_rn_f32(h0, qs),
-                    mul_rn_f32(h1, qs),
-                    mul_rn_f32(h2, qs),
-                    mul_rn_f32(h3, qs),
-                )
+                fp_word = _fp8x4_from_bf16x4_scaled(h01, h23, qs)
                 out_i32[out_row + col_i64] = cutlass.Int32(fp_word)
-
                 packed_w = pack_4bytes_from_lanes(byte_v)
                 if lane == cutlass.Int32(0):
-                    out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = packed_w
-                it = it + cutlass.Int32(1)
-        w = w + n_warps
+                    out_sf[sf_idx] = packed_w
+            w_u = w_u + n_warps_u
 
 
 @cute.jit
@@ -315,52 +644,80 @@ def _quantize_1x128_fp32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks = K >> cutlass.Int32(7)
-    k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
     rows_to_run = M
     if zero_pad_rows != cutlass.Int32(0):
         rows_to_run = m_pad
-    total_warps = cutlass.Int64(rows_to_run) * cutlass.Int64(k_blocks)
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+
+    x_base = cutlass.Uint64(x_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i32.iterator.toint())
+    align_bad = (x_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if (k_blocks & cutlass.Int32(1)) == cutlass.Int32(0):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
+
+    rows_u = cutlass.Uint32(rows_to_run)
+    rows_mask = rows_u - cutlass.Uint32(1)
+    rows_pow2 = cutlass.Int32(0)
+    if (rows_u & rows_mask) == cutlass.Uint32(0):
+        rows_pow2 = cutlass.Int32(1)
+    rows_shift = _bfind_u32(rows_u)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
     amax_floor = cutlass.Float32(1e-10)
     if bf16_floor != cutlass.Int32(0):
         amax_floor = u32_as_float(cutlass.Uint32(0x2EDC0000))
 
-    while w < total_warps:
-        m = cutlass.Int32(w // cutlass.Int64(k_blocks))
-        kb = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_blocks))
-        sf_idx = cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)
-        if m >= M:
-            if lane == cutlass.Int32(0):
-                out_sf[sf_idx] = cutlass.Float32(0.0)
-        else:
-            idx = cutlass.Int64(m) * k_i64 + cutlass.Int64((kb << cutlass.Int32(5)) + lane)
-            w64 = x_i64[idx]
-            lo32, hi32 = unpack_u64_to_u32_pair(w64)
-            x0, x1 = unpack_bf16x2_to_f32_pair(lo32)
-            x2, x3 = unpack_bf16x2_to_f32_pair(hi32)
-
-            my_ax = fmax_f32(
-                fmax_f32(fabs_f32(x0), fabs_f32(x1)),
-                fmax_f32(fabs_f32(x2), fabs_f32(x3)),
-            )
-            amax = fmax_f32(reduce_max_32lanes(my_ax), amax_floor)
-            qs, _, ds = e8m0_from_amax(amax, use_ue8m0)
-            fp_word = fp8x4_from_floats(
-                mul_rn_f32(x0, qs),
-                mul_rn_f32(x1, qs),
-                mul_rn_f32(x2, qs),
-                mul_rn_f32(x3, qs),
-            )
-            out_i32[idx] = cutlass.Int32(fp_word)
-            if lane == cutlass.Int32(0):
-                out_sf[sf_idx] = ds
-        w = w + n_warps
+    if vec16 != cutlass.Int32(0):
+        total_u = rows_u * cutlass.Uint32(k_blocks >> cutlass.Int32(1))
+        while w_u < total_u:
+            kp_u, m_u = _divmod_u32(w_u, rows_u, rows_pow2, rows_shift, rows_mask)
+            m = cutlass.Int32(m_u)
+            kp = cutlass.Int32(kp_u)
+            if m >= M:
+                if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                    kb = (kp << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                    out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Float32(0.0)
+            else:
+                elem = cutlass.Int64(m) * cutlass.Int64(K) + cutlass.Int64((kp << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(elem << cutlass.Int64(1)))
+                my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                amax = fmax_f32(_reduce_max_16lanes(my_ax), amax_floor)
+                qs, _, ds = e8m0_from_amax(amax, use_ue8m0)
+                c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                stg64_u32(out_base + cutlass.Uint64(elem), c0, c1)
+                if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                    kb = (kp << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                    out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = ds
+            w_u = w_u + n_warps_u
+    else:
+        total_u = rows_u * cutlass.Uint32(k_blocks)
+        k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
+        while w_u < total_u:
+            kb_u = w_u // rows_u
+            m = cutlass.Int32(w_u - kb_u * rows_u)
+            kb = cutlass.Int32(kb_u)
+            sf_idx = cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+            if m >= M:
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Float32(0.0)
+            else:
+                idx = cutlass.Int64(m) * k_i64 + cutlass.Int64((kb << cutlass.Int32(5)) + lane)
+                lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(idx << cutlass.Int64(3)))
+                my_ax = abs_max_bf16x4_f32(lo32, hi32)
+                amax = fmax_f32(reduce_max_32lanes(my_ax), amax_floor)
+                qs, _, ds = e8m0_from_amax(amax, use_ue8m0)
+                fp_word = _fp8x4_from_bf16x4_scaled(lo32, hi32, qs)
+                out_i32[idx] = cutlass.Int32(fp_word)
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = ds
+            w_u = w_u + n_warps_u
 
 
 @cute.jit
@@ -389,7 +746,7 @@ def quantize_1x128_fp32_sm120(
 
 
 # =============================================================================
-# 5. quantize_1x128_packed (BSFP8 1x128, int32 K-major scales, ANY K % 128 == 0)
+# 5. quantize_1x128_packed (BSFP8 1x128, int32 K-major scales, LDG.128/STG.64)
 # =============================================================================
 
 @cute.kernel
@@ -407,57 +764,100 @@ def _quantize_1x128_packed_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks_in = K >> cutlass.Int32(7)
     k_words = (k_blocks_in + cutlass.Int32(3)) >> cutlass.Int32(2)
-    k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
-    total_warps = m_pad * k_words
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+
+    x_base = cutlass.Uint64(x_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i32.iterator.toint())
+    align_bad = (x_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if (k_blocks_in & cutlass.Int32(1)) == cutlass.Int32(0):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
+
+    m_pad_u = cutlass.Uint32(m_pad)
+    m_pad_mask = m_pad_u - cutlass.Uint32(1)
+    m_pad_pow2 = cutlass.Int32(0)
+    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
+        m_pad_pow2 = cutlass.Int32(1)
+    m_pad_shift = _bfind_u32(m_pad_u)
+    total_u = m_pad_u * cutlass.Uint32(k_words)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
     amax_floor = cutlass.Float32(1e-10)
     if bf16_floor != cutlass.Int32(0):
         amax_floor = u32_as_float(cutlass.Uint32(0x2EDC0000))
 
-    while w < total_warps:
-        m = w // k_words
-        kp = w - m * k_words
-        sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+    if vec16 != cutlass.Int32(0):
+        while w_u < total_u:
+            kp_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            m = cutlass.Int32(m_u)
+            kp = cutlass.Int32(kp_u)
+            sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+            if m >= M:
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(0)
+            else:
+                elem0 = cutlass.Int64(m) * cutlass.Int64(K) + cutlass.Int64((kp << cutlass.Int32(9)) + (lane << cutlass.Int32(3)))
 
-        if m >= M:
-            if lane == cutlass.Int32(0):
-                out_sf[sf_idx] = cutlass.Int32(0)
-        else:
-            row_base = cutlass.Int64(m) * k_i64
-            packed = cutlass.Uint32(0)
-            for it in cutlass.range_constexpr(4):
-                kb = (kp << cutlass.Int32(2)) + cutlass.Int32(it)
-                if kb < k_blocks_in:
-                    idx = row_base + cutlass.Int64((kb << cutlass.Int32(5)) + lane)
-                    w64 = x_i64[idx]
-                    lo32, hi32 = unpack_u64_to_u32_pair(w64)
-                    x0, x1 = unpack_bf16x2_to_f32_pair(lo32)
-                    x2, x3 = unpack_bf16x2_to_f32_pair(hi32)
-                    my_ax = fmax_f32(
-                        fmax_f32(fabs_f32(x0), fabs_f32(x1)),
-                        fmax_f32(fabs_f32(x2), fabs_f32(x3)),
-                    )
-                    amax = fmax_f32(reduce_max_32lanes(my_ax), amax_floor)
-                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
-                    fp_word = fp8x4_from_floats(
-                        mul_rn_f32(x0, qs),
-                        mul_rn_f32(x1, qs),
-                        mul_rn_f32(x2, qs),
-                        mul_rn_f32(x3, qs),
-                    )
-                    out_i32[idx] = cutlass.Int32(fp_word)
-                    if lane == cutlass.Int32(0):
-                        packed = packed | (byte_v << cutlass.Uint32(it * 8))
-            if lane == cutlass.Int32(0):
-                out_sf[sf_idx] = cutlass.Int32(packed)
-        w = w + n_warps
+                # Pair 0: kb0 = kp*4 (lanes 0..15), kb1 = kp*4+1 (lanes 16..31)
+                w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(elem0 << cutlass.Int64(1)))
+                my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                amax = fmax_f32(_reduce_max_16lanes(my_ax), amax_floor)
+                qs, byte_v0, _ = e8m0_from_amax(amax, use_ue8m0)
+                c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                stg64_u32(out_base + cutlass.Uint64(elem0), c0, c1)
+                b1 = shfl_down_u32(byte_v0, cutlass.Int32(16))
+                packed = byte_v0 | (b1 << cutlass.Uint32(8))
+
+                # Pair 1: kb2 = kp*4+2, kb3 = kp*4+3
+                if ((kp << cutlass.Int32(2)) + cutlass.Int32(2)) < k_blocks_in:
+                    elem1 = elem0 + cutlass.Int64(256)
+                    w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(elem1 << cutlass.Int64(1)))
+                    my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                    amax = fmax_f32(_reduce_max_16lanes(my_ax), amax_floor)
+                    qs, byte_v1, _ = e8m0_from_amax(amax, use_ue8m0)
+                    c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                    stg64_u32(out_base + cutlass.Uint64(elem1), c0, c1)
+                    b3 = shfl_down_u32(byte_v1, cutlass.Int32(16))
+                    packed = packed | (byte_v1 << cutlass.Uint32(16)) | (b3 << cutlass.Uint32(24))
+
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(packed)
+            w_u = w_u + n_warps_u
+    else:
+        k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
+        while w_u < total_u:
+            kp_u = w_u // m_pad_u
+            m = cutlass.Int32(w_u - kp_u * m_pad_u)
+            kp = cutlass.Int32(kp_u)
+            sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
+            if m >= M:
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(0)
+            else:
+                row_base = cutlass.Int64(m) * k_i64
+                packed = cutlass.Uint32(0)
+                for it in cutlass.range_constexpr(4):
+                    kb = (kp << cutlass.Int32(2)) + cutlass.Int32(it)
+                    if kb < k_blocks_in:
+                        idx = row_base + cutlass.Int64((kb << cutlass.Int32(5)) + lane)
+                        lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(idx << cutlass.Int64(3)))
+                        my_ax = abs_max_bf16x4_f32(lo32, hi32)
+                        amax = fmax_f32(reduce_max_32lanes(my_ax), amax_floor)
+                        qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                        fp_word = _fp8x4_from_bf16x4_scaled(lo32, hi32, qs)
+                        out_i32[idx] = cutlass.Int32(fp_word)
+                        if lane == cutlass.Int32(0):
+                            packed = packed | (byte_v << cutlass.Uint32(it * 8))
+                if lane == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(packed)
+            w_u = w_u + n_warps_u
 
 
 @cute.jit
@@ -603,13 +1003,18 @@ def _repack_ue8m0_per_row_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    total = cutlass.Int64(outer_pad) * cutlass.Int64(k_blocks_out)
-    stride = cutlass.Int64(gdim) * cutlass.Int64(_THREADS)
-    idx = cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx)
+    outer_u = cutlass.Uint32(outer_pad)
+    k_out_u = cutlass.Uint32(k_blocks_out)
+    idx_u = cutlass.Uint32(bidx) * cutlass.Uint32(_THREADS) + cutlass.Uint32(tidx)
+    stride_u = cutlass.Uint32(gdim) * cutlass.Uint32(_THREADS)
+    kp_u = idx_u // outer_u
+    o_u = idx_u - kp_u * outer_u
+    d_kp = stride_u // outer_u
+    d_o = stride_u - d_kp * outer_u
 
-    while idx < total:
-        kp = cutlass.Int32(idx // cutlass.Int64(outer_pad))
-        o = cutlass.Int32(idx - cutlass.Int64(kp) * cutlass.Int64(outer_pad))
+    while kp_u < k_out_u:
+        kp = cutlass.Int32(kp_u)
+        o = cutlass.Int32(o_u)
         packed = cutlass.Uint32(0)
         for i in cutlass.range_constexpr(4):
             kb = (kp << cutlass.Int32(2)) + cutlass.Int32(i)
@@ -618,7 +1023,11 @@ def _repack_ue8m0_per_row_kernel(
                 e8m0 = (float_as_u32(s) >> cutlass.Uint32(23)) & cutlass.Uint32(0xFF)
                 packed = packed | (e8m0 << cutlass.Uint32(i * 8))
         dst_i32[cutlass.Int64(kp) * cutlass.Int64(outer_pad) + cutlass.Int64(o)] = cutlass.Int32(packed)
-        idx = idx + stride
+        kp_u = kp_u + d_kp
+        o_u = o_u + d_o
+        if o_u >= outer_u:
+            o_u = o_u - outer_u
+            kp_u = kp_u + cutlass.Uint32(1)
 
 
 @cute.jit
@@ -655,13 +1064,18 @@ def _repack_ue8m0_expand_n_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    total = cutlass.Int64(n_pad) * cutlass.Int64(k_blocks_out)
-    stride = cutlass.Int64(gdim) * cutlass.Int64(_THREADS)
-    idx = cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx)
+    n_pad_u = cutlass.Uint32(n_pad)
+    k_out_u = cutlass.Uint32(k_blocks_out)
+    idx_u = cutlass.Uint32(bidx) * cutlass.Uint32(_THREADS) + cutlass.Uint32(tidx)
+    stride_u = cutlass.Uint32(gdim) * cutlass.Uint32(_THREADS)
+    kp_u = idx_u // n_pad_u
+    n_u = idx_u - kp_u * n_pad_u
+    d_kp = stride_u // n_pad_u
+    d_n = stride_u - d_kp * n_pad_u
 
-    while idx < total:
-        kp = cutlass.Int32(idx // cutlass.Int64(n_pad))
-        n = cutlass.Int32(idx - cutlass.Int64(kp) * cutlass.Int64(n_pad))
+    while kp_u < k_out_u:
+        kp = cutlass.Int32(kp_u)
+        n = cutlass.Int32(n_u)
         nb = n >> cutlass.Int32(7)
         packed = cutlass.Uint32(0)
         if nb < n_blocks_in:
@@ -673,7 +1087,11 @@ def _repack_ue8m0_expand_n_kernel(
                     e8m0 = (float_as_u32(s) >> cutlass.Uint32(23)) & cutlass.Uint32(0xFF)
                     packed = packed | (e8m0 << cutlass.Uint32(i * 8))
         dst_i32[cutlass.Int64(kp) * cutlass.Int64(n_pad) + cutlass.Int64(n)] = cutlass.Int32(packed)
-        idx = idx + stride
+        kp_u = kp_u + d_kp
+        n_u = n_u + d_n
+        if n_u >= n_pad_u:
+            n_u = n_u - n_pad_u
+            kp_u = kp_u + cutlass.Uint32(1)
 
 
 @cute.jit
@@ -698,6 +1116,88 @@ def repack_ue8m0_expand_n_sm120(
 # 9. quantize_1x32_grouped_gather (MoE masked + compact, hybrid pair/scatter)
 # =============================================================================
 
+@dsl_user_op
+def _shfl_idx_i32_gg(val: cutlass.Int32, src_lane: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(src_lane).ir_value(loc=loc, ip=ip),
+        ],
+        "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+        "=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
+
+
+@dsl_user_op
+def _ballot_sync_gg(pred: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Uint32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Int32(pred).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  setp.ne.s32 p, $1, 0;\n"
+        "  vote.sync.ballot.b32 $0, p, 0xffffffff;\n"
+        "}",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _ctz_u32_gg(val: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Int32:
+    """Index of lowest set bit in non-zero uint32 via brev + clz."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(val).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 r;\n"
+        "  brev.b32 r, $1;\n"
+        "  clz.b32 $0, r;\n"
+        "}",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
+
+
+@cute.jit
+def _sf_idx_gg(
+    slot: cutlass.Int32,
+    m_cap: cutlass.Int32,
+    m_cap_u: cutlass.Uint32,
+    num_kp: cutlass.Int32,
+    kp_val: cutlass.Int32,
+) -> cutlass.Int64:
+    slot_u = cutlass.Uint32(slot)
+    sf_idx = cutlass.Int64(0)
+    if slot_u < m_cap_u:
+        sf_idx = cutlass.Int64(kp_val) * cutlass.Int64(m_cap) + cutlass.Int64(slot)
+    else:
+        g_u = slot_u // m_cap_u
+        m_in = cutlass.Int32(slot_u - g_u * m_cap_u)
+        sf_idx = (
+            cutlass.Int64(cutlass.Int32(g_u) * num_kp + kp_val) * cutlass.Int64(m_cap)
+            + cutlass.Int64(m_in)
+        )
+    return sf_idx
+
+
 @cute.kernel
 def _quantize_1x32_grouped_gather_kernel(
     x_i64: cute.Tensor,
@@ -721,103 +1221,195 @@ def _quantize_1x32_grouped_gather_kernel(
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
-    k_groups = num_kp // iters
-    k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+    x_base = cutlass.Uint64(x_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i32.iterator.toint())
+    align_bad = (x_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if iters == cutlass.Int32(2):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
+
+    m_cap_u = cutlass.Uint32(m_cap)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
     if scatter_mode != cutlass.Int32(0):
-        total_warps = cutlass.Int64(num_tokens) * cutlass.Int64(k_groups)
-        while w < total_warps:
-            src = cutlass.Int32(w // cutlass.Int64(k_groups))
-            kg = cutlass.Int32(w - cutlass.Int64(src) * cutlass.Int64(k_groups))
-            kp_base = kg * iters
-            src_row = cutlass.Int64(src) * k_i64
-
-            # Quantize once per (token, kp), scatter to all topk slots
-            it = cutlass.Int32(0)
-            while it < iters:
-                kp = kp_base + it
-                col_i64 = cutlass.Int64((kp << cutlass.Int32(5)) + lane)
-                w64 = x_i64[src_row + col_i64]
-                lo32, hi32 = unpack_u64_to_u32_pair(w64)
-                x0, x1 = unpack_bf16x2_to_f32_pair(lo32)
-                x2, x3 = unpack_bf16x2_to_f32_pair(hi32)
-                my_ax = fmax_f32(
-                    fmax_f32(fabs_f32(x0), fabs_f32(x1)),
-                    fmax_f32(fabs_f32(x2), fabs_f32(x3)),
-                )
-                amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
-                qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
-                fp_word = cutlass.Int32(
-                    fp8x4_from_floats(
-                        mul_rn_f32(x0, qs),
-                        mul_rn_f32(x1, qs),
-                        mul_rn_f32(x2, qs),
-                        mul_rn_f32(x3, qs),
-                    )
-                )
-                packed_w = pack_4bytes_from_lanes(byte_v)
-
-                t = cutlass.Int32(0)
+        if vec16 != cutlass.Int32(0):
+            kg_dim_u = cutlass.Uint32(num_kp >> cutlass.Int32(1))
+            kg_mask = kg_dim_u - cutlass.Uint32(1)
+            kg_pow2 = cutlass.Int32(0)
+            if (kg_dim_u & kg_mask) == cutlass.Uint32(0):
+                kg_pow2 = cutlass.Int32(1)
+            kg_shift = _bfind_u32(kg_dim_u)
+            total_u = cutlass.Uint32(num_tokens) * kg_dim_u
+            while w_u < total_u:
+                src_u, kg_u = _divmod_u32(w_u, kg_dim_u, kg_pow2, kg_shift, kg_mask)
+                kg = cutlass.Int32(kg_u)
+                src = cutlass.Int32(src_u)
                 pair_base = src * topk
-                while t < topk:
-                    slot = slot_of_flat[pair_base + t]
-                    if slot >= cutlass.Int32(0):
-                        out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = fp_word
-                        if lane == cutlass.Int32(0):
-                            g = slot // m_cap
-                            m_in = slot - g * m_cap
-                            sf_idx = (
-                                cutlass.Int64(g) * cutlass.Int64(num_kp) * cutlass.Int64(m_cap)
-                                + cutlass.Int64(kp) * cutlass.Int64(m_cap)
-                                + cutlass.Int64(m_in)
-                            )
-                            out_sf[sf_idx] = packed_w
-                    t = t + cutlass.Int32(1)
-                it = it + cutlass.Int32(1)
-            w = w + n_warps
-    else:
-        total_warps = cutlass.Int64(n_pairs) * cutlass.Int64(k_groups)
-        while w < total_warps:
-            pair_i = cutlass.Int32(w // cutlass.Int64(k_groups))
-            kg = cutlass.Int32(w - cutlass.Int64(pair_i) * cutlass.Int64(k_groups))
-            slot = slot_of_flat[pair_i]
-            if slot >= cutlass.Int32(0):
-                src = pair_i // topk
-                g = slot // m_cap
-                m_in = slot - g * m_cap
-                kp_base = kg * iters
-                src_row = cutlass.Int64(src) * k_i64
-                dst_row = cutlass.Int64(slot) * k_i64
-                g_sf_base = cutlass.Int64(g) * cutlass.Int64(num_kp) * cutlass.Int64(m_cap) + cutlass.Int64(m_in)
+                kp_lane = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                col_elem = cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
 
-                it = cutlass.Int32(0)
-                while it < iters:
-                    kp = kp_base + it
-                    col_i64 = cutlass.Int64((kp << cutlass.Int32(5)) + lane)
-                    w64 = x_i64[src_row + col_i64]
-                    lo32, hi32 = unpack_u64_to_u32_pair(w64)
-                    x0, x1 = unpack_bf16x2_to_f32_pair(lo32)
-                    x2, x3 = unpack_bf16x2_to_f32_pair(hi32)
-                    my_ax = fmax_f32(
-                        fmax_f32(fabs_f32(x0), fabs_f32(x1)),
-                        fmax_f32(fabs_f32(x2), fabs_f32(x3)),
-                    )
+                if topk <= cutlass.Int32(32):
+                    # Coalesced warp load of all topk slots + ballot early-exit for padded/remote tokens
+                    my_slot = cutlass.Int32(-1)
+                    if lane < topk:
+                        my_slot = slot_of_flat[pair_base + lane]
+                    valid_pred = cutlass.Int32(0)
+                    if my_slot >= cutlass.Int32(0):
+                        valid_pred = cutlass.Int32(1)
+                    rem_mask = _ballot_sync_gg(valid_pred)
+                    if rem_mask != cutlass.Uint32(0):
+                        x_elem = cutlass.Int64(src) * cutlass.Int64(K) + col_elem
+                        w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(x_elem << cutlass.Int64(1)))
+                        my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                        amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                        qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                        c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                        packed_w = gather_scale_word_16lanes(byte_v)
+                        while rem_mask != cutlass.Uint32(0):
+                            t_bit = _ctz_u32_gg(rem_mask)
+                            rem_mask = rem_mask & (rem_mask - cutlass.Uint32(1))
+                            slot = _shfl_idx_i32_gg(my_slot, t_bit)
+                            dst_elem = cutlass.Int64(slot) * cutlass.Int64(K) + col_elem
+                            stg64_u32(out_base + cutlass.Uint64(dst_elem), c0, c1)
+                            if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                                out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp_lane)] = cutlass.Int32(packed_w)
+                else:
+                    x_elem = cutlass.Int64(src) * cutlass.Int64(K) + col_elem
+                    w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(x_elem << cutlass.Int64(1)))
+                    my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                    amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                    packed_w = gather_scale_word_16lanes(byte_v)
+                    t = cutlass.Int32(0)
+                    while t < topk:
+                        slot = slot_of_flat[pair_base + t]
+                        if slot >= cutlass.Int32(0):
+                            dst_elem = cutlass.Int64(slot) * cutlass.Int64(K) + col_elem
+                            stg64_u32(out_base + cutlass.Uint64(dst_elem), c0, c1)
+                            if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                                out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp_lane)] = cutlass.Int32(packed_w)
+                        t = t + cutlass.Int32(1)
+                w_u = w_u + n_warps_u
+        else:
+            kp_dim_u = cutlass.Uint32(num_kp)
+            total_u = cutlass.Uint32(num_tokens) * kp_dim_u
+            k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
+            while w_u < total_u:
+                src_u = w_u // kp_dim_u
+                kp = cutlass.Int32(w_u - src_u * kp_dim_u)
+                src = cutlass.Int32(src_u)
+                pair_base = src * topk
+                col_i64 = cutlass.Int64((kp << cutlass.Int32(5)) + lane)
+
+                if topk <= cutlass.Int32(32):
+                    my_slot = cutlass.Int32(-1)
+                    if lane < topk:
+                        my_slot = slot_of_flat[pair_base + lane]
+                    valid_pred = cutlass.Int32(0)
+                    if my_slot >= cutlass.Int32(0):
+                        valid_pred = cutlass.Int32(1)
+                    rem_mask = _ballot_sync_gg(valid_pred)
+                    if rem_mask != cutlass.Uint32(0):
+                        src_idx = cutlass.Int64(src) * k_i64 + col_i64
+                        lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(src_idx << cutlass.Int64(3)))
+                        my_ax = abs_max_bf16x4_f32(lo32, hi32)
+                        amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
+                        qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                        fp_word = cutlass.Int32(_fp8x4_from_bf16x4_scaled(lo32, hi32, qs))
+                        packed_w = pack_4bytes_from_lanes(byte_v)
+                        while rem_mask != cutlass.Uint32(0):
+                            t_bit = _ctz_u32_gg(rem_mask)
+                            rem_mask = rem_mask & (rem_mask - cutlass.Uint32(1))
+                            slot = _shfl_idx_i32_gg(my_slot, t_bit)
+                            out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = fp_word
+                            if lane == cutlass.Int32(0):
+                                out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp)] = packed_w
+                else:
+                    src_idx = cutlass.Int64(src) * k_i64 + col_i64
+                    lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(src_idx << cutlass.Int64(3)))
+                    my_ax = abs_max_bf16x4_f32(lo32, hi32)
                     amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
                     qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
-                    fp_word = fp8x4_from_floats(
-                        mul_rn_f32(x0, qs),
-                        mul_rn_f32(x1, qs),
-                        mul_rn_f32(x2, qs),
-                        mul_rn_f32(x3, qs),
-                    )
-                    out_i32[dst_row + col_i64] = cutlass.Int32(fp_word)
+                    fp_word = cutlass.Int32(_fp8x4_from_bf16x4_scaled(lo32, hi32, qs))
+                    packed_w = pack_4bytes_from_lanes(byte_v)
+                    t = cutlass.Int32(0)
+                    while t < topk:
+                        slot = slot_of_flat[pair_base + t]
+                        if slot >= cutlass.Int32(0):
+                            out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = fp_word
+                            if lane == cutlass.Int32(0):
+                                out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp)] = packed_w
+                        t = t + cutlass.Int32(1)
+                w_u = w_u + n_warps_u
+    else:
+        topk_u = cutlass.Uint32(topk)
+        topk_mask = topk_u - cutlass.Uint32(1)
+        topk_pow2 = cutlass.Int32(0)
+        if (topk_u & topk_mask) == cutlass.Uint32(0):
+            topk_pow2 = cutlass.Int32(1)
+        topk_shift = _bfind_u32(topk_u)
+
+        if vec16 != cutlass.Int32(0):
+            kg_dim_u = cutlass.Uint32(num_kp >> cutlass.Int32(1))
+            kg_mask = kg_dim_u - cutlass.Uint32(1)
+            kg_pow2 = cutlass.Int32(0)
+            if (kg_dim_u & kg_mask) == cutlass.Uint32(0):
+                kg_pow2 = cutlass.Int32(1)
+            kg_shift = _bfind_u32(kg_dim_u)
+            total_u = cutlass.Uint32(n_pairs) * kg_dim_u
+            while w_u < total_u:
+                pair_u, kg_u = _divmod_u32(w_u, kg_dim_u, kg_pow2, kg_shift, kg_mask)
+                kg = cutlass.Int32(kg_u)
+                slot = slot_of_flat[cutlass.Int32(pair_u)]
+                if slot >= cutlass.Int32(0):
+                    src = cutlass.Int32(0)
+                    if topk_pow2 != cutlass.Int32(0):
+                        src = cutlass.Int32(pair_u >> topk_shift)
+                    else:
+                        src = cutlass.Int32(pair_u // topk_u)
+                    col_elem = cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                    x_elem = cutlass.Int64(src) * cutlass.Int64(K) + col_elem
+                    dst_elem = cutlass.Int64(slot) * cutlass.Int64(K) + col_elem
+                    w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(x_elem << cutlass.Int64(1)))
+                    my_ax = _abs_max_bf16x8_f32(w0, w1, w2, w3)
+                    amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    c0, c1 = _fp8x8_from_bf16x8_scaled(w0, w1, w2, w3, qs)
+                    stg64_u32(out_base + cutlass.Uint64(dst_elem), c0, c1)
+                    packed_w = gather_scale_word_16lanes(byte_v)
+                    if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                        kp_lane = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                        out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp_lane)] = cutlass.Int32(packed_w)
+                w_u = w_u + n_warps_u
+        else:
+            kp_dim_u = cutlass.Uint32(num_kp)
+            total_u = cutlass.Uint32(n_pairs) * kp_dim_u
+            k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
+            while w_u < total_u:
+                pair_u = w_u // kp_dim_u
+                kp = cutlass.Int32(w_u - pair_u * kp_dim_u)
+                slot = slot_of_flat[cutlass.Int32(pair_u)]
+                if slot >= cutlass.Int32(0):
+                    src = cutlass.Int32(0)
+                    if topk_pow2 != cutlass.Int32(0):
+                        src = cutlass.Int32(pair_u >> topk_shift)
+                    else:
+                        src = cutlass.Int32(pair_u // topk_u)
+                    col_i64 = cutlass.Int64((kp << cutlass.Int32(5)) + lane)
+                    src_idx = cutlass.Int64(src) * k_i64 + col_i64
+                    lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(src_idx << cutlass.Int64(3)))
+                    my_ax = abs_max_bf16x4_f32(lo32, hi32)
+                    amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
+                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    fp_word = _fp8x4_from_bf16x4_scaled(lo32, hi32, qs)
+                    out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = cutlass.Int32(fp_word)
                     packed_w = pack_4bytes_from_lanes(byte_v)
                     if lane == cutlass.Int32(0):
-                        out_sf[g_sf_base + cutlass.Int64(kp) * cutlass.Int64(m_cap)] = packed_w
-                    it = it + cutlass.Int32(1)
-            w = w + n_warps
+                        out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp)] = packed_w
+                w_u = w_u + n_warps_u
 
 
 @cute.jit
@@ -885,73 +1477,148 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
 
     lane = tidx & cutlass.Int32(31)
     num_kp = inter >> cutlass.Int32(7)
-    k_groups = num_kp // iters
-    inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
-    gu_stride_i64 = inter_i64 << cutlass.Int64(1)
-    total_warps = cutlass.Int64(n_pairs) * cutlass.Int64(k_groups)
-    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
-    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
+    gu_base = cutlass.Uint64(gu_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i32.iterator.toint())
+    align_bad = (gu_base & cutlass.Uint64(15)) | (out_base & cutlass.Uint64(7))
+    vec16 = cutlass.Int32(0)
+    if iters == cutlass.Int32(2):
+        if align_bad == cutlass.Uint64(0):
+            vec16 = cutlass.Int32(1)
 
-    while w < total_warps:
-        pair_i = cutlass.Int32(w // cutlass.Int64(k_groups))
-        kg = cutlass.Int32(w - cutlass.Int64(pair_i) * cutlass.Int64(k_groups))
-        slot = slot_of_flat[pair_i]
-        if slot >= cutlass.Int32(0):
-            g = slot // m_cap
-            m_in = slot - g * m_cap
-            kp_base = kg * iters
-            gu_row = cutlass.Int64(slot) * gu_stride_i64
-            out_row = cutlass.Int64(slot) * inter_i64
-            g_sf_base = cutlass.Int64(g) * cutlass.Int64(num_kp) * cutlass.Int64(m_cap) + cutlass.Int64(m_in)
+    m_cap_u = cutlass.Uint32(m_cap)
+    n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
+    w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
-            it = cutlass.Int32(0)
-            while it < iters:
-                kp = kp_base + it
+    if vec16 != cutlass.Int32(0):
+        kg_dim_u = cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        kg_mask = kg_dim_u - cutlass.Uint32(1)
+        kg_pow2 = cutlass.Int32(0)
+        if (kg_dim_u & kg_mask) == cutlass.Uint32(0):
+            kg_pow2 = cutlass.Int32(1)
+        kg_shift = _bfind_u32(kg_dim_u)
+        total_u = cutlass.Uint32(n_pairs) * kg_dim_u
+        if pairwise != cutlass.Int32(0):
+            while w_u < total_u:
+                pair_u, kg_u = _divmod_u32(w_u, kg_dim_u, kg_pow2, kg_shift, kg_mask)
+                kg = cutlass.Int32(kg_u)
+                slot = slot_of_flat[cutlass.Int32(pair_u)]
+                if slot >= cutlass.Int32(0):
+                    col_elem = cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                    row_inter = cutlass.Int64(slot) * cutlass.Int64(inter)
+                    p_addr = gu_base + cutlass.Uint64((row_inter + col_elem) << cutlass.Int64(2))
+                    a0, a1, a2, a3 = ldg128_nc(p_addr)
+                    b0, b1, b2, b3 = ldg128_nc(p_addr + cutlass.Uint64(16))
+                    h01 = silu2_mul_bf16x2(
+                        byte_perm(a0, a1, cutlass.Uint32(0x5410)),
+                        byte_perm(a0, a1, cutlass.Uint32(0x7632)),
+                    )
+                    h23 = silu2_mul_bf16x2(
+                        byte_perm(a2, a3, cutlass.Uint32(0x5410)),
+                        byte_perm(a2, a3, cutlass.Uint32(0x7632)),
+                    )
+                    h45 = silu2_mul_bf16x2(
+                        byte_perm(b0, b1, cutlass.Uint32(0x5410)),
+                        byte_perm(b0, b1, cutlass.Uint32(0x7632)),
+                    )
+                    h67 = silu2_mul_bf16x2(
+                        byte_perm(b2, b3, cutlass.Uint32(0x5410)),
+                        byte_perm(b2, b3, cutlass.Uint32(0x7632)),
+                    )
+                    my_ax = _abs_max_bf16x8_f32(h01, h23, h45, h67)
+                    amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    c0, c1 = _fp8x8_from_bf16x8_scaled(h01, h23, h45, h67, qs)
+                    stg64_u32(out_base + cutlass.Uint64(row_inter + col_elem), c0, c1)
+                    packed_w = gather_scale_word_16lanes(byte_v)
+                    if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                        g_u = cutlass.Uint32(slot) // m_cap_u
+                        m_in = cutlass.Int32(cutlass.Uint32(slot) - g_u * m_cap_u)
+                        kp_lane = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                        sf_idx = (
+                            cutlass.Int64(cutlass.Int32(g_u) * num_kp + kp_lane) * cutlass.Int64(m_cap)
+                            + cutlass.Int64(m_in)
+                        )
+                        out_sf[sf_idx] = cutlass.Int32(packed_w)
+                w_u = w_u + n_warps_u
+        else:
+            while w_u < total_u:
+                pair_u, kg_u = _divmod_u32(w_u, kg_dim_u, kg_pow2, kg_shift, kg_mask)
+                kg = cutlass.Int32(kg_u)
+                slot = slot_of_flat[cutlass.Int32(pair_u)]
+                if slot >= cutlass.Int32(0):
+                    col_elem = cutlass.Int64((kg << cutlass.Int32(8)) + (lane << cutlass.Int32(3)))
+                    row_inter = cutlass.Int64(slot) * cutlass.Int64(inter)
+                    g_addr = gu_base + cutlass.Uint64(((row_inter << cutlass.Int64(1)) + col_elem) << cutlass.Int64(1))
+                    u_addr = g_addr + cutlass.Uint64(cutlass.Int64(inter) << cutlass.Int64(1))
+                    g0, g1, g2, g3 = ldg128_nc(g_addr)
+                    u0, u1, u2, u3 = ldg128_nc(u_addr)
+                    h01 = silu2_mul_bf16x2(g0, u0)
+                    h23 = silu2_mul_bf16x2(g1, u1)
+                    h45 = silu2_mul_bf16x2(g2, u2)
+                    h67 = silu2_mul_bf16x2(g3, u3)
+                    my_ax = _abs_max_bf16x8_f32(h01, h23, h45, h67)
+                    amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
+                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    c0, c1 = _fp8x8_from_bf16x8_scaled(h01, h23, h45, h67, qs)
+                    stg64_u32(out_base + cutlass.Uint64(row_inter + col_elem), c0, c1)
+                    packed_w = gather_scale_word_16lanes(byte_v)
+                    if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+                        g_u = cutlass.Uint32(slot) // m_cap_u
+                        m_in = cutlass.Int32(cutlass.Uint32(slot) - g_u * m_cap_u)
+                        kp_lane = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
+                        sf_idx = (
+                            cutlass.Int64(cutlass.Int32(g_u) * num_kp + kp_lane) * cutlass.Int64(m_cap)
+                            + cutlass.Int64(m_in)
+                        )
+                        out_sf[sf_idx] = cutlass.Int32(packed_w)
+                w_u = w_u + n_warps_u
+    else:
+        kp_dim_u = cutlass.Uint32(num_kp)
+        total_u = cutlass.Uint32(n_pairs) * kp_dim_u
+        inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
+        while w_u < total_u:
+            pair_u = w_u // kp_dim_u
+            kp = cutlass.Int32(w_u - pair_u * kp_dim_u)
+            slot = slot_of_flat[cutlass.Int32(pair_u)]
+            if slot >= cutlass.Int32(0):
+                out_row = cutlass.Int64(slot) * inter_i64
+                gu_row = out_row << cutlass.Int64(1)
                 col_i64 = cutlass.Int64((kp << cutlass.Int32(5)) + lane)
+
                 g_lo = cutlass.Uint32(0)
                 g_hi = cutlass.Uint32(0)
                 u_lo = cutlass.Uint32(0)
                 u_hi = cutlass.Uint32(0)
-
                 if pairwise != cutlass.Int32(0):
                     p_idx = gu_row + (col_i64 << cutlass.Int64(1))
-                    w0 = gu_i64[p_idx]
-                    w1 = gu_i64[p_idx + cutlass.Int64(1)]
-                    wx, wy = unpack_u64_to_u32_pair(w0)
-                    wz, ww = unpack_u64_to_u32_pair(w1)
+                    wx, wy, wz, ww = ldg128_nc(gu_base + cutlass.Uint64(p_idx << cutlass.Int64(3)))
                     g_lo = byte_perm(wx, wy, cutlass.Uint32(0x5410))
                     u_lo = byte_perm(wx, wy, cutlass.Uint32(0x7632))
                     g_hi = byte_perm(wz, ww, cutlass.Uint32(0x5410))
                     u_hi = byte_perm(wz, ww, cutlass.Uint32(0x7632))
                 else:
-                    g_w64 = gu_i64[gu_row + col_i64]
-                    u_w64 = gu_i64[gu_row + inter_i64 + col_i64]
-                    g_lo, g_hi = unpack_u64_to_u32_pair(g_w64)
-                    u_lo, u_hi = unpack_u64_to_u32_pair(u_w64)
+                    g_lo, g_hi = _ldg64_nc(gu_base + cutlass.Uint64((gu_row + col_i64) << cutlass.Int64(3)))
+                    u_lo, u_hi = _ldg64_nc(
+                        gu_base + cutlass.Uint64((gu_row + inter_i64 + col_i64) << cutlass.Int64(3))
+                    )
 
                 h01 = silu2_mul_bf16x2(g_lo, u_lo)
                 h23 = silu2_mul_bf16x2(g_hi, u_hi)
-                h0, h1 = unpack_bf16x2_to_f32_pair(h01)
-                h2, h3 = unpack_bf16x2_to_f32_pair(h23)
-
-                my_ax = fmax_f32(
-                    fmax_f32(fabs_f32(h0), fabs_f32(h1)),
-                    fmax_f32(fabs_f32(h2), fabs_f32(h3)),
-                )
+                my_ax = abs_max_bf16x4_f32(h01, h23)
                 amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
                 qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
-                fp_word = fp8x4_from_floats(
-                    mul_rn_f32(h0, qs),
-                    mul_rn_f32(h1, qs),
-                    mul_rn_f32(h2, qs),
-                    mul_rn_f32(h3, qs),
-                )
+                fp_word = _fp8x4_from_bf16x4_scaled(h01, h23, qs)
                 out_i32[out_row + col_i64] = cutlass.Int32(fp_word)
                 packed_w = pack_4bytes_from_lanes(byte_v)
                 if lane == cutlass.Int32(0):
-                    out_sf[g_sf_base + cutlass.Int64(kp) * cutlass.Int64(m_cap)] = packed_w
-                it = it + cutlass.Int32(1)
-        w = w + n_warps
+                    g_u = cutlass.Uint32(slot) // m_cap_u
+                    m_in = cutlass.Int32(cutlass.Uint32(slot) - g_u * m_cap_u)
+                    sf_idx = (
+                        cutlass.Int64(cutlass.Int32(g_u) * num_kp + kp) * cutlass.Int64(m_cap)
+                        + cutlass.Int64(m_in)
+                    )
+                    out_sf[sf_idx] = packed_w
+            w_u = w_u + n_warps_u
 
 
 @cute.jit
