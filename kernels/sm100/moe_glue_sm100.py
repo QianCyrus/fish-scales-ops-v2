@@ -812,8 +812,8 @@ def _ld_shared_cluster_i32(
         "  mapa.shared::cluster.u32 raddr, $1, $2;\n"
         "  ld.shared::cluster.u32 $0, [raddr];\n"
         "}",
-        "=r,r,r",
-        has_side_effects=False,
+        "=r,r,r,~{memory}",
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1428,7 +1428,7 @@ def _moe_build_slot_tiles_sm100_kernel(
                     t = t + cutlass.Int32(1)
                     k = k + cutlass.Int32(1)
             g = g + cutlass.Int32(1)
-        slot_tiles[tiles_cap] = t
+        slot_tiles[tiles_cap] = tiles_cap if t > tiles_cap else t
 
 
 @cute.jit

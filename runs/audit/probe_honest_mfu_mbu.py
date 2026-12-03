@@ -383,8 +383,11 @@ def _section_compute(so_path: pathlib.Path):
                 out.zero_()
                 fn(xa, wb, out, sa_u8, sb_u8, db, dr, 0, 0, 0, mac)
                 torch.cuda.synchronize()
-                cos = torch.nn.functional.cosine_similarity(ref.float().reshape(-1)[:65536], out.float().reshape(-1)[:65536], dim=0).item()
-                assert cos > 0.9999, f"FAILED {wname} {cn}: cos={cos}"
+                assert torch.isfinite(out).all(), f"NON-FINITE {wname} {cn}"
+                diff = (out.float() - ref.float())
+                rel_l2 = (diff.norm() / ref.float().norm().clamp_min(1e-12)).item()
+                cos = torch.nn.functional.cosine_similarity(ref.float().reshape(-1), out.float().reshape(-1), dim=0).item()
+                assert cos > 0.9999 and rel_l2 < 5e-3, f"FAILED {wname} {cn}: cos={cos} rel_l2={rel_l2}"
                 arms.append((cn, lambda fn=fn, mac=mac: fn(xa, wb, out, sa_u8, sb_u8, db, dr, 0, 0, 0, mac)))
         elif mode == "epi":
             arms.append(("0.3.0_epi", lambda: compat.linear_mxfp8(xa, wb, sa, sb, bias=bias, activation="gelu_erf")))
@@ -405,8 +408,11 @@ def _section_compute(so_path: pathlib.Path):
                 out.zero_()
                 fn(xa, wb, out, sa_u8, sb_u8, bias, dr, 1, 0, 1, mac)
                 torch.cuda.synchronize()
-                cos = torch.nn.functional.cosine_similarity(ref.float().reshape(-1)[:65536], out.float().reshape(-1)[:65536], dim=0).item()
-                assert cos > 0.9999, f"FAILED {wname} {cn}: cos={cos}"
+                assert torch.isfinite(out).all(), f"NON-FINITE {wname} {cn}"
+                diff = (out.float() - ref.float())
+                rel_l2 = (diff.norm() / ref.float().norm().clamp_min(1e-12)).item()
+                cos = torch.nn.functional.cosine_similarity(ref.float().reshape(-1), out.float().reshape(-1), dim=0).item()
+                assert cos > 0.9999 and rel_l2 < 5e-3, f"FAILED {wname} {cn}: cos={cos} rel_l2={rel_l2}"
                 arms.append((cn, lambda fn=fn, mac=mac: fn(xa, wb, out, sa_u8, sb_u8, bias, dr, 1, 0, 1, mac)))
         else:  # qout
             dw = fso.dense.DenseWeight(kind="mxfp8", format="mxfp8", arch=100, in_features=K, out_features=N, weight=wb, scale=sb)

@@ -866,7 +866,7 @@ def _run_combine(
     else:
         out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
 
-    if M == 0:
+    if M == 0 or H == 0:
         return out
 
     total_items = M * (H // 8)
@@ -1366,7 +1366,7 @@ def linear_mxfp8_grouped_masked_swiglu(
         sf_m = _ceil_div(m_cap, 128)
         m_sf = sf_m * 128
         h = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
-        sh = torch.empty((G, m_sf * (inter // 128)), dtype=torch.int32, device=a_fp8.device)
+        sh = torch.zeros((G, m_sf * (inter // 128)), dtype=torch.int32, device=a_fp8.device)
         if m_cap == 0:
             return h, sh
         mm = masked_m.reshape(-1)

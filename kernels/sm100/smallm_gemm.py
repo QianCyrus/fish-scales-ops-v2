@@ -607,8 +607,6 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state)
 
             ab_pipeline.producer_tail(ab_producer_state)
-            # Release next PDL kernel to start pre-wait weight loads while our MMA+epilogue drains
-            griddepcontrol_launch_dependents()
             cute.arch.cluster_wait()
 
         # =====================================================================
@@ -894,6 +892,8 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
             c_pipeline.producer_tail()
+            if warp_idx == self.epilog_warp_id[0]:
+                griddepcontrol_launch_dependents()
 
         # Cluster-wide exit barrier so peer CTAs (subtile_cnt < split_k) never tear down
         # while remote st.async.shared::cluster transactions are still in flight.
@@ -1500,7 +1500,6 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
             ab_pipeline.producer_tail(ab_producer_state)
-            griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA warp
@@ -1730,6 +1729,8 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                 work_tile = tile_sched.get_current_work()
 
             c_pipeline.producer_tail()
+            if warp_idx == self.epilog_warp_id[0]:
+                griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
             tmem.free(acc_tmem_ptr)
 

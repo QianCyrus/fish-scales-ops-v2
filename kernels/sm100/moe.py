@@ -259,7 +259,7 @@ def _st_global_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3:
             Uint32(w3).ir_value(loc=loc, ip=ip),
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
+        "l,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -275,7 +275,7 @@ def _fence_proxy_async_global(*, loc=None, ip=None) -> None:
         None,
         [],
         "fence.proxy.async.global;",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -306,7 +306,7 @@ def _atom_add_relaxed_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=Non
         T.i32(),
         [addr, Int32(val).ir_value(loc=loc, ip=ip)],
         "atom.relaxed.gpu.global.add.s32 $0, [$1], $2;",
-        "=r,l,r",
+        "=r,l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -324,7 +324,7 @@ def _red_add_release_gpu_u32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=None
         None,
         [addr, Int32(val).ir_value(loc=loc, ip=ip)],
         "red.release.gpu.global.add.u32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -340,7 +340,7 @@ def _atom_add_release_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=Non
         T.i32(),
         [addr, Int32(val).ir_value(loc=loc, ip=ip)],
         "atom.release.gpu.global.add.s32 $0, [$1], $2;",
-        "=r,l,r",
+        "=r,l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -357,7 +357,7 @@ def _atom_add_acq_rel_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=Non
         T.i32(),
         [addr, Int32(val).ir_value(loc=loc, ip=ip)],
         "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
-        "=r,l,r",
+        "=r,l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -374,7 +374,7 @@ def _ld_acquire_gpu_s32(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
         T.i32(),
         [addr],
         "ld.acquire.gpu.global.s32 $0, [$1];",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -391,7 +391,7 @@ def _st_release_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=None) -> 
         None,
         [addr, Int32(val).ir_value(loc=loc, ip=ip)],
         "st.release.gpu.global.s32 [$0], $1;",
-        "l,r",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1320,6 +1320,9 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                                                 if is_gate:
                                                     dst_idx = (group_row_base + Int64(c0 + Int32(t))) * Int64(inter) + Int64(j)
                                                     mOut0[dst_idx] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                if cutlass.const_expr(sub == 0):
+                                    if live_rows > Int32(32):
+                                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
 
                     cute.arch.fence_view_async_tmem_load()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
@@ -1866,9 +1869,28 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             if list_mode != Int32(0):
                 live_entries = cute.arch.make_warp_uniform(mTiles[tiles_cap])
             else:
-                live_entries = cute.arch.make_warp_uniform(mBlk0[G])
-                if live_entries > max_active:
-                    live_entries = max_active
+                # active_total <= blocks_total = mBlk0[G] ALWAYS.
+                # O(1) check on cand-1 handles 100% of distinct-ID routing in 1 load;
+                # if duplicate IDs pushed blocks_total > active_total, binary-search exact active_total.
+                cand = cute.arch.make_warp_uniform(mBlk0[G])
+                if cand > max_active:
+                    cand = max_active
+                if cand > G:
+                    cand = G
+                if cand <= Int32(0):
+                    live_entries = Int32(0)
+                elif cute.arch.make_warp_uniform(mSched[Int32(2) + G + cand - Int32(1)]) != Int32(-1):
+                    live_entries = cand
+                else:
+                    lo = Int32(0)
+                    hi = cand - Int32(1)
+                    while lo < hi:
+                        mid = (lo + hi) >> Int32(1)
+                        if cute.arch.make_warp_uniform(mSched[Int32(2) + G + mid]) != Int32(-1):
+                            lo = mid + Int32(1)
+                        else:
+                            hi = mid
+                    live_entries = lo
 
             d1 = cute.arch.make_warp_uniform(live_entries * t1)
             d_total = cute.arch.make_warp_uniform(d1 + live_entries * t2)
@@ -1919,6 +1941,11 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                         fact = cute.arch.make_warp_uniform(mSched[Int32(2) + G + item_idx])
                         expert = fact & Int32(0xFFFF)
                         live_rows = (fact >> Int32(16)) & Int32(0xFFFF)
+                        if fact == Int32(-1) or expert >= G:
+                            expert = Int32(0)
+                            live_rows = Int32(0)
+                        elif live_rows > Int32(64):
+                            live_rows = Int32(64)
                         blk = cute.arch.make_warp_uniform(mBlk0[expert])
                         tok_tile_q = blk << Int32(1)
                         sched_word_idx = Int32(2) + item_idx

@@ -269,9 +269,8 @@ def gate_binary_cubins() -> tuple[bool, str]:
                     if tok not in c_func:
                         failures.append(f"{kname}: expected symbol token {tok!r} not in {c_func!r}")
 
-                if kinfo.get("family") in ("dense", "moe") and kname.startswith("sm100_"):
-                    sha = hashlib.sha256(cubin.read_bytes()).hexdigest()
-                    dense_hashes.setdefault(sha, []).append(kname)
+                sha = hashlib.sha256(cubin.read_bytes()).hexdigest()
+                dense_hashes.setdefault(sha, []).append(kname)
 
                 cap = int(kinfo["reg_cap"])
                 ok = (stack == 0 and local == 0 and reg <= cap and not o_mismatch)
@@ -284,7 +283,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
 
             for sha, names in dense_hashes.items():
                 if len(names) > 1:
-                    failures.append(f"duplicate dense cubin SHA256 {sha[:12]}: {names}")
+                    failures.append(f"duplicate cubin SHA256 {sha[:12]}: {names}")
 
     summary = "\n".join(lines)
     if failures:

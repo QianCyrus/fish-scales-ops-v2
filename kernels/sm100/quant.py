@@ -54,8 +54,8 @@ def _ldg_v4_u32(ptr: cute.Pointer, *, loc=None, ip=None):
         ret_ty,
         [addr],
         "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=False,
+        "=r,=r,=r,=r,l,~{memory}",
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -91,7 +91,7 @@ def _stg_v4_u32(
             cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
+        "l,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -495,13 +495,13 @@ def _quantize_1x32_packed_narrow_kernel(
     num_kp = K >> cutlass.Int32(7)
     k_groups = num_kp // iters
     k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
-    total_warps = m_pad * k_groups
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+    total_warps = cutlass.Int64(m_pad) * cutlass.Int64(k_groups)
+    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
+    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
 
     while w < total_warps:
-        m = w // k_groups
-        kg = w - m * k_groups
+        m = cutlass.Int32(w // cutlass.Int64(k_groups))
+        kg = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_groups))
         kp_base = kg * iters
 
         if m >= M:
@@ -706,13 +706,13 @@ def _silu_chunk_mul_quantize_1x32_narrow_kernel(
     k_groups = num_kp // iters
     inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
     gu_stride_i64 = inter_i64 << cutlass.Int64(1)
-    total_warps = m_pad * k_groups
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+    total_warps = cutlass.Int64(m_pad) * cutlass.Int64(k_groups)
+    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
+    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
 
     while w < total_warps:
-        m = w // k_groups
-        kg = w - m * k_groups
+        m = cutlass.Int32(w // cutlass.Int64(k_groups))
+        kg = cutlass.Int32(w - cutlass.Int64(m) * cutlass.Int64(k_groups))
         kp_base = kg * iters
 
         if m >= M:
@@ -1213,14 +1213,14 @@ def _quantize_1x32_grouped_gather_sm100_kernel(
     k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
     m_cap_pad128 = ((m_cap + cutlass.Int32(127)) >> cutlass.Int32(7)) << cutlass.Int32(7)
     slab_words = cutlass.Int64(m_cap_pad128) * cutlass.Int64(num_kp)
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
+    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
 
     if scatter_mode != cutlass.Int32(0):
-        total_warps = num_tokens * k_groups
+        total_warps = cutlass.Int64(num_tokens) * cutlass.Int64(k_groups)
         while w < total_warps:
-            src = w // k_groups
-            kg = w - src * k_groups
+            src = cutlass.Int32(w // cutlass.Int64(k_groups))
+            kg = cutlass.Int32(w - cutlass.Int64(src) * cutlass.Int64(k_groups))
             kp_base = kg * iters
             src_row = cutlass.Int64(src) * k_i64
 
@@ -1243,9 +1243,9 @@ def _quantize_1x32_grouped_gather_sm100_kernel(
                 packed_w = pack_4bytes_from_lanes(byte_v)
 
                 t = cutlass.Int32(0)
-                pair_base = src * topk
+                pair_base = cutlass.Int64(src) * cutlass.Int64(topk)
                 while t < topk:
-                    slot = slot_of_flat[pair_base + t]
+                    slot = slot_of_flat[pair_base + cutlass.Int64(t)]
                     if slot >= cutlass.Int32(0):
                         out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = fp_word
                         if lane == cutlass.Int32(0):
@@ -1257,13 +1257,13 @@ def _quantize_1x32_grouped_gather_sm100_kernel(
                 it = it + cutlass.Int32(1)
             w = w + n_warps
     else:
-        total_warps = n_pairs * k_groups
+        total_warps = cutlass.Int64(n_pairs) * cutlass.Int64(k_groups)
         while w < total_warps:
-            pair_i = w // k_groups
-            kg = w - pair_i * k_groups
+            pair_i = w // cutlass.Int64(k_groups)
+            kg = cutlass.Int32(w - pair_i * cutlass.Int64(k_groups))
             slot = slot_of_flat[pair_i]
             if slot >= cutlass.Int32(0):
-                src = pair_i // topk
+                src = cutlass.Int32(pair_i // cutlass.Int64(topk))
                 g = slot // m_cap
                 m_in = slot - g * m_cap
                 kp_base = kg * iters
@@ -1369,15 +1369,15 @@ def _quantize_1x32_grouped_gather_wide_sm100_kernel(
                     )
                     a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
                     b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
-                    pb = src << cutlass.Int32(3)
-                    s0 = slot_of_flat[pb + cutlass.Int32(0)]
-                    s1 = slot_of_flat[pb + cutlass.Int32(1)]
-                    s2 = slot_of_flat[pb + cutlass.Int32(2)]
-                    s3 = slot_of_flat[pb + cutlass.Int32(3)]
-                    s4 = slot_of_flat[pb + cutlass.Int32(4)]
-                    s5 = slot_of_flat[pb + cutlass.Int32(5)]
-                    s6 = slot_of_flat[pb + cutlass.Int32(6)]
-                    s7 = slot_of_flat[pb + cutlass.Int32(7)]
+                    pb = cutlass.Int64(src) << cutlass.Int64(3)
+                    s0 = slot_of_flat[pb + cutlass.Int64(0)]
+                    s1 = slot_of_flat[pb + cutlass.Int64(1)]
+                    s2 = slot_of_flat[pb + cutlass.Int64(2)]
+                    s3 = slot_of_flat[pb + cutlass.Int64(3)]
+                    s4 = slot_of_flat[pb + cutlass.Int64(4)]
+                    s5 = slot_of_flat[pb + cutlass.Int64(5)]
+                    s6 = slot_of_flat[pb + cutlass.Int64(6)]
+                    s7 = slot_of_flat[pb + cutlass.Int64(7)]
 
                     f0, f1 = unpack_bf16x2_to_f32_pair(a0)
                     f2, f3 = unpack_bf16x2_to_f32_pair(a1)
@@ -1427,19 +1427,19 @@ def _quantize_1x32_grouped_gather_wide_sm100_kernel(
                         group_mask,
                     )
                     col_out_u32 = cutlass.Int64((kp << cutlass.Int32(5)) + (j << cutlass.Int32(2)))
-                    pb = src * topk
+                    pb = cutlass.Int64(src) * cutlass.Int64(topk)
                     t = cutlass.Int32(0)
                     if num_groups == cutlass.Int32(1):
                         while t < topk:
                             _scatter_slot_wide_store(
-                                slot_of_flat[pb + t], out_u32, out_sf, o0, o1, o2, o3, packed_sf,
+                                slot_of_flat[pb + cutlass.Int64(t)], out_u32, out_sf, o0, o1, o2, o3, packed_sf,
                                 k_out_u32, col_out_u32, kp, num_kp, j, True, m_cap, slab_words,
                             )
                             t = t + cutlass.Int32(1)
                     else:
                         while t < topk:
                             _scatter_slot_wide_store(
-                                slot_of_flat[pb + t], out_u32, out_sf, o0, o1, o2, o3, packed_sf,
+                                slot_of_flat[pb + cutlass.Int64(t)], out_u32, out_sf, o0, o1, o2, o3, packed_sf,
                                 k_out_u32, col_out_u32, kp, num_kp, j, False, m_cap, slab_words,
                             )
                             t = t + cutlass.Int32(1)
@@ -1599,13 +1599,13 @@ def _silu_chunk_mul_quantize_1x32_grouped_sm100_kernel(
     gu_stride_i64 = inter_i64 << cutlass.Int64(1)
     m_cap_pad128 = ((m_cap + cutlass.Int32(127)) >> cutlass.Int32(7)) << cutlass.Int32(7)
     slab_words = cutlass.Int64(m_cap_pad128) * cutlass.Int64(num_kp)
-    total_warps = n_pairs * k_groups
-    n_warps = gdim * cutlass.Int32(_WARPS)
-    w = bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5))
+    total_warps = cutlass.Int64(n_pairs) * cutlass.Int64(k_groups)
+    n_warps = cutlass.Int64(gdim) * cutlass.Int64(_WARPS)
+    w = cutlass.Int64(bidx) * cutlass.Int64(_WARPS) + cutlass.Int64(tidx >> cutlass.Int32(5))
 
     while w < total_warps:
-        pair_i = w // k_groups
-        kg = w - pair_i * k_groups
+        pair_i = w // cutlass.Int64(k_groups)
+        kg = cutlass.Int32(w - pair_i * cutlass.Int64(k_groups))
         slot = slot_of_flat[pair_i]
         if slot >= cutlass.Int32(0):
             g = slot // m_cap
