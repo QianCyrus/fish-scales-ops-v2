@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "provenance": {
-    "git_commit": "b300-b2-dense",
+    "git_commit": "b300-b4-e2e",
     "arch": "sm_100f",
-    "device": "NVIDIA B300 SXM6 AC (sm_103, 148 SMs, 126 MiB L2, 8.0 TB/s HBM3e)",
-    "measured_at": "2026-12-03T05:00:00Z",
-    "bench_cmd": "runs/audit/probe_honest_mfu_mbu.py --section all (cold-L2 >384 MiB rings, matched-clock interleaved)"
+    "device": "NVIDIA B300 SXM6 AC (sm_103, 148 SMs, 126 MiB L2, 8.0 TB/s HBM3e, 6.33 TB/s cold copy floor)",
+    "measured_at": "2026-12-03T08:06:00Z",
+    "bench_cmd": "runs/audit/probe_honest_mfu_mbu.py --section all + 4-leg ABBA cold-L2 MoE 28-point sweep (libfso_kernels_sm100.so, 92 AOT sm_100f kernels)"
   },
   "host_family_select": {
     "smallm_m_max": 128,
