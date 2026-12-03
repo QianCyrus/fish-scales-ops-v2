@@ -198,6 +198,12 @@ def _expected_symbol_tokens(kname: str) -> tuple[str, ...]:
         return ("Sm100PeakGemm",)
     if kname.startswith("sm100_qout_"):
         return ("Sm100QuantizedOutGemm",)
+    if kname.startswith("sm100_moe_slot_"):
+        return ("Sm100MoESlotGemm",)
+    if kname.startswith("sm100_moe_fused_"):
+        return ("Sm100MoEFusedFc1Fc2Gemm",)
+    if kname.startswith("sm100_moe_prefill_"):
+        return ("Sm100MoEPrefillGemm",)
     return ()
 
 
@@ -263,7 +269,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
                     if tok not in c_func:
                         failures.append(f"{kname}: expected symbol token {tok!r} not in {c_func!r}")
 
-                if kinfo.get("family") == "dense":
+                if kinfo.get("family") in ("dense", "moe") and kname.startswith("sm100_"):
                     sha = hashlib.sha256(cubin.read_bytes()).hexdigest()
                     dense_hashes.setdefault(sha, []).append(kname)
 

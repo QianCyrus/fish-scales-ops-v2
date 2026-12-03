@@ -34,6 +34,9 @@ from build.manifest_moe import (
 )
 
 
+_f1d = _fake_1d
+
+
 def _quant_1x32_wide_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
@@ -41,6 +44,49 @@ def _quant_1x32_wide_args(cute, cutlass):
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
         i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _quant_1x32_grouped_gather_wide_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _combine_sm100_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _sm100_moe_prefill_swiglu_u8_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mAct
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW
+        _f1d(cute, cutlass.Uint8, 16),         # mSAct_u8
+        _f1d(cute, cutlass.Uint8, 16),         # mSW_u8
+        _f1d(cute, cutlass.Uint32, 4),         # mOut0 (FP8x4 DQ)
+        _f1d(cute, cutlass.Uint8, 4),          # mOut1 (SD_u8 for tile_n=192)
+        _f1d(cute, cutlass.Int32, 4),          # mMaskedM
+        _f1d(cute, cutlass.Int32, 4),          # mBlk0
+        i32, i32, i32, i32, i32, i64, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -147,6 +193,111 @@ def _sm100_qout_args(cute, cutlass):
         make_fake_compact_tensor(cutlass.Uint8, (sym_sfb,), assumed_align=16),
         make_fake_compact_tensor(cutlass.BFloat16, (sym_bias,), assumed_align=2),
         i32, i32, cutlass.Int32(74),
+        _env_stream(cute),
+    )
+
+
+def _sm100_build_slot_tiles_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _f1d(cute, cutlass.Int32, 4),
+        _f1d(cute, cutlass.Int32, 4),
+        _f1d(cute, cutlass.Int32, 4),
+        i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _sm100_moe_slot_plain_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mAct
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW
+        _f1d(cute, cutlass.Uint8, 16),         # mSAct_u8
+        _f1d(cute, cutlass.Uint8, 16),         # mSW_u8
+        _f1d(cute, cutlass.Uint16, 2),         # mOut0 (BF16 D, 2B aligned on slot route)
+        _f1d(cute, cutlass.Uint8, 1),          # mOut1 (dummy)
+        _f1d(cute, cutlass.Int32, 4),          # mMaskedM
+        _f1d(cute, cutlass.Int32, 4),          # mBlk0
+        _f1d(cute, cutlass.Int32, 4),          # mSlots
+        _f1d(cute, cutlass.Int32, 4),          # mSched
+        _f1d(cute, cutlass.Int32, 4),          # mTiles
+        i32, i32, i32, i32, i32, i64, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _sm100_moe_slot_swiglu_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mAct
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW
+        _f1d(cute, cutlass.Uint8, 16),         # mSAct_u8
+        _f1d(cute, cutlass.Uint8, 16),         # mSW_u8
+        _f1d(cute, cutlass.Uint8, 4),          # mOut0 (FP8 DQ)
+        _f1d(cute, cutlass.Uint8, 4),          # mOut1 (SD_u8)
+        _f1d(cute, cutlass.Int32, 4),          # mMaskedM
+        _f1d(cute, cutlass.Int32, 4),          # mBlk0
+        _f1d(cute, cutlass.Int32, 4),          # mSlots
+        _f1d(cute, cutlass.Int32, 4),          # mSched
+        _f1d(cute, cutlass.Int32, 4),          # mTiles
+        i32, i32, i32, i32, i32, i64, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _sm100_moe_fused_fc1_fc2_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mA1
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW13
+        _f1d(cute, cutlass.Uint8, 16),         # mSA1_u8
+        _f1d(cute, cutlass.Uint8, 16),         # mSW13_u8
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW2
+        _f1d(cute, cutlass.Uint8, 16),         # mSW2_u8
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mDQ
+        _f1d(cute, cutlass.Uint8, 16),         # mSD_u8
+        _f1d(cute, cutlass.Uint16, 2),         # mDN_u16
+        _f1d(cute, cutlass.Int32, 4),          # mBlk0
+        _f1d(cute, cutlass.Int32, 4),          # mSched
+        _f1d(cute, cutlass.Int32, 4),          # mTiles
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _sm100_moe_prefill_plain_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mAct
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW
+        _f1d(cute, cutlass.Uint8, 16),         # mSAct_u8
+        _f1d(cute, cutlass.Uint8, 16),         # mSW_u8
+        _f1d(cute, cutlass.Uint32, 16),        # mOut0 (BF16x2, 16B aligned)
+        _f1d(cute, cutlass.Uint16, 2),         # mOut1 (dummy)
+        _f1d(cute, cutlass.Int32, 4),          # mMaskedM
+        _f1d(cute, cutlass.Int32, 4),          # mBlk0
+        i32, i32, i32, i32, i32, i64, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _sm100_moe_prefill_swiglu_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mAct
+        _f1d(cute, cutlass.Float8E4M3FN, 16),  # mW
+        _f1d(cute, cutlass.Uint8, 16),         # mSAct_u8
+        _f1d(cute, cutlass.Uint8, 16),         # mSW_u8
+        _f1d(cute, cutlass.Uint32, 4),         # mOut0 (FP8x4 DQ)
+        _f1d(cute, cutlass.Uint16, 4),         # mOut1 (SD_u16)
+        _f1d(cute, cutlass.Int32, 4),          # mMaskedM
+        _f1d(cute, cutlass.Int32, 4),          # mBlk0
+        i32, i32, i32, i32, i32, i64, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -263,6 +414,16 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_repack_atom_args,
     ),
     KernelSpec(
+        name="quantize_1x32_grouped_gather_wide_sm100",
+        module="kernels.sm100.quant",
+        fn="quantize_1x32_grouped_gather_wide_sm100",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("scatter_min_waves", "flat_max_waves", "stride_waves", "pdl_enabled", "force_route"),
+        reg_cap=96,
+        make_fake_args=_quant_1x32_grouped_gather_wide_args,
+    ),
+    KernelSpec(
         name="quantize_1x32_grouped_gather_sm100",
         module="kernels.sm100.quant",
         fn="quantize_1x32_grouped_gather_sm100",
@@ -346,6 +507,16 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_build_routing_compact_args,
     ),
     KernelSpec(
+        name="moe_build_routing_compact_cluster8_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_build_routing_compact_cluster8_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_args,
+    ),
+    KernelSpec(
         name="moe_build_sorted_sm100",
         module="kernels.sm120.moe_glue",
         fn="moe_build_sorted_sm120",
@@ -357,13 +528,116 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
     ),
     KernelSpec(
         name="moe_combine_sm100",
-        module="kernels.sm120.moe_glue",
-        fn="moe_combine_sm120",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_combine_sm100",
         family="moe",
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled",),
         reg_cap=64,
-        make_fake_args=_combine_args,
+        make_fake_args=_combine_sm100_args,
+    ),
+    KernelSpec(
+        name="moe_build_slot_tiles_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_build_slot_tiles_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=48,
+        make_fake_args=_sm100_build_slot_tiles_args,
+    ),
+)
+
+SM100_MOE_GEMM_SPECS: tuple[KernelSpec, ...] = (
+    KernelSpec(
+        name="sm100_moe_slot_plain",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_slot_plain",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=168,
+        make_fake_args=_sm100_moe_slot_plain_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_slot_swiglu",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_slot_swiglu",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=168,
+        make_fake_args=_sm100_moe_slot_swiglu_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_fused_fc1_fc2",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_fused_fc1_fc2",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=192,
+        make_fake_args=_sm100_moe_fused_fc1_fc2_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_prefill_128x128_plain",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_prefill_128x128_plain",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=168,
+        make_fake_args=_sm100_moe_prefill_plain_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_prefill_128x128_swiglu",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_prefill_128x128_swiglu",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=192,
+        make_fake_args=_sm100_moe_prefill_swiglu_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_prefill_128x192_plain",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_prefill_128x192_plain",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=168,
+        make_fake_args=_sm100_moe_prefill_plain_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_prefill_128x192_swiglu",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_prefill_128x192_swiglu",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=192,
+        make_fake_args=_sm100_moe_prefill_swiglu_u8_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_prefill_128x256_plain",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_prefill_128x256_plain",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=168,
+        make_fake_args=_sm100_moe_prefill_plain_args,
+    ),
+    KernelSpec(
+        name="sm100_moe_prefill_128x256_swiglu",
+        module="kernels.sm100.moe",
+        fn="sm100_moe_prefill_128x256_swiglu",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled", "batch_invariant", "force_route"),
+        reg_cap=192,
+        make_fake_args=_sm100_moe_prefill_swiglu_args,
     ),
 )
 
@@ -441,4 +715,6 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
     _dense_spec("sm100_qout_256x128_k256_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_k256_c2x1", _sm100_qout_args, "dense_mxfp8", 192),
 )
 
-SM100_KERNELS: tuple[KernelSpec, ...] = SM100_QUANT_SPECS + SM100_MOE_GLUE_SPECS + SM100_DENSE_SPECS
+SM100_KERNELS: tuple[KernelSpec, ...] = (
+    SM100_QUANT_SPECS + SM100_MOE_GLUE_SPECS + SM100_MOE_GEMM_SPECS + SM100_DENSE_SPECS
+)

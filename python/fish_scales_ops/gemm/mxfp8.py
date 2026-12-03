@@ -667,6 +667,13 @@ def _compact_region(plan: _Mxfp8LayerPlan, hidden: int, n_w: int) -> _CompactReg
     return _CompactRegion(sh_off, gu_off, max(end, dn_bytes))
 
 
+_SLOT_TOKEN_TILE = 64
+
+
+def _compact_tiles_cap(pairs: int, num_groups: int) -> int:
+    return max(1, (pairs + 63 * min(num_groups, pairs)) // _SLOT_TOKEN_TILE)
+
+
 def _mxfp8_layer_plan(
     m: int, topk: int, num_experts: int, n_w: int, hidden_size: int, inter: int,
     w13_interleaved: bool, fused_combine: bool,
@@ -676,16 +683,47 @@ def _mxfp8_layer_plan(
     rows = m * topk
     expected_m = max(1, (rows + num_experts - 1) // num_experts)
     max_active_groups = min(rows, num_experts)
-    compact = get_config().moe_compact
+    cfg = get_config()
+    compact = cfg.moe_compact
     fused_fc1 = bool(w13_interleaved) and bool(
         ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, expected_m)
     )
-    bi, _ = resolve_force_and_bi(get_tuning_table()["families"]["moe_grouped"], arch_major=sm_major())
-    scatter = (bi == 0) and bool(fused_combine) and moe_layer_fused_combine_engages_sm120(m, topk, hidden_size)
+    want_slots = want_ps_fc1 = want_ps_fc2 = scatter = fused_slot = False
+    if sm_major() == 10:
+        slot_fc1 = bool(
+            ops.mxfp8_grouped_slot_possible(
+                m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, expected_m
+            )
+        )
+        slot_fc2 = bool(
+            ops.mxfp8_grouped_slot_possible(
+                m_cap, hidden_size, inter, num_experts, max_active_groups, False, compact, expected_m
+            )
+        )
+        want_slots = slot_fc1 or slot_fc2
+        want_ps_fc1 = bool(
+            ops.mxfp8_grouped_problem_shapes_consumed(
+                m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, expected_m
+            )
+        )
+        want_ps_fc2 = bool(
+            ops.mxfp8_grouped_problem_shapes_consumed(
+                m_cap, hidden_size, inter, num_experts, max_active_groups, False, compact, expected_m
+            )
+        )
+        fused_slot = bool(
+            compact and fused_fc1 and not want_ps_fc1 and not want_ps_fc2
+            and cfg.moe_slot_fused and slot_fc1 and slot_fc2
+        )
+    else:
+        bi, _ = resolve_force_and_bi(get_tuning_table()["families"]["moe_grouped"], arch_major=sm_major())
+        scatter = (bi == 0) and bool(fused_combine) and moe_layer_fused_combine_engages_sm120(m, topk, hidden_size)
     num_blocks = moe_compact_num_blocks(m, topk, num_experts) if compact else 0
     r = 128 * (num_blocks + 1) if compact else 0
+    want_tiles = bool(compact and want_slots and m_cap > _SLOT_TOKEN_TILE)
     return _Mxfp8LayerPlan(
-        m_cap, expected_m, max_active_groups, fused_fc1, False, False, False, scatter, compact, num_blocks, r, False, False
+        m_cap, expected_m, max_active_groups, fused_fc1, want_slots, want_ps_fc1, want_ps_fc2,
+        scatter, compact, num_blocks, r, want_tiles, fused_slot,
     )
 
 
@@ -693,21 +731,38 @@ def _mxfp8_plan_bytes(plan: _Mxfp8LayerPlan, m: int, topk: int, num_experts: int
     a = caching_allocator_upper_bound
     if plan.compact:
         g, r = num_experts, plan.rows
+        n_ps = int(plan.want_ps_fc1) + int(plan.want_ps_fc2)
         total = a(4 * g) + a(4 * (g + 1)) + a(4 * m * topk)
+        if plan.want_slots:
+            total += a(4 * g)
+            total += a(4 * (2 + 2 * g + (plan.num_blocks if plan.want_tiles else 0)))
+        if plan.want_tiles:
+            total += a(4 * (_compact_tiles_cap(m * topk, g) + 1))
+        if n_ps:
+            total += a(4 * 3 * g * n_ps)
+            total += a(8 * 3 * g * n_ps)
         if plan.scatter:
             total += 2 * a(4 * plan.num_blocks * 128)
         total += a(_compact_region(plan, hidden, 2 * inter).total)
+        if plan.fused_slot:
+            total += a(2 * r * hidden)
         total += a(r * inter) + a(4 * r * (inter // 128))
         total += a(2 * m * hidden)
         return total
     g, mc = num_experts, plan.m_cap
+    m_sf = (mc + 127) // 128 * 128 if sm_major() == 10 else mc
     total = a(4 * g) + a(4 * g * mc) + a(4 * m * topk)
+    if plan.want_slots:
+        total += a(4 * g)
+    n_ps = int(plan.want_ps_fc1) + int(plan.want_ps_fc2)
+    if n_ps:
+        total += a(4 * 3 * g * n_ps)
     if plan.scatter:
         total += a(4 * g * mc)
-    total += a(g * mc * hidden) + a(4 * g * mc * (hidden // 128))
+    total += a(g * mc * hidden) + a(4 * g * m_sf * (hidden // 128))
     if not plan.fused_fc1:
         total += a(2 * g * mc * 2 * inter)
-    total += a(g * mc * inter) + a(4 * g * mc * (inter // 128))
+    total += a(g * mc * inter) + a(4 * g * m_sf * (inter // 128))
     if not plan.scatter:
         total += a(2 * g * mc * hidden)
     total += a(2 * m * hidden)
@@ -752,36 +807,78 @@ def _moe_layer_mxfp8_compact(
     inter = int(w2_fp8.shape[2])
     r = plan.rows
     dev = hidden.device
+    sm100 = sm_major() == 10
     fp8 = torch.float8_e4m3fn
+
+    def scale_shape(k: int) -> tuple[int, ...]:
+        return (1, r * (k // 128)) if sm100 else (1, k // 128, r)
 
     reg = _compact_region(plan, hsz, n_w)
     region = torch.empty(reg.total, device=dev, dtype=torch.uint8)
     hq = region[: r * hsz].view(fp8).view(1, r, hsz)
-    sh = region[reg.sh_off : reg.sh_off + 4 * r * (hsz // 128)].view(torch.int32).view(1, hsz // 128, r)
+    sh = region[reg.sh_off : reg.sh_off + 4 * r * (hsz // 128)].view(torch.int32).view(scale_shape(hsz))
     gu = None if plan.fused_fc1 else (
         region[reg.gu_off : reg.gu_off + 2 * r * n_w].view(torch.bfloat16).view(1, r, n_w)
     )
     dq = torch.empty(1, r, inter, device=dev, dtype=fp8)
-    sd = torch.empty(1, inter // 128, r, device=dev, dtype=torch.int32)
-    dn = None if plan.scatter else region[: 2 * r * hsz].view(torch.bfloat16).view(1, r, hsz)
+    sd = torch.empty(scale_shape(inter), device=dev, dtype=torch.int32)
+    if plan.fused_slot:
+        dn = torch.empty(1, r, hsz, device=dev, dtype=torch.bfloat16)
+    else:
+        dn = None if plan.scatter else region[: 2 * r * hsz].view(torch.bfloat16).view(1, r, hsz)
 
-    masked_m, blk0, slot_of_flat, _slots, _shapes, _ptrs, row_map, weight_of_slot, _sched, _tiles = (
+    nk: list[int] = []
+    bases: list[torch.Tensor] = []
+    strides: list[int] = []
+    if plan.want_ps_fc1:
+        nk += [n_w, hsz]
+        if plan.fused_fc1:
+            bases += [hq, sh, dq]
+            strides += [hsz, 4 * hsz, inter]
+        else:
+            bases += [hq, sh, gu]
+            strides += [hsz, 4 * hsz, 2 * n_w]
+    if plan.want_ps_fc2:
+        nk += [hsz, inter]
+        bases += [dq, sd, dn]
+        strides += [inter, 4 * inter, 2 * hsz]
+
+    masked_m, blk0, slot_of_flat, slots, shapes, ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
         ops.moe_build_routing_compact(
-            topk_ids, num_experts, plan.num_blocks, False, plan.scatter,
-            topk_w if plan.scatter else None, [], None, [], False,
+            topk_ids, num_experts, plan.num_blocks, plan.want_slots, plan.scatter,
+            topk_w if plan.scatter else None, nk, bases if bases else None, strides, plan.want_tiles,
         )
     )
+    slot_to_expert = slots if plan.want_slots else None
+    sched = slot_sched if plan.want_slots else None
+    tiles = slot_tiles if plan.want_tiles else None
+    ps_fc1 = shapes[0] if plan.want_ps_fc1 else None
+    ptr_fc1 = ptrs[0] if plan.want_ps_fc1 else None
+    i2 = 1 if plan.want_ps_fc1 else 0
+    ps_fc2 = shapes[i2] if plan.want_ps_fc2 else None
+    ptr_fc2 = ptrs[i2] if plan.want_ps_fc2 else None
+
     ops.quantize_1x32_grouped_gather_out(hidden, slot_of_flat, topk, 1, r, True, hq, sh)
     a1 = hq.view(r, hsz)
+    if plan.fused_slot:
+        ops.linear_mxfp8_grouped_compact_fc1_fc2(
+            a1, w13_fp8, sh, sw13, w2_fp8, sw2, masked_m, blk0,
+            plan.m_cap, plan.expected_m, plan.max_active_groups,
+            slot_to_expert, sched, dq.view(r, inter), sd, dn.view(r, hsz), tiles,
+        )
+        if join is not None:
+            join()
+        return ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)
+
     if plan.fused_fc1:
         ops.linear_mxfp8_grouped_compact_swiglu(
             a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
-            None, None, None, dq.view(r, inter), sd, None, None,
+            slot_to_expert, ps_fc1, ptr_fc1, dq.view(r, inter), sd, sched, tiles,
         )
     else:
         ops.linear_mxfp8_grouped_compact(
             a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
-            None, None, None, gu.view(r, n_w), None, None,
+            slot_to_expert, ps_fc1, ptr_fc1, gu.view(r, n_w), sched, tiles,
         )
         ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, w13_interleaved, dq, sd)
     a2 = dq.view(r, inter)
@@ -802,7 +899,7 @@ def _moe_layer_mxfp8_compact(
         return dst
     ops.linear_mxfp8_grouped_compact(
         a2, w2_fp8, sd, sw2, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
-        None, None, None, dn.view(r, hsz), None, None,
+        slot_to_expert, ps_fc2, ptr_fc2, dn.view(r, hsz), sched, tiles,
     )
     if join is not None:
         join()
@@ -840,7 +937,24 @@ def _moe_layer_mxfp8(
             hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan,
             bias=bias, bias_scale=bias_scale, out=out, join=join, w13_interleaved=w13_interleaved,
         )
-    if plan.scatter:
+    slot_to_expert = None
+    ps_fc1 = None
+    ps_fc2 = None
+    if sm_major() == 10:
+        nk = (
+            ([n_w, hidden_size] if plan.want_ps_fc1 else [])
+            + ([hidden_size, inter] if plan.want_ps_fc2 else [])
+        )
+        masked_m, row_map, slot_of_flat, slots, shapes, _w = ops.moe_build_routing(
+            topk_ids, num_experts, plan.m_cap, plan.want_slots, nk
+        )
+        if plan.want_slots:
+            slot_to_expert = slots
+        if plan.want_ps_fc1:
+            ps_fc1 = shapes[0]
+        if plan.want_ps_fc2:
+            ps_fc2 = shapes[1 if plan.want_ps_fc1 else 0]
+    elif plan.scatter:
         masked_m, row_map, slot_of_flat, _slots, _shapes, weight_of_slot = ops.moe_build_routing(
             topk_ids, num_experts, plan.m_cap, False, [], topk_w
         )
@@ -851,11 +965,11 @@ def _moe_layer_mxfp8(
     hq, sh = ops.quantize_1x32_grouped_gather(hidden, slot_of_flat, topk, num_experts, plan.m_cap)
     if plan.fused_fc1:
         dq, sd = ops.linear_mxfp8_grouped_masked_swiglu(
-            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, None, None
+            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
         )
     else:
         gu = ops.linear_mxfp8_grouped_masked(
-            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, None, None
+            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
         )
         dq, sd = ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, w13_interleaved)
     if plan.scatter:
@@ -872,7 +986,7 @@ def _moe_layer_mxfp8(
             dq, w2_fp8, sd, sw2, masked_m, row_map, weight_of_slot, dst, plan.expected_m, plan.max_active_groups
         )
     dn = ops.linear_mxfp8_grouped_masked(
-        dq, w2_fp8, sd, sw2, masked_m, plan.expected_m, plan.max_active_groups, None, None
+        dq, w2_fp8, sd, sw2, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc2
     )
     if join is not None:
         join()

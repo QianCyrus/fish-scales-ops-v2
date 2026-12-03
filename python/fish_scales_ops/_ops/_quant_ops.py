@@ -639,6 +639,35 @@ def _run_grouped_gather(
         return
 
     num_kp = K // 128
+    if (
+        ctx.sm_major == 10
+        and use_ue8m0
+        and (x.data_ptr() & 15) == 0
+        and (x_q.data_ptr() & 15) == 0
+    ):
+        scatter_mode = quant_gather_scatter_mode(M, topk, num_kp, ctx, warps_per_cta=32)
+        work_groups = (M * num_kp) if scatter_mode else (n_pairs * num_kp)
+        ctas = max(1, (work_groups + 15) >> 4)
+        grid_x = min(ctas, max(1, ctx.sm_count) * 32)
+        fn = _cached_kernel("quantize_1x32_grouped_gather_wide_sm100")
+        with device_guard(dev):
+            fn(
+                x.view(-1).view(torch.uint32),
+                slot_of_flat.reshape(-1),
+                x_q.view(-1).view(torch.uint32),
+                packed.reshape(-1),
+                n_pairs,
+                M,
+                topk,
+                num_groups,
+                m_cap,
+                K,
+                scatter_mode,
+                grid_x,
+                quant_pdl_flag(10),
+            )
+        return
+
     iters = 2 if (num_kp % 2 == 0) else 1
     k_groups = num_kp // iters
     scatter_mode = quant_gather_scatter_mode(M, topk, k_groups, ctx)
