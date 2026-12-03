@@ -50,8 +50,15 @@ import torch
 import torch.nn.functional as F
 
 # RTX 5090 (sm_120a) hardware peaks (for MFU / MBU reporting)
+PEAK_FP8_BASE_MHZ = 2407.0
 PEAK_FP8_TFLOPS = 838.0   # 170 SMs * 2407 MHz * 2048 FP8 ops/clk/SM
 PEAK_DRAM_GBPS = 1792.0   # GDDR7 512-bit @ 28 Gbps
+
+
+def live_mfu_pct(tf: float, sm_mhz: int) -> float:
+    """MFU% normalized against actual measured SM clock (when boosted >= 1500 MHz)."""
+    peak_live = PEAK_FP8_TFLOPS * (sm_mhz / PEAK_FP8_BASE_MHZ) if sm_mhz >= 1500 else PEAK_FP8_TFLOPS
+    return 100.0 * tf / peak_live
 
 # Official Qwen3.5-35B-A3B (Family C) geometry (Issue #3, #6, #8, #10)
 E_TOTAL = 256
@@ -341,10 +348,12 @@ def bench_moe_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[D
         tf = flops / (us * 1e-6) / 1e12
         gbps = active_bytes / (us * 1e-6) / 1e9
         clk = query_sm_clock_mhz()
+        mfu_s = 100.0 * tf / PEAK_FP8_TFLOPS
+        mfu_l = live_mfu_pct(tf, clk)
         rec = {
             "suite": "moe_ep2_uniform", "tag": tag, "name": f"moe_ep2_M{M}",
             "M": M, "active_experts": active, "R": R, "us": round(us, 3),
-            "tflops": round(tf, 2), "mfu_pct": round(100.0 * tf / PEAK_FP8_TFLOPS, 2),
+            "tflops": round(tf, 2), "mfu_pct": round(mfu_s, 2), "mfu_live_pct": round(mfu_l, 2),
             "w_gbps": round(gbps, 1), "mbu_pct": round(100.0 * gbps / PEAK_DRAM_GBPS, 2),
             "cos": round(cos, 6) if not math.isnan(cos) else None,
             "rel_l2": round(rel_l2, 5) if not math.isnan(rel_l2) else None,
@@ -353,7 +362,7 @@ def bench_moe_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[D
         records.append(rec)
         emit(rec, fh)
         cos_s = f"{cos:.5f}" if not math.isnan(cos) else "  n/a  "
-        print(f"    M={M:4d} (act={active:3d}, R={R:2d}): {us:7.2f} us | {tf:6.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | {gbps:6.0f} GB/s ({100*gbps/PEAK_DRAM_GBPS:4.1f}% MBU) | cos={cos_s} | {clk} MHz", flush=True)
+        print(f"    M={M:4d} (act={active:3d}, R={R:2d}): {us:7.2f} us | {tf:6.1f} TF ({mfu_s:4.1f}%/{mfu_l:4.1f}%@{clk}MHz) | {gbps:6.0f} GB/s ({100*gbps/PEAK_DRAM_GBPS:4.1f}% MBU) | cos={cos_s}", flush=True)
 
     # 1B: Zipf Skewed Routing EP=2 (Issue #8)
     ms_s = [1, 8, 32, 64, 256, 1024, 2048, 4096] if quick else MOE_MS_SKEW
@@ -471,18 +480,21 @@ def bench_dense_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List
             flops = 2.0 * M * N * K
             tf = flops / (us_fso * 1e-6) / 1e12
             gbps = w_bytes / (us_fso * 1e-6) / 1e9
+            clk = query_sm_clock_mhz()
+            mfu_s = 100.0 * tf / PEAK_FP8_TFLOPS
+            mfu_l = live_mfu_pct(tf, clk)
             rec = {
                 "suite": "dense_tp2", "tag": tag, "name": f"{role}_M{M}",
                 "role": role, "N": N, "K": K, "M": M, "n_layers": n_layers, "R": R,
                 "us": round(us_fso, 3), "bf16_us": round(us_bf16, 3),
                 "vs_bf16": round(us_bf16 / us_fso, 3),
-                "tflops": round(tf, 2), "mfu_pct": round(100.0 * tf / PEAK_FP8_TFLOPS, 2),
+                "tflops": round(tf, 2), "mfu_pct": round(mfu_s, 2), "mfu_live_pct": round(mfu_l, 2),
                 "w_gbps": round(gbps, 1), "mbu_pct": round(100.0 * gbps / PEAK_DRAM_GBPS, 2),
-                "cos": round(cos, 6), "rel_l2": round(rel_l2, 5),
+                "cos": round(cos, 6), "rel_l2": round(rel_l2, 5), "sm_mhz": clk,
             }
             records.append(rec)
             emit(rec, fh)
-            print(f"    M={M:4d}: {us_fso:6.2f} us (bf16 {us_bf16:6.2f} us, {us_bf16/us_fso:4.2f}x) | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | {gbps:5.0f} GB/s | cos={cos:.5f}", flush=True)
+            print(f"    M={M:4d}: {us_fso:6.2f} us (bf16 {us_bf16:6.2f} us, {us_bf16/us_fso:4.2f}x) | {tf:5.1f} TF ({mfu_s:4.1f}%/{mfu_l:4.1f}%@{clk}MHz) | {gbps:5.0f} GB/s | cos={cos:.5f}", flush=True)
         del w_bf16_list, w_fso_list
         torch.cuda.empty_cache()
     return records
@@ -514,25 +526,35 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         torch.cuda.synchronize()
         cos, rel_l2 = metrics_vs_ref(out, ref)
 
-        kv_bytes = kf0.nbytes + ks0.nbytes + vf0.nbytes + vs0.nbytes
-        R = weight_copies(kv_bytes, min_r=2, max_r=32)
-        kvs = [(kf0, ks0, vf0, vs0)] + [(kf0.clone(), ks0.clone(), vf0.clone(), vs0.clone()) for _ in range(R - 1)]
-        fns = [lambda kf=a, ks=b_, vf=c, vs=d_: attn.mxfp8_fwd(qf, qs, kf, ks, vf, vs, softmax_scale=scale, causal=True) for a, b_, c, d_ in kvs]
+        qkv_bytes = qf.nbytes + qs.nbytes + kf0.nbytes + ks0.nbytes + vf0.nbytes + vs0.nbytes
+        R = weight_copies(qkv_bytes, min_r=2, max_r=256)
+        qkvs = [(qf, qs, kf0, ks0, vf0, vs0)] + [
+            (qf.clone(), qs.clone(), kf0.clone(), ks0.clone(), vf0.clone(), vs0.clone()) for _ in range(R - 1)
+        ]
+        fns = [
+            lambda qf_=a0, qs_=b0, kf=a, ks=b_, vf=c, vs=d_: attn.mxfp8_fwd(
+                qf_, qs_, kf, ks, vf, vs, softmax_scale=scale, causal=True,
+            )
+            for a0, b0, a, b_, c, d_ in qkvs
+        ]
         us = time_graph_cold(fns, warmup=5, iters=25 if S <= 4096 else 10, repeats=3)
         us_sdpa = time_graph_cold([lambda: F.scaled_dot_product_attention(q_r, k_r, v_r, is_causal=True, scale=scale)], warmup=5, iters=25 if S <= 4096 else 10, repeats=3)
         flops = 2.0 * Hq * S * S * D
         tf = flops / (us * 1e-6) / 1e12
+        clk = query_sm_clock_mhz()
+        mfu_s = 100.0 * tf / PEAK_FP8_TFLOPS
+        mfu_l = live_mfu_pct(tf, clk)
         rec = {
             "suite": "attn_prefill_tp2", "tag": tag, "name": f"attn_pf_d256_S{S}",
             "S": S, "R": R, "us": round(us, 3), "sdpa_us": round(us_sdpa, 3),
             "vs_sdpa": round(us_sdpa / us, 3),
-            "tflops": round(tf, 2), "mfu_pct": round(100.0 * tf / PEAK_FP8_TFLOPS, 2),
-            "cos": round(cos, 6), "rel_l2": round(rel_l2, 5),
+            "tflops": round(tf, 2), "mfu_pct": round(mfu_s, 2), "mfu_live_pct": round(mfu_l, 2),
+            "cos": round(cos, 6), "rel_l2": round(rel_l2, 5), "sm_mhz": clk,
         }
         records.append(rec)
         emit(rec, fh)
-        print(f"    S={S:4d} (R={R:2d}): {us:7.2f} us (sdpa {us_sdpa:7.2f} us, {us_sdpa/us:4.2f}x) | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | cos={cos:.5f}", flush=True)
-        del kvs, q, k, v, q_r, k_r, v_r
+        print(f"    S={S:4d} (R={R:3d}): {us:7.2f} us (sdpa {us_sdpa:7.2f} us, {us_sdpa/us:4.2f}x) | {tf:5.1f} TF ({mfu_s:4.1f}%/{mfu_l:4.1f}%@{clk}MHz) | cos={cos:.5f}", flush=True)
+        del qkvs, q, k, v, q_r, k_r, v_r
         torch.cuda.empty_cache()
 
     # 3B: Paged Prefill / Extend (ragged, page_size=32)
@@ -600,15 +622,18 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         us = time_graph_cold(fns, warmup=5, iters=25, repeats=3)
         flops = 4.0 * B * Hq * Sq * (kv_hist + 0.5 * Sq) * D
         tf = flops / (us * 1e-6) / 1e12
+        clk = query_sm_clock_mhz()
+        mfu_s = 100.0 * tf / PEAK_FP8_TFLOPS
+        mfu_l = live_mfu_pct(tf, clk)
         rec = {
             "suite": "attn_paged_prefill_tp2", "tag": tag, "name": label,
             "B": B, "Sq": Sq, "kv_len": kv_len, "R": R, "us": round(us, 3),
-            "tflops": round(tf, 2), "mfu_pct": round(100.0 * tf / PEAK_FP8_TFLOPS, 2),
-            "cos": round(cos, 6), "rel_l2": round(rel_l2, 5),
+            "tflops": round(tf, 2), "mfu_pct": round(mfu_s, 2), "mfu_live_pct": round(mfu_l, 2),
+            "cos": round(cos, 6), "rel_l2": round(rel_l2, 5), "sm_mhz": clk,
         }
         records.append(rec)
         emit(rec, fh)
-        print(f"    {label:20s} (R={R:2d}): {us:7.2f} us | {tf:5.1f} TF ({100*tf/PEAK_FP8_TFLOPS:4.1f}% MFU) | cos={cos:.5f}", flush=True)
+        print(f"    {label:20s} (R={R:2d}): {us:7.2f} us | {tf:5.1f} TF ({mfu_s:4.1f}%/{mfu_l:4.1f}%@{clk}MHz) | cos={cos:.5f}", flush=True)
         del pools, k_list, v_list, padded_k, padded_v, all_k, all_v
         torch.cuda.empty_cache()
 
@@ -641,7 +666,7 @@ def bench_attn_suite(fso, dev: torch.device, tag: str, quick: bool, fh) -> List[
         torch.cuda.empty_cache()
 
         kv_bytes = kp0.nbytes + vp0.nbytes + kcs0.nbytes + vcs0.nbytes
-        R = weight_copies(kv_bytes, min_r=2, max_r=256)
+        R = weight_copies(kv_bytes, min_r=2, max_r=512)
         pools = [(kp0, kcs0, vp0, vcs0)] + [(kp0.clone(), kcs0.clone(), vp0.clone(), vcs0.clone()) for _ in range(R - 1)]
         fns = [
             lambda kp=kp, ksc=ksc, vp=vp, vsc=vsc: plan_dec.run(
