@@ -255,7 +255,8 @@ QUANT_SPECS: tuple[KernelSpec, ...] = (
 from build.manifest_dense import DENSE_SPECS  # noqa: E402
 from build.manifest_moe import MOE_SPECS  # noqa: E402
 from build.manifest_attn import ATTN_SPECS  # noqa: E402
+from build.manifest_comm import COMM_SPECS  # noqa: E402
 
 SM120_KERNELS: tuple[KernelSpec, ...] = (
-    QUANT_SPECS + tuple(DENSE_SPECS) + tuple(MOE_SPECS) + tuple(ATTN_SPECS)
+    QUANT_SPECS + tuple(DENSE_SPECS) + tuple(MOE_SPECS) + tuple(ATTN_SPECS) + tuple(COMM_SPECS)
 )

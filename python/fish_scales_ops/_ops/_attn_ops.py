@@ -9,10 +9,7 @@ from .._core.loader import get_kernel, get_tuning_table
 
 _LOG2E = 1.4426950408889634
 _BC_BY_D = {32: 128, 64: 64, 128: 64, 256: 32}
-_PREFILL_CTAS_PER_SM = {32: 3, 64: 4, 128: 2, 256: 1}
-_PAGED_PREFILL_CTAS_PER_SM = {32: 4, 64: 4, 128: 3, 256: 1}
 _SUPPORTED_D = (32, 64, 128, 256)
-_DECODE_WARPS_BY_D = {32: 4, 64: 4, 128: 2, 256: 2}
 
 _KERNEL_CACHE: dict[str, object] = {}
 # dev_idx -> (sm_major, sm_count, prefill_tile_order, pdl)
@@ -121,9 +118,7 @@ def mxfp8_attn_fwd(
     v_c = _contig(v_fp8)
     vs_c = _contig(v_scales)
 
-    ctas_per_sm = _PREFILL_CTAS_PER_SM[D]
-    max_grid = sm_count * ctas_per_sm
-    grid_x = total_work if total_work < max_grid else max_grid
+    grid_x = total_work
 
     fn = _cached_kernel(f"mxfp8_attn_fwd_d{D}_sm120")
     with device_guard(dev):
@@ -255,9 +250,7 @@ def mxfp8_attn_fwd_paged(
     k_u8 = k_c.view(torch.uint8).view(-1) if k_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
     v_u8 = v_c.view(torch.uint8).view(-1) if v_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
 
-    ctas_per_sm = _PAGED_PREFILL_CTAS_PER_SM[D]
-    max_grid = sm_count * ctas_per_sm
-    grid_x = tw if tw < max_grid else max_grid
+    grid_x = tw
 
     fn = _cached_kernel(f"mxfp8_attn_paged_d{D}_sm120")
     with device_guard(dev):
@@ -373,17 +366,30 @@ def mxfp8_decode_paged(
         return o
 
     q_c = _contig(q_fp8)
+    if (q_c.data_ptr() & 15) != 0:
+        q_c = q_c.clone()
     qs_c = _contig(q_scales)
+    if (qs_c.data_ptr() & 3) != 0:
+        qs_c = qs_c.clone()
     k_c = _contig(k_pool)
+    if k_c.numel() > 0 and (k_c.data_ptr() & 15) != 0:
+        raise RuntimeError("mxfp8_decode_paged: k_pool data_ptr must be 16-byte aligned")
     ks_c = _contig(k_chan_scale)
+    if (ks_c.data_ptr() & 3) != 0:
+        ks_c = ks_c.clone()
     v_c = _contig(v_pool)
+    if v_c.numel() > 0 and (v_c.data_ptr() & 15) != 0:
+        raise RuntimeError("mxfp8_decode_paged: v_pool data_ptr must be 16-byte aligned")
     vs_c = _contig(v_chan_scale)
+    if (vs_c.data_ptr() & 15) != 0:
+        vs_c = vs_c.clone()
     sl_c = _contig(seq_lens)
     bt_c = _contig(block_table) if block_table.numel() > 0 else sl_c
 
     k_u8 = k_c.view(torch.uint8).view(-1) if k_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
     v_u8 = v_c.view(torch.uint8).view(-1) if v_c.numel() > 0 else q_c.view(torch.uint8).view(-1)
 
+    tc = int(target_counter)
     if ns > 1:
         if (
             m_partial.numel() < B * H_q * ns
@@ -396,10 +402,18 @@ def mxfp8_decode_paged(
         mp_f32 = _contig(m_partial).view(-1)
         lp_f32 = _contig(l_partial).view(-1)
         op_f32 = _contig(o_partial).view(-1)
+        op_copy_back = False
+        if (op_f32.data_ptr() & 15) != 0:
+            op_f32 = op_f32.clone()
+            op_copy_back = True
         has_sync = 1 if sync_counter.numel() > 0 else 0
         if has_sync:
             if sync_counter.device != dev or sync_counter.numel() < B * H_q:
                 raise RuntimeError("mxfp8_decode_paged: sync_counter must be on same device with >= B * H_q entries")
+            if tc < 0:
+                # DecodePagedPlan self-resetting sync_counter sentinel: winning CTA resets sync_counter[bhq] = 0
+                has_sync = 2
+                tc = -tc
         sc_i32 = _contig(sync_counter).view(-1) if has_sync else sl_c.view(-1)
     else:
         # Never dereferenced when num_splits == 1; pass valid non-null CUDA placeholders (zero allocation)
@@ -409,10 +423,9 @@ def mxfp8_decode_paged(
         sc_i32 = sl_c.view(-1)
         has_sync = 0
 
-    warps_per_cta = _DECODE_WARPS_BY_D[D]
     q_groups_per_kv = (gqa_group + 15) // 16
     total_wu = B * H_kv * q_groups_per_kv
-    grid_x = (total_wu + warps_per_cta - 1) // warps_per_cta
+    grid_x = total_wu
 
     fn = _cached_kernel(f"mxfp8_decode_paged_d{D}_sm120")
     with device_guard(dev):
@@ -435,11 +448,18 @@ def mxfp8_decode_paged(
             H_kv,
             max_blocks,
             ns,
-            int(target_counter),
+            tc,
             has_sync,
             page_size,
             float(softmax_scale) * _LOG2E,
             grid_x,
             pdl,
         )
+        if ns > 1 and has_sync == 0:
+            if op_copy_back or op_f32.data_ptr() != o_partial.data_ptr():
+                o_partial.copy_(op_f32.view_as(o_partial))
+            if mp_f32.data_ptr() != m_partial.data_ptr():
+                m_partial.copy_(mp_f32.view_as(m_partial))
+            if lp_f32.data_ptr() != l_partial.data_ptr():
+                l_partial.copy_(lp_f32.view_as(l_partial))
     return o

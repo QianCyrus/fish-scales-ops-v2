@@ -255,7 +255,7 @@ def quantize_1x128(x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tens
 
     k512 = (K & 511) == 0
     bf16_floor = 0 if k512 else 1
-    zero_pad_rows = 1 if k512 else 0
+    zero_pad_rows = 1
 
     rows_to_run = m_pad if zero_pad_rows else M
     if (k_blocks & 1) == 0 and (x_use.data_ptr() & 15) == 0 and (x_q_pad.data_ptr() & 7) == 0:
