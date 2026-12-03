@@ -53,13 +53,22 @@ def _require_sm120(op: str, device: torch.device):
 
 def _require_glue_arch(op: str, device: torch.device):
     ctx = get_device_ctx(device)
-    if ctx.sm_major not in (9, 12):
-        raise NotImplementedError(f"{op}: requires sm_90 or sm_120/sm_121, got {ctx.arch_label}")
+    if ctx.sm_major not in (9, 10, 12):
+        raise NotImplementedError(f"{op}: requires sm_90, sm_100/sm_103, or sm_120/sm_121, got {ctx.arch_label}")
+    return ctx
+
+
+def _require_blackwell(op: str, device: torch.device):
+    ctx = get_device_ctx(device)
+    if ctx.sm_major not in (10, 12):
+        raise NotImplementedError(f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {ctx.arch_label}")
     return ctx
 
 
 def _arch_sfx(sm_major: int) -> str:
-    return "sm90" if sm_major == 9 else "sm120"
+    if sm_major == 9:
+        return "sm90"
+    return "sm100" if sm_major == 10 else "sm120"
 
 
 def _moe_pdl_flag(arch_major: int | None = None) -> int:
@@ -112,8 +121,13 @@ def _resolve_moe_grouped_route(
     m_cap: int,
     expected_m: int,
     num_groups: int,
-) -> tuple[bool, int, int, int]:
-    """Return (use_decode_tile, perm_stride, group_block, pdl) from tuned/sm120a.json + config."""
+    max_active_groups: int = 0,
+) -> tuple[str, int, int, int]:
+    """Return (route, perm_stride, group_block, pdl) from tuned/sm120a.json + config.
+
+    Routes: 'decode' (16x64 s4), 'dec16x128' (16x128 s2/s4), 'dec16x128s4' (16x128 s4),
+            'mid32' (32x128), 'pf64' (64x128 s3), 'prefill' (128x128 s2).
+    """
     cfg = get_config()
     m_cfg = get_tuning_table()["families"]["moe_grouped"]
     bi, force = resolve_force_and_bi(m_cfg, arch_major=12)
@@ -130,24 +144,81 @@ def _resolve_moe_grouped_route(
         perm_stride = _coprime_stride(num_groups, group_order)
 
     if force == 0:
-        use_decode = True
+        route = "decode"
     elif force == 1:
-        use_decode = False
+        route = "prefill"
     elif not bi and cfg.force_tile is not None:
-        head = cfg.force_tile.split(",", 1)[0].strip()
+        parts = [p.strip() for p in cfg.force_tile.split(",")]
         try:
-            tm = int(head)
+            tm = int(parts[0])
         except ValueError:
             tm = 64
-        use_decode = tm <= 32
+        tn = 0
+        st = 0
+        if len(parts) >= 2:
+            try:
+                tn = int(parts[1])
+            except ValueError:
+                tn = 0
+        if len(parts) >= 3:
+            try:
+                st = int(parts[2])
+            except ValueError:
+                st = 0
+        if tm <= 16:
+            if tn >= 128:
+                route = "dec16x128s4" if st >= 4 else "dec16x128"
+            else:
+                route = "decode"
+        elif tm <= 32:
+            route = "mid32"
+        elif tm <= 64:
+            route = "pf64x256" if tn >= 256 else "pf64"
+        else:
+            route = "prefill"
+    elif decode_m_gate > 0 and ((m_cap <= decode_m_gate) or (expected_m <= decode_m_gate)):
+        route = "decode"
+    elif decode_m_gate > 0 and (expected_m <= decode_m_gate * 2):
+        route = "pf64"
+    elif decode_m_gate > 0 and (expected_m <= decode_m_gate * 4):
+        route = "pf64x256"
     else:
-        use_decode = (m_cap <= decode_m_gate) or (expected_m <= max(1, decode_m_gate // 4))
+        route = "prefill"
 
     log_stderr(
-        f"moe_grouped route={'decode' if use_decode else 'prefill'} "
-        f"m_cap={m_cap} em={expected_m} G={num_groups} perm={perm_stride} gb={group_block} bi={bi}"
+        f"moe_grouped route={route} "
+        f"m_cap={m_cap} em={expected_m} G={num_groups} mag={max_active_groups} "
+        f"perm={perm_stride} gb={group_block} bi={bi}"
     )
-    return use_decode, perm_stride, group_block, pdl
+    return route, perm_stride, group_block, pdl
+
+
+def _pick_decode_wide(
+    route: str,
+    m_cap: int,
+    n: int,
+    max_active_groups: int,
+    sm_count: int,
+    is_swiglu: bool,
+) -> str:
+    """Select wide-N (16x128) for extreme small-M (M <= 8) when it reduces wave count."""
+    if route != "decode" or get_config().force_tile is not None:
+        return route
+    m_cfg = get_tuning_table()["families"]["moe_grouped"]
+    bi, force = resolve_force_and_bi(m_cfg, arch_major=12)
+    if bi != 0 or force >= 0:
+        return route
+    if max_active_groups > 0 and m_cap <= 8:
+        tiles_solo = max_active_groups * (n // 128)
+        if tiles_solo <= sm_count:
+            if is_swiglu:
+                if tiles_solo * 5 >= sm_count * 3:
+                    return "dec16x128s4"
+            else:
+                return "dec16x128s4"
+        else:
+            return "dec16x128"
+    return route
 
 
 def _grouped_grid_x(
@@ -167,12 +238,105 @@ def _grouped_grid_x(
 
 
 # -----------------------------------------------------------------------------
-# Host query ops (exact 0.3.0 sm_120 semantics)
+# Host query ops (exact 0.3.0 sm_100/sm_103 & sm_120/sm_121 semantics)
 # -----------------------------------------------------------------------------
+
+_SM100_SLOT_TILE_N = 64
+_SM100_SLOT_SWIGLU_CHUNK = 32
+_SM100_SLOT_COMPACT_MAX_ROWS = 512
+_SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS = 64
+
+
+def _parse_grouped_slot_knob() -> tuple[int, int]:
+    """Parse FSO_GROUPED_SLOT once via RuntimeConfig:
+      (0, 0)      -> disabled (always cascade)
+      (1, 0)      -> auto rule (default)
+      (2, 0)      -> forced whenever legal
+      (3, only_n) -> forced for shape_n == only_n, cascade otherwise
+    """
+    raw = get_config().grouped_slot
+    if not raw:
+        return 1, 0
+    s = raw.strip().lower()
+    if s.startswith("0") or s == "off":
+        return 0, 0
+    if s == "force":
+        return 2, 0
+    if s.startswith("force@"):
+        try:
+            n_val = int(s[6:])
+            if n_val > 0:
+                return 3, n_val
+        except ValueError:
+            pass
+    return 1, 0
+
+
+def _sm100_slot_route_decision(
+    m_cap: int,
+    n_w: int,
+    k: int,
+    num_groups: int,
+    max_active_groups: int,
+    fused_swiglu: bool,
+    compact: bool,
+    expected_m: int,
+    sm_count: int,
+) -> str:
+    """Exact 0.3.0 sm_100/sm_103 slot_route / slot_route_compact decision.
+
+    Returns one of: 'slot', 'cascade', 'refused_bound', 'refused_mcap', 'refused_shape'.
+    """
+    mode, only_n = _parse_grouped_slot_knob()
+    if mode == 0:
+        return "cascade"
+    if mode == 3 and n_w != only_n:
+        return "cascade"
+    forced = mode in (2, 3)
+    if max_active_groups <= 0:
+        return "refused_bound" if forced else "cascade"
+    if not compact and m_cap > _SM100_SLOT_TILE_N:
+        return "refused_mcap" if forced else "cascade"
+    shape_ok = (n_w > 0) and (n_w % 128 == 0) and (k > 0) and (k % 128 == 0)
+    if fused_swiglu:
+        shape_ok = shape_ok and (n_w % 2 == 0) and ((n_w // 2) % 128 == 0)
+    if not shape_ok:
+        return "refused_shape" if forced else "cascade"
+    if forced:
+        return "slot"
+    if compact:
+        if (expected_m > _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS) if expected_m > 0 else (m_cap > _SM100_SLOT_COMPACT_MAX_ROWS):
+            return "cascade"
+        live_tiles = max_active_groups * _ceil_div(n_w, 128)
+        if live_tiles > 28 * max(1, sm_count):
+            return "cascade"
+        return "slot"
+    if fused_swiglu and m_cap > _SM100_SLOT_SWIGLU_CHUNK:
+        return "cascade"
+    live_tiles = max_active_groups * _ceil_div(n_w, 128)
+    if live_tiles > 14 * max(1, sm_count):
+        return "cascade"
+    return "slot"
+
+
+def _raise_if_slot_refused(op: str, decision: str, m_cap: int, n_w: int, k: int, max_active_groups: int) -> None:
+    if decision == "refused_bound":
+        raise RuntimeError(
+            f"{op}: FSO_GROUPED_SLOT=force requires max_active_groups > 0, got {max_active_groups}"
+        )
+    if decision == "refused_mcap":
+        raise RuntimeError(
+            f"{op}: FSO_GROUPED_SLOT=force requires m_cap <= {_SM100_SLOT_TILE_N} on masked layout, got m_cap={m_cap}"
+        )
+    if decision == "refused_shape":
+        raise RuntimeError(
+            f"{op}: FSO_GROUPED_SLOT=force has no instantiation for N={n_w}, K={k}"
+        )
+
 
 def mxfp8_grouped_swiglu_available(n_w: int, k: int) -> bool:
     ctx = current_device_ctx()
-    if ctx.sm_major != 12:
+    if ctx.sm_major not in (10, 12):
         return False
     if not get_config().fc1_fused:
         return False
@@ -201,8 +365,16 @@ def mxfp8_grouped_slot_possible(
     compact: bool = False,
     expected_m: int = 0,
 ) -> bool:
-    # sm_120 has no sm_100 slot route
-    return False
+    ctx = current_device_ctx()
+    if ctx.sm_major != 10:
+        return False
+    return (
+        _sm100_slot_route_decision(
+            int(m_cap), int(n_w), int(k), int(num_groups), int(max_active_groups),
+            bool(fused_swiglu), bool(compact), int(expected_m), ctx.sm_count,
+        )
+        == "slot"
+    )
 
 
 def mxfp8_grouped_problem_shapes_consumed(
@@ -215,8 +387,16 @@ def mxfp8_grouped_problem_shapes_consumed(
     compact: bool = False,
     expected_m: int = 0,
 ) -> bool:
-    # sm_120 has no sm_100 pointer-array route
-    return False
+    ctx = current_device_ctx()
+    if ctx.sm_major != 10:
+        return False
+    return (
+        _sm100_slot_route_decision(
+            int(m_cap), int(n_w), int(k), int(num_groups), int(max_active_groups),
+            bool(fused_swiglu), bool(compact), int(expected_m), ctx.sm_count,
+        )
+        != "slot"
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -473,7 +653,7 @@ def moe_build_routing_compact(
         raise RuntimeError("topk_ids must be contiguous")
     if num_groups < 1 or num_groups > _MAX_GROUPS:
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
-    _require_sm120("fish_scales_ops::moe_build_routing_compact", topk_ids.device)
+    ctx = _require_blackwell("fish_scales_ops::moe_build_routing_compact", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -553,7 +733,11 @@ def moe_build_routing_compact(
     ptr_arrays = torch.empty((num_ps if want_ptrs else 0, 3, G), dtype=torch.int64, device=dev)
     row_map = torch.empty((rows if with_row_map else 0,), dtype=torch.int32, device=dev)
     weight_of_slot = torch.empty((rows if want_w else 0,), dtype=torch.float32, device=dev)
-    slot_sched = torch.empty((2 if with_slots else 0,), dtype=torch.int32, device=dev)
+    if with_slots:
+        sched_len = (2 + 2 * G + (int(num_blocks) if with_tiles else 0)) if ctx.sm_major == 10 else 2
+    else:
+        sched_len = 0
+    slot_sched = torch.empty((sched_len,), dtype=torch.int32, device=dev)
     slot_tiles = torch.empty((tiles_cap + 1 if with_tiles else 0,), dtype=torch.int32, device=dev)
 
     ids_arg = topk_ids.reshape(-1) if pairs > 0 else blk0
@@ -567,15 +751,37 @@ def moe_build_routing_compact(
     tw_arg = topk_w.reshape(-1) if want_w else dummy_f32
     wos_arg = weight_of_slot if want_w else dummy_f32
     ptrs_arg = ptr_arrays.reshape(-1) if want_ptrs else blk0[:2].view(torch.int64)
-    pdl = _moe_pdl_flag()
+    pdl = _moe_pdl_flag(ctx.sm_major)
+    sfx = _arch_sfx(ctx.sm_major)
 
     forced_path = get_config().routing_compact_path or ""
     can_small = (pairs <= 128) and (G <= 256) and (not want_ptrs) and (not with_tiles)
     use_small = can_small and (forced_path == "" or forced_path == "small")
+    use_cluster8_sm100 = (
+        ctx.sm_major == 10
+        and (not use_small)
+        and (
+            forced_path in ("cluster2", "cluster4", "cluster8")
+            or (forced_path == "" and pairs > 4096)
+        )
+    )
+    use_cluster_sm120 = (
+        ctx.sm_major != 10
+        and (not use_small)
+        and (forced_path.startswith("cluster") or (forced_path == "" and pairs > 8192))
+    )
+    use_cta256_sm120 = (
+        ctx.sm_major != 10
+        and (not use_small)
+        and (not use_cluster_sm120)
+        and (G <= 256)
+        and (pairs <= 1024)
+        and (forced_path == "" or forced_path == "cta")
+    )
 
     with device_guard(dev):
         if use_small:
-            _cached_kernel("moe_build_routing_compact_small_sm120")(
+            _cached_kernel(f"moe_build_routing_compact_small_{sfx}")(
                 ids_arg,
                 tw_arg,
                 masked_m,
@@ -597,7 +803,19 @@ def moe_build_routing_compact(
                 pdl,
             )
         else:
-            _cached_kernel("moe_build_routing_compact_sm120")(
+            if ctx.sm_major == 10:
+                kern_name = (
+                    "moe_build_routing_compact_cluster8_sm100"
+                    if use_cluster8_sm100
+                    else "moe_build_routing_compact_sm100"
+                )
+            elif use_cluster_sm120:
+                kern_name = "moe_build_routing_compact_cluster_sm120"
+            elif use_cta256_sm120:
+                kern_name = "moe_build_routing_compact_cta256_sm120"
+            else:
+                kern_name = "moe_build_routing_compact_sm120"
+            _cached_kernel(kern_name)(
                 ids_arg,
                 tw_arg,
                 masked_m,
@@ -707,7 +925,7 @@ def moe_build_sorted(
                     pdl,
                 )
         else:
-            _cached_kernel("moe_build_sorted_sm120")(
+            _cached_kernel(f"moe_build_sorted_{_arch_sfx(ctx.sm_major)}")(
                 ids_arg,
                 sorted_expert_ids,
                 fts_arg,
@@ -777,6 +995,13 @@ def _run_combine(
         if out.dim() != 2 or int(out.shape[0]) != M or int(out.shape[1]) != H:
             raise RuntimeError("out must be [M, H]")
         require_out_aligned(out, M, H * 2, 16, op_name, "out")
+        if dn.numel() > 0 and out.untyped_storage().data_ptr() == dn.untyped_storage().data_ptr():
+            o_lo = out.data_ptr()
+            o_hi = o_lo + out.numel() * out.element_size()
+            d_lo = dn.data_ptr()
+            d_hi = d_lo + dn.numel() * dn.element_size()
+            if o_lo < d_hi and d_lo < o_hi:
+                raise RuntimeError(f"{op_name}: out must not alias dn")
     else:
         out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
 
@@ -785,6 +1010,7 @@ def _run_combine(
 
     total_items = M * (H // 8)
     pdl = _moe_pdl_flag(ctx.sm_major)
+    bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
 
     if ctx.sm_major == 9:
         ctas = _ceil_div(total_items, 128)
@@ -794,7 +1020,6 @@ def _run_combine(
         dn_u32 = dn.view(-1).view(torch.uint32)
         out_u32 = out.view(-1).view(torch.uint32)
         bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
-        bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
         with device_guard(dev):
             _cached_kernel("moe_combine_sm90")(
                 dn_u32,
@@ -816,31 +1041,71 @@ def _run_combine(
             )
         return out
 
-    ctas = _ceil_div(total_items, 128)
-    grid_cap = max(1, ctx.sm_count) * 24
-    grid_x = min(ctas, grid_cap)
+    if ctx.sm_major == 10:
+        ctas = M * _ceil_div(H // 8, 64)
+        grid_x = min(ctas, max(1, ctx.sm_count) * 32)
+        dn_u32 = dn.view(-1).view(torch.uint32)
+        out_u32 = out.view(-1).view(torch.uint32)
+        bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
+        with device_guard(dev):
+            _cached_kernel("moe_combine_sm100")(
+                dn_u32,
+                slot_of_flat.reshape(-1),
+                topk_w.reshape(-1),
+                out_u32,
+                bias_u32,
+                bscale_arg,
+                M,
+                topk,
+                H,
+                1 if has_bias else 0,
+                1 if has_bias_scale else 0,
+                grid_x,
+                _moe_pdl_flag(10),
+            )
+        return out
+
+    use_small = total_items <= 256 * 128
 
     dn_i64 = dn.view(-1).view(torch.int64)
     out_i64 = out.view(-1).view(torch.int64)
     bias_i64 = bias.view(-1).view(torch.int64) if has_bias else out_i64
-    bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
 
     with device_guard(dev):
-        _cached_kernel("moe_combine_sm120")(
-            dn_i64,
-            slot_of_flat.reshape(-1),
-            topk_w.reshape(-1),
-            out_i64,
-            bias_i64,
-            bscale_arg,
-            M,
-            topk,
-            H,
-            1 if has_bias else 0,
-            1 if has_bias_scale else 0,
-            grid_x,
-            pdl,
-        )
+        if use_small:
+            grid_x = _ceil_div(total_items, 128)
+            _cached_kernel("moe_combine_small_sm120")(
+                dn_i64,
+                slot_of_flat.reshape(-1),
+                topk_w.reshape(-1),
+                out_i64,
+                bias_i64,
+                bscale_arg,
+                M,
+                topk,
+                H,
+                1 if has_bias else 0,
+                1 if has_bias_scale else 0,
+                grid_x,
+                _moe_pdl_flag(12),
+            )
+        else:
+            grid_x = _ceil_div(total_items, 256)
+            _cached_kernel("moe_combine_sm120")(
+                dn_i64,
+                slot_of_flat.reshape(-1),
+                topk_w.reshape(-1),
+                out_i64,
+                bias_i64,
+                bscale_arg,
+                M,
+                topk,
+                H,
+                1 if has_bias else 0,
+                1 if has_bias_scale else 0,
+                grid_x,
+                _moe_pdl_flag(12),
+            )
     return out
 
 
@@ -898,8 +1163,8 @@ def _validate_masked_common(
     max_active_groups: int,
     w_name: str,
     sw_name: str,
-) -> tuple[int, int, int, int, int]:
-    ctx = _require_sm120(op, a_fp8.device)
+):
+    ctx = _require_blackwell(op, a_fp8.device)
     if not (a_fp8.is_cuda and w_fp8.is_cuda):
         raise RuntimeError(f"{op}: a/w must be on CUDA")
     if a_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
@@ -940,10 +1205,11 @@ def _validate_masked_common(
         raise RuntimeError(f"{op}: max_active_groups must be in [0, G]; got {max_active_groups} with G={G}")
 
     kp = K // 128
-    if sa_int32.numel() != G * m_cap * kp:
-        raise RuntimeError(f"{op}: sa_int32 must be [G, K/128, m_cap] (per-group K-major packed scales)")
+    m_sf = (_ceil_div(m_cap, 128) * 128) if ctx.sm_major == 10 else m_cap
+    if sa_int32.numel() != G * m_sf * kp:
+        raise RuntimeError(f"{op}: sa_int32 must hold G * {m_sf} * (K/128) int32 words, got {sa_int32.numel()}")
     if sw_int32.numel() != G * kp * N:
-        raise RuntimeError(f"{op}: {sw_name} must be [G, K/128, N] (per-group K-major packed scales)")
+        raise RuntimeError(f"{op}: {sw_name} must hold G * (K/128) * N int32 words, got {sw_int32.numel()}")
 
     if a_fp8.numel() > 0:
         require_tma_aligned(a_fp8, op, "a_fp8")
@@ -951,7 +1217,7 @@ def _validate_masked_common(
         require_tma_aligned(w_fp8, op, w_name)
         require_tma_aligned(sw_int32, op, sw_name)
 
-    return G, m_cap, N, K, ctx.sm_count
+    return G, m_cap, N, K, ctx
 
 
 def _validate_compact_common(
@@ -965,25 +1231,27 @@ def _validate_compact_common(
     m_cap: int,
     expected_m: int,
     max_active_groups: int,
-) -> tuple[int, int, int, int, int]:
-    ctx = _require_sm120(op, a.device)
+    b_name: str = "b",
+    sb_name: str = "sb",
+):
+    ctx = _require_blackwell(op, a.device)
     if not (a.is_cuda and b.is_cuda):
-        raise RuntimeError(f"{op}: a and b must be CUDA tensors")
+        raise RuntimeError(f"{op}: a and {b_name} must be CUDA tensors")
     if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
-        raise RuntimeError(f"{op}: a and b must be float8_e4m3fn")
+        raise RuntimeError(f"{op}: a and {b_name} must be float8_e4m3fn")
     if not (a.is_contiguous() and b.is_contiguous()):
-        raise RuntimeError(f"{op}: a and b must be contiguous")
+        raise RuntimeError(f"{op}: a and {b_name} must be contiguous")
     if not (a.dim() == 2 or (a.dim() == 3 and int(a.shape[0]) == 1)):
         raise RuntimeError(f"{op}: a must be [R, K] or [1, R, K], got {tuple(a.shape)}")
     if b.dim() != 3:
-        raise RuntimeError(f"{op}: b must be [G, N, K], got {tuple(b.shape)}")
+        raise RuntimeError(f"{op}: {b_name} must be [G, N, K], got {tuple(b.shape)}")
 
     R = int(a.shape[-2])
     K = int(a.shape[-1])
     G = int(b.shape[0])
     N = int(b.shape[1])
     if int(b.shape[2]) != K:
-        raise RuntimeError(f"{op}: b [G, N, K] must have a's K = {K}, got {tuple(b.shape)}")
+        raise RuntimeError(f"{op}: {b_name} [G, N, K] must have a's K = {K}, got {tuple(b.shape)}")
     if G < 1 or G > _MAX_GROUPS:
         raise RuntimeError(f"{op}: the grouped MXFP8 path supports 1 to {_MAX_GROUPS} experts, got G = {G}")
     if K % 128 != 0:
@@ -993,14 +1261,14 @@ def _validate_compact_common(
     if R < 128 or R % 128 != 0 or R > _INT32_MAX:
         raise RuntimeError(f"{op}: the compact activation has R = 128 * B rows (B >= 1), got R = {R}")
     if not (sa.is_cuda and sb.is_cuda and sa.dtype == torch.int32 and sb.dtype == torch.int32):
-        raise RuntimeError(f"{op}: sa / sb must be CUDA int32 (packed UE8M0)")
+        raise RuntimeError(f"{op}: sa / {sb_name} must be CUDA int32 (packed UE8M0)")
     if not (sa.is_contiguous() and sb.is_contiguous()):
-        raise RuntimeError(f"{op}: sa / sb must be contiguous")
+        raise RuntimeError(f"{op}: sa / {sb_name} must be contiguous")
     kp = K // 128
     if sa.numel() != R * kp:
         raise RuntimeError(f"{op}: sa must hold R * (K/128) = {R * kp} int32 words, got {sa.numel()}")
     if sb.numel() != G * kp * N:
-        raise RuntimeError(f"{op}: sb must hold G * (K/128) * N = {G * kp * N} int32 words, got {sb.numel()}")
+        raise RuntimeError(f"{op}: {sb_name} must hold G * (K/128) * N = {G * kp * N} int32 words, got {sb.numel()}")
     if not (masked_m.is_cuda and masked_m.dtype == torch.int32 and masked_m.is_contiguous() and masked_m.numel() == G):
         raise RuntimeError(f"{op}: masked_m must be contiguous CUDA int32 [{G}], got {tuple(masked_m.shape)}")
     if not (blk0.is_cuda and blk0.dtype == torch.int32 and blk0.is_contiguous() and blk0.numel() == G + 1):
@@ -1017,9 +1285,90 @@ def _validate_compact_common(
 
     require_tma_aligned(a, op, "a")
     require_tma_aligned(sa, op, "sa")
-    require_tma_aligned(b, op, "b")
-    require_tma_aligned(sb, op, "sb")
-    return R, G, N, K, ctx.sm_count
+    require_tma_aligned(b, op, b_name)
+    require_tma_aligned(sb, op, sb_name)
+    return R, G, N, K, ctx
+
+
+def _sm100_prefill_tile_n(n_w: int, k: int, m_cap: int, expected_m: int) -> int:
+    ft = get_config().force_tile
+    if ft:
+        parts = [p.strip() for p in ft.split(",")]
+        if len(parts) >= 2:
+            try:
+                tn = int(parts[1])
+                if tn == 256 and n_w % 256 == 0:
+                    return 256
+                if tn == 192 and n_w % 192 == 0:
+                    return 192
+                if tn == 128:
+                    return 128
+            except ValueError:
+                pass
+    if n_w % 192 == 0 and (expected_m >= 64 or m_cap >= 128):
+        return 192
+    return 128
+
+
+def _sm100_validate_compact_extras(
+    op: str,
+    dev: torch.device,
+    G: int,
+    b_alloc: int,
+    slot_to_expert: torch.Tensor | None,
+    problem_shapes: torch.Tensor | None,
+    ptr_arrays: torch.Tensor | None,
+    slot_sched: torch.Tensor | None,
+    slot_tiles: torch.Tensor | None,
+) -> None:
+    if _given(slot_to_expert):
+        if not (
+            slot_to_expert.is_cuda and slot_to_expert.dtype == torch.int32
+            and slot_to_expert.is_contiguous() and slot_to_expert.numel() == G
+            and slot_to_expert.device == dev
+        ):
+            raise RuntimeError(f"{op}: slot_to_expert must be contiguous CUDA int32 [{G}] on {dev}")
+    if _given(problem_shapes):
+        if not (
+            problem_shapes.is_cuda and problem_shapes.dtype == torch.int32
+            and problem_shapes.is_contiguous() and tuple(problem_shapes.shape) == (G, 3)
+            and problem_shapes.device == dev
+        ):
+            raise RuntimeError(f"{op}: problem_shapes must be contiguous CUDA int32 [{G}, 3] on {dev}")
+    if _given(ptr_arrays):
+        if not (
+            ptr_arrays.is_cuda and ptr_arrays.dtype == torch.int64
+            and ptr_arrays.is_contiguous() and tuple(ptr_arrays.shape) == (3, G)
+            and ptr_arrays.device == dev
+        ):
+            raise RuntimeError(f"{op}: ptr_arrays must be contiguous CUDA int64 [3, {G}] on {dev}")
+    if _given(slot_sched):
+        if not (
+            slot_sched.is_cuda and slot_sched.dtype == torch.int32
+            and slot_sched.is_contiguous() and slot_sched.numel() >= 2
+            and slot_sched.device == dev
+        ):
+            raise RuntimeError(f"{op}: slot_sched must be contiguous CUDA int32 [>= 2] on {dev}")
+    if _given(slot_tiles):
+        if not (
+            slot_tiles.is_cuda and slot_tiles.dtype == torch.int32
+            and slot_tiles.is_contiguous() and slot_tiles.dim() == 1 and slot_tiles.numel() >= 2
+            and slot_tiles.device == dev
+        ):
+            raise RuntimeError(f"{op}: slot_tiles must be contiguous 1-D CUDA int32 [T+1 >= 2] on {dev}")
+        if slot_tiles.numel() - 1 > 2 * b_alloc:
+            raise RuntimeError(
+                f"{op}: slot_tiles holds {slot_tiles.numel() - 1} entries, more than 2 * B_alloc = {2 * b_alloc}"
+            )
+        if b_alloc > _COMPACT_TILE_MAX_BLOCKS or G > _MAX_GROUPS:
+            raise RuntimeError(
+                f"{op}: token-tile list needs B_alloc <= {_COMPACT_TILE_MAX_BLOCKS} and G <= {_MAX_GROUPS}, "
+                f"got B_alloc={b_alloc}, G={G}"
+            )
+
+
+def _byte_ranges_overlap(p: int, pn: int, q: int, qn: int) -> bool:
+    return pn > 0 and qn > 0 and (p < q + qn) and (q < p + pn)
 
 
 def _refuse_sm100_compact_extras(
@@ -1042,6 +1391,255 @@ def _refuse_sm100_compact_extras(
         raise RuntimeError(f"{op}: sm_120/121 has no pointer-array route (pass ptr_arrays=None)")
 
 
+_BF16_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
+    "decode": ("moe_grouped_bf16_decode_sm120", 16, 64, 2),
+    "dec16x128": ("moe_grouped_bf16_dec16x128_sm120", 16, 128, 2),
+    "dec16x128s4": ("moe_grouped_bf16_dec16x128s4_sm120", 16, 128, 1),
+    "mid32": ("moe_grouped_bf16_mid32_sm120", 32, 128, 1),
+    "pf64": ("moe_grouped_bf16_pf64_sm120", 64, 128, 1),
+    "pf64x256": ("moe_grouped_bf16_pf64x256_sm120", 64, 256, 1),
+}
+
+_SWIGLU_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
+    "decode": ("moe_grouped_swiglu_decode_sm120", 16, 64, 2),
+    "dec16x128": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
+    "dec16x128s4": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
+    "mid32": ("moe_grouped_swiglu_mid32_sm120", 32, 128, 2),
+    "pf64": ("moe_grouped_swiglu_pf64_sm120", 64, 128, 1),
+    "pf64x256": ("moe_grouped_swiglu_pf64x256_sm120", 64, 256, 1),
+}
+
+_COMBINE_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
+    "decode": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
+    "dec16x128": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
+    "dec16x128s4": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
+    "mid32": ("moe_grouped_combine_mid32_sm120", 32, 128, 1),
+    "pf64": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
+    "pf64x256": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
+}
+
+
+def _launch_grouped_bf16(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    sa: torch.Tensor,
+    sw: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor | None,
+    out: torch.Tensor,
+    G: int,
+    m_cap: int,
+    act_rows: int,
+    N: int,
+    K: int,
+    expected_m: int,
+    max_active_groups: int,
+    sm_count: int,
+    is_compact: int,
+) -> None:
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        m_cap, expected_m, G, max_active_groups
+    )
+    route = _pick_decode_wide(route, m_cap, N, max_active_groups, sm_count, is_swiglu=False)
+    if route == "prefill" and (N % 256 == 0) and get_config().force_tile is None:
+        m_cfg = get_tuning_table()["families"]["moe_grouped"]
+        bi, force = resolve_force_and_bi(m_cfg, arch_major=12)
+        if bi == 0 and force == -1:
+            route = "pf64x256"
+    if route == "pf64x256" and (N % 256 != 0):
+        route = "pf64"
+    spec = _BF16_3D_ROUTES.get(route)
+    with device_guard(a.device):
+        if spec is not None:
+            kern_name, bm, bn, cps = spec
+            grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, bm, bn, sm_count, cps)
+            a_3d = a.view(1, act_rows, K) if is_compact else a.view(G, m_cap, K)
+            blk0_arg = blk0.reshape(-1) if is_compact else masked_m.reshape(-1)
+            _cached_kernel(kern_name)(
+                a_3d.view(torch.uint8),
+                w.view(G, N, K).view(torch.uint8),
+                sa.view(-1).view(torch.uint32),
+                sw.view(-1).view(torch.uint32),
+                masked_m.reshape(-1),
+                blk0_arg,
+                out.view(-1).view(torch.uint32),
+                G, m_cap, act_rows, N, K, is_compact,
+                perm_stride, group_block, grid_x, pdl,
+            )
+        else:
+            grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, 128, 128, sm_count, 1)
+            if is_compact:
+                _cached_kernel("moe_grouped_compact_bf16_sm120")(
+                    a.view(act_rows, K).view(torch.uint8),
+                    w.view(G, N, K).view(torch.uint8),
+                    sa.view(-1).view(torch.uint32),
+                    sw.view(-1).view(torch.uint32),
+                    masked_m.reshape(-1),
+                    blk0.reshape(-1),
+                    out.view(-1).view(torch.uint32),
+                    G, m_cap, act_rows, N, K,
+                    perm_stride, group_block, grid_x, pdl,
+                )
+            else:
+                _cached_kernel("moe_grouped_masked_bf16_sm120")(
+                    a.view(G, m_cap, K).view(torch.uint8),
+                    w.view(G, N, K).view(torch.uint8),
+                    sa.view(-1).view(torch.uint32),
+                    sw.view(-1).view(torch.uint32),
+                    masked_m.reshape(-1),
+                    out.view(-1).view(torch.uint32),
+                    G, m_cap, N, K,
+                    perm_stride, group_block, grid_x, pdl,
+                )
+
+
+def _launch_grouped_swiglu(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    sa: torch.Tensor,
+    sw: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor | None,
+    dq: torch.Tensor,
+    sd: torch.Tensor,
+    G: int,
+    m_cap: int,
+    act_rows: int,
+    N: int,
+    K: int,
+    expected_m: int,
+    max_active_groups: int,
+    sm_count: int,
+    is_compact: int,
+) -> None:
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        m_cap, expected_m, G, max_active_groups
+    )
+    route = _pick_decode_wide(route, m_cap, N, max_active_groups, sm_count, is_swiglu=True)
+    if route == "pf64x256" and (N % 256 != 0):
+        route = "pf64"
+    spec = _SWIGLU_3D_ROUTES.get(route)
+    with device_guard(a.device):
+        if spec is not None:
+            kern_name, bm, bn, cps = spec
+            grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, bm, bn, sm_count, cps)
+            a_3d = a.view(1, act_rows, K) if is_compact else a.view(G, m_cap, K)
+            blk0_arg = blk0.reshape(-1) if is_compact else masked_m.reshape(-1)
+            _cached_kernel(kern_name)(
+                a_3d.view(torch.uint8),
+                w.view(G, N, K).view(torch.uint8),
+                sa.view(-1).view(torch.uint32),
+                sw.view(-1).view(torch.uint32),
+                masked_m.reshape(-1),
+                blk0_arg,
+                dq.view(-1).view(torch.uint32),
+                sd.view(-1).view(torch.uint8),
+                G, m_cap, act_rows, N, K, is_compact,
+                perm_stride, group_block, grid_x, pdl,
+            )
+        else:
+            grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, 128, 128, sm_count, 1)
+            if is_compact:
+                _cached_kernel("moe_grouped_compact_swiglu_sm120")(
+                    a.view(act_rows, K).view(torch.uint8),
+                    w.view(G, N, K).view(torch.uint8),
+                    sa.view(-1).view(torch.uint32),
+                    sw.view(-1).view(torch.uint32),
+                    masked_m.reshape(-1),
+                    blk0.reshape(-1),
+                    dq.view(-1).view(torch.uint32),
+                    sd.view(-1).view(torch.uint8),
+                    G, m_cap, act_rows, N, K,
+                    perm_stride, group_block, grid_x, pdl,
+                )
+            else:
+                _cached_kernel("moe_grouped_masked_swiglu_sm120")(
+                    a.view(G, m_cap, K).view(torch.uint8),
+                    w.view(G, N, K).view(torch.uint8),
+                    sa.view(-1).view(torch.uint32),
+                    sw.view(-1).view(torch.uint32),
+                    masked_m.reshape(-1),
+                    dq.view(-1).view(torch.uint32),
+                    sd.view(-1).view(torch.uint8),
+                    G, m_cap, N, K,
+                    perm_stride, group_block, grid_x, pdl,
+                )
+
+
+def _launch_grouped_combine(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    sa: torch.Tensor,
+    sw: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor | None,
+    row_map: torch.Tensor,
+    weight_of_slot: torch.Tensor,
+    out: torch.Tensor,
+    G: int,
+    m_cap: int,
+    act_rows: int,
+    N: int,
+    K: int,
+    expected_m: int,
+    max_active_groups: int,
+    sm_count: int,
+    is_compact: int,
+) -> None:
+    route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
+        m_cap, expected_m, G, max_active_groups
+    )
+    spec = _COMBINE_3D_ROUTES.get(route)
+    with device_guard(a.device):
+        if spec is not None:
+            kern_name, bm, bn, cps = spec
+            grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, bm, bn, sm_count, cps)
+            a_3d = a.view(1, act_rows, K) if is_compact else a.view(G, m_cap, K)
+            blk0_arg = blk0.reshape(-1) if is_compact else masked_m.reshape(-1)
+            _cached_kernel(kern_name)(
+                a_3d.view(torch.uint8),
+                w.view(G, N, K).view(torch.uint8),
+                sa.view(-1).view(torch.uint32),
+                sw.view(-1).view(torch.uint32),
+                masked_m.reshape(-1),
+                blk0_arg,
+                row_map.reshape(-1),
+                weight_of_slot.reshape(-1),
+                out.view(-1).view(torch.uint16),
+                G, m_cap, act_rows, N, K, is_compact,
+                perm_stride, group_block, grid_x, pdl,
+            )
+        else:
+            grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, 128, 128, sm_count, 1)
+            if is_compact:
+                _cached_kernel("moe_grouped_compact_combine_sm120")(
+                    a.view(act_rows, K).view(torch.uint8),
+                    w.view(G, N, K).view(torch.uint8),
+                    sa.view(-1).view(torch.uint32),
+                    sw.view(-1).view(torch.uint32),
+                    masked_m.reshape(-1),
+                    blk0.reshape(-1),
+                    row_map.reshape(-1),
+                    weight_of_slot.reshape(-1),
+                    out.view(-1).view(torch.uint16),
+                    G, m_cap, act_rows, N, K,
+                    perm_stride, group_block, grid_x, pdl,
+                )
+            else:
+                _cached_kernel("moe_grouped_masked_combine_sm120")(
+                    a.view(G, m_cap, K).view(torch.uint8),
+                    w.view(G, N, K).view(torch.uint8),
+                    sa.view(-1).view(torch.uint32),
+                    sw.view(-1).view(torch.uint32),
+                    masked_m.reshape(-1),
+                    row_map.reshape(-1),
+                    weight_of_slot.reshape(-1),
+                    out.view(-1).view(torch.uint16),
+                    G, m_cap, N, K,
+                    perm_stride, group_block, grid_x, pdl,
+                )
+
+
 def linear_mxfp8_grouped_masked(
     a_fp8: torch.Tensor,
     w_fp8: torch.Tensor,
@@ -1054,9 +1652,10 @@ def linear_mxfp8_grouped_masked(
     problem_shapes: torch.Tensor | None = None,
 ) -> torch.Tensor:
     op = "fish_scales_ops::linear_mxfp8_grouped_masked"
-    G, m_cap, N, K, sm_count = _validate_masked_common(
+    G, m_cap, N, K, ctx = _validate_masked_common(
         op, a_fp8, w_fp8, sa_int32, sw_int32, masked_m, expected_m, max_active_groups, "w_fp8", "sw_int32"
     )
+    sm_count = ctx.sm_count
     if _given(slot_to_expert):
         if not (slot_to_expert.is_cuda and slot_to_expert.dtype == torch.int32 and slot_to_expert.is_contiguous() and slot_to_expert.numel() == G):
             raise RuntimeError(f"{op}: slot_to_expert must be contiguous CUDA int32 [G]")
@@ -1064,51 +1663,61 @@ def linear_mxfp8_grouped_masked(
         if not (problem_shapes.is_cuda and problem_shapes.dtype == torch.int32 and problem_shapes.is_contiguous() and tuple(problem_shapes.shape) == (G, 3)):
             raise RuntimeError(f"{op}: problem_shapes must be contiguous CUDA int32 [G, 3]")
 
+    if ctx.sm_major == 10:
+        dec = _sm100_slot_route_decision(
+            m_cap, N, K, G, int(max_active_groups), False, False, int(expected_m), sm_count
+        )
+        _raise_if_slot_refused(op, dec, m_cap, N, K, int(max_active_groups))
+        y = torch.empty((G, m_cap, N), dtype=torch.bfloat16, device=a_fp8.device)
+        if m_cap == 0:
+            return y
+        mm = masked_m.reshape(-1)
+        sf_m = _ceil_div(m_cap, 128)
+        with device_guard(a_fp8.device):
+            if dec == "slot":
+                use_slots = 1 if _given(slot_to_expert) else 0
+                num_slots = (min(int(max_active_groups), G) if int(max_active_groups) > 0 else G) if use_slots else G
+                grid_x = min(max(1, sm_count), max(1, num_slots * (N // 128)))
+                _cached_kernel("sm100_moe_slot_plain")(
+                    a_fp8.view(-1),
+                    w_fp8.view(-1),
+                    sa_int32.view(-1).view(torch.uint8),
+                    sw_int32.view(-1).view(torch.uint8),
+                    y.view(-1).view(torch.uint16),
+                    y.view(-1).view(torch.uint8)[:1],
+                    mm,
+                    mm,
+                    slot_to_expert.reshape(-1) if use_slots else mm,
+                    mm,
+                    mm,
+                    N, K, G, m_cap, G, sf_m, m_cap, num_slots, 0,
+                    0, 0, use_slots, 0, grid_x,
+                )
+            else:
+                tn = _sm100_prefill_tile_n(N, K, m_cap, int(expected_m))
+                active_bound = int(max_active_groups) if int(max_active_groups) > 0 else G
+                grid_x = min(max(1, sm_count), max(1, active_bound * sf_m * (N // tn)))
+                _cached_kernel(f"sm100_moe_prefill_128x{tn}_plain")(
+                    a_fp8.view(-1),
+                    w_fp8.view(-1),
+                    sa_int32.view(-1).view(torch.uint8),
+                    sw_int32.view(-1).view(torch.uint8),
+                    y.view(-1).view(torch.uint32),
+                    mm[:1].view(torch.uint16),
+                    mm,
+                    mm,
+                    N, K, G, m_cap, G, sf_m, m_cap, 0, grid_x,
+                )
+        return y
+
     y = torch.empty((G, m_cap, N), dtype=torch.bfloat16, device=a_fp8.device)
     if m_cap == 0:
         return y
 
-    use_decode, perm_stride, group_block, pdl = _resolve_moe_grouped_route(m_cap, int(expected_m), G)
-    with device_guard(a_fp8.device):
-        if use_decode:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 16, 64, sm_count, 6)
-            _cached_kernel("moe_grouped_bf16_decode_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w_fp8.view(-1).view(torch.uint32),
-                sa_int32.view(-1).view(torch.uint32),
-                sw_int32.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                masked_m.reshape(-1),
-                y.view(-1).view(torch.uint32),
-                G,
-                m_cap,
-                m_cap,
-                N,
-                K,
-                0,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
-        else:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 64, 128, sm_count, 2)
-            _cached_kernel("moe_grouped_masked_bf16_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w_fp8.view(-1).view(torch.uint32),
-                sa_int32.view(-1).view(torch.uint32),
-                sw_int32.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                y.view(-1).view(torch.uint32),
-                G,
-                m_cap,
-                N,
-                K,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
+    _launch_grouped_bf16(
+        a_fp8, w_fp8, sa_int32, sw_int32, masked_m, None, y,
+        G, m_cap, m_cap, N, K, int(expected_m), int(max_active_groups), sm_count, 0,
+    )
     return y
 
 
@@ -1124,67 +1733,88 @@ def linear_mxfp8_grouped_masked_swiglu(
     problem_shapes: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     op = "fish_scales_ops::linear_mxfp8_grouped_masked_swiglu"
-    if _given(slot_to_expert):
-        raise RuntimeError(f"{op}: the sm_120/121 grouped path has no slot-bound route")
-    if _given(problem_shapes):
-        raise RuntimeError(f"{op}: the sm_120/121 grouped path has no pointer-array route")
-    G, m_cap, N, K, sm_count = _validate_masked_common(
+    G, m_cap, N, K, ctx = _validate_masked_common(
         op, a_fp8, w13_fp8, sa_int32, sw13_int32, masked_m, expected_m, max_active_groups, "w13_fp8", "sw13_int32"
     )
+    sm_count = ctx.sm_count
+    if ctx.sm_major != 10:
+        if _given(slot_to_expert):
+            raise RuntimeError(f"{op}: the sm_120/121 grouped path has no slot-bound route")
+        if _given(problem_shapes):
+            raise RuntimeError(f"{op}: the sm_120/121 grouped path has no pointer-array route")
+    else:
+        if _given(slot_to_expert):
+            if not (slot_to_expert.is_cuda and slot_to_expert.dtype == torch.int32 and slot_to_expert.is_contiguous() and slot_to_expert.numel() == G):
+                raise RuntimeError(f"{op}: slot_to_expert must be contiguous CUDA int32 [G]")
+        if _given(problem_shapes):
+            if not (problem_shapes.is_cuda and problem_shapes.dtype == torch.int32 and problem_shapes.is_contiguous() and tuple(problem_shapes.shape) == (G, 3)):
+                raise RuntimeError(f"{op}: problem_shapes must be contiguous CUDA int32 [G, 3]")
+
     inter = N // 2
     if N % 2 != 0 or inter % 128 != 0:
         raise RuntimeError(
             f"{op}: w13_fp8.size(1) must be 2*I with I a multiple of 128, got N={N}"
         )
 
+    if ctx.sm_major == 10:
+        dec = _sm100_slot_route_decision(
+            m_cap, N, K, G, int(max_active_groups), True, False, int(expected_m), sm_count
+        )
+        _raise_if_slot_refused(op, dec, m_cap, N, K, int(max_active_groups))
+        sf_m = _ceil_div(m_cap, 128)
+        m_sf = sf_m * 128
+        h = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
+        sh = torch.zeros((G, m_sf * (inter // 128)), dtype=torch.int32, device=a_fp8.device)
+        if m_cap == 0:
+            return h, sh
+        mm = masked_m.reshape(-1)
+        with device_guard(a_fp8.device):
+            if dec == "slot":
+                use_slots = 1 if _given(slot_to_expert) else 0
+                num_slots = (min(int(max_active_groups), G) if int(max_active_groups) > 0 else G) if use_slots else G
+                grid_x = min(max(1, sm_count), max(1, num_slots * (N // 128)))
+                _cached_kernel("sm100_moe_slot_swiglu")(
+                    a_fp8.view(-1),
+                    w13_fp8.view(-1),
+                    sa_int32.view(-1).view(torch.uint8),
+                    sw13_int32.view(-1).view(torch.uint8),
+                    h.view(-1).view(torch.uint8),
+                    sh.view(-1).view(torch.uint8),
+                    mm,
+                    mm,
+                    slot_to_expert.reshape(-1) if use_slots else mm,
+                    mm,
+                    mm,
+                    N, K, G, m_cap, G, sf_m, m_cap, num_slots, 0,
+                    0, 0, use_slots, 0, grid_x,
+                )
+            else:
+                tn = _sm100_prefill_tile_n(N, K, m_cap, int(expected_m))
+                active_bound = int(max_active_groups) if int(max_active_groups) > 0 else G
+                grid_x = min(max(1, sm_count), max(1, active_bound * sf_m * (N // tn)))
+                sh_view = sh.view(-1).view(torch.uint8) if tn == 192 else sh.view(-1).view(torch.uint16)
+                _cached_kernel(f"sm100_moe_prefill_128x{tn}_swiglu")(
+                    a_fp8.view(-1),
+                    w13_fp8.view(-1),
+                    sa_int32.view(-1).view(torch.uint8),
+                    sw13_int32.view(-1).view(torch.uint8),
+                    h.view(-1).view(torch.uint32),
+                    sh_view,
+                    mm,
+                    mm,
+                    N, K, G, m_cap, G, sf_m, m_cap, 0, grid_x,
+                )
+        return h, sh
+
     h = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
     sh = torch.empty((G, inter // 128, m_cap), dtype=torch.int32, device=a_fp8.device)
     if m_cap == 0:
         return h, sh
 
-    use_decode, perm_stride, group_block, pdl = _resolve_moe_grouped_route(m_cap, int(expected_m), G)
-    with device_guard(a_fp8.device):
-        if use_decode:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 16, 64, sm_count, 6)
-            _cached_kernel("moe_grouped_swiglu_decode_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w13_fp8.view(-1).view(torch.uint32),
-                sa_int32.view(-1).view(torch.uint32),
-                sw13_int32.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                masked_m.reshape(-1),
-                h.view(-1).view(torch.uint32),
-                sh.view(-1).view(torch.uint8),
-                G,
-                m_cap,
-                m_cap,
-                N,
-                K,
-                0,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
-        else:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 64, 128, sm_count, 2)
-            _cached_kernel("moe_grouped_masked_swiglu_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w13_fp8.view(-1).view(torch.uint32),
-                sa_int32.view(-1).view(torch.uint32),
-                sw13_int32.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                h.view(-1).view(torch.uint32),
-                sh.view(-1).view(torch.uint8),
-                G,
-                m_cap,
-                N,
-                K,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
+    _launch_grouped_swiglu(
+        a_fp8, w13_fp8, sa_int32, sw13_int32, masked_m, None, h, sh,
+        G, m_cap, m_cap, N, K, int(expected_m), int(max_active_groups), sm_count, 0,
+    )
     return h, sh
 
 
@@ -1201,9 +1831,11 @@ def linear_mxfp8_grouped_masked_combine(
     max_active_groups: int = 0,
 ) -> torch.Tensor:
     op = "fish_scales_ops::linear_mxfp8_grouped_masked_combine"
-    G, m_cap, N, K, sm_count = _validate_masked_common(
+    _require_sm120(op, a_fp8.device)
+    G, m_cap, N, K, ctx = _validate_masked_common(
         op, a_fp8, w2_fp8, sa_int32, sw2_int32, masked_m, expected_m, max_active_groups, "w2_fp8", "sw2_int32"
     )
+    sm_count = ctx.sm_count
     if not (row_map.is_cuda and row_map.dtype == torch.int32 and row_map.is_contiguous()):
         raise RuntimeError(f"{op}: row_map must be contiguous CUDA int32")
     if not (weight_of_slot.is_cuda and weight_of_slot.dtype == torch.float32 and weight_of_slot.is_contiguous()):
@@ -1222,51 +1854,10 @@ def linear_mxfp8_grouped_masked_combine(
     if m_cap == 0 or int(out.shape[0]) == 0:
         return out
 
-    use_decode, perm_stride, group_block, pdl = _resolve_moe_grouped_route(m_cap, int(expected_m), G)
-    with device_guard(dev):
-        if use_decode:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 16, 64, sm_count, 6)
-            _cached_kernel("moe_grouped_combine_decode_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w2_fp8.view(-1).view(torch.uint32),
-                sa_int32.view(-1).view(torch.uint32),
-                sw2_int32.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                masked_m.reshape(-1),
-                row_map.reshape(-1),
-                weight_of_slot.reshape(-1),
-                out.view(-1).view(torch.uint16),
-                G,
-                m_cap,
-                m_cap,
-                N,
-                K,
-                0,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
-        else:
-            grid_x = _grouped_grid_x(G, m_cap, N, int(max_active_groups), 64, 128, sm_count, 2)
-            _cached_kernel("moe_grouped_masked_combine_sm120")(
-                a_fp8.view(-1).view(torch.uint32),
-                w2_fp8.view(-1).view(torch.uint32),
-                sa_int32.view(-1).view(torch.uint32),
-                sw2_int32.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                row_map.reshape(-1),
-                weight_of_slot.reshape(-1),
-                out.view(-1).view(torch.uint16),
-                G,
-                m_cap,
-                N,
-                K,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
+    _launch_grouped_combine(
+        a_fp8, w2_fp8, sa_int32, sw2_int32, masked_m, None, row_map, weight_of_slot, out,
+        G, m_cap, m_cap, N, K, int(expected_m), int(max_active_groups), sm_count, 0,
+    )
     return out
 
 
@@ -1288,61 +1879,93 @@ def linear_mxfp8_grouped_compact(
     slot_tiles: torch.Tensor | None = None,
 ) -> None:
     op = "linear_mxfp8_grouped_compact"
-    R, G, N, K, sm_count = _validate_compact_common(
+    R, G, N, K, ctx = _validate_compact_common(
         op, a, b, sa, sb, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups)
     )
-    _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
+    sm_count = ctx.sm_count
     if not (d.is_cuda and d.dtype == torch.bfloat16 and d.is_contiguous()):
         raise RuntimeError(f"{op}: d must be a contiguous CUDA bf16 tensor")
     if d.numel() != R * N or int(d.shape[-1]) != N:
         raise RuntimeError(f"{op}: d must be [R, N] = [{R}, {N}], got {tuple(d.shape)}")
     if d.device != a.device:
         raise RuntimeError(f"{op}: d must be on {a.device}")
+
+    if ctx.sm_major == 10:
+        b_alloc = R // 128
+        _sm100_validate_compact_extras(
+            op, a.device, G, b_alloc, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles
+        )
+        dec = _sm100_slot_route_decision(
+            int(m_cap), N, K, G, int(max_active_groups), False, True, int(expected_m), sm_count
+        )
+        _raise_if_slot_refused(op, dec, int(m_cap), N, K, int(max_active_groups))
+        if dec != "slot":
+            require_tma_store_aligned(d, op, "d")
+        mm = masked_m.reshape(-1)
+        b0 = blk0.reshape(-1)
+        with device_guard(a.device):
+            if dec == "slot":
+                list_mode = 1 if int(m_cap) > _SM100_SLOT_TILE_N else 0
+                if list_mode:
+                    if _given(slot_tiles):
+                        tiles_t = slot_tiles.reshape(-1)
+                        tiles_cap = int(slot_tiles.numel()) - 1
+                    else:
+                        if b_alloc > _COMPACT_TILE_MAX_BLOCKS or G > _MAX_GROUPS:
+                            raise RuntimeError(
+                                f"{op}: token-tile list needs B_alloc <= {_COMPACT_TILE_MAX_BLOCKS} and G <= {_MAX_GROUPS}"
+                            )
+                        tiles_cap = 2 * b_alloc
+                        tiles_t = torch.empty((tiles_cap + 1,), dtype=torch.int32, device=a.device)
+                        _cached_kernel("moe_build_slot_tiles_sm100")(
+                            mm, b0, tiles_t, G, tiles_cap, _moe_pdl_flag(10)
+                        )
+                else:
+                    tiles_t = mm
+                    tiles_cap = 0
+                use_slots = 1 if _given(slot_to_expert) else 0
+                use_sched = 1 if _given(slot_sched) else 0
+                num_slots = (min(int(max_active_groups), G) if int(max_active_groups) > 0 else G) if use_slots else G
+                item_bound = tiles_cap if list_mode else num_slots
+                grid_x = min(max(1, sm_count), max(1, item_bound * (N // 128)))
+                _cached_kernel("sm100_moe_slot_plain")(
+                    a.view(-1),
+                    b.view(-1),
+                    sa.view(-1).view(torch.uint8),
+                    sb.view(-1).view(torch.uint8),
+                    d.view(-1).view(torch.uint16),
+                    d.view(-1).view(torch.uint8)[:1],
+                    mm,
+                    b0,
+                    slot_to_expert.reshape(-1) if use_slots else mm,
+                    slot_sched.reshape(-1) if use_sched else mm,
+                    tiles_t,
+                    N, K, G, R, 1, b_alloc, int(m_cap), num_slots, tiles_cap,
+                    1, list_mode, use_slots, use_sched, grid_x,
+                )
+            else:
+                tn = _sm100_prefill_tile_n(N, K, int(m_cap), int(expected_m))
+                grid_x = min(max(1, sm_count), max(1, b_alloc * (N // tn)))
+                _cached_kernel(f"sm100_moe_prefill_128x{tn}_plain")(
+                    a.view(-1),
+                    b.view(-1),
+                    sa.view(-1).view(torch.uint8),
+                    sb.view(-1).view(torch.uint8),
+                    d.view(-1).view(torch.uint32),
+                    mm[:1].view(torch.uint16),
+                    mm,
+                    b0,
+                    N, K, G, R, 1, b_alloc, int(m_cap), 1, grid_x,
+                )
+        return
+
+    _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
     require_tma_store_aligned(d, op, "d")
 
-    use_decode, perm_stride, group_block, pdl = _resolve_moe_grouped_route(int(m_cap), int(expected_m), G)
-    with device_guard(a.device):
-        if use_decode:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 16, 64, sm_count, 6)
-            _cached_kernel("moe_grouped_bf16_decode_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
-                sa.view(-1).view(torch.uint32),
-                sb.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                blk0.reshape(-1),
-                d.view(-1).view(torch.uint32),
-                G,
-                int(m_cap),
-                R,
-                N,
-                K,
-                1,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
-        else:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 64, 128, sm_count, 2)
-            _cached_kernel("moe_grouped_compact_bf16_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
-                sa.view(-1).view(torch.uint32),
-                sb.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                blk0.reshape(-1),
-                d.view(-1).view(torch.uint32),
-                G,
-                int(m_cap),
-                R,
-                N,
-                K,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
+    _launch_grouped_bf16(
+        a, b, sa, sb, masked_m, blk0, d,
+        G, int(m_cap), R, N, K, int(expected_m), int(max_active_groups), sm_count, 1,
+    )
 
 
 def linear_mxfp8_grouped_compact_swiglu(
@@ -1364,10 +1987,10 @@ def linear_mxfp8_grouped_compact_swiglu(
     slot_tiles: torch.Tensor | None = None,
 ) -> None:
     op = "linear_mxfp8_grouped_compact_swiglu"
-    R, G, N, K, sm_count = _validate_compact_common(
+    R, G, N, K, ctx = _validate_compact_common(
         op, a, b, sa, sb, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups)
     )
-    _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
+    sm_count = ctx.sm_count
     inter = N // 2
     if N % 2 != 0 or inter % 128 != 0:
         raise RuntimeError(f"{op}: b must be [G, 2*I, K] with I a multiple of 128, got N = {N}")
@@ -1376,56 +1999,87 @@ def linear_mxfp8_grouped_compact_swiglu(
     if dq.numel() != R * inter or int(dq.shape[-1]) != inter:
         raise RuntimeError(f"{op}: dq must be [R, I] = [{R}, {inter}], got {tuple(dq.shape)}")
     if not (sd.is_cuda and sd.dtype == torch.int32 and sd.is_contiguous() and sd.numel() == R * (inter // 128)):
-        raise RuntimeError(f"{op}: sd must be contiguous CUDA int32 [1, I/128, R], got {sd.dtype} {tuple(sd.shape)}")
+        raise RuntimeError(f"{op}: sd must be contiguous CUDA int32 holding R * (I/128) words, got {sd.dtype} {tuple(sd.shape)}")
     if dq.device != a.device or sd.device != a.device:
         raise RuntimeError(f"{op}: dq and sd must be on {a.device}")
+
+    if ctx.sm_major == 10:
+        b_alloc = R // 128
+        _sm100_validate_compact_extras(
+            op, a.device, G, b_alloc, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles
+        )
+        dec = _sm100_slot_route_decision(
+            int(m_cap), N, K, G, int(max_active_groups), True, True, int(expected_m), sm_count
+        )
+        _raise_if_slot_refused(op, dec, int(m_cap), N, K, int(max_active_groups))
+        if dec != "slot":
+            require_tma_store_aligned(dq, op, "dq")
+        mm = masked_m.reshape(-1)
+        b0 = blk0.reshape(-1)
+        with device_guard(a.device):
+            if dec == "slot":
+                list_mode = 1 if int(m_cap) > _SM100_SLOT_TILE_N else 0
+                if list_mode:
+                    if _given(slot_tiles):
+                        tiles_t = slot_tiles.reshape(-1)
+                        tiles_cap = int(slot_tiles.numel()) - 1
+                    else:
+                        if b_alloc > _COMPACT_TILE_MAX_BLOCKS or G > _MAX_GROUPS:
+                            raise RuntimeError(
+                                f"{op}: token-tile list needs B_alloc <= {_COMPACT_TILE_MAX_BLOCKS} and G <= {_MAX_GROUPS}"
+                            )
+                        tiles_cap = 2 * b_alloc
+                        tiles_t = torch.empty((tiles_cap + 1,), dtype=torch.int32, device=a.device)
+                        _cached_kernel("moe_build_slot_tiles_sm100")(
+                            mm, b0, tiles_t, G, tiles_cap, _moe_pdl_flag(10)
+                        )
+                else:
+                    tiles_t = mm
+                    tiles_cap = 0
+                use_slots = 1 if _given(slot_to_expert) else 0
+                use_sched = 1 if _given(slot_sched) else 0
+                num_slots = (min(int(max_active_groups), G) if int(max_active_groups) > 0 else G) if use_slots else G
+                item_bound = tiles_cap if list_mode else num_slots
+                grid_x = min(max(1, sm_count), max(1, item_bound * (N // 128)))
+                _cached_kernel("sm100_moe_slot_swiglu")(
+                    a.view(-1),
+                    b.view(-1),
+                    sa.view(-1).view(torch.uint8),
+                    sb.view(-1).view(torch.uint8),
+                    dq.view(-1).view(torch.uint8),
+                    sd.view(-1).view(torch.uint8),
+                    mm,
+                    b0,
+                    slot_to_expert.reshape(-1) if use_slots else mm,
+                    slot_sched.reshape(-1) if use_sched else mm,
+                    tiles_t,
+                    N, K, G, R, 1, b_alloc, int(m_cap), num_slots, tiles_cap,
+                    1, list_mode, use_slots, use_sched, grid_x,
+                )
+            else:
+                tn = _sm100_prefill_tile_n(N, K, int(m_cap), int(expected_m))
+                grid_x = min(max(1, sm_count), max(1, b_alloc * (N // tn)))
+                sd_view = sd.view(-1).view(torch.uint8) if tn == 192 else sd.view(-1).view(torch.uint16)
+                _cached_kernel(f"sm100_moe_prefill_128x{tn}_swiglu")(
+                    a.view(-1),
+                    b.view(-1),
+                    sa.view(-1).view(torch.uint8),
+                    sb.view(-1).view(torch.uint8),
+                    dq.view(-1).view(torch.uint32),
+                    sd_view,
+                    mm,
+                    b0,
+                    N, K, G, R, 1, b_alloc, int(m_cap), 1, grid_x,
+                )
+        return
+
+    _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
     require_tma_store_aligned(dq, op, "dq")
 
-    use_decode, perm_stride, group_block, pdl = _resolve_moe_grouped_route(int(m_cap), int(expected_m), G)
-    with device_guard(a.device):
-        if use_decode:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 16, 64, sm_count, 6)
-            _cached_kernel("moe_grouped_swiglu_decode_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
-                sa.view(-1).view(torch.uint32),
-                sb.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                blk0.reshape(-1),
-                dq.view(-1).view(torch.uint32),
-                sd.view(-1).view(torch.uint8),
-                G,
-                int(m_cap),
-                R,
-                N,
-                K,
-                1,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
-        else:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 64, 128, sm_count, 2)
-            _cached_kernel("moe_grouped_compact_swiglu_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
-                sa.view(-1).view(torch.uint32),
-                sb.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                blk0.reshape(-1),
-                dq.view(-1).view(torch.uint32),
-                sd.view(-1).view(torch.uint8),
-                G,
-                int(m_cap),
-                R,
-                N,
-                K,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
+    _launch_grouped_swiglu(
+        a, b, sa, sb, masked_m, blk0, dq, sd,
+        G, int(m_cap), R, N, K, int(expected_m), int(max_active_groups), sm_count, 1,
+    )
 
 
 def linear_mxfp8_grouped_compact_combine(
@@ -1443,9 +2097,11 @@ def linear_mxfp8_grouped_compact_combine(
     out: torch.Tensor,
 ) -> None:
     op = "linear_mxfp8_grouped_compact_combine"
-    R, G, N, K, sm_count = _validate_compact_common(
+    _require_sm120(op, a.device)
+    R, G, N, K, ctx = _validate_compact_common(
         op, a, b, sa, sb, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups)
     )
+    sm_count = ctx.sm_count
     if not (row_map.is_cuda and row_map.dtype == torch.int32 and row_map.is_contiguous()):
         raise RuntimeError(f"{op}: row_map must be contiguous CUDA int32")
     if not (weight_of_slot.is_cuda and weight_of_slot.dtype == torch.float32 and weight_of_slot.is_contiguous()):
@@ -1464,60 +2120,160 @@ def linear_mxfp8_grouped_compact_combine(
     if int(out.shape[0]) == 0:
         return
 
-    use_decode, perm_stride, group_block, pdl = _resolve_moe_grouped_route(int(m_cap), int(expected_m), G)
-    with device_guard(dev):
-        if use_decode:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 16, 64, sm_count, 6)
-            _cached_kernel("moe_grouped_combine_decode_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
-                sa.view(-1).view(torch.uint32),
-                sb.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                blk0.reshape(-1),
-                row_map.reshape(-1),
-                weight_of_slot.reshape(-1),
-                out.view(-1).view(torch.uint16),
-                G,
-                int(m_cap),
-                R,
-                N,
-                K,
-                1,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
-        else:
-            grid_x = _grouped_grid_x(G, int(m_cap), N, int(max_active_groups), 64, 128, sm_count, 2)
-            _cached_kernel("moe_grouped_compact_combine_sm120")(
-                a.view(-1).view(torch.uint32),
-                b.view(-1).view(torch.uint32),
-                sa.view(-1).view(torch.uint32),
-                sb.view(-1).view(torch.uint32),
-                masked_m.reshape(-1),
-                blk0.reshape(-1),
-                row_map.reshape(-1),
-                weight_of_slot.reshape(-1),
-                out.view(-1).view(torch.uint16),
-                G,
-                int(m_cap),
-                R,
-                N,
-                K,
-                perm_stride,
-                group_block,
-                grid_x,
-                pdl,
-            )
+    _launch_grouped_combine(
+        a, b, sa, sb, masked_m, blk0, row_map, weight_of_slot, out,
+        G, int(m_cap), R, N, K, int(expected_m), int(max_active_groups), sm_count, 1,
+    )
 
 
 def linear_mxfp8_grouped_compact_fc1_fc2(
-    a, w13, sa, sw13, w2, sw2, masked_m, blk0, m_cap, expected_m, max_active_groups,
-    slot_to_expert, slot_sched, dq, sd, dn, slot_tiles=None,
-):
-    raise NotImplementedError("linear_mxfp8_grouped_compact_fc1_fc2 is sm_100/sm_103 only")
+    a: torch.Tensor,
+    w13: torch.Tensor,
+    sa: torch.Tensor,
+    sw13: torch.Tensor,
+    w2: torch.Tensor,
+    sw2: torch.Tensor,
+    masked_m: torch.Tensor,
+    blk0: torch.Tensor,
+    m_cap: int,
+    expected_m: int,
+    max_active_groups: int,
+    slot_to_expert: torch.Tensor,
+    slot_sched: torch.Tensor,
+    dq: torch.Tensor,
+    sd: torch.Tensor,
+    dn: torch.Tensor,
+    slot_tiles: torch.Tensor | None = None,
+) -> None:
+    op = "linear_mxfp8_grouped_compact_fc1_fc2"
+    ctx = get_device_ctx(a.device)
+    if ctx.sm_major != 10:
+        raise NotImplementedError(f"{op} is sm_100/sm_103 only, got {ctx.arch_label}")
+    R, G, N1, K1, _ = _validate_compact_common(
+        op, a, w13, sa, sw13, masked_m, blk0, int(m_cap), int(expected_m), int(max_active_groups),
+        b_name="w13", sb_name="sw13",
+    )
+    inter = N1 // 2
+    if N1 % 2 != 0 or inter % 128 != 0:
+        raise RuntimeError(f"{op}: w13.size(1) must be 2*I with I a multiple of 128, got N={N1}")
+    dev = a.device
+    if not (
+        w2.is_cuda and w2.dtype == torch.float8_e4m3fn and w2.is_contiguous()
+        and w2.dim() == 3 and int(w2.shape[0]) == G and int(w2.shape[2]) == inter
+        and w2.device == dev
+    ):
+        raise RuntimeError(f"{op}: w2 must be contiguous CUDA fp8 [{G}, N2, {inter}], got {tuple(w2.shape)}")
+    n2 = int(w2.shape[1])
+    if n2 <= 0 or n2 % 128 != 0:
+        raise RuntimeError(f"{op}: w2.size(1) must be a positive multiple of 128, got {n2}")
+    if n2 != K1:
+        raise RuntimeError(f"{op}: fused FC1 + FC2 requires w2.size(1) == w13.size(2) (H), got N2={n2}, H={K1}")
+    if not (
+        sw2.is_cuda and sw2.dtype == torch.int32 and sw2.is_contiguous()
+        and sw2.numel() == G * n2 * (inter // 128) and sw2.device == dev
+    ):
+        raise RuntimeError(f"{op}: sw2 must be contiguous CUDA int32 holding G * N2 * (I/128) words")
+    require_tma_aligned(w2, op, "w2")
+    require_tma_aligned(sw2, op, "sw2")
+
+    list_mode = int(m_cap) > _SM100_SLOT_TILE_N
+    if int(max_active_groups) < 1:
+        raise RuntimeError(f"{op}: max_active_groups (= min(M * topk, G)) must be >= 1")
+    if not (
+        dq.is_cuda and dq.dtype == torch.float8_e4m3fn and dq.is_contiguous()
+        and dq.dim() == 2 and int(dq.shape[0]) == R and int(dq.shape[1]) == inter
+        and dq.device == dev
+    ):
+        raise RuntimeError(f"{op}: dq must be contiguous CUDA float8_e4m3fn [{R}, {inter}], got {tuple(dq.shape)}")
+    if not (
+        sd.is_cuda and sd.dtype == torch.int32 and sd.is_contiguous()
+        and sd.numel() == R * (inter // 128) and sd.device == dev
+    ):
+        raise RuntimeError(f"{op}: sd must be contiguous CUDA int32 holding R * (I/128) words")
+    if not (
+        dn.is_cuda and dn.dtype == torch.bfloat16 and dn.is_contiguous()
+        and dn.dim() == 2 and int(dn.shape[0]) == R and int(dn.shape[1]) == n2
+        and dn.device == dev
+    ):
+        raise RuntimeError(f"{op}: dn must be contiguous CUDA bf16 [{R}, {n2}], got {tuple(dn.shape)}")
+    require_tma_aligned(dq, op, "dq")
+    require_tma_aligned(sd, op, "sd")
+
+    dn_ptr = dn.data_ptr()
+    dn_bytes = dn.numel() * 2
+    if (
+        _byte_ranges_overlap(dn_ptr, dn_bytes, a.data_ptr(), a.numel())
+        or _byte_ranges_overlap(dn_ptr, dn_bytes, sa.data_ptr(), sa.numel() * 4)
+        or _byte_ranges_overlap(dn_ptr, dn_bytes, dq.data_ptr(), dq.numel())
+        or _byte_ranges_overlap(dn_ptr, dn_bytes, sd.data_ptr(), sd.numel() * 4)
+    ):
+        raise RuntimeError(
+            f"{op}: dn must not overlap a, sa, dq or sd: in one kernel an FC2 tile may store while an FC1 tile "
+            f"of another entry still reads its input"
+        )
+
+    if not (
+        slot_to_expert.is_cuda and slot_to_expert.dtype == torch.int32 and slot_to_expert.is_contiguous()
+        and slot_to_expert.numel() == G and slot_to_expert.device == dev
+    ):
+        raise RuntimeError(f"{op}: slot_to_expert must be contiguous CUDA int32 [{G}] on {dev}")
+    b_alloc = R // 128
+    sched_need = 2 + 2 * G + (max(1, b_alloc - 1) if list_mode else 0)
+    if not (
+        slot_sched.is_cuda and slot_sched.dtype == torch.int32 and slot_sched.is_contiguous()
+        and slot_sched.numel() >= sched_need and slot_sched.device == dev
+    ):
+        raise RuntimeError(
+            f"{op}: slot_sched must be contiguous CUDA int32 of at least {sched_need} entries, "
+            f"got {tuple(slot_sched.shape)} {slot_sched.dtype}"
+        )
+
+    if list_mode:
+        if slot_tiles is None or slot_tiles.numel() == 0:
+            raise RuntimeError(
+                f"{op}: past a row capacity of one token tile (m_cap={m_cap}) the fused kernel walks "
+                f"the routing op's live token-tile list; pass `slot_tiles` "
+                f"(moe_build_routing_compact(..., with_tiles=True)'s output)"
+            )
+        if not (
+            slot_tiles.is_cuda and slot_tiles.dtype == torch.int32 and slot_tiles.is_contiguous()
+            and slot_tiles.dim() == 1 and slot_tiles.numel() >= 2 and slot_tiles.device == dev
+        ):
+            raise RuntimeError(
+                f"{op}: slot_tiles must be contiguous 1-D CUDA int32 [T+1 >= 2], got {tuple(slot_tiles.shape)}"
+            )
+        tiles_cap = int(slot_tiles.numel()) - 1
+        if tiles_cap > 2 * b_alloc:
+            raise RuntimeError(f"{op}: slot_tiles holds {tiles_cap} entries > 2 * B_alloc = {2 * b_alloc}")
+        if b_alloc > _COMPACT_TILE_MAX_BLOCKS or G > _MAX_GROUPS:
+            raise RuntimeError(f"{op}: token-tile list needs B_alloc <= {_COMPACT_TILE_MAX_BLOCKS} and G <= {_MAX_GROUPS}")
+        tiles_t = slot_tiles.reshape(-1)
+    else:
+        tiles_cap = 0
+        tiles_t = masked_m.reshape(-1)
+
+    num_slots = min(int(max_active_groups), G)
+    t1 = N1 // 128
+    t2 = n2 // 128
+    item_bound = tiles_cap if list_mode else num_slots
+    grid_x = min(max(1, ctx.sm_count), max(1, item_bound * (t1 + t2)))
+
+    with device_guard(dev):
+        _cached_kernel("sm100_moe_fused_fc1_fc2")(
+            a.view(-1),
+            w13.view(-1),
+            sa.view(-1).view(torch.uint8),
+            sw13.view(-1).view(torch.uint8),
+            w2.view(-1),
+            sw2.view(-1).view(torch.uint8),
+            dq.view(-1),
+            sd.view(-1).view(torch.uint8),
+            dn.view(-1).view(torch.uint16),
+            blk0.reshape(-1),
+            slot_sched.reshape(-1),
+            tiles_t,
+            R, G, K1, inter, num_slots, tiles_cap, 1 if list_mode else 0, grid_x,
+        )
 
 
 # -----------------------------------------------------------------------------

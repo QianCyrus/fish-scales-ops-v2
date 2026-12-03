@@ -1,22 +1,65 @@
-# Compiled AOT artifacts & caches
+# Compiled AOT artifacts, CUDA binaries & multi-arch _lib outputs
 build_artifacts/
-python/fish_scales_ops/_lib/*.so
-python/fish_scales_ops/_lib/*.o
-python/fish_scales_ops/_lib/*.cubin
-python/fish_scales_ops/_lib/*.ptx
-python/fish_scales_ops/_lib/kernels_meta.json
-python/fish_scales_ops/_lib/tuned_sm120a.json
+python/fish_scales_ops/_lib/*
+!python/fish_scales_ops/_lib/.gitkeep
+python/fish_scales_ops/BUILD_INFO.json
 *.o
+*.a
 *.so
+*.so.*
+*.dylib
+*.dll
 *.cubin
 *.ptx
+*.fatbin
 *.sha256
 
-# Python & test caches
+# Profiling, benchmark & temporary audit outputs
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.npy
+*.npz
+*.log
+*.tmp
+runs/ncu/
+runs/perf/
+runs/bench/
+runs/audit/clean_build/
+runs/audit/*.json
+runs/audit/*.log
+runs/audit/*.pt
+runs/audit/*.csv
+
+# Python, packaging & test caches
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 *.egg-info/
+*.egg
+*.whl
 dist/
+build_ext/
 python/build/
+.venv/
+venv/
+env/
+
+# OS & editor files
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -34,7 +34,7 @@ All 5 Stage H4 verification suites (`[H4.1]`–`[H4.5]`) **PASSED** on the final
 
 ---
 
-## 3. Independent KDA Anti-Hack Audit & Hardening Summary (`docs/hack-audit.md`)
+## 3. Independent KDA Anti-Hack Audit & Hardening Summary (`docs/hack-audit-sm90.md`)
 
 - **H1 + H2 Independent Audit (97 cubins)**: **0 intentional cheats/hacks**; fixed all **3 v2-introduced bugs** (`moe_topk` `NaN`, `quantize_1x128_fallback` `M=1` odd-`K`, `moe_combine` `H=0`) + hardened Gate 6 & `common.py`.
 - **H3 MoE Independent Audit (21 cubins → 20 live cubins)**: **0 intentional cheats/hacks (`CLEAN`)**; fixed all **5 robustness/UB/validation findings** (`_sm90_sa_col` strict layout & `kb=1` stride, cross-device & `sa`/`sw` numel checks, `K==0` zero-fill, `shfl_bfly` `has_side_effects=True`, `mbar` `~{memory}` clobber, Family 1 `masked_m` clamp + `Int64` `sa_g_base`, all-5-family `e_id < G` OOB guard, `FSO_SWAP_BN=""`, `hidden=0`/`inter=0`, and removed dead `64x64_s12` cubin).

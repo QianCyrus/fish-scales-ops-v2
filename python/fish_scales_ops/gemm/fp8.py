@@ -46,7 +46,8 @@ def linear_fp8(
             residual=residual,
             activation=activation,
         )
-        _epilogue.require("sm120.fp8" if major == 12 else "sm90", epilogue, "linear_fp8")
+        route_key = "sm100.mxfp8" if major == 10 else ("sm120.fp8" if major == 12 else "sm90")
+        _epilogue.require(route_key, epilogue, "linear_fp8")
     return torch.ops.fish_scales_ops.linear_fp8(
         x_fp8.contiguous(),
         w_fp8.contiguous(),

@@ -50,3 +50,13 @@ def build_info() -> dict:
             "arch_list": _detected_arch_list(),
         }
     return copy.deepcopy(_BUILD_INFO)
+
+
+def __getattr__(name: str):
+    if name == "comm":
+        import importlib
+
+        mod = importlib.import_module(".comm", __name__)
+        globals()["comm"] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

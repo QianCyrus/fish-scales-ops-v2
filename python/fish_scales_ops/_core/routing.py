@@ -63,7 +63,7 @@ def quant_grid_bound(total_warps: int, ctx: DeviceContext, warps_per_cta: int = 
     ctas = max(1, (total_warps + warps_per_cta - 1) // warps_per_cta)
     sm_count = max(1, ctx.sm_count)
     # 2048 threads/SM on Hopper (sm_90) -> 8 resident 256-thread CTAs/SM;
-    # 1536 threads/SM on sm_120 -> 6 resident 256-thread CTAs/SM.
+    # 1536-2048 threads/SM on Blackwell (sm_100/sm_120) -> 6 resident 256-thread CTAs/SM.
     ctas_per_sm = 8 if ctx.sm_major == 9 else 6
     wave_ctas = sm_count * ctas_per_sm
     flat_cap = wave_ctas * int(q_cfg["flat_max_waves"])

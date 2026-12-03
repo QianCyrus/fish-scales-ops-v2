@@ -68,7 +68,7 @@
   - Frozen `0.3.0` contracts: `test_fp8_quantization.py` (6/6), `test_dense.py`, `test_linear_qx.py`, `test_batch_invariance.py` (all 3 parts verbatim), `test_dense_v1.py` (`a–f`), `test_misaligned_x.py` (10/10, 322 refused / 374 accepted).
   - Section-10 exactness: `20 routes × 7 epilogue combos`, `bf16x + 2b`, odd-2B offset views, `-0.0` bias corner, double-rounding discriminator (`discrim=20`), 2 ms PDL producer hazard, 2-stream 200× concurrent Graph replay, `torch.compile(fullgraph=True)`, `FSO_DISABLE_PDL=1`, zero-cutlass first-call Graph capture.
   - Side-by-side bitwise parity vs `0.3.0`: **`50/50` `BI=1` & `50/50` default split-K 100% BIT-IDENTICAL (`max_rel = 0.00e+00`)**.
-- **Independent NVlabs/kda Audit (`docs/hack-audit.md`)**:
+- **Independent NVlabs/kda Audit (`docs/hack-audit-sm90.md`)**:
   - **0 intentional cheats/hacks** across all 97 `sm_90a` cubins.
   - Fixed all **3 confirmed v2-introduced bugs** (`moe_topk_from_logits` `E<=256` `NaN` corruption, `quantize_1x128_fallback_sm90` `M=1` odd-`K` OOB crash, `moe_combine` `H=0` crash) — verified with `verify_h1_sm90.py` + `compute-sanitizer --tool memcheck` (`0 errors`).
   - Applied **KDA hardening**: `has_side_effects=True` on all 5 raw-pointer inline-ASM loads in `kernels/sm90/common.py`; strict `sx`/`sw` shape validation in `_dense_ops.py`; removed `FENCE.VIEW.ASYNC` bypass from Gate 6 `_audit_sm90_unwaited_releases`; added `[H2.10]` KDA suite (fresh seed, OOB rejection, `K>16384` FP64 OOD outlier bound, mutated CUDA Graph replay).

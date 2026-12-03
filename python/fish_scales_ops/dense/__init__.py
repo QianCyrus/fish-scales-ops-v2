@@ -711,7 +711,7 @@ def _gemm(major: int, kind: str, x, weight, scale, x_scale, epilogue):
 
 
 def _gemm_quantized(major: int, kind: str, x, weight, scale, x_scale, epilogue, op: str):
-    if major == 12 and kind == "mxfp8":
+    if major in (10, 12) and kind == "mxfp8":
         if x_scale is None:
             x, x_scale = quantize_1x32_fp8(x)
         return torch.ops.fish_scales_ops.linear_mxfp8_quantized_raw(
