@@ -955,6 +955,7 @@ def _p2p_allreduce_core_kernel(
     local_epochs_i64: cutlass.Int64,
     M: cutlass.Int32,
     H: cutlass.Int32,
+    slot_hidden: cutlass.Int32,
     stage_rows: cutlass.Int32,
     slot_rows_per_cta: cutlass.Int32,
     slot_mask: cutlass.Int32,
@@ -991,8 +992,9 @@ def _p2p_allreduce_core_kernel(
 
     h_vec = H >> cutlass.Int32(3)
     row_bytes = cutlass.Uint64(H) << cutlass.Uint64(1)
-    slot_bytes = cutlass.Uint64(stage_rows) * row_bytes
-    cta_stage_base_row = cutlass.Uint64(bidx * slot_rows_per_cta)
+    stage_row_bytes = cutlass.Uint64(slot_hidden) << cutlass.Uint64(1)
+    slot_bytes = cutlass.Uint64(stage_rows) * stage_row_bytes
+    cta_stage_off = cutlass.Uint64(bidx * slot_rows_per_cta) * stage_row_bytes
 
     x_base = cutlass.Uint64(x_i64.iterator.toint())
     out_base = cutlass.Uint64(out_i64.iterator.toint())
@@ -1016,7 +1018,7 @@ def _p2p_allreduce_core_kernel(
         slot_off = cutlass.Uint64(ep & slot_mask_u) * slot_bytes
         r = bidx
         col_off = cutlass.Uint64(tidx) << cutlass.Uint64(4)
-        stage_row_off = cta_stage_base_row * row_bytes
+        stage_row_off = cta_stage_off
         out_row_off = cutlass.Uint64(r) * row_bytes
 
         p0 = cutlass.Uint32(0)
@@ -1093,8 +1095,10 @@ def _p2p_allreduce_core_kernel(
                         n_r = slot_rows_per_cta
                     cur_peer_slot = (
                         cutlass.Uint64(peer_buf_i64)
-                        + cutlass.Uint64(cur_ep & slot_mask_u) * slot_bytes
-                        + cta_stage_base_row * row_bytes
+                        + cutlass.Uint64(
+                            (cur_ep & slot_mask_u) * cutlass.Uint32(stage_rows) + cutlass.Uint32(cta_row_base)
+                        )
+                        * (cutlass.Uint64(slot_hidden) << cutlass.Uint64(1))
                     )
                     k = cutlass.Int32(0)
                     while k < n_r:
@@ -1128,8 +1132,10 @@ def _p2p_allreduce_core_kernel(
                         n_pr = slot_rows_per_cta
                     prev_local_slot = (
                         cutlass.Uint64(local_buf_i64)
-                        + cutlass.Uint64(prev_ep & slot_mask_u) * slot_bytes
-                        + cta_stage_base_row * row_bytes
+                        + cutlass.Uint64(
+                            (prev_ep & slot_mask_u) * cutlass.Uint32(stage_rows) + cutlass.Uint32(cta_row_base)
+                        )
+                        * (cutlass.Uint64(slot_hidden) << cutlass.Uint64(1))
                     )
                     k2 = cutlass.Int32(0)
                     while k2 < n_pr:
@@ -1180,6 +1186,7 @@ def p2p_allreduce_sm120(
     local_epochs_i64: cutlass.Int64,
     M: cutlass.Int32,
     H: cutlass.Int32,
+    slot_hidden: cutlass.Int32,
     stage_rows: cutlass.Int32,
     slot_rows_per_cta: cutlass.Int32,
     slot_mask: cutlass.Int32,
@@ -1195,7 +1202,7 @@ def p2p_allreduce_sm120(
     _p2p_allreduce_core_kernel(
         x_i64, out_i64, out_i64, out_i64, out_i64,
         local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, H, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+        M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
         cutlass.Float32(1e-6), cutlass.Float32(0.0),
         pdl, sync_mode, max_spin_i64,
         0,
@@ -1221,6 +1228,7 @@ def p2p_allreduce_rmsnorm_sm120(
     local_epochs_i64: cutlass.Int64,
     M: cutlass.Int32,
     H: cutlass.Int32,
+    slot_hidden: cutlass.Int32,
     stage_rows: cutlass.Int32,
     slot_rows_per_cta: cutlass.Int32,
     slot_mask: cutlass.Int32,
@@ -1238,7 +1246,7 @@ def p2p_allreduce_rmsnorm_sm120(
     _p2p_allreduce_core_kernel(
         x_i64, norm_out_i64, res_in_i64, norm_w_i64, res_out_i64,
         local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, H, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+        M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
         norm_eps, norm_weight_offset,
         pdl, sync_mode, max_spin_i64,
         1,
@@ -1273,6 +1281,7 @@ def _moe_combine_p2p_core_kernel(
     M: cutlass.Int32,
     topk: cutlass.Int32,
     H: cutlass.Int32,
+    slot_hidden: cutlass.Int32,
     has_bias: cutlass.Int32,
     has_bias_scale: cutlass.Int32,
     bias_after_reduce: cutlass.Int32,
@@ -1320,7 +1329,6 @@ def _moe_combine_p2p_core_kernel(
 
     h_vec = H >> cutlass.Int32(3)
     row_bytes = cutlass.Uint64(H) << cutlass.Uint64(1)
-    slot_bytes = cutlass.Uint64(stage_rows) * row_bytes
     slot_mask_u = cutlass.Uint32(slot_mask)
 
     ep = _ld_global_u32(cutlass.Uint64(local_epochs_i64) + (cutlass.Uint64(bidx) << cutlass.Uint64(2)))
@@ -1333,10 +1341,12 @@ def _moe_combine_p2p_core_kernel(
 
     if fast_path != cutlass.Int32(0):
         ep = ep + cutlass.Uint32(1)
-        slot_off = cutlass.Uint64(ep & slot_mask_u) * slot_bytes
         r = bidx
         col_off = cutlass.Uint64(tidx) << cutlass.Uint64(4)
-        stage_row_off = cutlass.Uint64(bidx * slot_rows_per_cta) * row_bytes
+        stage_off = (
+            cutlass.Uint64((ep & slot_mask_u) * cutlass.Uint32(stage_rows) + cutlass.Uint32(bidx * slot_rows_per_cta))
+            * (cutlass.Uint64(slot_hidden) << cutlass.Uint64(1))
+        )
         out_row_off = cutlass.Uint64(r) * row_bytes
 
         p0 = cutlass.Uint32(0)
@@ -1350,7 +1360,7 @@ def _moe_combine_p2p_core_kernel(
                 cutlass.Uint64(bias_i64.iterator.toint()), bias_scale,
                 src_r, col_off, row_bytes, topk, has_pre_bias, has_bias_scale, 0,
             )
-            _st_global_cs_v4_u32(cutlass.Uint64(peer_buf_i64) + slot_off + stage_row_off + col_off, p0, p1, p2, p3)
+            _st_global_cs_v4_u32(cutlass.Uint64(peer_buf_i64) + stage_off + col_off, p0, p1, p2, p3)
 
         _p2p_signal_peer_full(
             cutlass.Uint64(peer_flags_i64) + cutlass.Uint64(bidx) * cutlass.Uint64(flag_stride),
@@ -1382,7 +1392,7 @@ def _moe_combine_p2p_core_kernel(
         o2 = cutlass.Uint32(0)
         o3 = cutlass.Uint32(0)
         if tidx < h_vec:
-            q0, q1, q2, q3 = _ld_global_cg_v4_u32(cutlass.Uint64(local_buf_i64) + slot_off + stage_row_off + col_off)
+            q0, q1, q2, q3 = _ld_global_cg_v4_u32(cutlass.Uint64(local_buf_i64) + stage_off + col_off)
             o0, o1, o2, o3 = _rank_ordered_reduce_bf16x8(p0, p1, p2, p3, q0, q1, q2, q3, rank)
             o0, o1, o2, o3 = _apply_post_bias_bf16x8(
                 o0, o1, o2, o3, cutlass.Uint64(bias_i64.iterator.toint()), bias_scale,
@@ -1435,8 +1445,10 @@ def _moe_combine_p2p_core_kernel(
                         n_r = slot_rows_per_cta
                     cur_peer_slot = (
                         cutlass.Uint64(peer_buf_i64)
-                        + cutlass.Uint64(cur_ep & slot_mask_u) * slot_bytes
-                        + cutlass.Uint64(cta_row_base) * row_bytes
+                        + cutlass.Uint64(
+                            (cur_ep & slot_mask_u) * cutlass.Uint32(stage_rows) + cutlass.Uint32(cta_row_base)
+                        )
+                        * (cutlass.Uint64(slot_hidden) << cutlass.Uint64(1))
                     )
                     k = cutlass.Int32(0)
                     while k < n_r:
@@ -1450,7 +1462,7 @@ def _moe_combine_p2p_core_kernel(
                             p0, p1, p2, p3 = _combine_row_vec(
                                 cutlass.Uint64(dn_i64.iterator.toint()), slot_of_flat, topk_w,
                                 cutlass.Uint64(bias_i64.iterator.toint()), bias_scale,
-                                src_r, col_off, row_bytes, topk, has_pre_bias, has_bias_scale, HAS_RMSNORM,
+                                src_r, col_off, row_bytes, topk, has_pre_bias, has_bias_scale, 1,
                             )
                             _st_global_cs_v4_u32(dst_peer_row + col_off, p0, p1, p2, p3)
                             if save_local != cutlass.Int32(0):
@@ -1484,8 +1496,10 @@ def _moe_combine_p2p_core_kernel(
                         n_pr = slot_rows_per_cta
                     prev_local_slot = (
                         cutlass.Uint64(local_buf_i64)
-                        + cutlass.Uint64(prev_ep & slot_mask_u) * slot_bytes
-                        + cutlass.Uint64(cta_row_base) * row_bytes
+                        + cutlass.Uint64(
+                            (prev_ep & slot_mask_u) * cutlass.Uint32(stage_rows) + cutlass.Uint32(cta_row_base)
+                        )
+                        * (cutlass.Uint64(slot_hidden) << cutlass.Uint64(1))
                     )
                     k2 = cutlass.Int32(0)
                     while k2 < n_pr:
@@ -1493,22 +1507,22 @@ def _moe_combine_p2p_core_kernel(
                         my_r = my_row_base + out_r
                         recv_row_addr = prev_local_slot + cutlass.Uint64(k2) * row_bytes
                         out_row_addr = cutlass.Uint64(out_i64.iterator.toint()) + cutlass.Uint64(out_r) * row_bytes
+                        if reduce_mode != cutlass.Int32(0):
+                            c_rs = ctid
+                            while c_rs < h_vec:
+                                col_off = cutlass.Uint64(c_rs) << cutlass.Uint64(4)
+                                p0, p1, p2, p3 = _combine_row_vec(
+                                    cutlass.Uint64(dn_i64.iterator.toint()), slot_of_flat, topk_w,
+                                    cutlass.Uint64(bias_i64.iterator.toint()), bias_scale,
+                                    my_r, col_off, row_bytes, topk, has_pre_bias, has_bias_scale, 1,
+                                )
+                                stg128_u32(out_row_addr + col_off, p0, p1, p2, p3)
+                                c_rs = c_rs + cutlass.Int32(_HALF_THREADS)
                         if cutlass.const_expr(HAS_RMSNORM == 0):
                             c2 = ctid
                             while c2 < h_vec:
                                 col_off = cutlass.Uint64(c2) << cutlass.Uint64(4)
-                                p0 = cutlass.Uint32(0)
-                                p1 = cutlass.Uint32(0)
-                                p2 = cutlass.Uint32(0)
-                                p3 = cutlass.Uint32(0)
-                                if reduce_mode == cutlass.Int32(0):
-                                    p0, p1, p2, p3 = _ld_global_cg_v4_u32(out_row_addr + col_off)
-                                else:
-                                    p0, p1, p2, p3 = _combine_row_vec(
-                                        cutlass.Uint64(dn_i64.iterator.toint()), slot_of_flat, topk_w,
-                                        cutlass.Uint64(bias_i64.iterator.toint()), bias_scale,
-                                        my_r, col_off, row_bytes, topk, has_pre_bias, has_bias_scale, HAS_RMSNORM,
-                                    )
+                                p0, p1, p2, p3 = _ld_global_cg_v4_u32(out_row_addr + col_off)
                                 q0, q1, q2, q3 = _ld_global_cg_v4_u32(recv_row_addr + col_off)
                                 o0, o1, o2, o3 = _rank_ordered_reduce_bf16x8(p0, p1, p2, p3, q0, q1, q2, q3, rank)
                                 o0, o1, o2, o3 = _apply_post_bias_bf16x8(
@@ -1519,16 +1533,6 @@ def _moe_combine_p2p_core_kernel(
                                 c2 = c2 + cutlass.Int32(_HALF_THREADS)
                         else:
                             if reduce_mode != cutlass.Int32(0):
-                                c_rs = ctid
-                                while c_rs < h_vec:
-                                    col_off = cutlass.Uint64(c_rs) << cutlass.Uint64(4)
-                                    p0, p1, p2, p3 = _combine_row_vec(
-                                        cutlass.Uint64(dn_i64.iterator.toint()), slot_of_flat, topk_w,
-                                        cutlass.Uint64(bias_i64.iterator.toint()), bias_scale,
-                                        my_r, col_off, row_bytes, topk, has_pre_bias, has_bias_scale, HAS_RMSNORM,
-                                    )
-                                    stg128_u32(out_row_addr + col_off, p0, p1, p2, p3)
-                                    c_rs = c_rs + cutlass.Int32(_HALF_THREADS)
                                 _bar_sync_named(2, _HALF_THREADS)
                             _rmsnorm_row_consumer_4w(
                                 cutlass.Uint64(out_i64.iterator.toint()), out_r, recv_row_addr,
@@ -1567,6 +1571,7 @@ def moe_combine_p2p_sm120(
     M: cutlass.Int32,
     topk: cutlass.Int32,
     H: cutlass.Int32,
+    slot_hidden: cutlass.Int32,
     has_bias: cutlass.Int32,
     has_bias_scale: cutlass.Int32,
     bias_after_reduce: cutlass.Int32,
@@ -1586,7 +1591,7 @@ def moe_combine_p2p_sm120(
         dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
         out_i64, out_i64, out_i64,
         local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, topk, H, has_bias, has_bias_scale, bias_after_reduce,
+        M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
         stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
         cutlass.Float32(1e-6), cutlass.Float32(0.0),
         pdl, sync_mode, max_spin_i64,
@@ -1618,6 +1623,7 @@ def moe_combine_p2p_rmsnorm_sm120(
     M: cutlass.Int32,
     topk: cutlass.Int32,
     H: cutlass.Int32,
+    slot_hidden: cutlass.Int32,
     has_bias: cutlass.Int32,
     has_bias_scale: cutlass.Int32,
     bias_after_reduce: cutlass.Int32,
@@ -1639,7 +1645,7 @@ def moe_combine_p2p_rmsnorm_sm120(
         dn_i64, slot_of_flat, topk_w, norm_out_i64, bias_i64, bias_scale,
         res_in_i64, norm_w_i64, res_out_i64,
         local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, topk, H, has_bias, has_bias_scale, bias_after_reduce,
+        M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
         stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
         norm_eps, norm_weight_offset,
         pdl, sync_mode, max_spin_i64,

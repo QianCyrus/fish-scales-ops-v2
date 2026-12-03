@@ -366,10 +366,20 @@ def mxfp8_decode_paged(
         return o
 
     q_c = _contig(q_fp8)
+    if (q_c.data_ptr() & 15) != 0:
+        q_c = q_c.clone()
     qs_c = _contig(q_scales)
+    if (qs_c.data_ptr() & 3) != 0:
+        qs_c = qs_c.clone()
     k_c = _contig(k_pool)
+    if k_c.numel() > 0 and (k_c.data_ptr() & 15) != 0:
+        raise RuntimeError("mxfp8_decode_paged: k_pool data_ptr must be 16-byte aligned")
     ks_c = _contig(k_chan_scale)
+    if (ks_c.data_ptr() & 3) != 0:
+        ks_c = ks_c.clone()
     v_c = _contig(v_pool)
+    if v_c.numel() > 0 and (v_c.data_ptr() & 15) != 0:
+        raise RuntimeError("mxfp8_decode_paged: v_pool data_ptr must be 16-byte aligned")
     vs_c = _contig(v_chan_scale)
     if (vs_c.data_ptr() & 15) != 0:
         vs_c = vs_c.clone()
@@ -392,8 +402,10 @@ def mxfp8_decode_paged(
         mp_f32 = _contig(m_partial).view(-1)
         lp_f32 = _contig(l_partial).view(-1)
         op_f32 = _contig(o_partial).view(-1)
+        op_copy_back = False
         if (op_f32.data_ptr() & 15) != 0:
             op_f32 = op_f32.clone()
+            op_copy_back = True
         has_sync = 1 if sync_counter.numel() > 0 else 0
         if has_sync:
             if sync_counter.device != dev or sync_counter.numel() < B * H_q:
@@ -443,4 +455,11 @@ def mxfp8_decode_paged(
             grid_x,
             pdl,
         )
+        if ns > 1 and has_sync == 0:
+            if op_copy_back or op_f32.data_ptr() != o_partial.data_ptr():
+                o_partial.copy_(op_f32.view_as(o_partial))
+            if mp_f32.data_ptr() != m_partial.data_ptr():
+                m_partial.copy_(mp_f32.view_as(m_partial))
+            if lp_f32.data_ptr() != l_partial.data_ptr():
+                l_partial.copy_(lp_f32.view_as(l_partial))
     return o

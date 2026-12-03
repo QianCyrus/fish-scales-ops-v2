@@ -72,13 +72,18 @@ def _time_graph(
     passes: int,
     device: torch.device,
     gloo_group,
+    before_pass_fn=None,
 ) -> float:
     """Capture `calls_per_graph` invocations into a CUDA Graph and return mean-of-2-ranks median us/call."""
     # Warmup outside capture
+    if before_pass_fn is not None:
+        before_pass_fn()
     build_fn()
     torch.cuda.synchronize(device)
     dist.barrier(group=gloo_group)
 
+    if before_pass_fn is not None:
+        before_pass_fn()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         for _ in range(calls_per_graph):
@@ -86,6 +91,8 @@ def _time_graph(
     torch.cuda.synchronize(device)
 
     # Warmup replays
+    if before_pass_fn is not None:
+        before_pass_fn()
     for _ in range(min(10, replays)):
         g.replay()
     torch.cuda.synchronize(device)
@@ -93,6 +100,9 @@ def _time_graph(
 
     pass_us: list[float] = []
     for _ in range(passes):
+        if before_pass_fn is not None:
+            before_pass_fn()
+            torch.cuda.synchronize(device)
         dist.barrier(group=gloo_group)
         ev0 = torch.cuda.Event(enable_timing=True)
         ev1 = torch.cuda.Event(enable_timing=True)
@@ -114,6 +124,13 @@ def _pt_add_rmsnorm(x: torch.Tensor, res: torch.Tensor, w_plus_off: torch.Tensor
     r_bf16 = r.to(torch.bfloat16)
     inv = torch.rsqrt((r * r).mean(dim=-1, keepdim=True) + eps)
     return (r * inv * w_plus_off).to(torch.bfloat16), r_bf16
+
+
+def _fp64_add_rmsnorm(x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, w_off: float, eps: float):
+    r = x.double() + res.double()
+    inv = torch.rsqrt((r * r).mean(dim=-1, keepdim=True) + float(eps))
+    n = r * inv * (w.double() + float(w_off))
+    return n.to(torch.bfloat16), r.to(torch.bfloat16)
 
 
 def _worker(
@@ -283,22 +300,61 @@ def _worker(
                 nw = (torch.randn((H,), generator=gx, dtype=torch.bfloat16) * 0.1).to(dev)
                 nw_eff = (nw.float() + 1.0).to(torch.bfloat16)
 
-                # Unfused P2P AR + separate Residual+RMSNorm (using FlashInfer if present else PyTorch)
-                res_tmp = res_in.clone()
+                # Correctness verification on full-scale O(1) inputs BEFORE timing (vs FP64 & NCCL+FI)
+                ar_sum_ref = fso.comm.all_reduce(x_ar, comm)
+                ar_norm_fp64, ar_res_fp64 = _fp64_add_rmsnorm(ar_sum_ref, res_in, nw, 1.0, 1e-6)
+                ar_norm_f, ar_res_f = fso.comm.all_reduce(
+                    x_ar, comm, residual=res_in, norm_weight=nw, norm_eps=1e-6, norm_weight_offset=1.0,
+                )
+                assert torch.equal(ar_res_f, ar_res_fp64), f"AR_Fused res_out mismatch at M={M}"
+                ar_cos = torch.nn.functional.cosine_similarity(
+                    ar_norm_f.float().flatten(), ar_norm_fp64.float().flatten(), dim=0
+                ).item()
+                assert ar_cos > 0.9999, f"AR_Fused norm_out cos={ar_cos:.6f} at M={M}"
+
+                moe_bias_ref = fso.comm.moe_combine_reduce(part, comm=comm, bias=bias, bias_scale=bscale)
+                mega_norm_fp64, mega_res_fp64 = _fp64_add_rmsnorm(moe_bias_ref, res_in, nw, 1.0, 1e-6)
+                mega_norm_f, mega_res_f = fso.comm.moe_combine_reduce(
+                    part, comm=comm, bias=bias, bias_scale=bscale,
+                    residual=res_in, norm_weight=nw, norm_eps=1e-6, norm_weight_offset=1.0,
+                )
+                assert torch.equal(mega_res_f, mega_res_fp64), f"MegaFused res_out mismatch at M={M}"
+                mega_cos = torch.nn.functional.cosine_similarity(
+                    mega_norm_f.float().flatten(), mega_norm_fp64.float().flatten(), dim=0
+                ).item()
+                assert mega_cos > 0.9999, f"MegaFused norm_out cos={mega_cos:.6f} at M={M}"
+
+                # Scale inputs to 1e-4 (strictly normal BF16, zero subnormals) for BOTH unfused & fused timing
+                # so 4,000 in-place FlashInfer `res_tmp += out` graph replays stay finite (~O(0.4)) with zero Inf/NaN.
+                x_ar_t = (x_ar.float() * 1e-4).to(torch.bfloat16)
+                res_t = (res_in.float() * 1e-4).to(torch.bfloat16)
+                bias_t = (bias.float() * 1e-4).to(torch.bfloat16)
+                part_t = fso.comm.MoePart(
+                    (part.dn.float() * 1e-4).to(torch.bfloat16), part.slot_of_flat, part.topk_w
+                )
+
+                res_tmp = res_t.clone()
                 out_p2p_tmp = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
 
+                def _reset_res_tmp():
+                    res_tmp.copy_(res_t)
+
                 def _unfused_ar_norm():
-                    fso.comm.all_reduce(x_ar, comm, out=out_p2p_tmp)
+                    fso.comm.all_reduce(x_ar_t, comm, out=out_p2p_tmp)
                     if fi_rmsnorm is not None:
                         fi_rmsnorm(out_p2p_tmp, res_tmp, nw_eff, 1e-6)
                     else:
-                        _pt_add_rmsnorm(out_p2p_tmp, res_in, nw_eff.float(), 1e-6)
+                        _pt_add_rmsnorm(out_p2p_tmp, res_t, nw_eff.float(), 1e-6)
 
                 t_ar_unfused = _time_graph(
-                    _unfused_ar_norm, calls_per_graph=cpg, replays=reps, passes=passes, device=dev, gloo_group=gloo_group,
+                    _unfused_ar_norm, calls_per_graph=cpg, replays=reps, passes=passes,
+                    device=dev, gloo_group=gloo_group, before_pass_fn=_reset_res_tmp,
+                )
+                assert torch.isfinite(res_tmp).all() and torch.isfinite(out_p2p_tmp).all(), (
+                    f"Non-finite values in unfused AR+Norm timing at M={M}"
                 )
                 t_ar_fused = _time_graph(
-                    lambda: fso.comm.all_reduce(x_ar, comm, residual=res_in, norm_weight=nw, norm_eps=1e-6, norm_weight_offset=1.0),
+                    lambda: fso.comm.all_reduce(x_ar_t, comm, residual=res_t, norm_weight=nw, norm_eps=1e-6, norm_weight_offset=1.0),
                     calls_per_graph=cpg, replays=reps, passes=passes, device=dev, gloo_group=gloo_group,
                 )
 
@@ -306,30 +362,38 @@ def _worker(
                 out_nccl_m = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
 
                 def _chain_nccl():
-                    torch.ops.fish_scales_ops.moe_combine(part.dn, part.slot_of_flat, part.topk_w, bias, bscale, out_nccl_m)
+                    torch.ops.fish_scales_ops.moe_combine(part_t.dn, part_t.slot_of_flat, part_t.topk_w, bias_t, bscale, out_nccl_m)
                     dist.all_reduce(out_nccl_m)
                     if fi_rmsnorm is not None:
                         fi_rmsnorm(out_nccl_m, res_tmp, nw_eff, 1e-6)
                     else:
-                        _pt_add_rmsnorm(out_nccl_m, res_in, nw_eff.float(), 1e-6)
+                        _pt_add_rmsnorm(out_nccl_m, res_t, nw_eff.float(), 1e-6)
 
                 def _chain_p2p_unfused_norm():
-                    fso.comm.moe_combine_reduce(part, comm=comm, bias=bias, bias_scale=bscale, out=out_p2p_tmp)
+                    fso.comm.moe_combine_reduce(part_t, comm=comm, bias=bias_t, bias_scale=bscale, out=out_p2p_tmp)
                     if fi_rmsnorm is not None:
                         fi_rmsnorm(out_p2p_tmp, res_tmp, nw_eff, 1e-6)
                     else:
-                        _pt_add_rmsnorm(out_p2p_tmp, res_in, nw_eff.float(), 1e-6)
+                        _pt_add_rmsnorm(out_p2p_tmp, res_t, nw_eff.float(), 1e-6)
 
                 t_moe_nccl_chain = _time_graph(
-                    _chain_nccl, calls_per_graph=cpg, replays=reps, passes=passes, device=dev, gloo_group=gloo_group,
+                    _chain_nccl, calls_per_graph=cpg, replays=reps, passes=passes,
+                    device=dev, gloo_group=gloo_group, before_pass_fn=_reset_res_tmp,
+                )
+                assert torch.isfinite(res_tmp).all() and torch.isfinite(out_nccl_m).all(), (
+                    f"Non-finite values in MoE+NCCL+Norm timing at M={M}"
                 )
                 t_moe_p2p_unfused = _time_graph(
-                    _chain_p2p_unfused_norm, calls_per_graph=cpg, replays=reps, passes=passes, device=dev, gloo_group=gloo_group,
+                    _chain_p2p_unfused_norm, calls_per_graph=cpg, replays=reps, passes=passes,
+                    device=dev, gloo_group=gloo_group, before_pass_fn=_reset_res_tmp,
+                )
+                assert torch.isfinite(res_tmp).all() and torch.isfinite(out_p2p_tmp).all(), (
+                    f"Non-finite values in MoE+P2P+Norm timing at M={M}"
                 )
                 t_moe_mega = _time_graph(
                     lambda: fso.comm.moe_combine_reduce(
-                        part, comm=comm, bias=bias, bias_scale=bscale,
-                        residual=res_in, norm_weight=nw, norm_eps=1e-6, norm_weight_offset=1.0,
+                        part_t, comm=comm, bias=bias_t, bias_scale=bscale,
+                        residual=res_t, norm_weight=nw, norm_eps=1e-6, norm_weight_offset=1.0,
                     ),
                     calls_per_graph=cpg, replays=reps, passes=passes, device=dev, gloo_group=gloo_group,
                 )
@@ -341,16 +405,17 @@ def _worker(
             sdli_target = {1: 1.64, 2: 1.74, 4: 1.89, 8: 2.05, 16: 2.61, 32: 3.90, 64: 6.53}
             print("\n=== TABLE 1: MoE Combine + All-Reduce (Cost OVER moe_combine alone, us, CUDA Graph) ===")
             print(f"{'M':>5s} | {'bytes':>8s} | {'combine':>7s} | {'+NCCL':>7s} | {'+SepP2P':>7s} | {'Fused':>7s} | "
-                  f"{'dNCCL':>7s} | {'dSepP2P':>7s} | {'dFused':>7s} | {'sdli':>6s} | {'vsNCCL':>6s}")
-            print("-" * 108)
+                  f"{'dNCCL':>7s} | {'dSepP2P':>7s} | {'dFused':>7s} | {'sdli':>6s} | {'e2e':>6s} | {'dRatio':>6s}")
+            print("-" * 117)
             for M, tc, tn, ts, tf in moe_rows:
                 nbytes = M * H * 2
                 b_str = f"{nbytes / 1024:.0f}KiB" if nbytes < 1024 * 1024 else f"{nbytes / (1024*1024):.1f}MiB"
                 dn, ds, df = tn - tc, ts - tc, tf - tc
                 st = f"{sdli_target[M]:6.2f}" if M in sdli_target else "     -"
-                sp = dn / max(df, 1e-6)
+                e2e = tn / max(tf, 1e-6)
+                dr = dn / max(df, 1e-6)
                 print(f"{M:5d} | {b_str:>8s} | {tc:7.2f} | {tn:7.2f} | {ts:7.2f} | {tf:7.2f} | "
-                      f"{dn:7.2f} | {ds:7.2f} | {df:7.2f} | {st} | {sp:5.2f}x")
+                      f"{dn:7.2f} | {ds:7.2f} | {df:7.2f} | {st} | {e2e:5.2f}x | {dr:5.2f}x")
 
             print("\n=== TABLE 2: Standalone All-Reduce (NCCL 2.29.7 vs fso.comm.all_reduce, CUDA Graph) ===")
             print(f"{'M':>5s} | {'msg':>8s} | {'NCCL us':>8s} | {'P2P us':>8s} | {'Speedup':>7s} | "

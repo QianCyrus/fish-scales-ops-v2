@@ -380,6 +380,7 @@ def p2p_allreduce_cuda(
     local_flags: int,
     peer_flags: int,
     local_epochs: int,
+    slot_hidden: int,
     stage_rows: int,
     slot_mask: int,
     flag_stride: int,
@@ -395,6 +396,8 @@ def p2p_allreduce_cuda(
     M, H = int(x.shape[0]), int(x.shape[1])
     if H < 8 or H % 8 != 0:
         raise RuntimeError(f"{op}: H must be a positive multiple of 8, got {H}")
+    if int(slot_hidden) < H or int(slot_hidden) % 8 != 0:
+        raise RuntimeError(f"{op}: slot_hidden={slot_hidden} must be >= H={H} and a multiple of 8")
     if reduce_mode not in (0, 1):
         raise RuntimeError(f"{op}: reduce_mode must be 0 (all_reduce) or 1 (reduce_scatter), got {reduce_mode}")
     if reduce_mode == 1 and M % 2 != 0:
@@ -432,6 +435,7 @@ def p2p_allreduce_cuda(
             int(local_epochs),
             M,
             H,
+            int(slot_hidden),
             int(stage_rows),
             slot_rows_per_cta,
             int(slot_mask),
@@ -457,6 +461,7 @@ def p2p_allreduce_rmsnorm_cuda(
     local_flags: int,
     peer_flags: int,
     local_epochs: int,
+    slot_hidden: int,
     stage_rows: int,
     slot_mask: int,
     flag_stride: int,
@@ -471,6 +476,8 @@ def p2p_allreduce_rmsnorm_cuda(
     M, H = int(x.shape[0]), int(x.shape[1])
     if H < 8 or H % 8 != 0:
         raise RuntimeError(f"{op}: H must be a positive multiple of 8, got {H}")
+    if int(slot_hidden) < H or int(slot_hidden) % 8 != 0:
+        raise RuntimeError(f"{op}: slot_hidden={slot_hidden} must be >= H={H} and a multiple of 8")
     if reduce_mode not in (0, 1):
         raise RuntimeError(f"{op}: reduce_mode must be 0 or 1, got {reduce_mode}")
     if reduce_mode == 1 and M % 2 != 0:
@@ -516,6 +523,7 @@ def p2p_allreduce_rmsnorm_cuda(
             int(local_epochs),
             M,
             H,
+            int(slot_hidden),
             int(stage_rows),
             slot_rows_per_cta,
             int(slot_mask),
@@ -604,6 +612,7 @@ def moe_combine_p2p_cuda(
     local_flags: int,
     peer_flags: int,
     local_epochs: int,
+    slot_hidden: int,
     stage_rows: int,
     slot_mask: int,
     flag_stride: int,
@@ -616,6 +625,8 @@ def moe_combine_p2p_cuda(
     M, topk, H, out_rows, has_bias, has_bias_scale, dn, bias = _validate_combine_inputs(
         op, dn, slot_of_flat, topk_w, bias, bias_scale, bias_after_reduce, reduce_mode,
     )
+    if int(slot_hidden) < H or int(slot_hidden) % 8 != 0:
+        raise RuntimeError(f"{op}: slot_hidden={slot_hidden} must be >= H={H} and a multiple of 8")
     dev = dn.device
 
     if out_opt is not None:
@@ -656,6 +667,7 @@ def moe_combine_p2p_cuda(
             M,
             topk,
             H,
+            int(slot_hidden),
             1 if has_bias else 0,
             1 if has_bias_scale else 0,
             1 if bias_after_reduce else 0,
@@ -689,6 +701,7 @@ def moe_combine_p2p_rmsnorm_cuda(
     local_flags: int,
     peer_flags: int,
     local_epochs: int,
+    slot_hidden: int,
     stage_rows: int,
     slot_mask: int,
     flag_stride: int,
@@ -700,6 +713,8 @@ def moe_combine_p2p_rmsnorm_cuda(
     M, topk, H, out_rows, has_bias, has_bias_scale, dn, bias = _validate_combine_inputs(
         op, dn, slot_of_flat, topk_w, bias, bias_scale, bias_after_reduce, reduce_mode,
     )
+    if int(slot_hidden) < H or int(slot_hidden) % 8 != 0:
+        raise RuntimeError(f"{op}: slot_hidden={slot_hidden} must be >= H={H} and a multiple of 8")
     dev = dn.device
 
     if not (residual.is_cuda and residual.dtype == torch.bfloat16 and residual.is_contiguous()):
@@ -749,6 +764,7 @@ def moe_combine_p2p_rmsnorm_cuda(
             M,
             topk,
             H,
+            int(slot_hidden),
             1 if has_bias else 0,
             1 if has_bias_scale else 0,
             1 if bias_after_reduce else 0,
@@ -774,7 +790,7 @@ def moe_combine_p2p_rmsnorm_cuda(
 
 def _p2p_allreduce_meta(
     x, local_buf, peer_buf, local_flags, peer_flags, local_epochs,
-    stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode, out=None,
+    slot_hidden, stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode, out=None,
 ):
     out_rows = x.shape[0] if reduce_mode == 0 else (x.shape[0] // 2)
     return out if out is not None else x.new_empty((out_rows, x.shape[1]))
@@ -783,7 +799,7 @@ def _p2p_allreduce_meta(
 def _p2p_allreduce_rmsnorm_meta(
     x, residual, norm_weight, norm_eps, norm_weight_offset,
     local_buf, peer_buf, local_flags, peer_flags, local_epochs,
-    stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode,
+    slot_hidden, stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode,
 ):
     out_rows = x.shape[0] if reduce_mode == 0 else (x.shape[0] // 2)
     return x.new_empty((out_rows, x.shape[1])), x.new_empty((out_rows, x.shape[1]))
@@ -792,7 +808,7 @@ def _p2p_allreduce_rmsnorm_meta(
 def _moe_combine_p2p_meta(
     dn, slot_of_flat, topk_w, bias, bias_scale, bias_after_reduce,
     local_buf, peer_buf, local_flags, peer_flags, local_epochs,
-    stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode, out=None,
+    slot_hidden, stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode, out=None,
 ):
     out_rows = topk_w.shape[0] if reduce_mode == 0 else (topk_w.shape[0] // 2)
     return out if out is not None else dn.new_empty((out_rows, dn.shape[-1]))
@@ -802,7 +818,7 @@ def _moe_combine_p2p_rmsnorm_meta(
     dn, slot_of_flat, topk_w, bias, bias_scale, bias_after_reduce,
     residual, norm_weight, norm_eps, norm_weight_offset,
     local_buf, peer_buf, local_flags, peer_flags, local_epochs,
-    stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode,
+    slot_hidden, stage_rows, slot_mask, flag_stride, max_ctas, rank, reduce_mode,
 ):
     out_rows = topk_w.shape[0] if reduce_mode == 0 else (topk_w.shape[0] // 2)
     return dn.new_empty((out_rows, dn.shape[-1])), dn.new_empty((out_rows, dn.shape[-1]))
@@ -819,7 +835,7 @@ def register_comm_ops() -> None:
         (
             "p2p_allreduce",
             "p2p_allreduce(Tensor x, int local_buf, int peer_buf, int local_flags, int peer_flags, "
-            "int local_epochs, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
+            "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
             "int rank, int reduce_mode, Tensor? out=None) -> Tensor",
             p2p_allreduce_cuda,
             _p2p_allreduce_meta,
@@ -828,7 +844,7 @@ def register_comm_ops() -> None:
             "p2p_allreduce_rmsnorm",
             "p2p_allreduce_rmsnorm(Tensor x, Tensor residual, Tensor norm_weight, float norm_eps, "
             "float norm_weight_offset, int local_buf, int peer_buf, int local_flags, int peer_flags, "
-            "int local_epochs, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
+            "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
             "int rank, int reduce_mode) -> (Tensor, Tensor)",
             p2p_allreduce_rmsnorm_cuda,
             _p2p_allreduce_rmsnorm_meta,
@@ -837,7 +853,7 @@ def register_comm_ops() -> None:
             "moe_combine_p2p",
             "moe_combine_p2p(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
             "Tensor? bias_scale, bool bias_after_reduce, int local_buf, int peer_buf, "
-            "int local_flags, int peer_flags, int local_epochs, int stage_rows, int slot_mask, "
+            "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
             "int flag_stride, int max_ctas, int rank, int reduce_mode, Tensor? out=None) -> Tensor",
             moe_combine_p2p_cuda,
             _moe_combine_p2p_meta,
@@ -847,7 +863,7 @@ def register_comm_ops() -> None:
             "moe_combine_p2p_rmsnorm(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
             "Tensor? bias_scale, bool bias_after_reduce, Tensor residual, Tensor norm_weight, "
             "float norm_eps, float norm_weight_offset, int local_buf, int peer_buf, "
-            "int local_flags, int peer_flags, int local_epochs, int stage_rows, int slot_mask, "
+            "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
             "int flag_stride, int max_ctas, int rank, int reduce_mode) -> (Tensor, Tensor)",
             moe_combine_p2p_rmsnorm_cuda,
             _moe_combine_p2p_rmsnorm_meta,

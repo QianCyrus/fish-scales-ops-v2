@@ -470,14 +470,14 @@ def _run_plain_collective(
         return torch.ops.fish_scales_ops_comm.p2p_allreduce_rmsnorm(
             x_c, res_c, nw_c, float(norm_eps), float(norm_weight_offset),
             desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
-            desc["local_epochs"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
+            desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
             desc["max_ctas"], desc["rank"], reduce_mode,
         )
 
     return torch.ops.fish_scales_ops_comm.p2p_allreduce(
         x_c,
         desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
-        desc["local_epochs"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
+        desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
         desc["max_ctas"], desc["rank"], reduce_mode,
         out,
     )
@@ -717,14 +717,14 @@ def moe_combine_reduce(
             dn_c, sof_c, tw_c, bias_c, bscale_c, bool(bias_after_reduce),
             res_c, nw_c, float(norm_eps), float(norm_weight_offset),
             desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
-            desc["local_epochs"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
+            desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
             desc["max_ctas"], desc["rank"], rmode,
         )
 
     return torch.ops.fish_scales_ops_comm.moe_combine_p2p(
         dn_c, sof_c, tw_c, bias_c, bscale_c, bool(bias_after_reduce),
         desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
-        desc["local_epochs"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
+        desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
         desc["max_ctas"], desc["rank"], rmode,
         out,
     )

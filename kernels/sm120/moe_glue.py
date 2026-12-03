@@ -428,7 +428,10 @@ def _router_token_select_and_write(
         while j3 < topk:
             eid = s_best_e[b_off + j3]
             if has_expert_map != cutlass.Int32(0):
-                eid = expert_map[eid]
+                if eid < E:
+                    eid = expert_map[eid]
+                else:
+                    eid = cutlass.Int32(-1)
             topk_ids[out_base + cutlass.Int64(j3)] = eid
             topk_w[out_base + cutlass.Int64(j3)] = mul_rn_f32(s_best_v[b_off + j3], inv)
             j3 = j3 + cutlass.Int32(1)

@@ -297,7 +297,9 @@ def _quantize_1x32_fp32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule (CHANGELOG.md): standalone SM120 quantizers
+    # wait for predecessors but do NOT early-release dependents before weight/scale writes finish.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     x_base = cutlass.Uint64(x_u16.iterator.toint())
@@ -402,7 +404,8 @@ def _quantize_1x32_packed_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule: do NOT early-release dependents (safe for prepare_weight & raw quant->gemm).
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
@@ -641,7 +644,8 @@ def _quantize_1x128_fp32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks = K >> cutlass.Int32(7)
@@ -760,7 +764,8 @@ def _quantize_1x128_packed_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks_in = K >> cutlass.Int32(7)
