@@ -10,8 +10,13 @@ Stage H1:
     masked routing (single/multi-CTA), sorted routing (shared/private), combine.
 
 Stage H2:
-  - SM90_DENSE_SPECS (64 kernels): Normal persistent warp-specialized WGMMA,
+  - SM90_DENSE_SPECS (78 kernels): Normal persistent warp-specialized WGMMA,
     Swap-AB persistent non-split-K, 1-WG & 2-WG in-cluster DSMEM split-K.
+
+Stage H3:
+  - SM90_MOE_GEMM_SPECS (21 kernels): GroupedMasked, GroupedContiguous,
+    2-WG FC1 (BF16 + fused SwiGLU), Swap-AB (1-CTA & 2-CTA), Swap-AB Gate/Up
+    Pair & Fused SwiGLU, and 2-CTA Cluster-Split Swap-AB Fused SwiGLU.
 """
 from __future__ import annotations
 
@@ -24,6 +29,179 @@ def _fake_2d_compact(cute, dtype, rows_sym, cols_sym, stride_order=(1, 0), align
         (rows_sym, cols_sym),
         stride_order=stride_order,
         assumed_align=align_bytes,
+    )
+
+
+def _fake_3d_compact_mkg(cute, dtype, d0_sym, d1_sym, d2_sym, align_bytes: int = 16):
+    """3D view of PyTorch contiguous [G, M_cap, K/N] permuted to (M_cap, K/N, G), stride (K/N, 1, M_cap*K/N)."""
+    return cute.runtime.make_fake_compact_tensor(
+        dtype,
+        (d0_sym, d1_sym, d2_sym),
+        stride_order=(1, 0, 2),
+        assumed_align=align_bytes,
+    )
+
+
+def _moe_normal_masked_args(cute, cutlass):
+    sm = cute.sym_int(divisibility=1)
+    sn = cute.sym_int(divisibility=128)
+    sk = cute.sym_int(divisibility=128)
+    sg = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=128)
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_3d_compact_mkg(cute, cutlass.Float8E4M3FN, sm, sk, sg, 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_3d_compact_mkg(cute, cutlass.BFloat16, sm, sn, sg, 16),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _moe_normal_contig_args(cute, cutlass):
+    sp = cute.sym_int(divisibility=1)
+    sfa_ld = cute.sym_int(divisibility=4)
+    sn = cute.sym_int(divisibility=128)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=128)
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float32, sfa_ld, skb, (0, 1), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_2d_compact(cute, cutlass.BFloat16, sp, sn, (1, 0), 16),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _moe_2wg_args(cute, cutlass):
+    sp = cute.sym_int(divisibility=1)
+    sfa_ld = cute.sym_int(divisibility=4)
+    sn = cute.sym_int(divisibility=256)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=256)
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float32, sfa_ld, skb, (0, 1), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_2d_compact(cute, cutlass.BFloat16, sp, sn, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _moe_2wg_swiglu_args(cute, cutlass):
+    sp = cute.sym_int(divisibility=1)
+    sfa_ld = cute.sym_int(divisibility=4)
+    si = cute.sym_int(divisibility=128)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=256)
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float32, sfa_ld, skb, (0, 1), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, si, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _moe_swapab_args(cute, cutlass):
+    sp = cute.sym_int(divisibility=1)
+    sfa_ld = cute.sym_int(divisibility=4)
+    sn = cute.sym_int(divisibility=128)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=128)
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_2d_compact(cute, cutlass.Float32, sfa_ld, skb, (0, 1), 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_2d_compact(cute, cutlass.BFloat16, sp, sn, (1, 0), 16),
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i64,
+        _env_stream(cute),
+    )
+
+
+def _moe_swapab_pair_args(cute, cutlass):
+    sp = cute.sym_int(divisibility=1)
+    sfa_ld = cute.sym_int(divisibility=4)
+    sn = cute.sym_int(divisibility=256)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=256)
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_2d_compact(cute, cutlass.Float32, sfa_ld, skb, (0, 1), 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_2d_compact(cute, cutlass.BFloat16, sp, sn, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i64,
+        _env_stream(cute),
+    )
+
+
+def _moe_swapab_swiglu_args(cute, cutlass):
+    sp = cute.sym_int(divisibility=1)
+    sfa_ld = cute.sym_int(divisibility=4)
+    si = cute.sym_int(divisibility=128)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    sgn = cute.sym_int(divisibility=256)
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sgn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_2d_compact(cute, cutlass.Float32, sfa_ld, skb, (0, 1), 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sp, si, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i64,
+        _env_stream(cute),
     )
 
 
@@ -613,4 +791,53 @@ SM90_DENSE_SPECS: tuple[KernelSpec, ...] = tuple(
     for kname, cap in _SM90_DENSE_SWAPAB_LIST
 )
 
-SM90_KERNELS: tuple[KernelSpec, ...] = SM90_QUANT_SPECS + SM90_MOE_GLUE_SPECS + SM90_DENSE_SPECS
+# -----------------------------------------------------------------------------
+# MoE Grouped Block-Scale FP8 GEMM Specs (Stage H3: 21 AOT kernels)
+# -----------------------------------------------------------------------------
+
+_SM90_MOE_GEMM_LIST: tuple[tuple[str, int, object], ...] = (
+    # Family 1: GroupedMasked & GroupedContiguous Normal WGMMA
+    ("moe_grouped_masked_64x128_s8_sm90", 255, _moe_normal_masked_args),
+    ("moe_grouped_masked_128x128_s5_sm90", 168, _moe_normal_masked_args),
+    ("moe_grouped_contig_64x128_s8_sm90", 255, _moe_normal_contig_args),
+    ("moe_grouped_contig_64x64_s12_sm90", 255, _moe_normal_contig_args),
+    # Family 2: 2-WG Contiguous FC1 (BF16 & Bit-Exact Fused SwiGLU + 1x128 FP8)
+    ("moe_contig_2wg_64x128_s4_sm90", 168, _moe_2wg_args),
+    ("moe_contig_2wg_swiglu_64x128_s5_sm90", 168, _moe_2wg_swiglu_args),
+    # Family 3: Swap-AB GroupedContiguous (1-CTA & 2-CTA/SM)
+    ("moe_contig_swapab_128x16_s8_c1_sm90", 168, _moe_swapab_args),
+    ("moe_contig_swapab_128x16_s4_c2_sm90", 80, _moe_swapab_args),
+    ("moe_contig_swapab_128x32_s7_c1_sm90", 168, _moe_swapab_args),
+    ("moe_contig_swapab_128x32_s4_c2_sm90", 80, _moe_swapab_args),
+    ("moe_contig_swapab_128x64_s8_c1_sm90", 168, _moe_swapab_args),
+    # Family 4: Swap-AB Gate/Up Pair & Bit-Exact Fused SwiGLU + 1x128 FP8
+    ("moe_contig_swapab_pair_128x16_s4_c1_sm90", 168, _moe_swapab_pair_args),
+    ("moe_contig_swapab_pair_128x32_s4_c1_sm90", 168, _moe_swapab_pair_args),
+    ("moe_contig_swapab_pair_128x64_s4_c1_sm90", 168, _moe_swapab_pair_args),
+    ("moe_contig_swapab_swiglu_128x16_s5_c1_sm90", 168, _moe_swapab_swiglu_args),
+    ("moe_contig_swapab_swiglu_128x16_s2_c2_sm90", 80, _moe_swapab_swiglu_args),
+    ("moe_contig_swapab_swiglu_128x32_s4_c1_sm90", 168, _moe_swapab_swiglu_args),
+    ("moe_contig_swapab_swiglu_128x64_s4_c1_sm90", 168, _moe_swapab_swiglu_args),
+    # Family 5: 2-CTA Cluster-Split Swap-AB Fused SwiGLU (M=1..2 decode specialist)
+    ("moe_contig_swapab_swiglu_split_64x16_s8_sm90", 168, _moe_swapab_swiglu_args),
+    ("moe_contig_swapab_swiglu_split_64x32_s8_sm90", 168, _moe_swapab_swiglu_args),
+    ("moe_contig_swapab_swiglu_split_64x64_s6_sm90", 168, _moe_swapab_swiglu_args),
+)
+
+SM90_MOE_GEMM_SPECS: tuple[KernelSpec, ...] = tuple(
+    KernelSpec(
+        name=kname,
+        module="kernels.sm90.moe_gemm",
+        fn=kname,
+        family="moe_gemm",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=cap,
+        make_fake_args=fake_fn,
+    )
+    for kname, cap, fake_fn in _SM90_MOE_GEMM_LIST
+)
+
+SM90_KERNELS: tuple[KernelSpec, ...] = (
+    SM90_QUANT_SPECS + SM90_MOE_GLUE_SPECS + SM90_DENSE_SPECS + SM90_MOE_GEMM_SPECS
+)

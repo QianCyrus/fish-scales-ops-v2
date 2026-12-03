@@ -1521,32 +1521,72 @@ def linear_mxfp8_grouped_compact_fc1_fc2(
 
 
 # -----------------------------------------------------------------------------
-# sm_90-only grouped FP8 raw ops (refused cleanly on sm_120)
+# sm_90-only grouped FP8 raw ops (dispatched on sm_90, refused cleanly elsewhere)
 # -----------------------------------------------------------------------------
 
+def _require_sm90_moe(op: str, device: torch.device):
+    ctx = get_device_ctx(device)
+    if ctx.sm_major != 9:
+        raise NotImplementedError(f"{op} is the sm_90 (H200) grouped path, got {ctx.arch_label}")
+    return ctx
+
+
 def linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_masked is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_masked", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_masked_sm90
+
+    return linear_fp8_grouped_masked_sm90(ctx, a_fp8, w_fp8, sa, sw, masked_m, int(expected_m))
 
 
 def linear_fp8_grouped_contiguous(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m, out=None):
-    raise NotImplementedError("linear_fp8_grouped_contiguous is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_sm90
+
+    return linear_fp8_grouped_contiguous_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m), out=out
+    )
 
 
 def linear_fp8_grouped_contiguous_2wg(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_2wg is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_2wg", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_2wg_sm90
+
+    return linear_fp8_grouped_contiguous_2wg_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m)
+    )
 
 
 def linear_fp8_grouped_contiguous_swapab(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m, out=None):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swapab is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swapab", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swapab_sm90
+
+    return linear_fp8_grouped_contiguous_swapab_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m), out=out
+    )
 
 
 def linear_fp8_grouped_contiguous_swapab_pair(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swapab_pair is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swapab_pair", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swapab_pair_sm90
+
+    return linear_fp8_grouped_contiguous_swapab_pair_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m)
+    )
 
 
 def linear_fp8_grouped_contiguous_swapab_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swapab_swiglu is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swapab_swiglu", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swapab_swiglu_sm90
+
+    return linear_fp8_grouped_contiguous_swapab_swiglu_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m)
+    )
 
 
 def linear_fp8_grouped_contiguous_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swiglu is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swiglu", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swiglu_sm90
+
+    return linear_fp8_grouped_contiguous_swiglu_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m)
+    )

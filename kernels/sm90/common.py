@@ -1555,3 +1555,283 @@ def pin_f32_2(a: cutlass.Float32, b: cutlass.Float32, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+# =============================================================================
+# Stage H3: MoE Grouped SwiGLU / Cluster-Split Shared & Barrier Helpers (sm_90a)
+# =============================================================================
+
+@dsl_user_op
+def sts_u16(addr: cutlass.Uint32, val: cutlass.Uint16, *, loc=None, ip=None) -> None:
+    """16-bit shared store (st.shared.u16)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint16(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.u16 [$0], $1;",
+        "r,h",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def sts_u32(addr: cutlass.Uint32, val: cutlass.Uint32, *, loc=None, ip=None) -> None:
+    """32-bit shared store (st.shared.u32)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.u32 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def lds_u32(addr: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Uint32:
+    """32-bit shared load (ld.shared.u32)."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.u32 $0, [$1];",
+        "=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def sts_v2_f32(
+    addr: cutlass.Uint32,
+    v0: cutlass.Float32,
+    v1: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """64-bit shared store of 2 Float32 (st.shared.v2.f32)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v2.f32 [$0], {$1, $2};",
+        "r,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def sts_v4_u32(
+    addr: cutlass.Uint32,
+    v0: cutlass.Uint32,
+    v1: cutlass.Uint32,
+    v2: cutlass.Uint32,
+    v3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """128-bit shared store of 4 Uint32 (st.shared.v4.u32)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def lds_v4_u32(addr: cutlass.Uint32, *, loc=None, ip=None):
+    """128-bit shared load of 4 Uint32 (ld.shared.v4.u32)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def st_cluster_v2_f32(
+    remote_addr: cutlass.Uint32,
+    v0: cutlass.Float32,
+    v1: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Cluster-scope DSMEM v2.f32 store (st.shared::cluster.v2.f32)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(remote_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared::cluster.v2.f32 [$0], {$1, $2};",
+        "r,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbar_arrive_cluster(remote_mbar: cutlass.Uint32, *, loc=None, ip=None) -> None:
+    """Release-cluster arrival on peer CTA mbarrier (mbarrier.arrive.release.cluster.shared::cluster.b64)."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Uint32(remote_mbar).ir_value(loc=loc, ip=ip)],
+        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [$0];",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mbar_wait_cluster(mbar_u32: cutlass.Uint32, phase: cutlass.Int32, *, loc=None, ip=None) -> None:
+    """Acquire-cluster parity wait on local mbarrier (mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(mbar_u32).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred P1; LAB_CWAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P1, [$0], $1; @!P1 bra LAB_CWAIT; }",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def named_barrier_sync(bar_id: cutlass.Int32, num_threads: cutlass.Int32, *, loc=None, ip=None) -> None:
+    """Named CTA barrier sync (bar.sync $0, $1)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(bar_id).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(num_threads).ir_value(loc=loc, ip=ip),
+        ],
+        "bar.sync $0, $1;",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def named_barrier_arrive(bar_id: cutlass.Int32, num_threads: cutlass.Int32, *, loc=None, ip=None) -> None:
+    """Non-blocking named CTA barrier arrive (bar.arrive $0, $1)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int32(bar_id).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(num_threads).ir_value(loc=loc, ip=ip),
+        ],
+        "bar.arrive $0, $1;",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def shfl_bfly_u32(val: cutlass.Uint32, offset: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Uint32:
+    """Warp butterfly XOR shuffle on Uint32."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(offset).ir_value(loc=loc, ip=ip),
+        ],
+        "shfl.sync.bfly.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+        "=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def stg_v2_f32(ptr: cute.Pointer, v0: cutlass.Float32, v1: cutlass.Float32, *, loc=None, ip=None) -> None:
+    """64-bit global store of 2 Float32 (st.global.v2.f32)."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [
+            addr,
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )

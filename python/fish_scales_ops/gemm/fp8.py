@@ -170,10 +170,42 @@ def linear_fp8_grouped_contiguous(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block
     )
 
 
+def linear_fp8_grouped_contiguous_2wg(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_2wg(
+        a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m
+    )
+
+
+def linear_fp8_grouped_contiguous_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swiglu(
+        a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m
+    )
+
+
 def linear_fp8_grouped_contiguous_swapab(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
     if sm_major() != 9:
         raise NotImplementedError("sm_90 (H200) grouped path only")
     return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab(
+        a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
+    )
+
+
+def linear_fp8_grouped_contiguous_swapab_pair(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab_pair(
+        a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
+    )
+
+
+def linear_fp8_grouped_contiguous_swapab_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
+    if sm_major() != 9:
+        raise NotImplementedError("sm_90 (H200) grouped path only")
+    return torch.ops.fish_scales_ops.linear_fp8_grouped_contiguous_swapab_swiglu(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m
     )
 
@@ -282,7 +314,49 @@ def moe_layer_transient_bytes_sm90(tokens, num_experts, topk, hidden, inter):
     return total
 
 
+def _sm90_fc2_swap(use_swap: bool) -> bool:
+    if use_swap:
+        return True
+    forced = os.environ.get("FSO_FC2_SWAP")
+    if forced:
+        return forced[:1] != "0"
+    return False
+
+
 def moe_layer_fp8_sm90(hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w):
     if sm_major() != 9:
         raise NotImplementedError("moe_layer_fp8_sm90 is the sm_90 (H200) grouped path")
-    raise NotImplementedError("moe_layer_fp8_sm90 is not built in fso_v2 Phase 1 (sm_120 only)")
+    ops = torch.ops.fish_scales_ops
+    M = int(hidden.shape[0])
+    E = int(w13_fp8.shape[0])
+    topk = int(topk_ids.shape[1])
+    H = int(w13_fp8.shape[2])
+    I = int(w13_fp8.shape[1]) // 2
+    expected_m, use_swap, block, _, fused_fc1 = _sm90_layer_plan(M, E, topk, H, I)
+
+    se, fts, _ = ops.moe_build_sorted(topk_ids, E, block)
+    p_max = int(se.shape[0])
+    sh_off, gu_off, region_bytes = _sm90_region(p_max, H, I, fused_fc1)
+    region = torch.empty(region_bytes, device=hidden.device, dtype=torch.uint8)
+    ld = (p_max + 3) // 4 * 4
+    hq = region[: p_max * H].view(torch.float8_e4m3fn).view(p_max, H)
+    sh = region[sh_off : sh_off + 4 * (H // 128) * ld].view(torch.float32).view(H // 128, ld)
+    ops.quantize_1x128_sorted_gather_sm90(hidden.contiguous(), fts, p_max, topk, x_q=hq, sa=sh)
+    if fused_fc1:
+        if use_swap:
+            dq, sd = ops.linear_fp8_grouped_contiguous_swapab_swiglu(hq, w13_fp8, sh, sw13, se, block, expected_m)
+        else:
+            dq, sd = ops.linear_fp8_grouped_contiguous_swiglu(hq, w13_fp8, sh, sw13, se, block, expected_m)
+    else:
+        gu = region[gu_off : gu_off + 2 * p_max * 2 * I].view(torch.bfloat16).view(p_max, 2 * I)
+        if use_swap:
+            ops.linear_fp8_grouped_contiguous_swapab(hq, w13_fp8, sh, sw13, se, block, expected_m, out=gu)
+        else:
+            ops.linear_fp8_grouped_contiguous(hq, w13_fp8, sh, sw13, se, block, expected_m, out=gu)
+        dq, sd = ops.silu_chunk_mul_quantize_1x128_sorted_sm90(gu, fts)
+    dn = region[: 2 * p_max * H].view(torch.bfloat16).view(p_max, H)
+    if _sm90_fc2_swap(use_swap):
+        ops.linear_fp8_grouped_contiguous_swapab(dq, w2_fp8, sd, sw2, se, block, expected_m, out=dn)
+    else:
+        ops.linear_fp8_grouped_contiguous(dq, w2_fp8, sd, sw2, se, block, expected_m, out=dn)
+    return ops.moe_combine_sorted(dn, fts, topk_w)
