@@ -1226,9 +1226,9 @@ def make_peak_gemm_entry(
 # Sm100QuantizedOutGemm: Fused MXFP8 GEMM -> [bias] -> [erf-GELU] -> RN_bf16 -> MXFP8
 # =============================================================================
 class Sm100QuantizedOutGemm:
-    """1-SM (128x128) or 2-SM (256x128 c(2,1)) MXFP8 GEMM writing quantized output
-    (fp8_e4m3fn + SM100 1-D atom int32 scales) directly from TMEM using 2 epilogue
-    warpgroups (8 warps = 256 threads), zero-division UE8M0, and STG.E.128 stores.
+    """1-SM (128x{64,128}) or 2-SM (256x128 c(2,1)) MXFP8 GEMM writing quantized output
+    (fp8_e4m3fn + SM100 1-D atom int32 scales) directly from TMEM using 1 or 2 epilogue
+    warpgroups (4/8 warps), zero-division UE8M0, and STG.E.128 stores.
     100% bit-exact with fish-scales-ops 0.3.0 C++ cascade `linear_quantized`.
     """
 
@@ -1237,10 +1237,10 @@ class Sm100QuantizedOutGemm:
         mma_tiler_mn: Tuple[int, int] = (128, 128),
         cluster_shape_mn: Tuple[int, int] = (1, 1),
         mma_inst_tile_k: int = 4,
-        swizzle_size: int = 4,
+        swizzle_size: int = 1,
         enable_pdl: bool = True,
     ):
-        assert mma_tiler_mn in ((128, 128), (256, 128))
+        assert mma_tiler_mn in ((128, 64), (128, 128), (256, 128))
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = 32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
@@ -1252,11 +1252,17 @@ class Sm100QuantizedOutGemm:
         self.swizzle_size = int(swizzle_size)
         self.enable_pdl = bool(enable_pdl)
 
-        # 2 epilogue warpgroups (warps 0..7 = 256 threads) + MMA (8) + TMA (9)
-        self.epilogue_warp_id = (0, 1, 2, 3, 4, 5, 6, 7)
-        self.mma_warp_id = 8
-        self.tma_warp_id = 9
-        self.threads_per_cta = 32 * 10
+        self.num_epi_wg = 1 if mma_tiler_mn[1] == 64 else 2
+        if self.num_epi_wg == 1:
+            self.epilogue_warp_id = (0, 1, 2, 3)
+            self.mma_warp_id = 4
+            self.tma_warp_id = 5
+            self.threads_per_cta = 32 * 6
+        else:
+            self.epilogue_warp_id = (0, 1, 2, 3, 4, 5, 6, 7)
+            self.mma_warp_id = 8
+            self.tma_warp_id = 9
+            self.threads_per_cta = 32 * 10
 
         self.epilog_sync_bar_id = 1
         self.tmem_alloc_sync_bar_id = 2
@@ -1271,7 +1277,7 @@ class Sm100QuantizedOutGemm:
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
         self.mma_inst_shape_mn_sfb = (
             self.mma_inst_shape_mn[0] // (2 if self.use_2cta_instrs else 1),
-            128,
+            cute.round_up(self.mma_inst_shape_mn[1], 128),
         )
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype, self.a_major_mode, self.b_major_mode,
@@ -1330,7 +1336,7 @@ class Sm100QuantizedOutGemm:
             + cute.size_in_bytes(self.sf_dtype, sfa1)
             + cute.size_in_bytes(self.sf_dtype, sfb1)
         )
-        reserved = 4096 + 1024  # mbarriers + 128 f32 sBias + alignments
+        reserved = 4096 + self.cta_tile_shape_mnk[1] * 4 + 1024  # mbarriers + sBias + alignments
         self.num_ab_stage = (self.smem_capacity - reserved) // ab_bytes
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -1441,7 +1447,7 @@ class Sm100QuantizedOutGemm:
             acc_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
-            sBias: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 128], 16]
+            sBias: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.cta_tile_shape_mnk[1]], 16]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
@@ -1567,7 +1573,7 @@ class Sm100QuantizedOutGemm:
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
-        sBias = storage.sBias.get_tensor(cute.make_layout((128,)))
+        sBias = storage.sBias.get_tensor(cute.make_layout((self.cta_tile_shape_mnk[1],)))
 
         num_tma_producer = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         ab_pipeline = pipeline.PipelineTmaUmma.create(
@@ -1640,6 +1646,7 @@ class Sm100QuantizedOutGemm:
         gC_mnl = cute.local_tile(mC_mnl, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
         k_tile_cnt = cute.size(gA_mkl, mode=[3])
         num_kp = N >> Int32(7)
+        num_n_tiles = Int32(cute.size(gC_mnl, mode=[3]))
 
         thr_mma = tiled_mma.get_slice(block_in_cluster_coord_vmnk[0])
         thr_mma_sfb = tiled_mma_sfb.get_slice(block_in_cluster_coord_sfb_vmnk[0])
@@ -1692,12 +1699,15 @@ class Sm100QuantizedOutGemm:
             )
             while work_tile.is_valid_tile:
                 tc = work_tile.tile_idx
-                if Int32(tc[1]) < num_kp:
+                if Int32(tc[1]) < num_n_tiles:
                     mma_m = tc[0] // cute.size(tiled_mma.thr_id.shape)
                     tAgA_s = tAgA[(None, mma_m, None, tc[2])]
                     tBgB_s = tBgB[(None, tc[1], None, tc[2])]
                     tAgSFA_s = tAgSFA[(None, mma_m, None, tc[2])]
-                    tBgSFB_s = tBgSFB[(None, tc[1], None, tc[2])]
+                    slice_n = tc[1]
+                    if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
+                        slice_n = tc[1] // 2
+                    tBgSFB_s = tBgSFB[(None, slice_n, None, tc[2])]
                     ab_producer_state.reset_count()
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state) if ab_producer_state.count < k_tile_cnt else Boolean(1)
                     for _kb in cutlass.range(0, k_tile_cnt, 1, unroll=1):
@@ -1729,12 +1739,10 @@ class Sm100QuantizedOutGemm:
             sfb_tmem_ptr = cute.recast_ptr(
                 acc_tmem_ptr + self.num_accumulator_tmem_cols + self.num_sfa_tmem_cols, dtype=self.sf_dtype
             )
-            tCtSFB = cute.make_tensor(
-                sfb_tmem_ptr,
-                blockscaled_utils.make_tmem_layout_sfb(
-                    tiled_mma, self.mma_tiler, self.sf_vec_size, cute.slice_(sfb_smem_layout_staged, (None, None, None, 0))
-                ),
+            tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
+                tiled_mma, self.mma_tiler, self.sf_vec_size, cute.slice_(sfb_smem_layout_staged, (None, None, None, 0))
             )
+            tCtSFB = cute.make_tensor(sfb_tmem_ptr, tCtSFB_layout)
             tiled_copy_s2t_sfa, tCsSFA_s2t, tCtSFA_s2t = self._mainloop_s2t(sSFA, tCtSFA)
             tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t = self._mainloop_s2t(sSFB, tCtSFB)
 
@@ -1744,12 +1752,20 @@ class Sm100QuantizedOutGemm:
 
             while work_tile.is_valid_tile:
                 tc = work_tile.tile_idx
-                if Int32(tc[1]) < num_kp:
+                if Int32(tc[1]) < num_n_tiles:
                     tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
                     ab_consumer_state.reset_count()
                     peek = ab_pipeline.consumer_try_wait(ab_consumer_state) if (ab_consumer_state.count < k_tile_cnt and is_leader_cta) else Boolean(1)
                     if is_leader_cta:
                         acc_pipeline.producer_acquire(acc_producer_state)
+                    tCtSFB_mma = tCtSFB
+                    if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
+                        offset = (Int32(tc[1]) & Int32(1)) << Int32(1)
+                        shifted_ptr = cute.recast_ptr(
+                            acc_tmem_ptr + self.num_accumulator_tmem_cols + self.num_sfa_tmem_cols + offset,
+                            dtype=self.sf_dtype,
+                        )
+                        tCtSFB_mma = cute.make_tensor(shifted_ptr, tCtSFB_layout)
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                     for _kb in range(k_tile_cnt):
                         if is_leader_cta:
@@ -1759,7 +1775,7 @@ class Sm100QuantizedOutGemm:
                             cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t[s2t_stage], tCtSFB_s2t)
                             for kp in cutlass.range_constexpr(num_kphases):
                                 tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                                tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                                tiled_mma.set(tcgen05.Field.SFB, tCtSFB_mma[(None, None, kp)].iterator)
                                 cute.gemm(tiled_mma, tCtAcc, tCrA[(None, None, kp, ab_consumer_state.index)], tCrB[(None, None, kp, ab_consumer_state.index)], tCtAcc)
                                 tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                             ab_pipeline.consumer_release(ab_consumer_state)
@@ -1778,8 +1794,12 @@ class Sm100QuantizedOutGemm:
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
-            wg_id = Int32(tidx) >> Int32(7)  # 0 or 1
-            wg_tidx = Int32(tidx) & Int32(127)
+            if cutlass.const_expr(self.num_epi_wg == 1):
+                wg_id = Int32(0)
+                wg_tidx = Int32(tidx)
+            else:
+                wg_id = Int32(tidx) >> Int32(7)  # 0 or 1
+                wg_tidx = Int32(tidx) & Int32(127)
             tCgC_x = utils.gemm.sm100.transform_partitioned_tensor_layout(tCgC)
             tCtAcc_x = utils.gemm.sm100.transform_partitioned_tensor_layout(tCtAcc_base)
             tiled_copy_t2r, tTR_tAcc_all, tTR_rAcc = utils.gemm.sm100.epilogue_tmem_copy_and_partition(
@@ -1801,20 +1821,24 @@ class Sm100QuantizedOutGemm:
                 # tc[0] is the CTA's M-block index (each CTA owns 128 rows in both 1-SM & 2-SM!)
                 cta_m_tile = Int32(tc[0])
                 tile_n = Int32(tc[1])
-                # Skip phantom swizzle-padded N tiles (N % 512 != 0 -> swizzle=4 pads tile_n >= num_kp!)
-                if tile_n < num_kp:
+                if tile_n < num_n_tiles:
                     m_row = cta_m_tile * Int32(128) + wg_tidx
-                    col_base = tile_n * Int32(128)
+                    col_base = tile_n * Int32(self.cta_tile_shape_mnk[1])
 
-                    # Stage this WG's 64 disjoint bias columns into SMEM once per tile (normalizes -0.0 once!)
+                    # Stage this WG's disjoint 64 bias columns into SMEM once per tile (normalizes -0.0 once!)
                     if has_bias != Int32(0):
-                        if wg_tidx < Int32(64):
-                            c_wg = wg_id * Int32(64) + wg_tidx
-                            sBias[c_wg] = _fso_bias_term(mBias[col_base + c_wg].to(Float32))
-                        if wg_id == Int32(0):
+                        if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
+                            if wg_tidx < Int32(64):
+                                sBias[wg_tidx] = _fso_bias_term(mBias[col_base + wg_tidx].to(Float32))
                             cute.arch.barrier(barrier_id=self.wg0_bias_bar_id, number_of_threads=128)
                         else:
-                            cute.arch.barrier(barrier_id=self.wg1_bias_bar_id, number_of_threads=128)
+                            if wg_tidx < Int32(64):
+                                c_wg = wg_id * Int32(64) + wg_tidx
+                                sBias[c_wg] = _fso_bias_term(mBias[col_base + c_wg].to(Float32))
+                            if wg_id == Int32(0):
+                                cute.arch.barrier(barrier_id=self.wg0_bias_bar_id, number_of_threads=128)
+                            else:
+                                cute.arch.barrier(barrier_id=self.wg1_bias_bar_id, number_of_threads=128)
 
                     tTR_tAcc = cute.group_modes(
                         tTR_tAcc_all[(None, None, None, None, None, acc_consumer_state.index)], 3, 5
@@ -1822,14 +1846,13 @@ class Sm100QuantizedOutGemm:
                     acc_pipeline.consumer_wait(acc_consumer_state)
 
                     sub_start = wg_id * Int32(2)
-                    b_lo = Uint32(0)
-                    b_hi = Uint32(0)
+                    packed_sf = Uint32(0)
                     # Rolled loop (unroll=1): keeps f32x2 GELU+quantize body ~18 KB inside L1 I-cache!
                     for s_off in cutlass.range(0, 2, 1, unroll=1):
                         sub = sub_start + Int32(s_off)
                         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                         if s_off == Int32(1):
-                            # acc_pipeline's mbarrier waits for ALL 8 warps (WG0 + WG1) — zero extra cross-WG barrier!
+                            # acc_pipeline's mbarrier waits for all epilogue warps — zero extra cross-WG barrier!
                             cute.arch.fence_view_async_tmem_load()
                             with cute.arch.elect_one():
                                 acc_pipeline.consumer_release(acc_consumer_state)
@@ -1888,22 +1911,22 @@ class Sm100QuantizedOutGemm:
                             b_val = b_u32
                         else:
                             b_val = Uint32(0)
-                        if s_off == Int32(0):
-                            b_lo = b_val
-                        else:
-                            b_hi = b_val
+                        packed_sf = packed_sf | (b_val << Uint32(Int32(s_off) << Int32(3)))
 
-                    # Zero-SMEM, zero-cross-WG-barrier scale write: WG0 writes low u16 (b0|b1<<8), WG1 writes high u16 (b2|b3<<8)!
+                    # Zero-SMEM, zero-cross-WG-barrier, conflict-free u16 scale write (64-col half-atom or 128-col per-WG)!
                     if m_row < m_pad:
-                        sf_off = (
-                            (Int64(m_row >> Int32(7)) * Int64(num_kp) + Int64(tile_n)) * Int64(128)
-                            + Int64(((m_row & Int32(31)) << Int32(2)) + ((m_row >> Int32(5)) & Int32(3)))
-                        )
-                        mOutScale_u16[(sf_off << Int64(1)) + Int64(wg_id)] = cutlass.Uint16(
-                            b_lo | (b_hi << Uint32(8))
-                        )
+                        row_in_atom = Int64(((m_row & Int32(31)) << Int32(2)) + ((m_row >> Int32(5)) & Int32(3)))
+                        m_blk = Int64(m_row >> Int32(7)) * Int64(num_kp)
+                        if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
+                            sf_off = (m_blk + Int64(tile_n >> Int32(1))) * Int64(128) + row_in_atom
+                            mOutScale_u16[(sf_off << Int64(1)) + Int64(tile_n & Int32(1))] = cutlass.Uint16(packed_sf)
+                        else:
+                            sf_off = (m_blk + Int64(tile_n)) * Int64(128) + row_in_atom
+                            mOutScale_u16[(sf_off << Int64(1)) + Int64(wg_id)] = cutlass.Uint16(packed_sf)
                     if has_bias != Int32(0):
-                        if wg_id == Int32(0):
+                        if cutlass.const_expr(self.num_epi_wg == 1):
+                            cute.arch.barrier(barrier_id=self.wg0_bias_bar_id, number_of_threads=128)
+                        elif wg_id == Int32(0):
                             cute.arch.barrier(barrier_id=self.wg0_bias_bar_id, number_of_threads=128)
                         else:
                             cute.arch.barrier(barrier_id=self.wg1_bias_bar_id, number_of_threads=128)
@@ -1922,7 +1945,7 @@ def make_quant_out_entry(
     mma_tiler_mn: Tuple[int, int] = (128, 128),
     cluster_shape_mn: Tuple[int, int] = (1, 1),
     mma_inst_tile_k: int = 4,
-    swizzle_size: int = 4,
+    swizzle_size: int = 1,
     name: Optional[str] = None,
 ):
     gemm = Sm100QuantizedOutGemm(
@@ -1966,12 +1989,16 @@ def make_quant_out_entry(
 # =============================================================================
 sm100_peak_128x64_c1x1_id = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x64_c1x1_id")
 sm100_peak_128x64_c1x1_epi = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x64_c1x1_epi")
+sm100_peak_128x128_c1x1_id = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x128_c1x1_id")
+sm100_peak_128x128_c1x1_epi = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x128_c1x1_epi")
 sm100_peak_256x64_c2x1_id = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x64_c2x1_id")
 sm100_peak_256x64_c2x1_epi = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x64_c2x1_epi")
 sm100_peak_128x192_c1x1_id = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x192_c1x1_id")
 sm100_peak_128x192_c1x1_epi = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x192_c1x1_epi")
 sm100_peak_128x192_c2x1_id = make_peak_gemm_entry((128, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x192_c2x1_id")
 sm100_peak_128x192_c2x1_epi = make_peak_gemm_entry((128, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x192_c2x1_epi")
+sm100_peak_256x128_c2x1_st_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_c2x1_st_id")
+sm100_peak_256x128_c2x1_st_epi = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x128_c2x1_st_epi")
 sm100_peak_256x128_c2x1_clc_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x128_c2x1_clc_id")
 sm100_peak_256x128_c2x1_clc_epi = make_peak_gemm_entry((256, 128), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, with_epilogue=True, name="sm100_peak_256x128_c2x1_clc_epi")
 sm100_peak_256x256_c2x1_clc_sw4_id = make_peak_gemm_entry((256, 256), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x256_c2x1_clc_sw4_id")
@@ -1990,7 +2017,8 @@ sm100_peak_256x192_k256_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), mma_i
 sm100_peak_256x192_k256_c2x1_clc_sw1_id = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=True, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_k256_c2x1_clc_sw1_id")
 sm100_peak_256x192_k256_c2x1_epi = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x192_k256_c2x1_epi")
 sm100_peak_256x256_k256_c2x1_clc_sw4_id = make_peak_gemm_entry((256, 256), (2, 1), mma_inst_tile_k=8, use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x256_k256_c2x1_clc_sw4_id")
-sm100_qout_128x128_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=4, swizzle_size=4, name="sm100_qout_128x128_c1x1")
-sm100_qout_256x128_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=4, swizzle_size=4, name="sm100_qout_256x128_c2x1")
-sm100_qout_128x128_k256_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=8, swizzle_size=4, name="sm100_qout_128x128_k256_c1x1")
-sm100_qout_256x128_k256_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=8, swizzle_size=4, name="sm100_qout_256x128_k256_c2x1")
+sm100_qout_128x64_c1x1 = make_quant_out_entry((128, 64), (1, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_128x64_c1x1")
+sm100_qout_128x128_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_128x128_c1x1")
+sm100_qout_256x128_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_256x128_c2x1")
+sm100_qout_128x128_k256_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=8, swizzle_size=1, name="sm100_qout_128x128_k256_c1x1")
+sm100_qout_256x128_k256_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=8, swizzle_size=1, name="sm100_qout_256x128_k256_c2x1")

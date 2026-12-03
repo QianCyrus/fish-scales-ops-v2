@@ -691,10 +691,12 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
         )
         for nm in (
             "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi",
+            "sm100_peak_128x128_c1x1_id", "sm100_peak_128x128_c1x1_epi",
             "sm100_peak_256x64_c2x1_id", "sm100_peak_256x64_c2x1_epi",
             "sm100_peak_128x192_c1x1_id", "sm100_peak_128x192_c1x1_epi",
             "sm100_peak_128x192_c2x1_id", "sm100_peak_128x192_c2x1_epi",
             "sm100_peak_128x256_c1x1_id",
+            "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_epi",
             "sm100_peak_256x128_c2x1_clc_id", "sm100_peak_256x128_c2x1_clc_epi",
             "sm100_peak_256x128_k256_c2x1_clc_sw1_id", "sm100_peak_256x128_k256_c2x1_st_sw1_id",
             "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi",
@@ -708,7 +710,8 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_peak_256x256_c4x1_clc_sw8_id",
         )
     ),
-    # Fused 2-WG Quantized-Output MXFP8 GEMMs (linear_quantized, TileK=128 & TileK=256)
+    # Fused 1-WG / 2-WG Quantized-Output MXFP8 GEMMs (linear_quantized, TileK=128 & TileK=256)
+    _dense_spec("sm100_qout_128x64_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x64_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_128x128_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_256x128_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1", _sm100_qout_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_128x128_k256_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_k256_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
