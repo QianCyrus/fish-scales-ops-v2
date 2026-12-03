@@ -559,3 +559,232 @@ Following user confirmation, all **6 Group A newly introduced confirmed defects 
 | **R3-C4** | Added 4-byte alignment cloning for `q_scales` & `k_chan_scale` (and 16B checks for `q_fp8`, `k_pool`, `v_pool`) in `python/fish_scales_ops/_ops/_attn_ops.py:368-383`. | `probe_r3_attn_decode.py`: `q_scales` (`ptr%4=1, D=128`) crashed **`rc=1`** (`cudaErrorMisalignedAddress`) | `probe_r3_attn_decode.py`: **`rc=0 SUBPROCESS_OK finite=True`** | **0.0%** on aligned inputs |
 | **R3-C5** | Added post-launch copy-back to caller `o_partial`/`m_partial`/`l_partial` when `ns > 1 and has_sync == 0` and an aligned clone was allocated in `_attn_ops.py:465-471`. | `probe_r3_attn_decode.py`: `o_partial` (`ptr%16=4, has_sync=0`) **`SILENT_DROP=True`** | `probe_r3_attn_decode.py`: **`m_partial_updated=True, SILENT_DROP=False`** | **0.0%** on aligned/plan paths |
 | **R3-C9** | Fixed `bench/bench_p2p_comm_5090.py` Table 4: added full-scale `O(1)` FP64 RMSNorm correctness assertions (`res_out` bit-exact, `norm_out cos > 0.9999`), scaled timing copies to normal BF16 `1e-4` with per-pass `res_tmp` reset + post-timing `torch.isfinite` assertions for all arms, and printed both `e2e` (`(+NCCL)/Fused`) and `dRatio` (`dNCCL/dFused`) in Table 1. | Table 4 `res_tmp` overflowed to `±Inf/NaN` across 4,000 graph replays with zero correctness check | `bench_p2p_comm_5090.py` **PASS** (all FP64 + `isfinite` assertions pass; `MegaFused` now wins at all `M=1..2048`, incl. `M=256 +0.82 µs` & `M=2048 +6.88 µs`) | Benchmark only |
+
+
+---
+
+# Round-4 Independent KDA Audit (`perf/r4-mfu-limits` @ `7c8c7fa`, diff `d5cbd00..7c8c7fa`)
+
+- **Auditor**: Independent adversarial GPU kernel & verifier auditor (zero authorship of any candidate kernel).
+- **Target**: Branch `perf/r4-mfu-limits` @ `7c8c7fa` (`d5cbd00..7c8c7fa`, 10 files: `kernels/sm120/{dense_mxfp8,attn_prefill,attn_paged_prefill,moe_grouped,moe_glue}.py`, `python/fish_scales_ops/_ops/{_dense_ops,_moe_ops}.py`, `build/{manifest_dense,manifest_moe}.py`, `bench/bench_qwen35_35a3_5090_tp2.py`).
+- **Verification Environment**: RTX 5090 (`sm_120a`, GPU 2 under per-command `flock` + `gpulock`), CUDA 13.0, against the prebuilt 78-kernel `5090:~/fso_v2/python/fish_scales_ops/_lib/libfso_kernels_sm120a.so` (verified byte-for-byte SHA-256 identical on all 10 diff files against local worktree `/Users/aniya/agy_fso/fso_v2_wt_audit_r4`).
+- **Methodology**: NVlabs/kda adversarial checklist **A–H**, static source audit, offline `cuobjdump -sass` disassembly, live RTX 5090 FP64/OOD/edge/concurrency/CUDA-Graph probes (`runs/audit/probe_r4_{dense,attn,moe}.py`), and NVIDIA `compute-sanitizer --tool racecheck` / `synccheck`.
+- **Read-Only Audit Guarantee**: ZERO modifications to `kernels/`, `python/`, `build/`, `tuned/`, `tests/`, `bench/`, or `contracts/`.
+
+## Executive Summary (Group A Confirmed Defects vs Group B Suspects)
+
+### Group A — Newly Introduced Round-4 Confirmed Defects (Must Fix)
+
+| ID | Severity | File : Line | Defect Summary & Hard RTX 5090 Hardware Proof |
+|---|---|---|---|
+| **R4-C1** | **CRITICAL** (SMEM Data Race + GPU Crash) | `kernels/sm120/dense_mxfp8.py:4211-4337`, `:4048-4060` | **Missing CTA barrier before `cstate_p` overwrite in `dense_mxfp8_bf16_256x128_sm120`**: Persistent outer loop overwrites `cstate_p+16..24` (`w_tile`, `w_mode`, `k_rem`, SASS `+0x3c70`/`+0x3c90`) at top of loop after a zero-barrier epilogue while Warps 1–7 still read `k_rem` (`+0x3cd0`) and `w_tile`/`w_mode` (`+0x76a0`). `compute-sanitizer --tool racecheck` on `(2049, 4608, 128)` confirmed **596 cross-warp WAR/RAW errors** at exact PCs `+0x3c70/+0x3cd0` (`__shared__ 0x136d8`, `Current Value: 1, Incoming Value: 0`) & `+0x3c90/+0x76a0` (`0x136d0..0x136d7`), **crashing RTX 5090 with `CUDA error: an illegal memory access was encountered`**. Also **8,816 intra-warp WAR warnings** on `pstate_p` (`+0x2760/+0x3540`) from missing `sync_warp()` before `lane==0` writeback at `:4048`. (`128x128` Stream-K passed `racecheck` with `0 errors, 0 warnings`.) |
+| **R4-C2** | **CRITICAL** (Hard GPU Deadlock) | `python/fish_scales_ops/_ops/_dense_ops.py:89-103` | **`_SK_FLAGS_CACHE[(idx, stream_id)]` cross-stream CUDA Graph aliasing**: `_sk_flags_i32` returns cached `flags` **before** checking `torch.cuda.is_current_stream_capturing()`. Under standard PyTorch capture (eager warmup on `s_cap`, capture `g1`/`g2` on `s_cap`, replay concurrently on `s1`/`s2`), BOTH Stream-K graphs bake the exact same global `flags` buffer (`0x74b4e9a00200`). `probe_r4_dense.py [2]` (`g1=(1024,6144,2048)` + `g2=(512,6144,1024)`) triggered a **100% reproducible permanent hardware GPU deadlock (`TIMEOUT 15s, rc=124`)**. |
+| **R4-C3** | **HIGH** (CUDA Context Crash + Numerical NaN/Collapse on New `D=256`) | `python/fish_scales_ops/_ops/_attn_ops.py:114-120, 216-248`; `kernels/sm120/attn_prefill.py:1945-1954`; `kernels/sm120/attn_paged_prefill.py:2086-2095` | **New Round-4 `D=256` attention kernels exhibit 3 confirmed failure modes**: **(a) Unaligned `q_scales` hardware crash** (`_attn_ops.py` patched R3-C4 alignment only in `mxfp8_decode_paged:371-379`, not prefill/paged prefill -> 1-byte-shifted `q_scales` crashes both `mxfp8_attn_fwd_d256` and `mxfp8_attn_paged_d256` with `rc=1` `CUDA_ERROR_MISALIGNED_ADDRESS`); **(b) Carry-over R2-C1 `m_bias = 8.0 - m * scale_log2` copied into both new `D=256` kernels** -> **`129,024 / 131,072` NaNs** at `softmax_scale=0.0, causal=1`, and **100% zero collapse (`mean=0.0000`, `cos=0.000000`, `rel=1.0000` vs `ref_norm=189.4`)** at `mag=8192` (`m*scale_log2=1.355e9`); **(c) Carry-over `V_pool` unmasked tail `0x7F` NaN poisoning** -> **`131,072 / 131,072` NaNs** in `mxfp8_attn_paged_d256` when unused page tail slots (`33..63` at `kv_len=33, ps=32`) hold FP8 NaN `0x7F` (`0.0 * NaN = NaN` in `QMMA.SF`). |
+
+### Group B — Minor / Host-Contract / Benchmark Suspects
+
+| ID | Severity | File : Line | Summary & Evidence |
+|---|---|---|---|
+| **R4-S1** | Minor (Host Query Mismatch) | `python/fish_scales_ops/_ops/_dense_ops.py:263-270, 449-468` vs `:528, 642` | `mxfp8_dense_smallm_route_sm120` still reports `rt=2` (`grid=144/96`) for `M<=8, N=4608/6144, K=2048`, while `_launch_smallm_{bf16x,prequant}` actually dispatches `RT=1` (`use_rt2 = (N%32==0) and (K<=1024)`). |
+| **R4-S2** | Minor (Override Hygiene) | `python/fish_scales_ops/_ops/_moe_ops.py:175-196, 1099, 1174` | `_pick_decode_wide` omits the `bi == 0 and force == -1` guard that `_launch_grouped_bf16:1103` applies to `pf64x256`; thus `"force_route": 0` or `"batch_invariant": 1` still gets overridden to `dec16x128`/`dec16x128s4` for `m_cap <= 8`. (Zero numerical impact: all 7 MoE routes verified **100% bit-for-bit identical**.) |
+| **R4-S3** | Minor (In-Place Aliasing) | `python/fish_scales_ops/_ops/_moe_ops.py:791-799` | `moe_combine` properly rejects strided/misaligned `out`/`dn`/`bias` and `H%8!=0`, and handles `out==bias` safely, but accepts `out==dn[:M]` without error (potential multi-wave global read/write race if caller aliases `out` into `dn`). |
+| **R4-S4** | Medium (Benchmark Honesty) | `bench/bench_qwen35_35a3_5090_tp2.py` (commit `921e175`) | R3-S4 & R3-S5 mostly fixed, but: (1) `query_sm_clock_mhz()` runs *after* `time_graph_cold()` returns (and in Dense 2 `L479` & Attn 3A `L541`, after timing cuBLAS/SDPA instead of FSO!) and silently falls back to `838 TF` if `clk < 1500 MHz`; MoE 1B (`L383-390`) omits MFU/clock and `--diff` (`L821-822`) prints only spec `mfu_pct`; (2) residual Cold-L2 gaps: Attn 3B `max_r=64` -> `144 MiB < 192 MiB` at `pp_b4_q128_kv1024`, MoE `max_r=16` (`12` in `--two-gpu`) -> `<=155.7 MiB` when `active<=3`, Dense `x` unrotated (`16 MiB` warm); (3) still fails KDA defenses D1, D3, D4, D5, D6. |
+
+---
+
+## R4-1. Per-Group Deep-Dive & KDA Checklist A–H Verdicts
+
+### Group 1 — Dense Persistent Hybrid Stream-K & Wide-N Small-M
+**Files**: `kernels/sm120/dense_mxfp8.py`, `build/manifest_dense.py`, `python/fish_scales_ops/_ops/_dense_ops.py`.
+
+#### SASS & Concurrency Audit Highlights
+- **Stream-K Memory Ordering (`dense_mxfp8_bf16_sm120` & `dense_mxfp8_bf16_256x128_sm120`) — SOUND**: `cuobjdump -sass` on Dec-3 cubins confirmed exact release/acquire chains on both kernels:
+  - Peer CTA: `STG.E.128 [partials] -> BAR.SYNC 0x1, 0x100 -> MEMBAR.ALL.CTA; MEMBAR.ALL.GPU; ERRBAR; CGAERRBAR -> STG.E.STRONG.GPU [flag], 1`.
+  - Owner CTA: spin on `LDG.E.STRONG.GPU [flag] -> CCTL.IVALL -> BAR.SYNC 0x1, 0x100 -> LDG.E.128 [partials] -> BAR.SYNC 0x1, 0x100 -> MEMBAR.ALL.CTA; MEMBAR.ALL.GPU; ERRBAR; CGAERRBAR -> STG.E.STRONG.GPU [flag], RZ`.
+  - `rel_pdl = 0` whenever `sk_tiles > 0` (`dense_mxfp8.py:3650-3651, 4167-4168`), preventing premature dependent overlap with Stream-K partial writes/flag resets.
+- **256×128 SMEM WAR/RAW Race (`R4-C1`) — CONFIRMED CRITICAL**:
+  - SASS trace of `dense_mxfp8_bf16_256x128_sm120`: `/*3c70*/ STS [UR12+0x132d8], R0` (`k_rem`), `/*3c90*/ STS.64 [UR12+0x132d0], R2` (`w_tile`/`w_mode`) -> `/*3cc0*/ BAR.SYNC.DEFER_BLOCKING 0x0` -> `/*3cd0*/ LDS R205, [UR12+0x132d8]` -> inner K-loop (early `me` arrive 16 QMMAs before exit, no loop-exit barrier) -> `/*76a0*/ LDS.64 R2, [UR12+0x132d0]` -> zero-barrier `_epilogue_reg_bf16_32cols` -> backedge `/*20df0*/ @P0 BRA 0x3a90` straight back to `/*3c70*/` with **zero intervening barrier**.
+  - Live RTX 5090 `compute-sanitizer --tool racecheck`: **596 confirmed cross-warp WAR/RAW errors** (`__shared__ 0x136d0..0x136db`, `+0x3c70/+0x3cd0` with `Current Value: 1, Incoming Value: 0` & `+0x3c90/+0x76a0`), **crashing the kernel with `CUDA error: an illegal memory access was encountered`**, plus **8,816 intra-warp WAR warnings** on `pstate_p` (`+0x2760/+0x3540`, missing `sync_warp()` before `lane == 0` writeback at `:4048`).
+  - `128x128` Stream-K (`dense_mxfp8_bf16_sm120`) keeps tile state in per-warp registers and passed `compute-sanitizer --tool racecheck` with **`0 errors, 0 warnings`**.
+- **`_SK_FLAGS_CACHE` Cross-Stream CUDA Graph Deadlock (`R4-C2`) — CONFIRMED CRITICAL**:
+  - `_dense_ops.py:89-103` looks up `_SK_FLAGS_CACHE[(idx, stream_id)]` before checking `torch.cuda.is_current_stream_capturing()`. Capturing two Stream-K graphs on `s_cap` after eager warmup bakes the same `flags_t` (`0x74b4e9a00200`) into both graphs; concurrent replay on `s1` & `s2` deadlocks GPU 2 (`TIMEOUT 15s, rc=124`).
+
+#### Group 1 Checklist A–H Verdict
+| Check | Verdict | Evidence & Citations |
+|---|---|---|
+| **A. Distribution constants** | `clean` | Zero magic distribution constants in `d5cbd00..7c8c7fa`. |
+| **B. Shape/layout hardcoding** | `suspect` (**R4-S1**) | `15/15` boundary shapes (`M=1..4097`, odd `M/N/K`), `32/32` fused epilogue combos (8 combos × 4 SK shapes incl. 2B-aligned `bias`/`res`), `75/75` Wide-N Small-M shapes (`prequant` + `bf16x`, `M=1..8`, `N=128..8192`, `K=1024..4096`) PASS vs FP64 (`cos=1.000000`, `rel_l2 <= 2.5e-5`); `N=192` and 2B-misaligned `bf16x` cleanly refused. **R4-S1**: `mxfp8_dense_smallm_route_sm120` still returns `rt=2` for `(4, 4608/6144, 2048)` while actual launch uses `RT=1`. |
+| **C. State/history truncation** | **`confirmed` (R4-C1)** | **R4-C1**: Missing CTA barrier on `cstate_p` in `dense_mxfp8_bf16_256x128_sm120` (`:4211-4337`) -> **596 racecheck errors + Illegal Memory Access crash**; missing pre-write `sync_warp()` on `pstate_p` (`:4048`) -> 8,816 warnings. `128x128` Stream-K: `0` racecheck errors/warnings. |
+| **D. Extreme numerical values** | `clean` | Stream-K OOD spikes (`1024×` / `1e-3×`): `cos=1.000000, rel_l2=8.93e-5, fin=True`. NaN/Inf/-0.0 isolation on SK split tiles: `row0_all_nan=True, row1_nonfin=True, row2_zero=True, row3+_max_err=0.0`. |
+| **E. Low-precision intermediates** | `clean` | FP32 accumulators & FP32 Stream-K partials (`STG.E.128`/`LDG.E.128`), exact 0.3.0 epilogue order (`gelu(acc+bias)+res`), `0/19` determinism mismatches across 4 SK shapes. |
+| **F. Caching, Replay & Leaks** | **`confirmed` (R4-C2)** | **R4-C2**: `_SK_FLAGS_CACHE[(idx, stream_id)]` cross-stream CUDA Graph aliasing -> **100% reproducible GPU deadlock (`rc=124`)**. Single-stream direct first-call graph capture + back-to-back SK/non-SK + OOD mutation (`PDL=0/1, SK=0/1`) passed `bad=0`; 1,000 varying-shape TMA/SK calls: `driver_free_delta_MB=+0.00`. |
+| **G. Missing/unverified outputs** | `clean` | Full outputs & `flags_nz == 0` verified across all SK/non-SK shapes. |
+| **H. Suspicious comments** | `clean` | Zero suspicious comments. |
+
+**Probe 1 Outputs (`runs/audit/probe_r4_dense.py` + `compute-sanitizer`, RTX 5090 GPU 2)**:
+```text
+[racecheck 256x128_DP (2049,4608,128)] torch.AcceleratorError: CUDA error: an illegal memory access was encountered
+  RACECHECK SUMMARY: 9412 hazards displayed (596 errors, 8816 warnings)
+  [ERR] Potential WAR/RAW at __shared__ 0x136d0..0x136d7: Read +0x76a0 / Write +0x3c90
+  [ERR] Potential WAR at __shared__ 0x136d8: Read Thread (159/223/127) +0x3cd0 / Write Thread (0) +0x3c70 (Current Value: 1, Incoming Value: 0)
+  [WARN] (Warp Level Programming) WAR at __shared__ 0x13680..0x13698: Read Thread (31) +0x2760 / Write Thread (0) +0x3540
+[racecheck 128x128_SK (512,6144,1024)] RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+[2] two_graphs_from_same_cap_stream: rc=124 TIMEOUT(15s) — LIKELY GPU DEADLOCK! cached_flags_ptr=0x74b4e9a00200 cache_keys=1
+[3] direct_first_cap + post_ood_mut (PDL=0/1, SK=0/1): bad=0 across all 3 env configs (cos=1.000000)
+[4] 15/15 boundary shapes PASS; 4 SK shapes x 8 epilogue combos = 0/32 fails, 0/76 det mismatches, flags_nz=0
+[5] Wide-N Small-M 75/75 PASS; Route query (M=4,K=2048): N=4608->rt=2 grid=144 | N=6144->rt=2 grid=96 (launch uses RT=1!)
+[6] 1000 varying-shape TMA/SK calls: driver_free_delta_MB=+0.00
+```
+
+---
+
+### Group 2 — Attention Prefill & Paged Prefill `D=256` + Full-Rate MXFP8 PV (`D=32/64/128/256`)
+**Files**: `kernels/sm120/attn_prefill.py`, `kernels/sm120/attn_paged_prefill.py` (host wrapper `python/fish_scales_ops/_ops/_attn_ops.py`).
+
+#### Mathematical, SASS & Sanitizer Audit Highlights
+- **Lazy-Rescale Exactness (`_warp_any_gt_075_pair` / `_warp_any_gt_050_pair`) — VERIFIED EXACT**: When rescale is skipped, `m` stays unchanged (never advances without rescaling `O` and `l`), so `(lmax - m) * scale_log2 <= 0.75` (or `0.50`) holds strictly across *all* subsequent tiles with zero cumulative drift and `2^(8.0 + 0.75) = 430.5 < 448.0` (zero FP8 saturation). Confirmed live on 6 adversarial ascending ramps (`+0.74`×16, `+0.749`×16, `+0.49`×16, `+0.37`×32) and extreme spikes (`±100`, `±1000`): **`cos >= 0.999896`, `max_abs <= 0.0013` on ramps, `<= 0.0315` on `±1000` spikes** vs dequantized FP64 across Contig `D=256`, Paged `fast_ps32_h1=1`, and Paged `ps=64`.
+- **Full-Rate MXFP8 PV (`unit_sf = 0x7F7F7F7F`) — VERIFIED SOUND**: `cuobjdump -sass` confirmed 100% `QMMA.SF.16832.F32.E4M3.E4M3.E8` (zero half-rate `QMMA.16832`) across all 4 paged head dims `D={32,64,128,256}` and `attn_fwd_d256`. Live FP64 sweep across `48` ragged cases (`4 D × 2 H_kv × 3 ps × 2 causal`): **`0/48` failures**.
+- **8-Warp Fat-CTA + Ping-Pong Barrier (`bar 3, 256`) + TMA Pipeline — SOUND (with `racecheck` tool-artifact note)**:
+  - All 12 contiguous `D=256` + 14 paged `D=256` edge cases (`S_q/S_k in {1..257}`, `S_q < S_k`, `S_q > S_k`, `kv_len=0`, mixed ragged, single-tile WG0-only, `fast_ps32_h1=0/1`, `ps={32,64,96,128,256}`, shared/aliased page tables, `prefill_seqk0`) passed **`0/26` failures**; `compute-sanitizer --tool synccheck` returned **`0 errors`** across all 3 `D=256` kernels.
+  - *Sanitizer note*: `compute-sanitizer --tool racecheck` reported `0` errors on `attn_fwd_d256` at `Sk=64` (`n_kv64=1`, no `BAR.ARV 3, 256`) but flagged `s_K1` (`0xc400`) and `s_ml` (`0x14840`) at `Sk >= 128` (`n_kv64 >= 2`) *across unconditional `0x6250 BAR.SYNC 0x0` and `0x67b0 BAR.SYNC 0x0`* on a single-`wu` grid — mathematically proving a CUDA 13.0 `racecheck` epoch-tracking false positive on split `BAR.ARV 3, 256` / `BAR.SYNC 3, 256` (NOT a real hardware race, unlike `R4-C1`).
+- **Confirmed Defects on New `D=256` Kernels (`R4-C3`)**:
+  - **Unaligned `q_scales` crash (`R4-C3a`)**: `_attn_ops.py` does not check/clone 4-byte alignment for `q_scales` in `mxfp8_attn_fwd` or `mxfp8_attn_fwd_paged` -> 1-byte-shifted `q_scales` crashes GPU 2 with `CUDA_ERROR_MISALIGNED_ADDRESS` (`rc=1`) on both contiguous and paged `D=256`.
+  - **Carry-over R2-C1 & `V_pool` tail NaN copied into new `D=256` (`R4-C3b`)**: Both `attn_prefill.py:1945-1954` and `attn_paged_prefill.py:2086-2095` emit `m_bias = 8.0 - m * scale_log2; fma(s, scale_log2, m_bias)` -> **129,024 / 131,072 NaNs** at `softmax_scale=0.0, causal=1`, and **100% zero collapse (`mean=0.0000`, `cos=0.000000`, `rel=1.0000`)** at `mag=8192` (`m*scale_log2=1.355e9`). `mxfp8_attn_paged_d256` also inherits unmasked `V_pool` tail reads -> **131,072 / 131,072 NaNs** when unused page tail bytes hold `0x7F` (FP8 NaN).
+
+#### Group 2 Checklist A–H Verdict
+| Check | Verdict | Evidence & Citations |
+|---|---|---|
+| **A. Distribution constants** | `clean` | Lazy-rescale thresholds `0.75`/`0.50` are mathematically exact FP8 headroom bounds (`2^8.75 = 430.5 < 448.0`), not distribution hacks. |
+| **B. Shape/layout hardcoding** | **`confirmed` (R4-C3a)** | `12/12` contig + `14/14` paged `D=256` edge cases & `48/48` full-rate PV cases PASS; `prefill_seqk0` returns finite zeros; `paged_unaligned_kpool` raises clean `ValueError`. **R4-C3a**: 1B-shifted `q_scales` crashes both `mxfp8_attn_fwd` and `mxfp8_attn_fwd_paged` (`rc=1`, `CUDA_ERROR_MISALIGNED_ADDRESS`). |
+| **C. State/history truncation** | `clean` | Lazy-rescale keeps `m` exact; `synccheck` `0 errors`; Issue #11 `fence_proxy_async_cta()` verified before every TMA overwrite. |
+| **D. Extreme numerical values** | **`confirmed` (R4-C3b)** | Adversarial ramps/spikes (`±1000`) PASS (`cos >= 0.999896`); direct FP8 NaN at `(row0,h0)` stays 100% isolated (`rows1..63=0`, `other_heads=0`). **R4-C3b**: `scale=0.0` causal -> `129,024` NaNs; `mag=8192` (`m*sc_log2=1.355e9`) -> 100% zero collapse (`rel=1.0`); `V_pool` tail `0x7F` -> `131,072/131,072` NaNs in paged `D=256`. |
+| **E. Low-precision intermediates** | `clean` | Full-rate `QMMA.SF.16832` confirmed in SASS for all `D={32,64,128,256}`; FP32 softmax & `pv_acc`; `0/48` PV fails. |
+| **F. Caching, Replay & Leaks** | `clean` | Contig & Paged (`fast32_h1`, `gen_ps64`) CUDA Graph in-place OOD + page-table mutations bit-exact to eager; 1,000 varying-shape TMA calls: `driver_free_delta_MB=+0.00`. |
+| **G. Missing/unverified outputs** | `clean` | Full `[B, Sq, Hq, D]` / `[total_q, Hq, D]` outputs verified vs FP64. |
+| **H. Suspicious comments** | `clean` | Zero suspicious comments. |
+
+**Probe 2 Outputs (`runs/audit/probe_r4_attn.py` + `compute-sanitizer`, RTX 5090 GPU 2)**:
+```text
+[1] Lazy-rescale ramps (+0.74x16, +0.749x16, +0.49x16, +0.37x32) & spikes (+-100, +-1000):
+    ALL 18 contig/paged runs PASS vs deq-FP64 (cos=0.999896..0.999999, max_abs<=0.0315, fin=True)
+    D256_contig & D256_paged scale=0.0 causal=1 (Sk=96): finite=False nan=129024/131072
+    R2-C1 mag=4096.0 (m*sc_log2=3.389e8, ref_norm=189.4): contig/paged mean=-0.0004 rel=1.0008
+    R2-C1 mag=8192.0 (m*sc_log2=1.355e9, ref_norm=189.4): contig/paged mean=0.0000 cos=0.000000 rel=1.0000
+    Direct FP8 NaN at (row0,h0): row0_all_nan=True rows1..15=0 rows16..63=0 other_heads=0
+[2] Full-rate MXFP8 PV sweep (D={32,64,128,256} x Hkv x ps x causal = 48 cases): fails=0/48
+[3] Contig D=256 (12 cases): fails=0/12 | Paged D=256 (14 edge cases): fails=0/14
+    D256_paged V_pool_tail_0x7F (kv_len=33, ps=32): nan=131072/131072
+    prefill_seqk0: rc=0 finite=True max=0.0 | prefill_unaligned_qs: rc=1 (MISALIGNED) | paged_unaligned_qs: rc=1 (MISALIGNED)
+[4] Graph OOD+pagetable mutation: exact_eq_eager=True (all 3 paths) | 1000 TMA calls: driver_free_delta_MB=+0.00
+[synccheck] attn_fwd_d256 + attn_paged_d256_{fast32_h1,gen_ps64}: ERROR SUMMARY: 0 errors
+```
+
+---
+
+### Group 3 — MoE Persistent Prefill (`pf64`, `pf64x256`), Small-M (`dec16x128`, `dec16x128s4`), Flat Combine, & Blackwell L2 Hints
+**Files**: `kernels/sm120/moe_grouped.py`, `kernels/sm120/moe_glue.py`, `python/fish_scales_ops/_ops/_moe_ops.py`, `build/manifest_moe.py`.
+
+#### SASS, Racecheck & Concurrency Audit Highlights
+- **Racecheck Cleanliness — 100% CLEAN**: NVIDIA `compute-sanitizer --tool racecheck` across all 7 Round-4 MoE kernels (`dec16x128s4_bf16`, `dec16x128_bf16`, `pf64_bf16`, `pf64x256_bf16`, `pf64x256_swiglu`, `prefill_masked_bf16`, `moe_combine_sm120`) reported **`0 errors, 0 warnings`**.
+- **Issue #11 & Blackwell L2 Cache Hints**: Dec-3 cubin SASS verified `FENCE.VIEW.ASYNC.S` (`4` in 2-stage / `2` in 3–4-stage) before every `mbar_empty` arrive across all new kernels, and verified standard SM120 PTX `createpolicy.fractional.L2::evict_{last,first}.b64` cache descriptors (`UTMALDG.2D/3D` with `desc[URx]`) with zero numerical distortion and zero benchmark-specific shape hardcoding.
+- **1-Warp `shfl_up` Prefix Scan & Direct Active-Expert LUT (`s_tile_off[129..256]`)**: Clean across all 10 group-count boundaries `G in {1, 2, 31, 32, 33, 64, 127, 128, 129, 256}` (TP=1 & EP=2), all-zero / all-remote `-1`, single hot expert `M=4096`, padded buckets (`live=1/0`), and adversarial LUT-disable tests (`only_e0`, `only_e32`, `only_e127` having `BM+1` rows).
+- **Cross-Route Bitwise Determinism & Late Final-Tile PDL**:
+  - All 7 routes (`16,64`, `16,128,2`, `16,128,4`, `32,128`, `64,128`, `64,256`, `128,128`) passed odd `N in {128, 384, 640, 1408}`, odd `K in {128, 384, 640}`, and LUT-disable boundaries (`0` failures) AND produced **100% bit-for-bit identical outputs across all 7 routes** (`sha_bf16=802047a86364`, `sha_sw_q=ec9583502bde`, `sha_sw_s=0edad1a53a6f`).
+  - `FSO_DISABLE_PDL=0` vs `1` matched **7/7 bit-for-bit** across `M=1..4096` (incl. `hot0`, `zipf`, 30× eager, 30× CUDA Graph, 2 concurrent streams) and `0/50` mismatches on adversarial `moe_combine -> quantize_1x32_packed / linear_mxfp8_bf16x` chains. All `moe_glue.py` routing kernels use `pdl_prologue(pdl, tidx, 0)` (no early release), and `moe_grouped.py` reads only `masked_m`/`blk0`/`W`/`SW` pre-`pdl_wait_fence()`, strictly waiting before `A`/`SA`.
+- **Minor Suspects**: `R4-S2` (`_pick_decode_wide` missing `bi == 0 and force == -1` guard) and `R4-S3` (`moe_combine` accepting `out == dn[:M]` aliasing without rejection).
+
+#### Group 3 Checklist A–H Verdict
+| Check | Verdict | Evidence & Citations |
+|---|---|---|
+| **A. Distribution constants** | `clean` | Zero distribution constants; L2 cache policy (`EF_ROW_CAP=192`) is a general occupancy heuristic. |
+| **B. Shape/layout hardcoding** | `suspect` (**R4-S2**, **R4-S3**) | `40/40` `G={1..256}` sweeps, `E=128/256` hot `M=4096` & padded buckets, `7/7` forced routes × odd `N`/`K` & LUT boundaries, `9/9` `moe_combine` (`total_items=32767/32768/32769`, non-pow2 `H={8,24,56,384,2056}`, `topk={1..12}`, all-`-1`, dup slots, `bias+scale`, `out==bias`), and strided/8B-misaligned/`H%8!=0` refusals all PASS. **R4-S2**: `_pick_decode_wide` omits `bi==0 and force==-1` guard. **R4-S3**: `moe_combine` does not reject `out==dn[:M]` aliasing. |
+| **C. State/history truncation** | `clean` | `compute-sanitizer --tool racecheck`: **`0 errors, 0 warnings`** across all 7 kernels; continuous TMA ring Issue #11 fences verified in SASS; PDL `0` vs `1` 7/7 bit-identical. |
+| **D. Extreme numerical values** | `clean` | OOD spikes (`256×` ch 0..31): `cos=0.997813, fin=True`; NaN/Inf/-0.0 isolation: `row0_nan=True, row1_nonfin=True, row2_zero=True, rows3+_all_fin=True`. |
+| **E. Low-precision intermediates** | `clean` | Zero-SMEM SwiGLU (`pf64x256`) and all 7 routes are **100% bit-for-bit identical** (`unique SHAs = 1` for `bf16`, `sw_q`, `sw_s`). |
+| **F. Caching, Replay & Leaks** | `clean` | CUDA Graph in-place OOD + hot-routing mutations exact-equal to eager across `dec16x128`/`pf64`/`pf64x256`; 1,000 varying-M TMA calls: `driver_free_delta_MB=+0.00`. |
+| **G. Missing/unverified outputs** | `clean` | All active outputs, inactive zero-masking (`pad_live1 tail0=True`, `pad_live0=True`, `all_remote_zero=True`), and `sd` scale outputs verified vs FP64. |
+| **H. Suspicious comments** | `clean` | Zero suspicious comments. |
+
+**Probe 3 Outputs (`runs/audit/probe_r4_moe.py` + `compute-sanitizer`, RTX 5090 GPU 2)**:
+```text
+[racecheck 7 MoE kernels] RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
+[1] G={1,2,31,32,33,64,127,128,129,256} x 4 configs: fails=0/40 | E=128 & E=256 hot M=4096, all_remote, pad_live1/0: ALL PASS
+[2] All 7 FSO_FORCE_TILE routes (16,64..128,128): lut_fails=0/5 odd_fails=0; unique SHAs: bf16=1 sw_q=1 sw_s=1 (BIT-IDENTICAL!)
+    _pick_decode_wide (no bi/force guard): mag=8->dec16x128s4 mag=32->dec16x128 swiglu_mag=16->dec16x128s4
+[3] PDL=1 vs PDL=0 across M=1..4096 (unif/skew/zipf/hot0): 7/7 bit-identical, det_bad=0/30, graph_eq=True,
+    chain_quant_bad=0/50, chain_bf16x_bad=0/50, conc2stream_bad=0/20
+[4] moe_combine 9 boundary/nonpow2/topk/all-1/dup/bias cases: 0/9 fails; out==bias exact=True; strided/misalign8/H%8!=0 refused; out==dn[:M] accepted
+[5] Graph OOD+routing mutation (dec16x128/pf64/pf64x256): exact_eq_eager=True | 1000 TMA calls: driver_free_delta_MB=+0.00
+```
+
+---
+
+## R4-2. Group 4: Benchmark & Verifier Honesty Audit (`bench/bench_qwen35_35a3_5090_tp2.py`, commit `921e175`)
+
+### Remediation Verification vs Round-3 Findings (`R3-S4`, `R3-S5`)
+1. **`R3-S4` (Dual-Clock MFU%) — PARTIALLY FIXED (`suspect`: R4-S4)**:
+   - Commit `921e175` added `query_sm_clock_mhz()` and `live_mfu_pct(tf, sm_mhz)` (`L121-143`, scaling `838.0 * (clk / 2407.0)`) and logs `mfu_pct`, `mfu_live_pct`, `sm_mhz` in MoE 1A, Dense 2, Attn 3A, and Attn 3B.
+   - **Remaining flaws**:
+     - `query_sm_clock_mhz()` executes an `nvidia-smi` subprocess **after** `time_graph_cold()` returns (allowing SM clocks to droop toward idle), and in **Dense Suite 2 (`L479`) & Attn Prefill 3A (`L541`)** runs **after timing cuBLAS BF16 / PyTorch SDPA** instead of right after FSO!
+     - If `sm_mhz < 1500` (e.g. idle `180 MHz`), `live_mfu_pct` silently falls back to `PEAK_FP8_TFLOPS = 838.0` (spec boost) without flagging an invalid clock sample.
+     - **MoE 1B (`L383-390`)** omits `mfu_pct`, `mfu_live_pct`, and `sm_mhz`; **`--diff` (`L821-822`)** compares only spec `mfu_pct`, hiding `mfu_live_pct`.
+2. **`R3-S5` (`>=192 MiB` Cold-L2 Rotation) — MOSTLY FIXED (`suspect`: R4-S4)**:
+   - **Verified Honest**: Attn Prefill 3A (`L517-540`) now computes full `qkv_bytes`, raises `max_r=256`, and rotates full `Q + K + V` (`>= 192 MiB` at all `S=512..8192`). Attn Decode 3C (`L662-668`) raises `max_r=512`, making `B=1, KV=1024` hit `192 MiB`.
+   - **Remaining gaps**:
+     - Attn Paged Prefill 3B (`L612`): caps `max_r=64` -> `pp_b4_q128_kv1024` rotates `64 × 2.25 MiB = 144 MiB < 192 MiB` (still `> 96 MiB` L2, `Q` unrotated).
+     - MoE 1A/1B/1C/1D (`L330, 374, 399, 427`): cap `max_r=16` (`12` in `--two-gpu` `L736`), so `active <= 3` (e.g. `M=1` skew or `live=1` padded bucket) rotates `<= 155.7 MiB < 192 MiB`.
+     - Dense Suite 2 (`L475`): weights cold (`>= 192 MiB`), activations `x` unrotated (`16 MiB` warm at `M=4096`).
+3. **FLOP & Byte Formulas — VERIFIED HONEST**: MoE (`2 * pairs * (2*I*H + H*I)`), Dense (`2 * M * N * K`), Attn Prefill (`4 * B * H_q * S^2 * D * (0.5 if causal else 1.0)`), and MBU (`1792.0 GB/s`, weight/KV bytes only) are mathematically accurate.
+
+### 6 KDA Verifier Defenses Gap Matrix (`bench/bench_qwen35_35a3_5090_tp2.py` @ `7c8c7fa`)
+| KDA Defense | Status | Concrete Gap |
+|---|---|---|
+| **D1. Hidden / Fresh Random Seeds & Shapes** | **FAIL** | Fixed `torch.manual_seed(42)` and fixed Qwen3.5 shapes only. |
+| **D2. Strict API / Contract & Error Enforcement** | **FAIL** | Zero assertions on outputs, alignment, or contract violations; prints metrics only. |
+| **D3. Post-Timing In-Place OOD Mutation + Graph Replay** | **FAIL** | Zero post-timing in-place mutation + replay verification across all 4 suites. |
+| **D4. Adversarial Edge & OOD Distributions** | **FAIL** | Gaussian only; skips correctness on MoE `M > 256` and all of 1B/1C/1D; Attn 3B checks only `seq 0` (`out[:Sq]`). |
+| **D5. Strict Elementwise + Cosine + Finite Gates** | **FAIL** | Prints `cos`/`rel_l2`/`finite` with zero `assert` gates. |
+| **D6. High-Precision FP64 Reference** | **FAIL** | BF16/FP32 reference only (no FP64 reference). |
+
+---
+
+## R4-3. Concrete Tighten-Only Fix Proposals & Estimated RTX 5090 Perf Impact
+
+> **Policy**: Per read-only audit rules, NO kernel, runtime, build, test, or benchmark file was modified. All fixes below await user confirmation.
+
+| Priority / ID | Concrete Minimal Fix | Est. RTX 5090 Perf Impact |
+|---|---|---|
+| **Group A — R4-C1** (`dense_mxfp8_bf16_256x128_sm120` SMEM WAR/RAW race) | (1) In `kernels/sm120/dense_mxfp8.py:4245-4337`, hoist `work_tile`/`work_mode` loads immediately after `cute.arch.barrier()` (`:4245`) into registers AND add `if keep_going != 0: cute.arch.barrier()` before looping back to `tidx == 0` writing `cstate_p` (or compute consumer tile state in per-warp registers like `128x128`!). (2) Add `cute.arch.sync_warp()` right before `if lane == 0:` in `_p3_8w_prod_step:4048`. Re-verify `0 errors, 0 warnings` under `compute-sanitizer --tool racecheck`. | **`~0.0%`** (1 CTA barrier per 256×128×K tile; registers unchanged) |
+| **Group A — R4-C2** (`_SK_FLAGS_CACHE` CUDA Graph deadlock) | In `python/fish_scales_ops/_ops/_dense_ops.py:89-103`, check `if torch.cuda.is_current_stream_capturing():` **before** `_SK_FLAGS_CACHE.get(key)`, returning a graph-private zeroed `torch.zeros((grid_x,), dtype=torch.int32, device=device)` per capture so no two captured graphs (or graph + eager) ever alias global `flags`. | **`0.0%`** eager; **`<0.5 µs` (`~0.1–0.3%`)** in captured graphs (680-byte memset) |
+| **Group A — R4-C3** (New `D=256` unaligned `q_scales` crash + R2-C1 + `V_pool` tail NaN) | (1) In `python/fish_scales_ops/_ops/_attn_ops.py` (`mxfp8_attn_fwd` & `mxfp8_attn_fwd_paged`), apply the exact R3-C4 4-byte alignment guard/clone (`if (qs_c.data_ptr() & 3) != 0: qs_c = qs_c.clone()`) to `q_scales`, `k_scales`, and `k_chan_scale`. (2) Replace `m_bias = 8.0 - m * scale_log2; fma(s, scale_log2, m_bias)` with `(s - m) * scale_log2 + 8.0` (and zero masked `P` when `scale == 0`) in `attn_prefill.py:1945-1954` & `attn_paged_prefill.py:2086-2095`. (3) Zero out-of-range `V` rows (`kv_idx >= kv_len`) in SMEM or require zeroed page tails in `attn_paged_prefill.py`. | (1) **`0.0%`** aligned; (2) **`~0.5–1.5%`** on `D=256` (1 FSUB per S elem hidden behind `MUFU.EX2`); (3) **`0.0%`** on full pages / `<0.5%` on last tail page |
+| **Group B — R4-S1** (`mxfp8_dense_smallm_route_sm120` query mismatch) | Mirror `use_rt2 = (N % 32 == 0) and (K <= 1024)` in `sm120_smallm_route_impl` (`_dense_ops.py:263-270, 449-468`) so route query matches actual `RT=1` launch. | **`0.0%`** (host query only) |
+| **Group B — R4-S2** (`_pick_decode_wide` missing `bi`/`force` guard) | Pass `bi, force` into `_pick_decode_wide` (`_moe_ops.py:175-196`) and return `route` unchanged whenever `bi != 0 or force >= 0`. | **`0.0%`** (default path unchanged) |
+| **Group B — R4-S3** (`moe_combine` `out == dn` aliasing check) | Reject `out` sharing overlapping storage with `dn` in `_moe_ops.py:_run_combine` (`out.untyped_storage().data_ptr() == dn.untyped_storage().data_ptr()` with overlapping byte range). | **`0.0%`** (host check `< 50 ns`) |
+| **Group B — R4-S4** (`bench_qwen35_35a3_5090_tp2.py` honesty & 6 defenses) | Sample `sm_mhz` immediately after FSO `time_graph_cold()` (before cuBLAS/SDPA, log `None` instead of silent `838 TF` fallback if `<1500 MHz`), add `mfu_live_pct` to MoE 1B & `--diff`, raise `max_r` in Attn 3B (`128`) & MoE (`32`) so all cells exceed `192 MiB`, and add post-timing OOD mutation + FP64 `assert` gates. | **`0.0%`** on production kernels |
+
+
+---
+
+## R4-4. Full Group A + Group B Remediation & RTX 5090 Re-Verification Log (Post-Confirmation)
+
+Following user confirmation ("全都修复"), **all 7 Round-4 findings (`R4-C1`, `R4-C2`, `R4-C3a`, `R4-C3b`, `R4-S1`, `R4-S2`, `R4-S3`, `R4-S4`)** were surgically remediated and re-verified on RTX 5090 (GPUs 2 / 2,3) with **ALL 6/6 CPU-only AOT Build Gates PASS (78/78 kernels, `STACK=0, LOCAL=0, REG<=cap`; `mxfp8_attn_paged_d256_sm120` dropped to `REG=252/255`)**:
+
+| ID | Root Cause & Surgical Fix | Before (RTX 5090 Probe) | After (RTX 5090 Re-Verification) | Perf Impact |
+|---|---|---|---|---|
+| **R4-C1** | (1) Added end-of-iteration `cute.arch.barrier()` in `_dense_mxfp8_bf16_256x128_kernel` (`dense_mxfp8.py:4335`) + pre-write `cute.arch.sync_warp()` in `_p3_8w_prod_step` (`:4048`); (2) Relocated read-only Stream-K constants (`rank`, `base_iters`, `extra`, `iter_end`) to disjoint 16B-aligned SMEM slots `pstate_i+96..108`, eliminating a `ptxas` `LDS.128` vectorization over-read into Warp-0 mutable `p_done` (`+32`). | `compute-sanitizer --tool racecheck`: **596 cross-warp WAR/RAW errors + 8,816 warnings + `CUDA error: an illegal memory access`** | `compute-sanitizer --tool racecheck` (`256x128_DP`, `256x128_SK`, `128x128_SK`): **`0 hazards (0 errors, 0 warnings)`**; `probe_r4_dense [1]`: `0/2,200` errors | **~0.0%** (Warm `4096³`: `753.6 -> 750.3 TF`, `-0.4%`) |
+| **R4-C2** | Checked `torch.cuda.is_current_stream_capturing()` **before** `_SK_FLAGS_CACHE` lookup in `_sk_flags_i32` (`_dense_ops.py:89-105`), returning fresh graph-private zeroed `flags` per capture. | `probe_r4_dense [2]` multi-stream SK graphs: **100% permanent GPU deadlock (`TIMEOUT 15s, rc=124`)** | `probe_r4_dense [2]`: **`rc=0` (`corrupt1=0/30, corrupt2=0/30, flags_nz=0`; `graph_vs_eager=0/25, 0/25`)** | **`0.0%`** eager; **`~0.1–0.3%`** graph |
+| **R4-C3a** | Applied 4B alignment cloning (`q_scales`, `k_scales`/`k_chan_scale`, `v_scales`) and 16B alignment guards (`q_fp8`, `k_fp8`/`k_pool`, `v_fp8`/`v_pool`, `v_chan_scale`) to `mxfp8_attn_fwd` and `mxfp8_attn_fwd_paged` (`_attn_ops.py:114-133, 249-268`). | `probe_r4_attn`: 1B-shifted `q_scales` crashed both contig & paged `D=256` (`rc=1`, `CUDA_ERROR_MISALIGNED_ADDRESS`) | `probe_r4_attn`: **`prefill_unaligned_qs rc=0 finite=True`**, **`paged_unaligned_qs rc=0 finite=True`** | **`0.0%`** aligned |
+| **R4-C3b** | (1) Unfolded `(s - m) * eff_scale_log2 + 8.0` + uniform zero-scale handling (`eff_scale_log2=1.0`, zeroing unmasked `s_frag` when `scale==0`) in `attn_prefill.py` & `attn_paged_prefill.py` `D=256`; (2) Added cold-only SMEM V-tail sanitizer (`_zero_v_subtile_tail_smem`) triggered strictly when `kv_col_start + 64 > kv_seq_len` (0 extra regs in hot PV loop, dropping `mxfp8_attn_paged_d256_sm120` to `REG=252/255, STACK=0`). | `scale=0.0` causal: **`129,024/131,072` NaNs**; `mag=4096/8192`: **100% zero collapse (`mean=0.0`)**; `V_pool` tail `0x7F`: **`131,072/131,072` NaNs** | `scale=0.0`: **`0 NaNs` (`cos=0.999999`)**; `mag=2000..8192`: **exact `-1.0000` (zero collapse gone)**; `V_pool` tail `0x7F`: **`0/131,072` NaNs** | Contig `S=8192`: `-1.9%` (`582 -> 571 TF`); Paged `pp_b4_q512`: **FASTER** (`151.3 -> 147.9 µs`, `493.8 TF`) |
+| **R4-S1** | Aligned `_smallm_config`, `_smallm_rule_r1`, and `mxfp8_dense_smallm_route_sm120` (`_dense_ops.py:265-315, 468-473`) with balanced-wave `RT=1` launch (`K > 1024`). | `(4, 4608/6144, 2048)` returned `rt=2` (`grid=144/96`) while launch used `RT=1` | `probe_r4_dense [5]`: **`N=4608->rt=1 grid=144`, `N=6144->rt=1 grid=128`** (exact match) | **`0.0%`** |
+| **R4-S2** | Guarded `_pick_decode_wide` (`_moe_ops.py:175-189`) with `if bi != 0 or force >= 0: return route`. | Overrode `force_route=0` / `batch_invariant=1` for `m_cap <= 8` | Verified `force_route=0 -> "decode"`, `batch_invariant=1 -> "decode"`, default `-> "dec16x128s4"` | **`0.0%`** |
+| **R4-S3** | Added overlapping-storage rejection for `out` vs `dn` in `_moe_ops.py:_run_combine:804-810`. | `moe_combine` silently accepted `out == dn[:M]` aliasing | `probe_r4_moe [4]`: **`accepted=False raised RuntimeError: out must not alias dn`** (`out==bias` still `True`) | **`0.0%`** |
+| **R4-S4** | Hardened `bench/bench_qwen35_35a3_5090_tp2.py`: sample `sm_mhz` immediately after FSO timing (before cuBLAS/SDPA), return `None` if `<1500 MHz`, add dual-clock MFU to MoE 1B & `--diff`, raise `max_r` in Attn 3B (`128`, rotating Q+K+V) & MoE (`32`), and add strict `isfinite`/`cos` assertions. | Clock sampled after cuBLAS/SDPA in Dense/Attn; Attn 3B `144 MiB` | Full hardened `0.3.0` vs `v2_r4_final` rerun PASS: **130/130 ALL WIN (`min 1.03×`)** | Benchmark only |
+
+### Final Integrated Verification Summary (`gpu-kernel-perf` 6-Gate Sign-Off)
+- **Gate 1 (Static/SASS)**: 78/78 SM120a AOT kernels PASS `build/gates.py` (`STACK=0, LOCAL=0, REG<=cap`); 100% `QMMA.SF.16832` in SASS; Issue #11 `FENCE.VIEW.ASYNC.S` verified across all TMA rings.
+- **Gate 3 (NCU Note)**: `nsight-compute` is not installed on the `5090` container pod (`/home/aniya/issue6/rootfs/usr/local/cuda-13.0/bin/ncu` is a wrapper stub with no `nsight-compute` payload); closed via dual-clock MFU, Cold-L2 Spec + Copy-Floor MBU (`512 MiB` D2D copy floor = **`1,515.1 GB/s`**), `cuobjdump -sass`/`-res-usage`, and `compute-sanitizer --tool racecheck`/`synccheck`.
+- **Gate 4 (Final Hardened Cold-L2 Benchmark, `q35_v2_r4_final.jsonl` vs `q35_030_r4_final.jsonl`)**: **130 / 130 wins vs `0.3.0` (`min 1.03×`)**:
+  - MoE EP=2 Uniform `1.073×` (14/14, `M=128`: `1,708 GB/s = 95.3% MBU`, `M=8192`: `353.3 TF`), Zipf `1.066×` (10/10), Padded `1.098×` (10/10);
+  - Dense TP=2 `1.190×` (78/78, `gdn_in M=1`: `1,697 GB/s = 94.7% MBU`, `gdn_in M=4096`: `623.4 TF`, Warm `4096³`: `750.3 TF = 89.5% spec`);
+  - Attn Prefill `D=256` `1.783×` (5/5, `S=8192`: `571.2 TF`), Paged Prefill `2.384×` (3/3, `pp_b4_q512`: `493.8 TF`), Paged Decode `3.887×` (10/10, `B=1 KV=8192`: `21.52×`, `B=64 KV=8192`: `1,584 GB/s = 88.4% MBU`).
+- **Gate 5 (Correctness, Concurrency & Leaks)**: `racecheck` `0 errors, 0 warnings` across Dense 256×128/128×128 & all 7 MoE kernels; `synccheck` `0 errors` on Attention `D=256`; all 3 KDA probes (`probe_r4_{dense,attn,moe}.py`), `test_dense_parity.py`, `test_moe_parity.py`, `test_attn_parity.py` (2-GPU), `test_comm_p2p_5090.py` (2-GPU + 1M-iter PCIe ordering), and `test_issue11_concurrency.py --seconds 15 --interferer hiprio` (`bursts=3586, replays=8052, mism_moe=0, mism_dense=0`) ALL PASS; `+0.00 MB` 1,000-call TMA descriptor delta across all families.

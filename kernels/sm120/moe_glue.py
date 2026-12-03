@@ -35,6 +35,59 @@ _LOG2E_LO = 1.9259629911266175e-8  # float32(log2(e) - _LOG2E_HI)
 # =============================================================================
 
 @dsl_user_op
+def _ldg128_cs(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """Streaming 128-bit global load (ld.global.cs.v4.u32): hits L2 if warm, evict-first after read."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _stg128_cs(
+    gmem_addr: cutlass.Uint64,
+    v0: cutlass.Uint32,
+    v1: cutlass.Uint32,
+    v2: cutlass.Uint32,
+    v3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Streaming 128-bit global store (st.global.cs.v4.u32): evict-first so out writes do not thrash dn in L2."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _f16_u16_to_f32(val: cutlass.Uint16, *, loc=None, ip=None) -> cutlass.Float32:
     """Convert IEEE fp16 (stored as uint16) to fp32."""
     res = llvm.inline_asm(
@@ -458,7 +511,8 @@ def _moe_topk_from_logits_u16_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Do not release dependents early: topk writes topk_ids/topk_w read by downstream pre-wait prologues
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_v = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_ROUTER_WARPS * _MAX_GROUPS,)), byte_alignment=16)
@@ -571,7 +625,8 @@ def _moe_topk_from_logits_f32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Do not release dependents early: topk writes topk_ids/topk_w read by downstream pre-wait prologues
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_v = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_ROUTER_WARPS * _MAX_GROUPS,)), byte_alignment=16)
@@ -689,7 +744,8 @@ def moe_build_routing_sm120_kernel(
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Do not release dependents early: routing writes masked_m/blk0/slot_of_flat read pre-wait by GEMM/combine
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS + 1,)), byte_alignment=16)
@@ -817,7 +873,7 @@ def moe_build_routing_multi_sm120_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS + 1,)), byte_alignment=16)
@@ -1058,7 +1114,7 @@ def moe_routing_compact_small_kernel(
     if tidx < cutlass.Int32(8):
         s_bits[tidx] = cutlass.Uint32(0)
 
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     warp = tidx >> cutlass.Int32(5)
@@ -1358,7 +1414,7 @@ def moe_routing_compact_cta256_kernel(
     if tidx < num_groups:
         s_cnt[tidx] = cutlass.Int32(0)
 
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     warp = tidx >> cutlass.Int32(5)
@@ -1653,7 +1709,7 @@ def moe_routing_compact_cta_kernel(
     if tidx < num_groups:
         s_cnt[tidx] = cutlass.Int32(0)
 
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     warp = tidx >> cutlass.Int32(5)
@@ -1943,7 +1999,7 @@ def moe_routing_compact_cluster_kernel(
     """8-CTA Thread-Block Cluster DSMEM compact routing builder (8 reg pairs/thr -> 65536 zero-spill, 0 scratch)."""
     tidx, _, _ = cute.arch.thread_idx()
     crank = _cluster_ctarank()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS,)), byte_alignment=16)
@@ -2217,7 +2273,8 @@ def moe_build_sorted_sm120_kernel(
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    # Do not release dependents early: routing writes masked_m/blk0/slot_of_flat read pre-wait by GEMM/combine
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS + 1,)), byte_alignment=16)
@@ -2327,9 +2384,14 @@ def moe_build_sorted_sm120(
 
 # =============================================================================
 # 5. moe_combine (weighted sum + optional bias/bias_scale, 8 bf16/thread, fp32 acc)
+#    - Pre-PDL-wait routing prefetch (slot_of_flat/topk_w are grandparent-or-older)
+#    - 8-way parallel streaming LDG.128.CS + STG.128.CS (preserves hot dn in L2!)
+#    - moe_combine_small_sm120 (128 thr, flat, <=64 regs, PDL co-resident with decode FC2)
+#    - moe_combine_sm120       (256 thr, strided/flat for M > 128 prefill)
 # =============================================================================
 
-_COMBINE_THREADS = 128
+_COMBINE_SMALL_THREADS = 128
+_COMBINE_LARGE_THREADS = 256
 
 
 @cute.jit
@@ -2359,6 +2421,239 @@ def _combine_accum_u32x4(
     return a0, a1, a2, a3, a4, a5, a6, a7
 
 
+@cute.jit
+def _combine_prefetch_routing8(
+    slot_of_flat: cute.Tensor,
+    topk_w: cute.Tensor,
+    t: cutlass.Int32,
+    topk: cutlass.Int32,
+    slots: cute.Tensor,
+    ws: cute.Tensor,
+):
+    pair_base = cutlass.Int64(t) * cutlass.Int64(topk)
+    for k in cutlass.range_constexpr(8):
+        sk = cutlass.Int32(-1)
+        wk = cutlass.Float32(0.0)
+        if cutlass.Int32(k) < topk:
+            sk = slot_of_flat[pair_base + cutlass.Int64(k)]
+            wk = topk_w[pair_base + cutlass.Int64(k)]
+        slots[k] = sk
+        ws[k] = wk
+
+
+@cute.jit
+def _combine_exec_item(
+    dn_base: cutlass.Uint64,
+    out_base: cutlass.Uint64,
+    bias_base: cutlass.Uint64,
+    slot_of_flat: cute.Tensor,
+    topk_w: cute.Tensor,
+    bias_scale: cute.Tensor,
+    slots: cute.Tensor,
+    ws: cute.Tensor,
+    t: cutlass.Int32,
+    hv: cutlass.Int32,
+    topk: cutlass.Int32,
+    h_bytes: cutlass.Int64,
+    has_bias: cutlass.Int32,
+    has_bias_scale: cutlass.Int32,
+):
+    col_bytes = cutlass.Int64(hv) << cutlass.Int64(4)
+    a0 = cutlass.Float32(0.0)
+    a1 = cutlass.Float32(0.0)
+    a2 = cutlass.Float32(0.0)
+    a3 = cutlass.Float32(0.0)
+    a4 = cutlass.Float32(0.0)
+    a5 = cutlass.Float32(0.0)
+    a6 = cutlass.Float32(0.0)
+    a7 = cutlass.Float32(0.0)
+
+    if topk <= cutlass.Int32(8):
+        u = cute.make_rmem_tensor(cute.make_layout((8, 4), stride=(4, 1)), cutlass.Uint32)
+        valid_mask = cutlass.Uint32(0)
+        for k in cutlass.range_constexpr(8):
+            sk = slots[k]
+            u[k, 0] = cutlass.Uint32(0)
+            u[k, 1] = cutlass.Uint32(0)
+            u[k, 2] = cutlass.Uint32(0)
+            u[k, 3] = cutlass.Uint32(0)
+            if sk >= cutlass.Int32(0):
+                valid_mask = valid_mask | cutlass.Uint32(1 << k)
+                r0, r1, r2, r3 = _ldg128_cs(dn_base + cutlass.Uint64(cutlass.Int64(sk) * h_bytes + col_bytes))
+                u[k, 0] = r0
+                u[k, 1] = r1
+                u[k, 2] = r2
+                u[k, 3] = r3
+        for k in cutlass.range_constexpr(8):
+            if (valid_mask & cutlass.Uint32(1 << k)) != cutlass.Uint32(0):
+                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
+                    ws[k], u[k, 0], u[k, 1], u[k, 2], u[k, 3],
+                    a0, a1, a2, a3, a4, a5, a6, a7,
+                )
+    else:
+        pair_base = cutlass.Int64(t) * cutlass.Int64(topk)
+        j = cutlass.Int32(0)
+        while j < topk:
+            slot = slot_of_flat[pair_base + cutlass.Int64(j)]
+            if slot >= cutlass.Int32(0):
+                w = topk_w[pair_base + cutlass.Int64(j)]
+                u0, u1, u2, u3 = _ldg128_cs(dn_base + cutlass.Uint64(cutlass.Int64(slot) * h_bytes + col_bytes))
+                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
+                    w, u0, u1, u2, u3, a0, a1, a2, a3, a4, a5, a6, a7,
+                )
+            j = j + cutlass.Int32(1)
+
+    if has_bias != cutlass.Int32(0):
+        bs = cutlass.Float32(1.0)
+        if has_bias_scale != cutlass.Int32(0):
+            bs = bias_scale[t]
+        bu0, bu1, bu2, bu3 = ldg128_nc(bias_base + cutlass.Uint64(cutlass.Int64(t) * h_bytes + col_bytes))
+        a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
+            bs, bu0, bu1, bu2, bu3, a0, a1, a2, a3, a4, a5, a6, a7,
+        )
+
+    p0 = f32x2_to_bf16x2(a0, a1)
+    p1 = f32x2_to_bf16x2(a2, a3)
+    p2 = f32x2_to_bf16x2(a4, a5)
+    p3 = f32x2_to_bf16x2(a6, a7)
+    _stg128_cs(out_base + cutlass.Uint64(cutlass.Int64(t) * h_bytes + col_bytes), p0, p1, p2, p3)
+
+
+@cute.jit
+def _moe_combine_body(
+    dn_i64: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    topk_w: cute.Tensor,
+    out_i64: cute.Tensor,
+    bias_i64: cute.Tensor,
+    bias_scale: cute.Tensor,
+    M: cutlass.Int32,
+    topk: cutlass.Int32,
+    H: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_bias_scale: cutlass.Int32,
+    pdl: cutlass.Int32,
+    THREADS: cutlass.Constexpr[int],
+    STRIDED: cutlass.Constexpr[int],
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    gdim, _, _ = cute.arch.grid_dim()
+
+    num_hvec = H >> cutlass.Int32(3)  # 8 bf16 = 16 bytes per item
+    hv_u = cutlass.Uint32(num_hvec)
+    hv_mask = cutlass.Uint64(hv_u - cutlass.Uint32(1))
+    hv_pow2 = cutlass.Int32(0)
+    if (hv_u & (hv_u - cutlass.Uint32(1))) == cutlass.Uint32(0):
+        hv_pow2 = cutlass.Int32(1)
+    hv_shift = cutlass.Uint64(_bfind_u32_glue(hv_u))
+
+    total = cutlass.Int64(M) * cutlass.Int64(num_hvec)
+    idx = cutlass.Int64(bidx) * cutlass.Int64(THREADS) + cutlass.Int64(tidx)
+
+    # Pre-PDL-wait routing prefetch: slot_of_flat & topk_w are written >= 2 kernels upstream
+    # (and routing/topk kernels never trigger early PDL dependents), so prefetching them hides
+    # the routing load round-trip behind FC2's tail!
+    t0 = cutlass.Int32(0)
+    hv0 = cutlass.Int32(0)
+    slots = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Int32)
+    ws = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
+    if idx < total:
+        if hv_pow2 != cutlass.Int32(0):
+            idx_u = cutlass.Uint64(idx)
+            t0 = cutlass.Int32(idx_u >> hv_shift)
+            hv0 = cutlass.Int32(idx_u & hv_mask)
+        else:
+            t0 = cutlass.Int32(idx // cutlass.Int64(num_hvec))
+            hv0 = cutlass.Int32(idx - cutlass.Int64(t0) * cutlass.Int64(num_hvec))
+        if topk <= cutlass.Int32(8):
+            _combine_prefetch_routing8(slot_of_flat, topk_w, t0, topk, slots, ws)
+
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    dn_base = cutlass.Uint64(dn_i64.iterator.toint())
+    out_base = cutlass.Uint64(out_i64.iterator.toint())
+    bias_base = cutlass.Uint64(bias_i64.iterator.toint())
+    h_bytes = cutlass.Int64(H) << cutlass.Int64(1)
+
+    if idx < total:
+        _combine_exec_item(
+            dn_base, out_base, bias_base, slot_of_flat, topk_w, bias_scale,
+            slots, ws, t0, hv0, topk, h_bytes, has_bias, has_bias_scale,
+        )
+
+    if cutlass.const_expr(STRIDED != 0):
+        stride = cutlass.Int64(gdim) * cutlass.Int64(THREADS)
+        idx = idx + stride
+        while idx < total:
+            t = cutlass.Int32(0)
+            hv = cutlass.Int32(0)
+            if hv_pow2 != cutlass.Int32(0):
+                idx_u = cutlass.Uint64(idx)
+                t = cutlass.Int32(idx_u >> hv_shift)
+                hv = cutlass.Int32(idx_u & hv_mask)
+            else:
+                t = cutlass.Int32(idx // cutlass.Int64(num_hvec))
+                hv = cutlass.Int32(idx - cutlass.Int64(t) * cutlass.Int64(num_hvec))
+            if topk <= cutlass.Int32(8):
+                _combine_prefetch_routing8(slot_of_flat, topk_w, t, topk, slots, ws)
+            _combine_exec_item(
+                dn_base, out_base, bias_base, slot_of_flat, topk_w, bias_scale,
+                slots, ws, t, hv, topk, h_bytes, has_bias, has_bias_scale,
+            )
+            idx = idx + stride
+
+
+@cute.kernel
+def moe_combine_small_sm120_kernel(
+    dn_i64: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    topk_w: cute.Tensor,
+    out_i64: cute.Tensor,
+    bias_i64: cute.Tensor,
+    bias_scale: cute.Tensor,
+    M: cutlass.Int32,
+    topk: cutlass.Int32,
+    H: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_bias_scale: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _moe_combine_body(
+        dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
+        M, topk, H, has_bias, has_bias_scale, pdl,
+        _COMBINE_SMALL_THREADS, 0,
+    )
+
+
+@cute.jit
+def moe_combine_small_sm120(
+    dn_i64: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    topk_w: cute.Tensor,
+    out_i64: cute.Tensor,
+    bias_i64: cute.Tensor,
+    bias_scale: cute.Tensor,
+    M: cutlass.Int32,
+    topk: cutlass.Int32,
+    H: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_bias_scale: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    moe_combine_small_sm120_kernel(
+        dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
+        M, topk, H, has_bias, has_bias_scale, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_COMBINE_SMALL_THREADS, 1, 1],
+        stream=stream,
+        use_pdl=True,
+    )
+
+
 @cute.kernel
 def moe_combine_sm120_kernel(
     dn_i64: cute.Tensor,
@@ -2374,126 +2669,11 @@ def moe_combine_sm120_kernel(
     has_bias_scale: cutlass.Int32,
     pdl: cutlass.Int32,
 ):
-    tidx, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
-
-    num_hvec = H >> cutlass.Int32(3)  # 8 bf16 = 16 bytes per item
-    hv_u = cutlass.Uint32(num_hvec)
-    hv_mask = cutlass.Uint64(hv_u - cutlass.Uint32(1))
-    hv_pow2 = cutlass.Int32(0)
-    if (hv_u & (hv_u - cutlass.Uint32(1))) == cutlass.Uint32(0):
-        hv_pow2 = cutlass.Int32(1)
-    hv_shift = cutlass.Uint64(_bfind_u32_glue(hv_u))
-
-    dn_base = cutlass.Uint64(dn_i64.iterator.toint())
-    out_base = cutlass.Uint64(out_i64.iterator.toint())
-    bias_base = cutlass.Uint64(bias_i64.iterator.toint())
-    h_bytes = cutlass.Int64(H) << cutlass.Int64(1)
-    total = cutlass.Int64(M) * cutlass.Int64(num_hvec)
-    stride = cutlass.Int64(gdim) * cutlass.Int64(_COMBINE_THREADS)
-    idx = cutlass.Int64(bidx) * cutlass.Int64(_COMBINE_THREADS) + cutlass.Int64(tidx)
-
-    while idx < total:
-        t = cutlass.Int32(0)
-        hv = cutlass.Int32(0)
-        if hv_pow2 != cutlass.Int32(0):
-            idx_u = cutlass.Uint64(idx)
-            t = cutlass.Int32(idx_u >> hv_shift)
-            hv = cutlass.Int32(idx_u & hv_mask)
-        else:
-            t = cutlass.Int32(idx // cutlass.Int64(num_hvec))
-            hv = cutlass.Int32(idx - cutlass.Int64(t) * cutlass.Int64(num_hvec))
-        col_bytes = cutlass.Int64(hv) << cutlass.Int64(4)
-
-        a0 = cutlass.Float32(0.0)
-        a1 = cutlass.Float32(0.0)
-        a2 = cutlass.Float32(0.0)
-        a3 = cutlass.Float32(0.0)
-        a4 = cutlass.Float32(0.0)
-        a5 = cutlass.Float32(0.0)
-        a6 = cutlass.Float32(0.0)
-        a7 = cutlass.Float32(0.0)
-
-        pair_base = cutlass.Int64(t) * cutlass.Int64(topk)
-        j = cutlass.Int32(0)
-        while j + cutlass.Int32(3) < topk:
-            s0 = slot_of_flat[pair_base + cutlass.Int64(j)]
-            s1 = slot_of_flat[pair_base + cutlass.Int64(j + cutlass.Int32(1))]
-            s2 = slot_of_flat[pair_base + cutlass.Int64(j + cutlass.Int32(2))]
-            s3 = slot_of_flat[pair_base + cutlass.Int64(j + cutlass.Int32(3))]
-            w0 = topk_w[pair_base + cutlass.Int64(j)]
-            w1 = topk_w[pair_base + cutlass.Int64(j + cutlass.Int32(1))]
-            w2 = topk_w[pair_base + cutlass.Int64(j + cutlass.Int32(2))]
-            w3 = topk_w[pair_base + cutlass.Int64(j + cutlass.Int32(3))]
-            u00 = cutlass.Uint32(0)
-            u01 = cutlass.Uint32(0)
-            u02 = cutlass.Uint32(0)
-            u03 = cutlass.Uint32(0)
-            u10 = cutlass.Uint32(0)
-            u11 = cutlass.Uint32(0)
-            u12 = cutlass.Uint32(0)
-            u13 = cutlass.Uint32(0)
-            u20 = cutlass.Uint32(0)
-            u21 = cutlass.Uint32(0)
-            u22 = cutlass.Uint32(0)
-            u23 = cutlass.Uint32(0)
-            u30 = cutlass.Uint32(0)
-            u31 = cutlass.Uint32(0)
-            u32 = cutlass.Uint32(0)
-            u33 = cutlass.Uint32(0)
-            if s0 >= cutlass.Int32(0):
-                u00, u01, u02, u03 = ldg128_nc(dn_base + cutlass.Uint64(cutlass.Int64(s0) * h_bytes + col_bytes))
-            if s1 >= cutlass.Int32(0):
-                u10, u11, u12, u13 = ldg128_nc(dn_base + cutlass.Uint64(cutlass.Int64(s1) * h_bytes + col_bytes))
-            if s2 >= cutlass.Int32(0):
-                u20, u21, u22, u23 = ldg128_nc(dn_base + cutlass.Uint64(cutlass.Int64(s2) * h_bytes + col_bytes))
-            if s3 >= cutlass.Int32(0):
-                u30, u31, u32, u33 = ldg128_nc(dn_base + cutlass.Uint64(cutlass.Int64(s3) * h_bytes + col_bytes))
-            if s0 >= cutlass.Int32(0):
-                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
-                    w0, u00, u01, u02, u03, a0, a1, a2, a3, a4, a5, a6, a7,
-                )
-            if s1 >= cutlass.Int32(0):
-                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
-                    w1, u10, u11, u12, u13, a0, a1, a2, a3, a4, a5, a6, a7,
-                )
-            if s2 >= cutlass.Int32(0):
-                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
-                    w2, u20, u21, u22, u23, a0, a1, a2, a3, a4, a5, a6, a7,
-                )
-            if s3 >= cutlass.Int32(0):
-                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
-                    w3, u30, u31, u32, u33, a0, a1, a2, a3, a4, a5, a6, a7,
-                )
-            j = j + cutlass.Int32(4)
-
-        while j < topk:
-            slot = slot_of_flat[pair_base + cutlass.Int64(j)]
-            if slot >= cutlass.Int32(0):
-                w = topk_w[pair_base + cutlass.Int64(j)]
-                u0, u1, u2, u3 = ldg128_nc(dn_base + cutlass.Uint64(cutlass.Int64(slot) * h_bytes + col_bytes))
-                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
-                    w, u0, u1, u2, u3, a0, a1, a2, a3, a4, a5, a6, a7,
-                )
-            j = j + cutlass.Int32(1)
-
-        if has_bias != cutlass.Int32(0):
-            bs = cutlass.Float32(1.0)
-            if has_bias_scale != cutlass.Int32(0):
-                bs = bias_scale[t]
-            bu0, bu1, bu2, bu3 = ldg128_nc(bias_base + cutlass.Uint64(cutlass.Int64(t) * h_bytes + col_bytes))
-            a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_u32x4(
-                bs, bu0, bu1, bu2, bu3, a0, a1, a2, a3, a4, a5, a6, a7,
-            )
-
-        p0 = f32x2_to_bf16x2(a0, a1)
-        p1 = f32x2_to_bf16x2(a2, a3)
-        p2 = f32x2_to_bf16x2(a4, a5)
-        p3 = f32x2_to_bf16x2(a6, a7)
-        stg128_u32(out_base + cutlass.Uint64(cutlass.Int64(t) * h_bytes + col_bytes), p0, p1, p2, p3)
-        idx = idx + stride
+    _moe_combine_body(
+        dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
+        M, topk, H, has_bias, has_bias_scale, pdl,
+        _COMBINE_LARGE_THREADS, 0,
+    )
 
 
 @cute.jit
@@ -2518,7 +2698,7 @@ def moe_combine_sm120(
         M, topk, H, has_bias, has_bias_scale, pdl,
     ).launch(
         grid=[grid_x, 1, 1],
-        block=[_COMBINE_THREADS, 1, 1],
+        block=[_COMBINE_LARGE_THREADS, 1, 1],
         stream=stream,
         use_pdl=True,
     )
