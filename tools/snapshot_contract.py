@@ -148,28 +148,33 @@ def collect_cpu_contract() -> dict[str, Any]:
     }
 
 
-def probe_arch_matrix_sm120() -> dict[str, Any]:
-    """Probe supported vs refused calls on RTX 5090 (sm_120)."""
+def probe_arch_matrix() -> tuple[str, dict[str, Any]]:
+    """Probe supported vs refused calls on the current CUDA architecture (sm_100/103 or sm_120/121)."""
     import torch
     import fish_scales_ops as fso
 
     assert torch.cuda.is_available(), "CUDA required for --probe-gpu"
     cap = torch.cuda.get_device_capability(0)
+    major = int(cap[0])
+    arch_tag = "sm100" if major == 10 else f"sm{major}0"
     results: dict[str, Any] = {
         "device": torch.cuda.get_device_name(0),
         "sm": list(cap),
         "probes": {},
     }
 
-    def run_probe(name: str, fn):
+    def run_probe(name: str, fn, *, record_value: bool = False):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 out = fn()
-            results["probes"][name] = {
+            entry: dict[str, Any] = {
                 "status": "ok",
                 "return_type": type(out).__name__,
             }
+            if record_value:
+                entry["value"] = out
+            results["probes"][name] = entry
         except Exception as e:
             results["probes"][name] = {
                 "status": "error",
@@ -180,47 +185,95 @@ def probe_arch_matrix_sm120() -> dict[str, Any]:
     dev = "cuda"
     x = torch.randn(16, 128, dtype=torch.bfloat16, device=dev)
     w = torch.randn(128, 128, dtype=torch.bfloat16, device=dev)
+    bias = torch.randn(128, dtype=torch.bfloat16, device=dev)
+    res = torch.randn(16, 128, dtype=torch.bfloat16, device=dev)
     w13 = torch.randn(4, 256, 128, dtype=torch.bfloat16, device=dev)
     w2 = torch.randn(4, 128, 128, dtype=torch.bfloat16, device=dev)
     topk_ids = torch.zeros(16, 2, dtype=torch.int32, device=dev)
     topk_w = torch.full((16, 2), 0.5, dtype=torch.float32, device=dev)
 
     # High-level dense
-    run_probe("dense.supported(mxfp8)", lambda: fso.dense.supported("mxfp8"))
-    run_probe("dense.supported(bsfp8)", lambda: fso.dense.supported("bsfp8"))
-    run_probe("dense.supported(mxfp4)", lambda: fso.dense.supported("mxfp4"))
+    run_probe("dense.supported(mxfp8)", lambda: fso.dense.supported("mxfp8"), record_value=True)
+    run_probe("dense.supported(bsfp8)", lambda: fso.dense.supported("bsfp8"), record_value=True)
+    run_probe("dense.supported(mxfp4)", lambda: fso.dense.supported("mxfp4"), record_value=True)
     run_probe("dense.prepare_weight(mxfp8)", lambda: fso.dense.prepare_weight(w, format="mxfp8"))
     run_probe("dense.prepare_weight(bsfp8)", lambda: fso.dense.prepare_weight(w, format="bsfp8"))
     run_probe("dense.prepare_weight(mxfp4)", lambda: fso.dense.prepare_weight(w, format="mxfp4"))
     dw = fso.dense.prepare_weight(w, format="mxfp8")
+    run_probe(
+        "dense.prepare_weight(mxfp8).meta",
+        lambda: {
+            "kind": dw.kind,
+            "arch": dw.arch,
+            "scale_shape": list(dw.scale.shape),
+            "scale_dtype": str(dw.scale.dtype),
+            "scale_stride": list(dw.scale.stride()),
+        },
+        record_value=True,
+    )
     run_probe("dense.linear(bf16)", lambda: fso.dense.linear(x, dw))
+    run_probe(
+        "dense.linear(bf16,bias+res+gelu_erf)",
+        lambda: fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf"),
+    )
     run_probe("dense.linear_quantized(bf16)", lambda: fso.dense.linear_quantized(x, dw))
+    run_probe(
+        "dense.linear_quantized(bf16,bias+gelu_erf)",
+        lambda: fso.dense.linear_quantized(x, dw, bias=bias, activation="gelu_erf"),
+    )
     run_probe("dense.quantize_activation", lambda: fso.dense.quantize_activation(x))
+    xq_c, sx_c = fso.dense.quantize_activation(x)
+    run_probe(
+        "dense.quantize_activation.meta",
+        lambda: {
+            "xq_shape": list(xq_c.shape),
+            "sx_shape": list(sx_c.shape),
+            "sx_dtype": str(sx_c.dtype),
+            "sx_stride": list(sx_c.stride()),
+        },
+        record_value=True,
+    )
+    run_probe("dense.linear(prequant)", lambda: fso.dense.linear(xq_c, dw, x_scale=sx_c))
 
     # High-level moe
-    run_probe("moe.supported(mxfp8)", lambda: fso.moe.supported("mxfp8"))
-    run_probe("moe.supported(bsfp8)", lambda: fso.moe.supported("bsfp8"))
+    run_probe("moe.supported(mxfp8)", lambda: fso.moe.supported("mxfp8"), record_value=True)
+    run_probe("moe.supported(bsfp8)", lambda: fso.moe.supported("bsfp8"), record_value=True)
     run_probe("moe.prepare_experts(mxfp8)", lambda: fso.moe.prepare_experts(w13, w2, format="mxfp8"))
     run_probe("moe.prepare_experts(bsfp8_bf16)", lambda: fso.moe.prepare_experts(w13, w2, format="bsfp8"))
     exp = fso.moe.prepare_experts(w13, w2, format="mxfp8")
     run_probe("moe.layer(mxfp8)", lambda: fso.moe.layer(x, exp, topk_ids, topk_w))
-    run_probe("moe.transient_bytes", lambda: fso.moe.transient_bytes(exp, 16, 2))
+    run_probe("moe.transient_bytes", lambda: fso.moe.transient_bytes(exp, 16, 2), record_value=True)
 
     # Compat dense / quant
     run_probe("compat.quantize_1x32_fp8", lambda: fso.compat.quantize_1x32_fp8(x))
     run_probe("compat.quantize_1x128_fp8", lambda: fso.compat.quantize_1x128_fp8(x))
     run_probe("compat.quantize_1x128_fp8_packed", lambda: fso.compat.quantize_1x128_fp8_packed(x))
     run_probe("compat.quantize_128x128_fp8", lambda: fso.compat.quantize_128x128_fp8(w))
-    run_probe("compat.silu_chunk_mul_quantize_1x32_fp8", lambda: fso.compat.silu_chunk_mul_quantize_1x32_fp8(torch.randn(16, 256, dtype=torch.bfloat16, device=dev)))
+    run_probe(
+        "compat.silu_chunk_mul_quantize_1x32_fp8",
+        lambda: fso.compat.silu_chunk_mul_quantize_1x32_fp8(torch.randn(16, 256, dtype=torch.bfloat16, device=dev)),
+    )
     run_probe("compat.linear_bf16", lambda: fso.compat.linear_bf16(x, w))
     w_fp8, sw_f32 = fso.compat.quantize_128x128_fp8(w, use_ue8m0=True)
+    sw_i32 = fso.compat.repack_fp8_wgt_scales(sw_f32)
     run_probe("compat.repack_fp8_wgt_scales", lambda: fso.compat.repack_fp8_wgt_scales(sw_f32))
     x_fp8, sx_f32 = fso.compat.quantize_1x128_fp8(x, use_ue8m0=True)
+    sx_i32 = fso.compat.repack_fp8_act_scales(sx_f32)
     run_probe("compat.repack_fp8_act_scales", lambda: fso.compat.repack_fp8_act_scales(sx_f32))
     run_probe("compat.linear_fp8(f32_scales)", lambda: fso.compat.linear_fp8(x_fp8, w_fp8, sx_f32, sw_f32))
+    run_probe("compat.linear_fp8(i32_scales)", lambda: fso.compat.linear_fp8(x_fp8, w_fp8, sx_i32, sw_i32))
+    run_probe("compat.linear_fp8(mixed_f32_i32)", lambda: fso.compat.linear_fp8(x_fp8, w_fp8, sx_f32, sw_i32))
+    run_probe("compat.linear_fp8(mixed_i32_f32)", lambda: fso.compat.linear_fp8(x_fp8, w_fp8, sx_i32, sw_f32))
+    w_bad_n = torch.randn(64, 128, dtype=torch.bfloat16, device=dev)
+    w_bad_q, sw_bad_f32 = fso.compat.quantize_128x128_fp8(w_bad_n, use_ue8m0=True)
+    run_probe("compat.linear_fp8(N_64)", lambda: fso.compat.linear_fp8(x_fp8, w_bad_q, sx_f32, sw_bad_f32))
     run_probe("compat.linear_qx", lambda: fso.compat.linear_qx(x, w_fp8, sw_f32))
+    run_probe(
+        "ops.linear_mxfp8_bf16x",
+        lambda: torch.ops.fish_scales_ops.linear_mxfp8_bf16x(x, dw.weight, dw.scale),
+    )
 
-    # SM90-only / SM100-only refusal probes on sm_120
+    # Arch-specific refusal / route probes
     run_probe("ops.jit_compiler_sm90", lambda: torch.ops.fish_scales_ops.jit_compiler_sm90())
     run_probe("compat.moe_layer_fp8_sm90", lambda: fso.compat.moe_layer_fp8_sm90(
         x, w13.to(torch.float8_e4m3fn), torch.ones(4, 2, 1, device=dev),
@@ -233,37 +286,57 @@ def probe_arch_matrix_sm120() -> dict[str, Any]:
     run_probe("ops.mxfp8_dense_route_sm120", lambda: torch.ops.fish_scales_ops.mxfp8_dense_route_sm120(16, 2048, 2048))
     run_probe("ops.mxfp8_dense_smallm_route_sm120", lambda: torch.ops.fish_scales_ops.mxfp8_dense_smallm_route_sm120(16, 2048, 2048, False))
     run_probe("ops.sm120_smallm_rules", lambda: torch.ops.fish_scales_ops.sm120_smallm_rules(16, 2048, 2048, 170))
-    run_probe("ops.mxfp8_grouped_swiglu_available", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_swiglu_available(256, 128))
-    run_probe("ops.mxfp8_grouped_slot_possible", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_slot_possible(16, 256, 128, 4, 4))
-    run_probe("ops.mxfp8_grouped_problem_shapes_consumed", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_problem_shapes_consumed(16, 256, 128, 4, 4))
+    run_probe("ops.mxfp8_grouped_swiglu_available", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_swiglu_available(256, 128), record_value=True)
+    run_probe("ops.mxfp8_grouped_slot_possible(16)", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_slot_possible(16, 1536, 2048, 128, 128, True, True, 1), record_value=True)
+    run_probe("ops.mxfp8_grouped_problem_shapes_consumed(16)", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_problem_shapes_consumed(16, 1536, 2048, 128, 128, True, True, 1), record_value=True)
+    run_probe("ops.mxfp8_grouped_slot_possible(2048)", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_slot_possible(2048, 1536, 2048, 128, 128, True, True, 128), record_value=True)
+    run_probe("ops.mxfp8_grouped_problem_shapes_consumed(2048)", lambda: torch.ops.fish_scales_ops.mxfp8_grouped_problem_shapes_consumed(2048, 1536, 2048, 128, 128, True, True, 128), record_value=True)
+    run_probe("compat.linear_mxfp8_grouped_masked_combine", lambda: fso.compat.linear_mxfp8_grouped_masked_combine(
+        torch.zeros(4, 16, 128, dtype=torch.float8_e4m3fn, device=dev),
+        torch.zeros(4, 128, 128, dtype=torch.float8_e4m3fn, device=dev),
+        torch.zeros(4, 1, 16, dtype=torch.int32, device=dev),
+        torch.zeros(4, 1, 128, dtype=torch.int32, device=dev),
+        torch.full((4,), 4, dtype=torch.int32, device=dev),
+        torch.zeros(64, dtype=torch.int32, device=dev),
+        torch.ones(64, dtype=torch.float32, device=dev),
+        torch.zeros(16, 128, dtype=torch.bfloat16, device=dev),
+        4, 4,
+    ))
 
-    # Attention probes on sm_120
+    # Attention probes
     q = torch.randn(1, 64, 4, 128, dtype=torch.bfloat16, device=dev)
     k = torch.randn(1, 64, 4, 128, dtype=torch.bfloat16, device=dev)
     v = torch.randn(1, 64, 4, 128, dtype=torch.bfloat16, device=dev)
     run_probe("attention.flash_attn_fwd", lambda: fso.attention.flash_attn_fwd(q, k, v, return_dispatch=True))
-    run_probe("attention.mxfp8_fwd", lambda: fso.attention.mxfp8_fwd(
+    run_probe("attention.mxfp8_fwd", lambda: fso.attention.mxfp8_fwd(None, None, None, None, None, None) if major != 12 else fso.attention.mxfp8_fwd(
         *fso.attention.pre_quantize_q(q),
         *fso.attention.pre_quantize_k(k),
         *fso.attention.pre_quantize_v(v),
     ))
-    return results
+    if major != 12:
+        run_probe("attention.mxfp8_decode_paged_fwd", lambda: fso.attention.mxfp8_decode_paged_fwd(None, None, None, None, None, None, None, None))
+        run_probe("attention.mxfp8_paged_prefill_fwd", lambda: fso.attention.mxfp8_paged_prefill_fwd(None, None, None, None, None, None, None, None, None, None))
+        run_probe("attention.plan_decode_paged", lambda: fso.attention.plan_decode_paged(B=1, H_q=8, H_kv=1, D=128, max_blocks=4))
+        run_probe("attention.plan_paged_prefill", lambda: fso.attention.plan_paged_prefill(qo_indptr_cpu=torch.tensor([0, 16], dtype=torch.int32), num_q_heads=8))
+    return arch_tag, results
 
 
-def write_snapshots(out_dir: pathlib.Path, probe_gpu: bool) -> None:
+def write_snapshots(out_dir: pathlib.Path, probe_gpu: bool, arch_only: bool = False) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = collect_cpu_contract()
-    (out_dir / "public_names.json").write_text(json.dumps(data["public_names"], indent=2) + "\n")
-    (out_dir / "signatures.json").write_text(json.dumps(data["signatures"], indent=2, sort_keys=True) + "\n")
-    (out_dir / "op_schemas.txt").write_text("\n".join(data["op_schemas"]) + "\n")
-    (out_dir / "fake_registrations.json").write_text(json.dumps(data["fake_registrations"], indent=2) + "\n")
-    (out_dir / "env_vars.json").write_text(json.dumps(data["env_vars"], indent=2) + "\n")
-    (out_dir / "build_info_keys.json").write_text(json.dumps(data["build_info_keys"], indent=2) + "\n")
-    print(f"Wrote CPU contract snapshots to {out_dir} ({len(data['op_schemas'])} ops, {len(data['signatures'])} signatures)")
+    if not arch_only:
+        data = collect_cpu_contract()
+        (out_dir / "public_names.json").write_text(json.dumps(data["public_names"], indent=2) + "\n")
+        (out_dir / "signatures.json").write_text(json.dumps(data["signatures"], indent=2, sort_keys=True) + "\n")
+        (out_dir / "op_schemas.txt").write_text("\n".join(data["op_schemas"]) + "\n")
+        (out_dir / "fake_registrations.json").write_text(json.dumps(data["fake_registrations"], indent=2) + "\n")
+        (out_dir / "env_vars.json").write_text(json.dumps(data["env_vars"], indent=2) + "\n")
+        (out_dir / "build_info_keys.json").write_text(json.dumps(data["build_info_keys"], indent=2) + "\n")
+        print(f"Wrote CPU contract snapshots to {out_dir} ({len(data['op_schemas'])} ops, {len(data['signatures'])} signatures)")
     if probe_gpu:
-        arch = probe_arch_matrix_sm120()
-        (out_dir / "arch_matrix_sm120.json").write_text(json.dumps(arch, indent=2, sort_keys=True) + "\n")
-        print(f"Wrote arch_matrix_sm120.json ({len(arch['probes'])} probes)")
+        arch_tag, arch = probe_arch_matrix()
+        out_path = out_dir / f"arch_matrix_{arch_tag}.json"
+        out_path.write_text(json.dumps(arch, indent=2, sort_keys=True) + "\n")
+        print(f"Wrote {out_path.name} ({len(arch['probes'])} probes)")
 
 
 def check_snapshots(ref_dir: pathlib.Path) -> int:
@@ -306,9 +379,10 @@ def main() -> int:
     g.add_argument("--write", type=pathlib.Path)
     g.add_argument("--check", type=pathlib.Path)
     ap.add_argument("--probe-gpu", action="store_true")
+    ap.add_argument("--arch-only", action="store_true")
     args = ap.parse_args()
     if args.write:
-        write_snapshots(args.write, args.probe_gpu)
+        write_snapshots(args.write, args.probe_gpu, arch_only=args.arch_only)
         return 0
     return check_snapshots(args.check)
 

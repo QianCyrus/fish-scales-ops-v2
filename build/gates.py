@@ -12,13 +12,16 @@ Runs without any GPU lock:
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -28,8 +31,10 @@ from spec.tuning_schema import validate_tuning  # noqa: E402
 
 PYTHON_DIR = ROOT / "python"
 LIB_DIR = PYTHON_DIR / "fish_scales_ops" / "_lib"
-TUNED_PATH = ROOT / "tuned" / "sm120a.json"
-META_PATH = LIB_DIR / "kernels_meta.json"
+TUNED_FILES: tuple[tuple[pathlib.Path, pathlib.Path], ...] = (
+    (ROOT / "tuned" / "sm120a.json", LIB_DIR / "kernels_meta.json"),
+    (ROOT / "tuned" / "sm100.json", LIB_DIR / "kernels_meta_sm100.json"),
+)
 
 
 def _subproc_env() -> dict[str, str]:
@@ -81,13 +86,22 @@ def gate_clean_import() -> tuple[bool, str]:
 
 
 def gate_tuning_schema() -> tuple[bool, str]:
-    tuning = json.loads(TUNED_PATH.read_text(encoding="utf-8"))
-    meta = json.loads(META_PATH.read_text(encoding="utf-8")) if META_PATH.exists() else None
-    errs = validate_tuning(tuning, meta)
-    if errs:
-        return False, "; ".join(errs)
-    n_k = len(meta["kernels"]) if meta else 0
-    return True, f"tuned/sm120a.json valid (provenance ok, aligned with {n_k} AOT kernels)"
+    msgs: list[str] = []
+    all_errs: list[str] = []
+    for tuned_path, meta_path in TUNED_FILES:
+        if not tuned_path.exists():
+            continue
+        tuning = json.loads(tuned_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+        errs = validate_tuning(tuning, meta)
+        if errs:
+            all_errs.extend(f"{tuned_path.name}: {e}" for e in errs)
+        else:
+            n_k = len(meta["kernels"]) if meta else 0
+            msgs.append(f"tuned/{tuned_path.name} valid (provenance ok, aligned with {n_k} AOT kernels)")
+    if all_errs:
+        return False, "; ".join(all_errs)
+    return True, "\n".join(msgs)
 
 
 def gate_host_routing_lint() -> tuple[bool, str]:
@@ -125,9 +139,78 @@ def gate_host_routing_lint() -> tuple[bool, str]:
     return True, "routing.py AST lint clean (zero hard-coded M/N/K threshold cascades)"
 
 
+def _extract_embedded_cuda_elf(obj_path: pathlib.Path) -> bytes | None:
+    """Extract the embedded 64-bit CUDA ELF (e_machine == 190) from an AOT .o file."""
+    data = obj_path.read_bytes()
+    pos = 0
+    while True:
+        off = data.find(b"\x7fELF", pos)
+        if off < 0:
+            return None
+        if off + 64 <= len(data) and data[off + 4] == 2:
+            e_machine = struct.unpack_from("<H", data, off + 18)[0]
+            if e_machine == 190:  # EM_CUDA
+                e_phoff = struct.unpack_from("<Q", data, off + 32)[0]
+                e_shoff = struct.unpack_from("<Q", data, off + 40)[0]
+                e_phentsize = struct.unpack_from("<H", data, off + 54)[0]
+                e_phnum = struct.unpack_from("<H", data, off + 56)[0]
+                e_shentsize = struct.unpack_from("<H", data, off + 58)[0]
+                e_shnum = struct.unpack_from("<H", data, off + 60)[0]
+                end = off + max(e_shoff + e_shentsize * e_shnum, e_phoff + e_phentsize * e_phnum)
+                if e_shoff > 0 and e_shentsize >= 64 and off + e_shoff + e_shentsize * e_shnum <= len(data):
+                    for i in range(e_shnum):
+                        sh = off + e_shoff + i * e_shentsize
+                        sh_type = struct.unpack_from("<I", data, sh + 4)[0]
+                        sh_offset = struct.unpack_from("<Q", data, sh + 24)[0]
+                        sh_size = struct.unpack_from("<Q", data, sh + 32)[0]
+                        if sh_type != 8:  # != SHT_NOBITS
+                            end = max(end, off + sh_offset + sh_size)
+                return data[off : min(end, len(data))]
+        pos = off + 4
+
+
+def _parse_cuobjdump_res(cuobjdump: str, cubin_path: pathlib.Path) -> tuple[str, int, int, int, int, str | None]:
+    r = subprocess.run([cuobjdump, "-res-usage", str(cubin_path)], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "", 0, 0, 0, 0, f"cuobjdump failed: {r.stderr.strip()}"
+    func_m = re.search(r"Function\s+([^\s:]+):", r.stdout)
+    reg_m = re.search(r"REG:(\d+)", r.stdout)
+    stack_m = re.search(r"STACK:(\d+)", r.stdout)
+    local_m = re.search(r"LOCAL:(\d+)", r.stdout)
+    smem_m = re.search(r"SHARED:(\d+)", r.stdout)
+    if not reg_m:
+        return "", 0, 0, 0, 0, f"could not parse REG from cuobjdump:\n{r.stdout}"
+    func = func_m.group(1) if func_m else ""
+    reg = int(reg_m.group(1))
+    stack = int(stack_m.group(1)) if stack_m else 0
+    local = int(local_m.group(1)) if local_m else 0
+    smem = int(smem_m.group(1)) if smem_m else 0
+    return func, reg, stack, local, smem, None
+
+
+def _expected_symbol_tokens(kname: str) -> tuple[str, ...]:
+    """Return substrings that MUST appear in the mangled CUDA ELF function name."""
+    if kname.startswith("sm100_sk_"):
+        return ("Sm100SwapABSplitKGemm",)
+    if kname.startswith("sm100_sp_"):
+        return ("Sm100SwapABPersistentGemm",)
+    if kname.startswith("sm100_peak_"):
+        return ("Sm100PeakGemm",)
+    if kname.startswith("sm100_qout_"):
+        return ("Sm100QuantizedOutGemm",)
+    if kname.startswith("sm100_moe_slot_"):
+        return ("Sm100MoESlotGemm",)
+    if kname.startswith("sm100_moe_fused_"):
+        return ("Sm100MoEFusedFc1Fc2Gemm",)
+    if kname.startswith("sm100_moe_prefill_"):
+        return ("Sm100MoEPrefillGemm",)
+    return ()
+
+
 def gate_binary_cubins() -> tuple[bool, str]:
-    if not META_PATH.exists():
-        return False, f"missing {META_PATH}; run build/aot_build.py first"
+    meta_paths = [mp for _, mp in TUNED_FILES if mp.exists()]
+    if not meta_paths:
+        return False, f"missing kernels_meta*.json under {LIB_DIR}; run build/aot_build.py first"
     cuobjdump = shutil.which("cuobjdump")
     if cuobjdump is None:
         cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
@@ -139,35 +222,69 @@ def gate_binary_cubins() -> tuple[bool, str]:
             return True, "SKIP (cuobjdump not found; allowed via flag)"
         return False, "cuobjdump not found in PATH or CUDA_HOME/bin (pass --allow-missing-cuobjdump to skip on CPU-only dev host)"
 
-    meta = json.loads(META_PATH.read_text(encoding="utf-8"))
     lines: list[str] = []
     failures: list[str] = []
-    for kname, kinfo in sorted(meta["kernels"].items()):
-        cubin = ROOT / kinfo["cubin"]
-        if not cubin.exists():
-            failures.append(f"{kname}: missing cubin {cubin}")
-            continue
-        r = subprocess.run([cuobjdump, "-res-usage", str(cubin)], capture_output=True, text=True)
-        if r.returncode != 0:
-            failures.append(f"{kname}: cuobjdump failed: {r.stderr.strip()}")
-            continue
-        reg_m = re.search(r"REG:(\d+)", r.stdout)
-        stack_m = re.search(r"STACK:(\d+)", r.stdout)
-        local_m = re.search(r"LOCAL:(\d+)", r.stdout)
-        smem_m = re.search(r"SHARED:(\d+)", r.stdout)
-        if not reg_m:
-            failures.append(f"{kname}: could not parse REG from cuobjdump:\n{r.stdout}")
-            continue
-        reg = int(reg_m.group(1))
-        stack = int(stack_m.group(1)) if stack_m else 0
-        local = int(local_m.group(1)) if local_m else 0
-        smem = int(smem_m.group(1)) if smem_m else 0
-        cap = int(kinfo["reg_cap"])
-        ok = (stack == 0 and local == 0 and reg <= cap)
-        status = "OK" if ok else "FAIL"
-        lines.append(f"  {kname:42s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d} [{status}]")
-        if not ok:
-            failures.append(f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}")
+    with tempfile.TemporaryDirectory(prefix="fso_gate6_") as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+        for meta_path in meta_paths:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            lines.append(f"  [{meta_path.name} arch={meta.get('arch')}]")
+            dense_hashes: dict[str, list[str]] = {}
+            for kname, kinfo in sorted(meta["kernels"].items()):
+                cubin = ROOT / kinfo["cubin"]
+                if not cubin.exists():
+                    failures.append(f"{kname}: missing cubin {cubin}")
+                    continue
+                c_func, reg, stack, local, smem, err = _parse_cuobjdump_res(cuobjdump, cubin)
+                if err:
+                    failures.append(f"{kname}: {err}")
+                    continue
+
+                # Also audit the embedded CUDA ELF inside the linked .o artifact so
+                # stale/clobbered standalone .cubin files can NEVER mask .o violations.
+                obj_rel = kinfo.get("obj")
+                obj_path = (ROOT / obj_rel) if obj_rel else cubin.with_suffix(".o")
+                o_mismatch = ""
+                if obj_path.exists():
+                    elf_bytes = _extract_embedded_cuda_elf(obj_path)
+                    if elf_bytes is None:
+                        failures.append(f"{kname}: no embedded EM_CUDA ELF in {obj_path}")
+                        continue
+                    extracted = tmp_path / f"{kname}.obj.cubin"
+                    extracted.write_bytes(elf_bytes)
+                    o_func, o_reg, o_stack, o_local, _, o_err = _parse_cuobjdump_res(cuobjdump, extracted)
+                    if o_err:
+                        failures.append(f"{kname}: .o {o_err}")
+                        continue
+                    if (o_func, o_reg, o_stack, o_local) != (c_func, reg, stack, local):
+                        o_mismatch = (
+                            f"OBJ_CUBIN_MISMATCH(.o={o_func} REG={o_reg}/S={o_stack}/L={o_local} "
+                            f"vs .cubin={c_func} REG={reg}/S={stack}/L={local})"
+                        )
+                        failures.append(f"{kname}: {o_mismatch}")
+                    # Use the linked .o numbers as ground truth for cap enforcement
+                    reg, stack, local, c_func = o_reg, o_stack, o_local, o_func
+
+                for tok in _expected_symbol_tokens(kname):
+                    if tok not in c_func:
+                        failures.append(f"{kname}: expected symbol token {tok!r} not in {c_func!r}")
+
+                sha = hashlib.sha256(cubin.read_bytes()).hexdigest()
+                dense_hashes.setdefault(sha, []).append(kname)
+
+                cap = int(kinfo["reg_cap"])
+                ok = (stack == 0 and local == 0 and reg <= cap and not o_mismatch)
+                status = "OK" if ok else "FAIL"
+                lines.append(
+                    f"  {kname:46s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d} [{status}]"
+                )
+                if stack != 0 or local != 0 or reg > cap:
+                    failures.append(f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}")
+
+            for sha, names in dense_hashes.items():
+                if len(names) > 1:
+                    failures.append(f"duplicate cubin SHA256 {sha[:12]}: {names}")
+
     summary = "\n".join(lines)
     if failures:
         return False, summary + "\nFAILURES: " + "; ".join(failures)
