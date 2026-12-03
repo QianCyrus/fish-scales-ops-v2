@@ -213,9 +213,10 @@ class Sm100PeakGemm:
             c_bytes_per_stage = cute.size_in_bytes(self.c_dtype, c1)
             c_bytes = c_bytes_per_stage * self.num_c_stage
 
-        # Reserve 4096B for mbarriers + CLC response + 1024B alignment gaps + per-WG sBias
+        # Reserve 4096B for mbarriers + CLC response + 1024B alignment gaps + per-WG sBias + coalesced sRes
         s_bias_bytes = self.num_epi_wg * self.cta_tile_shape_mnk[1] * 4 if self.with_epilogue else 0
-        reserved = 4096 + s_bias_bytes
+        s_res_bytes = (128 * 17 * 4) if self.with_epilogue else 0
+        reserved = 4096 + s_bias_bytes + s_res_bytes
         if self.force_ab_stages is not None:
             self.num_ab_stage = int(self.force_ab_stages)
         else:
@@ -332,6 +333,7 @@ class Sm100PeakGemm:
         clc_resp_cnt = max(4, 4 * self.num_clc_stage)
         c_smem_elems = cute.cosize(self.c_smem_layout_staged.outer) if self.use_tma_store else 1
         bias_smem_elems = self.num_epi_wg * self.cta_tile_shape_mnk[1] if self.with_epilogue else 1
+        res_smem_elems = (128 * 17) if self.with_epilogue else 1
 
         @cute.struct
         class SharedStorage:
@@ -344,6 +346,7 @@ class Sm100PeakGemm:
             clc_mbar_ptr: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, clc_mbar_cnt], 8]
             clc_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, clc_resp_cnt], 16]
             sBias: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, bias_smem_elems], 16]
+            sRes: cute.struct.Align[cute.struct.MemRange[cutlass.Uint32, res_smem_elems], 16]
             sC: cute.struct.Align[
                 cute.struct.MemRange[self.c_dtype, c_smem_elems],
                 self.buffer_align_bytes,
@@ -956,6 +959,7 @@ class Sm100PeakGemm:
                 tTR_cC_all = thr_copy_t2r.partition_D(cute.flat_divide(tCcC_x, epi_tile))
 
             sBias = None
+            sRes = None
             if cutlass.const_expr(self.with_epilogue):
                 m_total = cute.size(mC_mnl, mode=[0])
                 n_total = cute.size(mC_mnl, mode=[1])
@@ -963,6 +967,7 @@ class Sm100PeakGemm:
                 sBias = storage.sBias.get_tensor(
                     cute.make_layout((self.num_epi_wg, self.cta_tile_shape_mnk[1]))
                 )
+                sRes = storage.sRes.get_tensor(cute.make_layout((128 * 17,)))
 
             epi_tiles_executed = Int32(0)
 
@@ -1067,32 +1072,40 @@ class Sm100PeakGemm:
                                         tTR_rAcc[p], tTR_rAcc[p + 1]
                                     )
                             if has_res != Int32(0):
-                                # Vectorized 128-bit streaming residual loads (4x LDG.128 = 32 BF16) +
-                                # scalar add.rn.f32 (prevents ptxas contracting GELU mul2 + res add2 -> fma2).
+                                # 100% coalesced 4-threads-per-row (64B contiguous) streaming residual load
+                                # into padded sRes (stride 17 u32 -> 0 bank conflicts on 32-row epilogue read).
                                 c0 = tTR_cC_sub[0]
                                 m_row = Int32(c0[0])
+                                m_tile_base = m_row & Int32(-128)
+                                r_my = m_row & Int32(127)
                                 n_col0 = Int32(c0[1])
-                                if m_row < m_total:
-                                    res_base = cutlass.Uint64(fso_res.iterator.toint())
-                                    row_off = Int64(m_row) * Int64(n_total)
-                                    for q in cutlass.range_constexpr(0, n_vals, 8):
-                                        col = n_col0 + Int32(q)
-                                        if col < n_total:
+                                res_base = cutlass.Uint64(fso_res.iterator.toint())
+                                g_lane = wg_tidx & Int32(3)
+                                g_row0 = wg_tidx >> Int32(2)
+                                col_g = n_col0 + (g_lane << Int32(3))
+                                if col_g < n_total:
+                                    for p in cutlass.range_constexpr(4):
+                                        r_loc = g_row0 + Int32(p * 32)
+                                        m_g = m_tile_base + r_loc
+                                        if m_g < m_total:
                                             r0, r1, r2, r3 = ldg128_nc_noalloc(
-                                                res_base + cutlass.Uint64((row_off + Int64(col)) << Int64(1))
+                                                res_base + cutlass.Uint64((Int64(m_g) * Int64(n_total) + Int64(col_g)) << Int64(1))
                                             )
-                                            f0, f1 = unpack_bf16x2_to_f32_pair(r0)
-                                            f2, f3 = unpack_bf16x2_to_f32_pair(r1)
-                                            f4, f5 = unpack_bf16x2_to_f32_pair(r2)
-                                            f6, f7 = unpack_bf16x2_to_f32_pair(r3)
-                                            tTR_rAcc[q + 0] = _fso_add_rn(tTR_rAcc[q + 0], f0)
+                                            s_off = r_loc * Int32(17) + (g_lane << Int32(2))
+                                            sRes[s_off + Int32(0)] = r0
+                                            sRes[s_off + Int32(1)] = r1
+                                            sRes[s_off + Int32(2)] = r2
+                                            sRes[s_off + Int32(3)] = r3
+                                epilog_sync_barrier.arrive_and_wait()
+                                if m_row < m_total:
+                                    my_s_off = r_my * Int32(17)
+                                    for q in cutlass.range_constexpr(0, n_vals, 2):
+                                        if n_col0 + Int32(q) < n_total:
+                                            f0, f1 = unpack_bf16x2_to_f32_pair(sRes[my_s_off + Int32(q >> 1)])
+                                            tTR_rAcc[q] = _fso_add_rn(tTR_rAcc[q], f0)
                                             tTR_rAcc[q + 1] = _fso_add_rn(tTR_rAcc[q + 1], f1)
-                                            tTR_rAcc[q + 2] = _fso_add_rn(tTR_rAcc[q + 2], f2)
-                                            tTR_rAcc[q + 3] = _fso_add_rn(tTR_rAcc[q + 3], f3)
-                                            tTR_rAcc[q + 4] = _fso_add_rn(tTR_rAcc[q + 4], f4)
-                                            tTR_rAcc[q + 5] = _fso_add_rn(tTR_rAcc[q + 5], f5)
-                                            tTR_rAcc[q + 6] = _fso_add_rn(tTR_rAcc[q + 6], f6)
-                                            tTR_rAcc[q + 7] = _fso_add_rn(tTR_rAcc[q + 7], f7)
+                                if cutlass.const_expr(not self.use_tma_store):
+                                    epilog_sync_barrier.arrive_and_wait()
 
                         if cutlass.const_expr(self.use_tma_store):
                             acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()

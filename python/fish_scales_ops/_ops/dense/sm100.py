@@ -98,6 +98,14 @@ def _sm100_pick_dense_kernel(
         if tiles_n * 2 <= sm_count and K <= 2560:
             return f"sm100_sp_128x64{suf}", "sp", wf
 
+    # Tier 0b: Mid-M narrow-N long-K DSMEM Split-K (keeps >= 80% of 148 SMs active on e.g. fc2/conv_out M=129..384)
+    if M <= 384 and tiles_n <= 16 and k_blks >= 32:
+        m_tiles64 = (M + 63) // 64
+        if m_tiles64 * tiles_n * 4 <= sm_count:
+            return f"sm100_sk_128x64_s4{suf}", "sk", wf
+        if m_tiles64 * tiles_n * 2 <= sm_count:
+            return f"sm100_sk_128x64_s2{suf}", "sk", wf
+
     # Tier 1: Mid-M & Large-M Peak-MFU Non-Swap-AB kernels
     tiles_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
     if has_epi:
