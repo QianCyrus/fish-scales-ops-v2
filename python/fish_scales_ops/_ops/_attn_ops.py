@@ -112,11 +112,23 @@ def mxfp8_attn_fwd(
         return o
 
     q_c = _contig(q_fp8)
+    if (q_c.data_ptr() & 15) != 0:
+        q_c = q_c.clone()
     qs_c = _contig(q_scales)
+    if (qs_c.data_ptr() & 3) != 0:
+        qs_c = qs_c.clone()
     k_c = _contig(k_fp8)
+    if (k_c.data_ptr() & 15) != 0:
+        k_c = k_c.clone()
     ks_c = _contig(k_scales)
+    if (ks_c.data_ptr() & 3) != 0:
+        ks_c = ks_c.clone()
     v_c = _contig(v_fp8)
+    if (v_c.data_ptr() & 15) != 0:
+        v_c = v_c.clone()
     vs_c = _contig(v_scales)
+    if (vs_c.data_ptr() & 3) != 0:
+        vs_c = vs_c.clone()
 
     grid_x = total_work
 
@@ -235,11 +247,23 @@ def mxfp8_attn_fwd_paged(
         return o
 
     q_c = _contig(q_fp8)
+    if (q_c.data_ptr() & 15) != 0:
+        q_c = q_c.clone()
     qs_c = _contig(q_scales)
+    if (qs_c.data_ptr() & 3) != 0:
+        qs_c = qs_c.clone()
     k_c = _contig(k_pool)
+    if k_c.numel() > 0 and (k_c.data_ptr() & 15) != 0:
+        raise RuntimeError("mxfp8_attn_fwd_paged: k_pool data_ptr must be 16-byte aligned")
     ks_c = _contig(k_chan_scale)
+    if (ks_c.data_ptr() & 3) != 0:
+        ks_c = ks_c.clone()
     v_c = _contig(v_pool)
+    if v_c.numel() > 0 and (v_c.data_ptr() & 15) != 0:
+        raise RuntimeError("mxfp8_attn_fwd_paged: v_pool data_ptr must be 16-byte aligned")
     vs_c = _contig(v_chan_scale)
+    if (vs_c.data_ptr() & 15) != 0:
+        vs_c = vs_c.clone()
     qo_c = _contig(qo_indptr)
     kv_idx_c = _contig(paged_kv_indices) if paged_kv_indices.numel() > 0 else qo_c
     kv_ind_c = _contig(paged_kv_indptr)

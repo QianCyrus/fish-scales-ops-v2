@@ -691,9 +691,12 @@ def run_main():
     # Reverse slot order so thread m reads from high slots while low slots are overwritten
     sof_rev = torch.arange(M_v - 1, -1, -1, device=dev, dtype=torch.int32).unsqueeze(1).expand(M_v, topk_v).reshape(-1).contiguous()
     ref_rev = _moe_ops.moe_combine(dn_v, sof_rev, tw_v)
-    _moe_ops.moe_combine(dn_al, sof_rev, tw_v, None, None, dn_al[:M_v])
-    alias_dn_corrupt = not bool(torch.equal(dn_al[:M_v], ref_rev))
-    print(f"  moe_combine out==dn[:M] aliasing (unvalidated!): accepted=True corrupted={alias_dn_corrupt}", flush=True)
+    try:
+        _moe_ops.moe_combine(dn_al, sof_rev, tw_v, None, None, dn_al[:M_v])
+        alias_dn_corrupt = not bool(torch.equal(dn_al[:M_v], ref_rev))
+        print(f"  moe_combine out==dn[:M] aliasing (unvalidated!): accepted=True corrupted={alias_dn_corrupt}", flush=True)
+    except Exception as exc:
+        print(f"  moe_combine out==dn[:M] aliasing: accepted=False raised {type(exc).__name__}: {str(exc)[:90]}", flush=True)
 
     # Validation refusals: non-contiguous out/dn/bias, misaligned 8B out/dn, H%8!=0
     for vtag, fn in [

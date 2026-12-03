@@ -631,6 +631,9 @@ def _mxfp8_attn_fwd_kernel(
     Q_gmem_base = cutlass.Uint64(Q_u32.iterator.toint())
 
     neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
+    eff_scale_log2 = softmax_scale_log2
+    if softmax_scale_log2 == cutlass.Float32(0.0):
+        eff_scale_log2 = cutlass.Float32(1.0)
     p_sf_u32 = cutlass.Uint32(_P_SCALE_UE8M0)
 
     # Row-major rmem layouts (stride=(4, 1)): contiguous 4-word MMA fragments
@@ -1654,6 +1657,9 @@ def _mxfp8_attn_fwd_d256_kernel(
     Q_gmem_base = cutlass.Uint64(Q_u32.iterator.toint())
 
     neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
+    eff_scale_log2 = softmax_scale_log2
+    if softmax_scale_log2 == cutlass.Float32(0.0):
+        eff_scale_log2 = cutlass.Float32(1.0)
     p_sf_u32 = cutlass.Uint32(_P_SCALE_UE8M0)
 
     s_frag = cute.make_rmem_tensor(cute.make_layout((8, 4), stride=(4, 1)), cutlass.Float32)
@@ -1906,6 +1912,12 @@ def _mxfp8_attn_fwd_d256_kernel(
                         if kc1 > q8:
                             s_frag[nt, 3] = neg_inf
 
+            if softmax_scale_log2 == cutlass.Float32(0.0):
+                for nt in cutlass.range_constexpr(8):
+                    for j in cutlass.range_constexpr(4):
+                        if s_frag[nt, j] != neg_inf:
+                            s_frag[nt, j] = s_frag[nt, j] * cutlass.Float32(0.0)
+
             # 6. Online softmax max reduction + alpha + warp-uniform pv_acc rescale skip
             lmax_lo = neg_inf
             lmax_hi = neg_inf
@@ -1918,14 +1930,14 @@ def _mxfp8_attn_fwd_d256_kernel(
             lmax_hi = fmax_f32(lmax_hi, shfl_bfly_f32(lmax_hi, cutlass.Int32(1)))
 
             # Lazy-rescale with exact FP8 headroom: 2^(8.0 + 0.75) = 430.5 < 448.0 (zero FP8 saturation!).
-            # Skips BOTH alpha ex2s AND all 128 pv_acc FMULs whenever (lmax - m) * scale_log2 <= 0.75.
+            # Skips BOTH alpha ex2s AND all 128 pv_acc FMULs whenever (lmax - m) * eff_scale_log2 <= 0.75.
             if m_lo == neg_inf:
                 m_lo = lmax_lo
             if m_hi == neg_inf:
                 m_hi = lmax_hi
 
-            d_lo = (lmax_lo - m_lo) * softmax_scale_log2
-            d_hi = (lmax_hi - m_hi) * softmax_scale_log2
+            d_lo = (lmax_lo - m_lo) * eff_scale_log2
+            d_hi = (lmax_hi - m_hi) * eff_scale_log2
             if _warp_any_gt_075_pair(d_lo, d_hi) != cutlass.Int32(0):
                 _no_ifcvt_fence()
                 alpha_lo = cutlass.Float32(1.0)
@@ -1942,23 +1954,29 @@ def _mxfp8_attn_fwd_d256_kernel(
                     pv_acc[nt, 0], pv_acc[nt, 1] = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], alpha_lo, alpha_lo)
                     pv_acc[nt, 2], pv_acc[nt, 3] = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], alpha_hi, alpha_hi)
 
-            m_bias_lo = cutlass.Float32(0.0)
+            # Unfolded (s - m) * eff_scale_log2 + 8.0 avoids R2-C1 FP32 cancellation at huge |m| & scale=0 NaNs (R4-C3b)
+            neg_m_lo = cutlass.Float32(0.0)
             if m_lo != neg_inf:
-                m_bias_lo = cutlass.Float32(_P_EXP_BIAS_F32) - m_lo * softmax_scale_log2
-            m_bias_hi = cutlass.Float32(0.0)
+                neg_m_lo = cutlass.Float32(0.0) - m_lo
+            neg_m_hi = cutlass.Float32(0.0)
             if m_hi != neg_inf:
-                m_bias_hi = cutlass.Float32(_P_EXP_BIAS_F32) - m_hi * softmax_scale_log2
+                neg_m_hi = cutlass.Float32(0.0) - m_hi
+            p_bias = cutlass.Float32(_P_EXP_BIAS_F32)
 
             # 7. Softmax Phase 1 (kb=0: nt=0..3) directly preceding mbarrier_wait_v so ptxas hoists TRYWAIT into MUFU.EX2!
-            e00, e01 = fma_rn_f32x2(s_frag[0, 0], s_frag[0, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e02, e03 = fma_rn_f32x2(s_frag[0, 2], s_frag[0, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d00, d01 = add_rn_f32x2(s_frag[0, 0], s_frag[0, 1], neg_m_lo, neg_m_lo)
+            d02, d03 = add_rn_f32x2(s_frag[0, 2], s_frag[0, 3], neg_m_hi, neg_m_hi)
+            e00, e01 = fma_rn_f32x2(d00, d01, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e02, e03 = fma_rn_f32x2(d02, d03, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p00 = ex2_approx_f32(e00)
             p01 = ex2_approx_f32(e01)
             p02 = ex2_approx_f32(e02)
             p03 = ex2_approx_f32(e03)
 
-            e10, e11 = fma_rn_f32x2(s_frag[1, 0], s_frag[1, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e12, e13 = fma_rn_f32x2(s_frag[1, 2], s_frag[1, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d10, d11 = add_rn_f32x2(s_frag[1, 0], s_frag[1, 1], neg_m_lo, neg_m_lo)
+            d12, d13 = add_rn_f32x2(s_frag[1, 2], s_frag[1, 3], neg_m_hi, neg_m_hi)
+            e10, e11 = fma_rn_f32x2(d10, d11, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e12, e13 = fma_rn_f32x2(d12, d13, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p10 = ex2_approx_f32(e10)
             p11 = ex2_approx_f32(e11)
             p12 = ex2_approx_f32(e12)
@@ -1968,8 +1986,10 @@ def _mxfp8_attn_fwd_d256_kernel(
             u01_lo = fp8x4_from_floats(p00, p01, p10, p11)
             u01_hi = fp8x4_from_floats(p02, p03, p12, p13)
 
-            e20, e21 = fma_rn_f32x2(s_frag[2, 0], s_frag[2, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e22, e23 = fma_rn_f32x2(s_frag[2, 2], s_frag[2, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d20, d21 = add_rn_f32x2(s_frag[2, 0], s_frag[2, 1], neg_m_lo, neg_m_lo)
+            d22, d23 = add_rn_f32x2(s_frag[2, 2], s_frag[2, 3], neg_m_hi, neg_m_hi)
+            e20, e21 = fma_rn_f32x2(d20, d21, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e22, e23 = fma_rn_f32x2(d22, d23, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p20 = ex2_approx_f32(e20)
             p21 = ex2_approx_f32(e21)
             p22 = ex2_approx_f32(e22)
@@ -1977,8 +1997,10 @@ def _mxfp8_attn_fwd_d256_kernel(
             lsum_lo0, lsum_lo1 = add_rn_f32x2(lsum_lo0, lsum_lo1, p20, p21)
             lsum_hi0, lsum_hi1 = add_rn_f32x2(lsum_hi0, lsum_hi1, p22, p23)
 
-            e30, e31 = fma_rn_f32x2(s_frag[3, 0], s_frag[3, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e32, e33 = fma_rn_f32x2(s_frag[3, 2], s_frag[3, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d30, d31 = add_rn_f32x2(s_frag[3, 0], s_frag[3, 1], neg_m_lo, neg_m_lo)
+            d32, d33 = add_rn_f32x2(s_frag[3, 2], s_frag[3, 3], neg_m_hi, neg_m_hi)
+            e30, e31 = fma_rn_f32x2(d30, d31, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e32, e33 = fma_rn_f32x2(d32, d33, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p30 = ex2_approx_f32(e30)
             p31 = ex2_approx_f32(e31)
             p32 = ex2_approx_f32(e32)
@@ -2019,16 +2041,20 @@ def _mxfp8_attn_fwd_d256_kernel(
                     0, 0,
                 )
                 if cutlass.const_expr(np == 0):
-                    e40, e41 = fma_rn_f32x2(s_frag[4, 0], s_frag[4, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-                    e42, e43 = fma_rn_f32x2(s_frag[4, 2], s_frag[4, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+                    d40, d41 = add_rn_f32x2(s_frag[4, 0], s_frag[4, 1], neg_m_lo, neg_m_lo)
+                    d42, d43 = add_rn_f32x2(s_frag[4, 2], s_frag[4, 3], neg_m_hi, neg_m_hi)
+                    e40, e41 = fma_rn_f32x2(d40, d41, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+                    e42, e43 = fma_rn_f32x2(d42, d43, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
                     p40 = _ex2_approx_f32_ord(e40)
                     p41 = _ex2_approx_f32_ord(e41)
                     p42 = _ex2_approx_f32_ord(e42)
                     p43 = _ex2_approx_f32_ord(e43)
                     lsum_lo0, lsum_lo1 = add_rn_f32x2(lsum_lo0, lsum_lo1, p40, p41)
                     lsum_hi0, lsum_hi1 = add_rn_f32x2(lsum_hi0, lsum_hi1, p42, p43)
-                    e50, e51 = fma_rn_f32x2(s_frag[5, 0], s_frag[5, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-                    e52, e53 = fma_rn_f32x2(s_frag[5, 2], s_frag[5, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+                    d50, d51 = add_rn_f32x2(s_frag[5, 0], s_frag[5, 1], neg_m_lo, neg_m_lo)
+                    d52, d53 = add_rn_f32x2(s_frag[5, 2], s_frag[5, 3], neg_m_hi, neg_m_hi)
+                    e50, e51 = fma_rn_f32x2(d50, d51, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+                    e52, e53 = fma_rn_f32x2(d52, d53, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
                     p50 = _ex2_approx_f32_ord(e50)
                     p51 = _ex2_approx_f32_ord(e51)
                     p52 = _ex2_approx_f32_ord(e52)
@@ -2038,16 +2064,20 @@ def _mxfp8_attn_fwd_d256_kernel(
                     u01_lo1 = _fp8x4_from_floats_ord(p40, p41, p50, p51)
                     u01_hi1 = _fp8x4_from_floats_ord(p42, p43, p52, p53)
                 if cutlass.const_expr(np == 5):
-                    e60, e61 = fma_rn_f32x2(s_frag[6, 0], s_frag[6, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-                    e62, e63 = fma_rn_f32x2(s_frag[6, 2], s_frag[6, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+                    d60, d61 = add_rn_f32x2(s_frag[6, 0], s_frag[6, 1], neg_m_lo, neg_m_lo)
+                    d62, d63 = add_rn_f32x2(s_frag[6, 2], s_frag[6, 3], neg_m_hi, neg_m_hi)
+                    e60, e61 = fma_rn_f32x2(d60, d61, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+                    e62, e63 = fma_rn_f32x2(d62, d63, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
                     p60 = _ex2_approx_f32_ord(e60)
                     p61 = _ex2_approx_f32_ord(e61)
                     p62 = _ex2_approx_f32_ord(e62)
                     p63 = _ex2_approx_f32_ord(e63)
                     lsum_lo0, lsum_lo1 = add_rn_f32x2(lsum_lo0, lsum_lo1, p60, p61)
                     lsum_hi0, lsum_hi1 = add_rn_f32x2(lsum_hi0, lsum_hi1, p62, p63)
-                    e70, e71 = fma_rn_f32x2(s_frag[7, 0], s_frag[7, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-                    e72, e73 = fma_rn_f32x2(s_frag[7, 2], s_frag[7, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+                    d70, d71 = add_rn_f32x2(s_frag[7, 0], s_frag[7, 1], neg_m_lo, neg_m_lo)
+                    d72, d73 = add_rn_f32x2(s_frag[7, 2], s_frag[7, 3], neg_m_hi, neg_m_hi)
+                    e70, e71 = fma_rn_f32x2(d70, d71, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+                    e72, e73 = fma_rn_f32x2(d72, d73, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
                     p70 = _ex2_approx_f32_ord(e70)
                     p71 = _ex2_approx_f32_ord(e71)
                     p72 = _ex2_approx_f32_ord(e72)
@@ -2158,12 +2188,12 @@ def _mxfp8_attn_fwd_d256_kernel(
         if l_lo > cutlass.Float32(0.0):
             a_my_lo = cutlass.Float32(1.0)
             if m_lo < m_new_lo:
-                a_my_lo = ex2_approx_f32((m_lo - m_new_lo) * softmax_scale_log2)
+                a_my_lo = ex2_approx_f32((m_lo - m_new_lo) * eff_scale_log2)
         a_p_lo = cutlass.Float32(0.0)
         if l_p_lo > cutlass.Float32(0.0):
             a_p_lo = cutlass.Float32(1.0)
             if m_p_lo < m_new_lo:
-                a_p_lo = ex2_approx_f32((m_p_lo - m_new_lo) * softmax_scale_log2)
+                a_p_lo = ex2_approx_f32((m_p_lo - m_new_lo) * eff_scale_log2)
         l_tot_lo = l_lo * a_my_lo + l_p_lo * a_p_lo
         inv_l_lo = cutlass.Float32(0.0)
         if l_tot_lo > cutlass.Float32(0.0):
@@ -2176,12 +2206,12 @@ def _mxfp8_attn_fwd_d256_kernel(
         if l_hi > cutlass.Float32(0.0):
             a_my_hi = cutlass.Float32(1.0)
             if m_hi < m_new_hi:
-                a_my_hi = ex2_approx_f32((m_hi - m_new_hi) * softmax_scale_log2)
+                a_my_hi = ex2_approx_f32((m_hi - m_new_hi) * eff_scale_log2)
         a_p_hi = cutlass.Float32(0.0)
         if l_p_hi > cutlass.Float32(0.0):
             a_p_hi = cutlass.Float32(1.0)
             if m_p_hi < m_new_hi:
-                a_p_hi = ex2_approx_f32((m_p_hi - m_new_hi) * softmax_scale_log2)
+                a_p_hi = ex2_approx_f32((m_p_hi - m_new_hi) * eff_scale_log2)
         l_tot_hi = l_hi * a_my_hi + l_p_hi * a_p_hi
         inv_l_hi = cutlass.Float32(0.0)
         if l_tot_hi > cutlass.Float32(0.0):

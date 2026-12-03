@@ -87,20 +87,24 @@ def _dummy_i32(device: torch.device) -> torch.Tensor:
 
 
 def _sk_flags_i32(device: torch.device, grid_x: int) -> torch.Tensor:
-    """Per-(device, stream) zero-initialized Stream-K flags (self-reset to 0 by owner CTAs)."""
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
-    key = (idx, stream_id)
-    t = _SK_FLAGS_CACHE.get(key)
-    if t is not None and int(t.numel()) >= grid_x:
-        return t
+    """Per-(device, stream) zero-initialized Stream-K flags (self-reset to 0 by owner CTAs).
+
+    During CUDA Graph capture, always allocates a fresh graph-private zeroed buffer so
+    two graphs captured on the same stream never alias global flags when replayed
+    concurrently on different streams (R4-C2).
+    """
     with device_guard(device):
         if torch.cuda.is_current_stream_capturing():
-            # Direct first-call capture without eager warmup on this stream: graph-private zeroed flags.
             return torch.zeros((grid_x,), dtype=torch.int32, device=device)
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+        key = (idx, stream_id)
+        t = _SK_FLAGS_CACHE.get(key)
+        if t is not None and int(t.numel()) >= grid_x:
+            return t
         t = torch.zeros((max(512, grid_x),), dtype=torch.int32, device=device)
-    _SK_FLAGS_CACHE[key] = t
-    return t
+        _SK_FLAGS_CACHE[key] = t
+        return t
 
 
 def _raw_flat_i32(t: torch.Tensor) -> torch.Tensor:
@@ -258,14 +262,15 @@ def _smallm_config(m: int, n: int, k: int, sms: int = 170) -> tuple[int, int, in
     nc0 = (m + 7) // 8
     nb = k // 32
     short_k = (nb // 8) <= 4
-    # Wide-N single-wave RT=2 decode (e.g. wqkv 4608x2048 -> 144 CTAs, gdn_in 6144x2048 -> 192 CTAs @ 2 CTAs/SM):
-    # keeps X resident in 44.5 KiB SMEM (M<=8, K<=4096) for 1-launch high-MBU decode; M>=16 routes to 32x64 WS-TMA.
-    wide_n_rt2 = (
+    # Wide-N M<=8 decode (e.g. wqkv 4608x2048, gdn_in 6144x2048):
+    # K<=1024 uses RT=2 (single-wave 2 CTAs/SM); K>1024 uses balanced-wave RT=1 (matches _launch_smallm_*).
+    wide_n = (
         n > 16 * sms
         and (n // 32) <= (sms * 6) // 5
         and (m <= 8 and k <= 4096)
     )
-    nc = 2 if (nc0 == 1 and n >= 4096 and not wide_n_rt2) else nc0
+    wide_n_rt2 = wide_n and (k <= 1024)
+    nc = 2 if (nc0 == 1 and n >= 4096 and not wide_n) else nc0
     if short_k or wide_n_rt2:
         order = ((8, 2), (4, 2), (8, 1), (4, 1))
     else:
@@ -299,8 +304,13 @@ def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
     if cj != 0 or nc > _K_R1_NC_MAX:
         return False
     ntg = n // (16 * rt)
-    # RT=1 runs 1 CTA/SM (ntg <= sms); RT=2 runs 2 CTAs/SM (44.5 KiB) so up to 1.2x sms fits 1 wave.
-    max_tgs = sms if rt == 1 else (sms * 6) // 5
+    # RT=1 runs balanced-wave M<=8 up to 2.4x sms (same N cap as RT=2: n//32 <= 1.2*sms); M>8 caps at 1 wave.
+    if rt == 1 and m <= 8 and k <= 4096:
+        max_tgs = (sms * 12) // 5
+    elif rt == 1:
+        max_tgs = sms
+    else:
+        max_tgs = (sms * 6) // 5
     if ntg > max_tgs:
         return False
     if ntg < _K_R1_DRAM_TGS:
@@ -457,9 +467,9 @@ def mxfp8_dense_smallm_route_sm120(M: int, N: int, K: int, bf16x: bool) -> list[
     nc, rt, wk, cj, layout_smem = r[4], r[5], r[6], r[7], r[8]
     if rt > 0:
         ntg = N // (16 * rt)
-        g0 = min(ntg, max(1, ctx.sm_count))
-        per = (ntg + g0 - 1) // max(1, g0)
-        grid = (ntg + per - 1) // max(1, per) if g0 > 0 else 1
+        sm = max(1, ctx.sm_count)
+        passes = (ntg + sm - 1) // sm if ntg > 0 else 1
+        grid = (ntg + passes - 1) // passes if ntg > 0 else 1
         half = ctx.smem_per_sm // 2 + 1
         launch_smem = min(max(layout_smem, half), _K_SMEM_MAX)
     else:

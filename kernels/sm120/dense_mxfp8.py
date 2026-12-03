@@ -4045,6 +4045,7 @@ def _p3_8w_prod_step(
                 if p_sf == cutlass.Int32(3):
                     p_sf = cutlass.Int32(0)
 
+        cute.arch.sync_warp()
         if lane == cutlass.Int32(0):
             sts32(pstate_base, cutlass.Uint32(p_tile_id))
             sts32(pstate_base + cutlass.Uint32(4), cutlass.Uint32(p_sk_idx))
@@ -4151,17 +4152,18 @@ def _dense_mxfp8_bf16_256x128_kernel(
         sts32(pstate_i + cutlass.Uint32(24), cutlass.Uint32(0))
         sts32(pstate_i + cutlass.Uint32(28), cutlass.Uint32(0))
         sts32(pstate_i + cutlass.Uint32(32), cutlass.Uint32(0))
-        sts32(pstate_i + cutlass.Uint32(36), cutlass.Uint32(rank))
-        sts32(pstate_i + cutlass.Uint32(40), cutlass.Uint32(base_iters))
-        sts32(pstate_i + cutlass.Uint32(44), cutlass.Uint32(extra))
         sts32(pstate_i + cutlass.Uint32(48), cutlass.Uint32(sk_kp0))
         sts32(pstate_i + cutlass.Uint32(52), cutlass.Uint32(sk_rem0))
-        sts32(pstate_i + cutlass.Uint32(56), cutlass.Uint32(iter_end))
         # Consumer outer-loop state [16..23] (SMEM-backed -> 0 live outer regs across inner MMA!)
         sts32(pstate_i + cutlass.Uint32(64), cutlass.Uint32(bidx))
         sts32(pstate_i + cutlass.Uint32(68), cutlass.Uint32(sk_idx0))
         sts32(pstate_i + cutlass.Uint32(72), cutlass.Uint32(sk_kp0))
         sts32(pstate_i + cutlass.Uint32(76), cutlass.Uint32(sk_rem0))
+        # Read-only Stream-K constants [24..27] (16B-aligned, disjoint from Warp-0 mutable pstate [0..15]!)
+        sts32(pstate_i + cutlass.Uint32(96), cutlass.Uint32(rank))
+        sts32(pstate_i + cutlass.Uint32(100), cutlass.Uint32(base_iters))
+        sts32(pstate_i + cutlass.Uint32(104), cutlass.Uint32(extra))
+        sts32(pstate_i + cutlass.Uint32(108), cutlass.Uint32(iter_end))
     cute.arch.barrier()
     rel_pdl = cutlass.Int32(1)
     if sk_tiles > cutlass.Int32(0):
@@ -4310,14 +4312,14 @@ def _dense_mxfp8_bf16_256x128_kernel(
                 _sk_store_partials(acc, cutlass.Uint64(partials_f32.iterator.toint()), cutlass.Uint64(flags_i32.iterator.toint()), bidx, tidx, 8)
             else:
                 if work_mode == cutlass.Int32(2):
-                    pstate_r = smem_base + cutlass.Uint32(78464)
+                    sk_ro = smem_base + cutlass.Uint32(78464 + 96)
                     _sk_reduce_peers(
                         acc, cutlass.Uint64(partials_f32.iterator.toint()), cutlass.Uint64(flags_i32.iterator.toint()), gdim,
-                        cutlass.Int32(lds32(pstate_r + cutlass.Uint32(36))),
-                        cutlass.Int32(lds32(pstate_r + cutlass.Uint32(56))),
+                        cutlass.Int32(lds32(sk_ro)),
+                        cutlass.Int32(lds32(sk_ro + cutlass.Uint32(12))),
                         (work_tile - dp_tiles + cutlass.Int32(1)) * total_kp,
-                        cutlass.Int32(lds32(pstate_r + cutlass.Uint32(40))),
-                        cutlass.Int32(lds32(pstate_r + cutlass.Uint32(44))),
+                        cutlass.Int32(lds32(sk_ro + cutlass.Uint32(4))),
+                        cutlass.Int32(lds32(sk_ro + cutlass.Uint32(8))),
                         tidx, 8,
                     )
                 tm, tn = swizzle_tile_mn(work_tile, tiles_m, tiles_n, swizzle_log2)
@@ -4334,6 +4336,7 @@ def _dense_mxfp8_bf16_256x128_kernel(
                     acc, 4, bias_u16, res_u16, gD_base,
                     m0, n0 + cutlass.Int32(32), M, N, has_bias, has_res, act_code, grp_e, tid_e,
                 )
+            cute.arch.barrier()
 
 
 @cute.jit

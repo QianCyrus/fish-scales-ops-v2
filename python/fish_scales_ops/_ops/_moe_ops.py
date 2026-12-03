@@ -183,6 +183,10 @@ def _pick_decode_wide(
     """Select wide-N (16x128) for extreme small-M (M <= 8) when it reduces wave count."""
     if route != "decode" or get_config().force_tile is not None:
         return route
+    m_cfg = get_tuning_table()["families"]["moe_grouped"]
+    bi, force = resolve_force_and_bi(m_cfg, arch_major=12)
+    if bi != 0 or force >= 0:
+        return route
     if max_active_groups > 0 and m_cap <= 8:
         tiles_solo = max_active_groups * (n // 128)
         if tiles_solo <= sm_count:
@@ -797,6 +801,13 @@ def _run_combine(
         if out.dim() != 2 or int(out.shape[0]) != M or int(out.shape[1]) != H:
             raise RuntimeError("out must be [M, H]")
         require_out_aligned(out, M, H * 2, 16, op_name, "out")
+        if dn.numel() > 0 and out.untyped_storage().data_ptr() == dn.untyped_storage().data_ptr():
+            o_lo = out.data_ptr()
+            o_hi = o_lo + out.numel() * out.element_size()
+            d_lo = dn.data_ptr()
+            d_hi = d_lo + dn.numel() * dn.element_size()
+            if o_lo < d_hi and d_lo < o_hi:
+                raise RuntimeError(f"{op_name}: out must not alias dn")
     else:
         out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
 
