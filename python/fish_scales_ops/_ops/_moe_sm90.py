@@ -72,10 +72,13 @@ def _swizzle_n16_params(num_major: int, num_minor: int) -> tuple[int, int, int, 
     return grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2
 
 
-def _sm90_sa_col(sa: torch.Tensor, sfa_ld: int, kb: int) -> torch.Tensor:
+def _sm90_sa_col(sa: torch.Tensor, sfa_ld: int, kb: int, op: str) -> torch.Tensor:
     """Zero-copy [sfa_ld, kb] col-major (stride (1, sfa_ld)) view over physical [kb, sfa_ld] storage."""
+    need = kb * sfa_ld
+    if sa.numel() != need:
+        raise RuntimeError(f"{op}: sa must have {need} elements ([{kb}, {sfa_ld}]), got {tuple(sa.shape)} ({sa.numel()})")
     if sa.dim() == 2 and int(sa.shape[0]) == kb and int(sa.shape[1]) == sfa_ld and sa.is_contiguous():
-        return sa.t()
+        return sa.t() if kb > 1 else sa.as_strided((sfa_ld, 1), (1, sfa_ld))
     if (
         sa.dim() == 2
         and int(sa.shape[0]) == sfa_ld
@@ -83,8 +86,13 @@ def _sm90_sa_col(sa: torch.Tensor, sfa_ld: int, kb: int) -> torch.Tensor:
         and sa.stride(0) == 1
         and (kb == 1 or sa.stride(1) == sfa_ld)
     ):
-        return sa
-    return sa.contiguous().view(-1)[: kb * sfa_ld].view(kb, sfa_ld).t()
+        return sa if (kb > 1 or sa.stride(1) == sfa_ld) else sa.as_strided((sfa_ld, 1), (1, sfa_ld))
+    if sa.dim() == 1 and sa.is_contiguous():
+        return sa.view(kb, sfa_ld).t() if kb > 1 else sa.as_strided((sfa_ld, 1), (1, sfa_ld))
+    raise RuntimeError(
+        f"{op}: sa must be contiguous [K/128, align4(P_max)] ([{kb}, {sfa_ld}]) or col-major [{sfa_ld}, {kb}] "
+        f"(stride (1, {sfa_ld})), got shape={tuple(sa.shape)} stride={tuple(sa.stride())}"
+    )
 
 
 def _sm90_out_or_empty(
@@ -169,6 +177,9 @@ def linear_fp8_grouped_masked_sm90(
         raise RuntimeError(f"{op}: masked_m must be contiguous CUDA int32 [G]")
     if not (a_fp8.is_contiguous() and w_fp8.is_contiguous()):
         raise RuntimeError(f"{op}: a_fp8 / w_fp8 must be contiguous")
+    dev = a_fp8.device
+    if w_fp8.device != dev or sa.device != dev or sw.device != dev or masked_m.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
 
     G, m_cap, K = int(a_fp8.shape[0]), int(a_fp8.shape[1]), int(a_fp8.shape[2])
     N = int(w_fp8.shape[1])
@@ -180,10 +191,20 @@ def linear_fp8_grouped_masked_sm90(
         raise RuntimeError(f"{op}: N and K must be multiples of 128")
     if int(expected_m) < 1:
         raise RuntimeError(f"{op}: expected_m must be >= 1")
+    kb = K // 128
+    if sa.numel() != G * kb * m_cap:
+        raise RuntimeError(f"{op}: sa must be [G, K/128, m_cap] ({G * kb * m_cap} elems), got {tuple(sa.shape)}")
+    if sa.dim() == 3 and (int(sa.shape[0]) != G or int(sa.shape[1]) != kb or int(sa.shape[2]) != m_cap):
+        raise RuntimeError(f"{op}: 3D sa must have shape ({G}, {kb}, {m_cap}), got {tuple(sa.shape)}")
+    if sw.numel() != G * (N // 128) * kb:
+        raise RuntimeError(f"{op}: sw must be [G, N/128, K/128], got {tuple(sw.shape)}")
     _require_sm90_grouped_tma_operands(a_fp8, sa, w_fp8, op)
 
     y = torch.empty((G, m_cap, N), dtype=torch.bfloat16, device=a_fp8.device)
-    if G == 0 or m_cap == 0 or N == 0 or K == 0:
+    if G == 0 or m_cap == 0 or N == 0:
+        return y
+    if K == 0:
+        y.zero_()
         return y
 
     use_bm64 = int(expected_m) <= 64
@@ -238,6 +259,9 @@ def linear_fp8_grouped_contiguous_sm90(
         raise RuntimeError(f"{op}: sorted_expert_ids must be contiguous CUDA int32 [P_max]")
     if not (a_fp8.is_contiguous() and w_fp8.is_contiguous()):
         raise RuntimeError(f"{op}: a_fp8 / w_fp8 must be contiguous")
+    dev = a_fp8.device
+    if w_fp8.device != dev or sa.device != dev or sw.device != dev or sorted_expert_ids.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
 
     P_max, K = int(a_fp8.shape[0]), int(a_fp8.shape[1])
     G, N = int(w_fp8.shape[0]), int(w_fp8.shape[1])
@@ -249,16 +273,21 @@ def linear_fp8_grouped_contiguous_sm90(
         raise RuntimeError(f"{op}: N and K must be multiples of 128")
     if int(block_m) != 64:
         raise RuntimeError(f"{op}: supports block_m = 64 only, got {block_m}")
+    if sw.numel() != G * (N // 128) * (K // 128):
+        raise RuntimeError(f"{op}: sw must be [G, N/128, K/128], got {tuple(sw.shape)}")
     _require_sm90_grouped_tma_operands(a_fp8, sa, w_fp8, op)
 
     y = _sm90_out_or_empty(out, (P_max, N), torch.bfloat16, a_fp8, "linear_fp8_grouped_contiguous", "out")
     require_tma_store_aligned(y, op, "out")
-    if P_max == 0 or G == 0 or N == 0 or K == 0:
+    if P_max == 0 or G == 0 or N == 0:
+        return y
+    if K == 0:
+        y.zero_()
         return y
 
     sfa_ld = _align_up4(P_max)
     kb = K // 128
-    sa_col = _sm90_sa_col(sa, sfa_ld, kb)
+    sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
     bn = 128
     tiles_m = _ceil_div(P_max, 64)
     tiles_n = N // bn
@@ -297,6 +326,9 @@ def _validate_2wg_args(op: str, a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m
         raise RuntimeError(f"{op}: sorted_expert_ids must be contiguous CUDA int32 [P_max]")
     if not (a_fp8.is_contiguous() and w_fp8.is_contiguous()):
         raise RuntimeError(f"{op}: a_fp8 / w_fp8 must be contiguous")
+    dev = a_fp8.device
+    if w_fp8.device != dev or sa.device != dev or sw.device != dev or sorted_expert_ids.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
     P_max, K = int(a_fp8.shape[0]), int(a_fp8.shape[1])
     G, N = int(w_fp8.shape[0]), int(w_fp8.shape[1])
     if int(w_fp8.shape[2]) != K:
@@ -328,13 +360,16 @@ def linear_fp8_grouped_contiguous_2wg_sm90(
     op = "fish_scales_ops::linear_fp8_grouped_contiguous_2wg"
     G, P_max, N, K = _validate_2wg_args(op, a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m)
     y = torch.empty((P_max, N), dtype=torch.bfloat16, device=a_fp8.device)
-    if P_max == 0 or G == 0 or N == 0 or K == 0:
+    if P_max == 0 or G == 0 or N == 0:
+        return y
+    if K == 0:
+        y.zero_()
         return y
 
     inter = N // 2
     sfa_ld = _align_up4(P_max)
     kb = K // 128
-    sa_col = _sm90_sa_col(sa, sfa_ld, kb)
+    sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
     tiles_m = _ceil_div(P_max, 64)
     n_blocks = inter // 128
     total_blocks = tiles_m * n_blocks
@@ -376,10 +411,14 @@ def linear_fp8_grouped_contiguous_swiglu_sm90(
 
     dq = torch.empty((P_max, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
     sd = torch.empty((inter // 128, sfa_ld), dtype=torch.float32, device=a_fp8.device)
-    if P_max == 0 or G == 0 or N == 0 or K == 0:
+    if P_max == 0 or G == 0 or N == 0:
+        return dq, sd
+    if K == 0:
+        dq.zero_()
+        sd.fill_(1e-10 / 448.0)
         return dq, sd
 
-    sa_col = _sm90_sa_col(sa, sfa_ld, kb)
+    sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
     tiles_m = _ceil_div(P_max, 64)
     n_blocks = inter // 128
     total_blocks = tiles_m * n_blocks
@@ -438,6 +477,9 @@ def linear_fp8_grouped_contiguous_swapab_sm90(
         raise RuntimeError(f"{op}: sorted_expert_ids must be contiguous CUDA int32 [P_max]")
     if not (a_fp8.is_contiguous() and w_fp8.is_contiguous()):
         raise RuntimeError(f"{op}: a_fp8 / w_fp8 must be contiguous")
+    dev = a_fp8.device
+    if w_fp8.device != dev or sa.device != dev or sw.device != dev or sorted_expert_ids.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
 
     P_max, K = int(a_fp8.shape[0]), int(a_fp8.shape[1])
     G, N = int(w_fp8.shape[0]), int(w_fp8.shape[1])
@@ -450,16 +492,21 @@ def linear_fp8_grouped_contiguous_swapab_sm90(
         raise RuntimeError(f"{op}: N and K must be multiples of 128")
     if bn not in (16, 32, 64):
         raise RuntimeError(f"{op}: block_n must be 16, 32 or 64, got {bn}")
+    if sw.numel() != G * (N // 128) * (K // 128):
+        raise RuntimeError(f"{op}: sw must be [G, N/128, K/128], got {tuple(sw.shape)}")
     _require_sm90_grouped_tma_operands(a_fp8, sa, w_fp8, op)
 
     y = _sm90_out_or_empty(out, (P_max, N), torch.bfloat16, a_fp8, "linear_fp8_grouped_contiguous_swapab", "out")
     require_tma_store_aligned(y, op, "out")
-    if P_max == 0 or G == 0 or N == 0 or K == 0:
+    if P_max == 0 or G == 0 or N == 0:
+        return y
+    if K == 0:
+        y.zero_()
         return y
 
     sfa_ld = _align_up4(P_max)
     kb = K // 128
-    sa_col = _sm90_sa_col(sa, sfa_ld, kb)
+    sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
     tiles_n = _ceil_div(P_max, bn)
     tiles_m = N // 128
     total_blocks = tiles_n * tiles_m
@@ -529,6 +576,9 @@ def _validate_swapab_gateup_args(op: str, a_fp8, w_fp8, sa, sw, sorted_expert_id
         raise RuntimeError(f"{op}: sorted_expert_ids must be contiguous CUDA int32 [P_max]")
     if not (a_fp8.is_contiguous() and w_fp8.is_contiguous()):
         raise RuntimeError(f"{op}: a_fp8 / w_fp8 must be contiguous")
+    dev = a_fp8.device
+    if w_fp8.device != dev or sa.device != dev or sw.device != dev or sorted_expert_ids.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
 
     P_max, K = int(a_fp8.shape[0]), int(a_fp8.shape[1])
     G, N = int(w_fp8.shape[0]), int(w_fp8.shape[1])
@@ -566,13 +616,16 @@ def linear_fp8_grouped_contiguous_swapab_pair_sm90(
         op, a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, require_p_div=False
     )
     y = torch.empty((P_max, N), dtype=torch.bfloat16, device=a_fp8.device)
-    if P_max == 0 or G == 0 or N == 0 or K == 0:
+    if P_max == 0 or G == 0 or N == 0:
+        return y
+    if K == 0:
+        y.zero_()
         return y
 
     inter = N // 2
     sfa_ld = _align_up4(P_max)
     kb = K // 128
-    sa_col = _sm90_sa_col(sa, sfa_ld, kb)
+    sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
     tiles_n = _ceil_div(P_max, bn)
     n_blocks = inter // 128
     total_blocks = tiles_n * n_blocks
@@ -628,10 +681,14 @@ def linear_fp8_grouped_contiguous_swapab_swiglu_sm90(
 
     dq = torch.empty((P_max, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
     sd = torch.empty((inter // 128, sfa_ld), dtype=torch.float32, device=a_fp8.device)
-    if P_max == 0 or G == 0 or N == 0 or K == 0:
+    if P_max == 0 or G == 0 or N == 0:
+        return dq, sd
+    if K == 0:
+        dq.zero_()
+        sd.fill_(1e-10 / 448.0)
         return dq, sd
 
-    sa_col = _sm90_sa_col(sa, sfa_ld, kb)
+    sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
     tiles_n = P_max // bn
     n_blocks = inter // 128
     total_blocks = tiles_n * n_blocks

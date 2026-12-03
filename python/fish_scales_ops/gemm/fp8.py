@@ -292,9 +292,9 @@ def moe_layer_transient_bytes_sm90(tokens, num_experts, topk, hidden, inter):
             raise ValueError(f"moe_layer_transient_bytes_sm90: {name} must be a non-negative int, got {v!r}")
     if tokens == 0:
         return 0
-    if num_experts < 1 or topk < 1 or hidden % 128 or inter % 128:
+    if num_experts < 1 or topk < 1 or hidden < 128 or inter < 128 or hidden % 128 or inter % 128:
         raise ValueError(
-            "moe_layer_transient_bytes_sm90: needs num_experts >= 1, topk >= 1 and hidden and inter "
+            "moe_layer_transient_bytes_sm90: needs num_experts >= 1, topk >= 1 and positive hidden and inter "
             f"multiples of 128, got num_experts={num_experts}, topk={topk}, hidden={hidden}, inter={inter}"
         )
 

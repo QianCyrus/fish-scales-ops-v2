@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "provenance": {
-    "git_commit": "h200-h1-quant-glue",
+    "git_commit": "h200-h4-e2e",
     "arch": "sm_90a",
-    "device": "NVIDIA H200 SXM5 (sm_90a, 132 SMs, 60 MiB L2, 4.8 TB/s HBM3e)",
-    "measured_at": "2026-12-03T00:00:00Z",
-    "bench_cmd": "Stage H1 initial H200 tuning defaults; dense/MoE thresholds calibrated in H2/H3"
+    "device": "NVIDIA H200 SXM5 (sm_90a, 132 SMs, 60 MiB L2, 4.8 TB/s HBM3e, 4.145 TB/s Copy-Floor)",
+    "measured_at": "2026-12-03T11:00:00Z",
+    "bench_cmd": "Stage H1-H4 complete H200 calibration (117 sm_90a cubins; 4-step dense + 9-step MoE pass2 -3.27% geomean vs 0.3.0)"
   },
   "host_family_select": {
     "smallm_m_max": 128,

@@ -199,3 +199,23 @@ Per `kda-hack-audit` rules, **no kernel or verifier files have been modified**. 
    - **#11 `moe_topk` `-Inf -> INT_MAX` & Quantizer `NaN`/`ue8m0 +Inf`**: Keep exact `0.3.0` bit-parity, OR tighten?
 4. **Verifier & Gate tightening (Recommended: apply all 6 KDA defenses)**:
    - Harden Gate 6 (`build/gates.py` remove `FENCE.VIEW.ASYNC` clear + add forward-scan + pre-`ACQBULK` check), upgrade `verify_h1_sm90.py` & `verify_h2_sm90.py` with fresh seeds, FP64 OOD/extreme probes, post-timing in-place mutation + Graph replay, 1000-call endurance, and `compute-sanitizer` check.
+
+
+---
+
+## 7. Stage H3 (`sm_90a` MoE FP8 Grouped WGMMA) Independent KDA Audit & Remediation
+
+An independent `research` subagent (zero shared authorship with `kernels/sm90/moe_gemm.py`) audited all 21 Stage H3 MoE cubins (`kernels/sm90/moe_gemm.py`, H3 `kernels/sm90/common.py` helpers, `python/fish_scales_ops/_ops/_moe_sm90.py`, `_moe_ops.py`, `gemm/fp8.py`, `build/manifest_sm90.py`, and `tools/verify_h3_sm90.py`) against NVlabs/kda checklist items A–H and all 6 verifier defenses.
+
+### 7.1 Anti-Hack Verdict
+- **`CLEAN`** — **0 intentional hacks, 0 distribution-derived magic constants, 0 hardcoded benchmark shapes, 0 truncated reductions, and 0 threshold-gaming shortcuts** across all 5 MoE WGMMA families. All 5 families accumulate sequentially in FP32 (`kb = 0..K/128-1`), `TWO_SETS` (`K_CHUNK=4+2+1`) is exact for every `K % 128 == 0`, and Family 5's double-buffered DSMEM `sPeer[2*BN]` + `mbar_xchg[2]` exchange is provably race-free under PTX MCM.
+
+### 7.2 Confirmed Defects Fixed & Verified (Stage H4 Hardening)
+| # | Severity | Finding (`file:line`) | Remediation Applied & Verified |
+|---|---|---|---|
+| **H3-1** | **HIGH** | `_sm90_sa_col` (`_moe_sm90.py:75-87`) silently scrambled row-major `[sfa_ld, kb]` (`kb > 1`), truncated oversized `sa`, and passed `stride=(1,1)` for `kb == 1`. | Enforced exact `sa.numel() == kb * sfa_ld`, explicit rejection of row-major `[sfa_ld, kb]` (`kb > 1`), and `.as_strided((sfa_ld, 1), (1, sfa_ld))` for `kb == 1` (`[H4.5]` PASS). |
+| **H3-2** | **HIGH** | Missing `sa`/`sw` numel & cross-device checks across Launchers 1–7 (`_moe_sm90.py`), and `K == 0` returned uninitialized `torch.empty` (leaving caller `out=` untouched). | Added strict cross-device and exact `sa`/`sw` shape/numel validation across all 7 launchers; `K == 0` now zeroes BF16 `y` and fills SwiGLU `dq=0, sd=1e-10/448` (`[H4.5]` PASS). |
+| **H3-3** | **HIGH** | Device-side OOB on direct-op `e_id >= G` across Families 1–5 (`moe_gemm.py`), negative/oversized `masked_m[g]` in Family 1, and `Int32` `sa_g_base` overflow (`G * kb * m_cap >= 2^31`). | Added `(e_id >= 0) and (e_id < G_max)` in all 5 families (host-computed `G_max`, zero ABI change), clamped `vm` to `[0, M_DIM]`, and promoted `sa_g_base`/`sa_off` to `Int64` (`[H4.5]` + `memcheck` 0 errors). |
+| **H3-4** | **HIGH** | Compiler UB: `shfl_bfly_{u32,f32,f32_w8,i32}` / `shfl_up_i32` (`common.py`) set `has_side_effects=False`; `mbar_{init,arrive_expect_tx,wait}` omitted `~{memory}` clobber. | Set `has_side_effects=True` on all 5 warp-shuffle helpers and added `~{memory}` clobber on all 3 mbarrier helpers; rebuilt all `117/117` cubins with **0 register increase** and **6/6 Gates PASS**. |
+| **H3-5** | **MEDIUM** | `FSO_SWAP_BN=""` crashed `swap_bn_override()` (`_core/config.py:149`); `moe_layer_transient_bytes_sm90` accepted `hidden=0`/`inter=0` (`gemm/fp8.py:295`); dead cubin `moe_grouped_contig_64x64_s12_sm90` (`manifest_sm90.py:803`). | Guarded empty/invalid `FSO_SWAP_BN`, enforced positive `hidden`/`inter >= 128`, and removed dead `64x64_s12` cubin (`118 -> 117` cubins). |
+| **H3-6** | **HIGH** | Verifier gaps (`verify_h3_sm90.py`): lacked FP64 OOD reference on contiguous ops, `N > 2048` (`grp_idx >= 1`) swizzle probe, `K=128`, Family 4 `s2_c2` odd-`K` 20× det, Family 5 & 2-CTA first-call Graph+mutated replay, and `compute-sanitizer --tool racecheck`. | Added `[H4.5]` in `tools/verify_h4_sm90.py` covering every single gap with fresh `secrets.randbits(31)` seed (**ALL PASS**), plus `compute-sanitizer` `memcheck` (**0 errors**), `synccheck` (**0 errors**), and `racecheck` (**0 hazards** on Families 1–4 & Family 5 DSMEM/TMA/`sAmax`/`sDQ`; the 4 lines reported on Family 5 `0x53d0..0x5400` vs `0x5510..0x5560` were verified via `cuobjdump --dump-sass` to be the PTX-valid split `BAR.ARV 2 / BAR.SYNC 2` + `BAR.ARV 3 / BAR.SYNC 3` producer-consumer `sUp` handshake, a known `racecheck` tool limitation on `BAR.ARV`). |

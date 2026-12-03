@@ -374,6 +374,10 @@ def make_moe_grouped_normal_sm90(
                             found = cutlass.Boolean(False)
                             while (cur_g < G) and (not found):
                                 vm = LAYOUT[cur_g]
+                                if vm < cutlass.Int32(0):
+                                    vm = cutlass.Int32(0)
+                                if vm > M_DIM:
+                                    vm = M_DIM
                                 num_m_g = (vm + cutlass.Int32(BM - 1)) // cutlass.Int32(BM)
                                 next_cs = cur_cumsum + num_m_g
                                 if next_blk < next_cs * tiles_n:
@@ -406,7 +410,7 @@ def make_moe_grouped_normal_sm90(
                                 last_n, last_mul, last_sh1, last_sh2,
                             )
                             e_id = LAYOUT[m_blk * cutlass.Int32(BM)]
-                            if e_id >= cutlass.Int32(0):
+                            if (e_id >= cutlass.Int32(0)) and (e_id < G):
                                 tAgA_t = tAgA[(None, m_blk, None)]
                                 tBgB_t = tBgB[(None, e_id * tiles_n + n_blk, None)]
                                 tSFAg_t = tSFAgSFA[(None, m_blk, None)]
@@ -492,6 +496,10 @@ def make_moe_grouped_normal_sm90(
                         found = cutlass.Boolean(False)
                         while (cur_g < G) and (not found):
                             vm = LAYOUT[cur_g]
+                            if vm < cutlass.Int32(0):
+                                vm = cutlass.Int32(0)
+                            if vm > M_DIM:
+                                vm = M_DIM
                             num_m_g = (vm + cutlass.Int32(BM - 1)) // cutlass.Int32(BM)
                             next_cs = cur_cumsum + num_m_g
                             if next_blk < next_cs * tiles_n:
@@ -518,12 +526,12 @@ def make_moe_grouped_normal_sm90(
                             e_id = LAYOUT[m_blk * cutlass.Int32(BM)]
                             blk_idx = blk_idx + gdimx
 
-                    if (not done) and (e_id >= cutlass.Int32(0)):
+                    if (not done) and (e_id >= cutlass.Int32(0)) and (e_id < G):
                         final_acc.fill(0.0)
                         sb_row_base = (e_id * n_scale_blocks + ((n_blk * cutlass.Int32(BN)) >> cutlass.Int32(7))) * kb_total
                         row0_m = m_blk * cutlass.Int32(BM) + r0_local
                         row1_m = row0_m + cutlass.Int32(8)
-                        sa_g_base = (e_id * kb_total) * M_DIM
+                        sa_g_base = cutlass.Int64(e_id) * cutlass.Int64(kb_total) * cutlass.Int64(M_DIM)
 
                         if cutlass.const_expr(TWO_SETS):
                             K_CHUNK = 4
@@ -563,9 +571,9 @@ def make_moe_grouped_normal_sm90(
                                     else:
                                         peek = pipe.consumer_try_wait(cons_state)
                                     if cutlass.const_expr(IS_MASKED):
-                                        sa_off = sa_g_base + cur_kb * M_DIM
-                                        sa0 = SA[sa_off + row0_m] if row0_m < M_DIM else cutlass.Float32(0.0)
-                                        sa1 = SA[sa_off + row1_m] if row1_m < M_DIM else cutlass.Float32(0.0)
+                                        sa_off = sa_g_base + cutlass.Int64(cur_kb) * cutlass.Int64(M_DIM)
+                                        sa0 = SA[sa_off + cutlass.Int64(row0_m)] if row0_m < M_DIM else cutlass.Float32(0.0)
+                                        sa1 = SA[sa_off + cutlass.Int64(row1_m)] if row1_m < M_DIM else cutlass.Float32(0.0)
                                     else:
                                         sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                         sa0 = lds_f32(sfa_a)
@@ -614,9 +622,9 @@ def make_moe_grouped_normal_sm90(
                                     else:
                                         peek = pipe.consumer_try_wait(cons_state)
                                     if cutlass.const_expr(IS_MASKED):
-                                        sa_off = sa_g_base + cur_kb * M_DIM
-                                        sa0 = SA[sa_off + row0_m] if row0_m < M_DIM else cutlass.Float32(0.0)
-                                        sa1 = SA[sa_off + row1_m] if row1_m < M_DIM else cutlass.Float32(0.0)
+                                        sa_off = sa_g_base + cutlass.Int64(cur_kb) * cutlass.Int64(M_DIM)
+                                        sa0 = SA[sa_off + cutlass.Int64(row0_m)] if row0_m < M_DIM else cutlass.Float32(0.0)
+                                        sa1 = SA[sa_off + cutlass.Int64(row1_m)] if row1_m < M_DIM else cutlass.Float32(0.0)
                                     else:
                                         sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                         sa0 = lds_f32(sfa_a)
@@ -645,9 +653,9 @@ def make_moe_grouped_normal_sm90(
                                     tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                 warpgroup.commit_group()
                                 if cutlass.const_expr(IS_MASKED):
-                                    sa_off = sa_g_base + kb_base * M_DIM
-                                    sa0 = SA[sa_off + row0_m] if row0_m < M_DIM else cutlass.Float32(0.0)
-                                    sa1 = SA[sa_off + row1_m] if row1_m < M_DIM else cutlass.Float32(0.0)
+                                    sa_off = sa_g_base + cutlass.Int64(kb_base) * cutlass.Int64(M_DIM)
+                                    sa0 = SA[sa_off + cutlass.Int64(row0_m)] if row0_m < M_DIM else cutlass.Float32(0.0)
+                                    sa1 = SA[sa_off + cutlass.Int64(row1_m)] if row1_m < M_DIM else cutlass.Float32(0.0)
                                 else:
                                     sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                     sa0 = lds_f32(sfa_a)
@@ -679,9 +687,9 @@ def make_moe_grouped_normal_sm90(
                                     tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                 warpgroup.commit_group()
                                 if cutlass.const_expr(IS_MASKED):
-                                    sa_off = sa_g_base + kb * M_DIM
-                                    sa0 = SA[sa_off + row0_m] if row0_m < M_DIM else cutlass.Float32(0.0)
-                                    sa1 = SA[sa_off + row1_m] if row1_m < M_DIM else cutlass.Float32(0.0)
+                                    sa_off = sa_g_base + cutlass.Int64(kb) * cutlass.Int64(M_DIM)
+                                    sa0 = SA[sa_off + cutlass.Int64(row0_m)] if row0_m < M_DIM else cutlass.Float32(0.0)
+                                    sa1 = SA[sa_off + cutlass.Int64(row1_m)] if row1_m < M_DIM else cutlass.Float32(0.0)
                                 else:
                                     sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                     sa0 = lds_f32(sfa_a)
@@ -845,9 +853,10 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
             smem_bytes = SharedStorage.size_in_bytes()
             assert smem_bytes <= 232448, f"2wg SMEM {smem_bytes} > 232448 (fused={FUSED_SWIGLU}, s={NUM_STAGES})"
 
+            G_max = cutlass.Int32(B.shape[0]) // (I_dim << cutlass.Int32(1))
             self._kernel(
                 tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_out, gOut_tma,
-                SB, SE, SD, P_max, I_dim, K, sd_ld,
+                SB, SE, SD, P_max, I_dim, K, sd_ld, G_max,
                 grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2,
                 tiled_mma, sA_layout, sB_layout, sSFA_layout, sOut_layout,
             ).launch(
@@ -873,6 +882,7 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
             I_dim: cutlass.Int32,
             K: cutlass.Int32,
             sd_ld: cutlass.Int32,
+            G_max: cutlass.Int32,
             grp_blocks: cutlass.Int32,
             grp_mul: cutlass.Int32,
             grp_sh1: cutlass.Int32,
@@ -979,7 +989,7 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
                             last_n, last_mul, last_sh1, last_sh2,
                         )
                         e_id = SE[m_blk << cutlass.Int32(6)]
-                        if e_id >= cutlass.Int32(0):
+                        if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                             tile_g = (e_id * (n_blocks << cutlass.Int32(1))) + b_blk
                             tile_u = tile_g + n_blocks
                             tAgA_t = tAgA[(None, m_blk, None)]
@@ -1068,7 +1078,7 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
                     )
                     m_global = m_blk << cutlass.Int32(6)
                     e_id = SE[m_global]
-                    if e_id >= cutlass.Int32(0):
+                    if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                         final_acc.fill(0.0)
                         sb_row = (e_id * (n_blocks << cutlass.Int32(1)) + b_blk + wg_u * n_blocks) * kb_total
                         peek = pipe.consumer_try_wait(cons_state)
@@ -1326,9 +1336,10 @@ def make_moe_contig_swapab_sm90(
             smem_bytes = ((SharedStorage.size_in_bytes() + 1023) // 1024) * 1024
             assert CTAS_PER_SM * (smem_bytes + 1024) <= 232448, f"SwapAB SMEM {smem_bytes}x{CTAS_PER_SM} exceeds 232448"
 
+            G_max = cutlass.Int32(W.shape[0]) // N
             self._kernel(
                 tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
-                SW, SE, P_max, N, K,
+                SW, SE, P_max, N, K, G_max,
                 grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
                 w_cache_policy, tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
             ).launch(
@@ -1353,6 +1364,7 @@ def make_moe_contig_swapab_sm90(
             P_max: cutlass.Int32,
             N: cutlass.Int32,
             K: cutlass.Int32,
+            G_max: cutlass.Int32,
             grp_blocks: cutlass.Int32,
             grp_mul: cutlass.Int32,
             grp_sh1: cutlass.Int32,
@@ -1444,7 +1456,7 @@ def make_moe_contig_swapab_sm90(
                             last_m, last_mul, last_sh1, last_sh2,
                         )
                         e_id = SE[n_blk * cutlass.Int32(BLOCK_N)]
-                        if e_id >= cutlass.Int32(0):
+                        if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                             tWgW_t = tWgW[(None, e_id * tiles_m + m_blk, None)]
                             tXgX_t = tXgX[(None, n_blk, None)]
                             tSXg_t = tSXg[(None, n_blk, None)]
@@ -1508,7 +1520,7 @@ def make_moe_contig_swapab_sm90(
                         last_m, last_mul, last_sh1, last_sh2,
                     )
                     e_id = SE[n_blk * cutlass.Int32(BLOCK_N)]
-                    if e_id >= cutlass.Int32(0):
+                    if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                         final_acc.fill(0.0)
                         sw_row_base = (e_id * tiles_m + m_blk) * kb_total
 
@@ -1821,9 +1833,10 @@ def make_moe_contig_swapab_gateup_sm90(
             smem_bytes = ((SharedStorage.size_in_bytes() + 1023) // 1024) * 1024
             assert CTAS_PER_SM * (smem_bytes + 1024) <= 232448, f"SwapAB-GU SMEM {smem_bytes}x{CTAS_PER_SM} > 232448"
 
+            G_max = cutlass.Int32(W.shape[0]) // (I_dim << cutlass.Int32(1))
             self._kernel(
                 tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_out, gOut_tma,
-                SW, SE, SD, P_max, I_dim, K, sd_ld,
+                SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
                 grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
                 w_cache_policy, tiled_mma, sW_layout, sX_layout, sSX_layout, sOut_layout,
             ).launch(
@@ -1850,6 +1863,7 @@ def make_moe_contig_swapab_gateup_sm90(
             I_dim: cutlass.Int32,
             K: cutlass.Int32,
             sd_ld: cutlass.Int32,
+            G_max: cutlass.Int32,
             grp_blocks: cutlass.Int32,
             grp_mul: cutlass.Int32,
             grp_sh1: cutlass.Int32,
@@ -1959,7 +1973,7 @@ def make_moe_contig_swapab_gateup_sm90(
                             last_m, last_mul, last_sh1, last_sh2,
                         )
                         e_id = SE[n_blk * cutlass.Int32(BLOCK_N)]
-                        if e_id >= cutlass.Int32(0):
+                        if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                             tile_g = e_id * (n_blocks << cutlass.Int32(1)) + b_blk
                             tile_u = tile_g + n_blocks
                             tWg_t = tWgg[(None, tile_g, None)]
@@ -2042,7 +2056,7 @@ def make_moe_contig_swapab_gateup_sm90(
                     )
                     n_global = n_blk * cutlass.Int32(BLOCK_N)
                     e_id = SE[n_global]
-                    if e_id >= cutlass.Int32(0):
+                    if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                         final_g.fill(0.0)
                         final_u.fill(0.0)
                         sw_g_base = (e_id * (n_blocks << cutlass.Int32(1)) + b_blk) * kb_total
@@ -2309,9 +2323,10 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
             smem_bytes = SharedStorage.size_in_bytes()
             assert smem_bytes <= 232448, f"Split SMEM {smem_bytes} > 232448"
 
+            G_max = cutlass.Int32(W.shape[0]) // (I_dim << cutlass.Int32(1))
             self._kernel(
                 tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_dq, gDQ_tma,
-                SW, SE, SD, P_max, I_dim, K, sd_ld,
+                SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
                 grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
                 w_cache_policy, tiled_mma, sW_layout, sX_layout, sSX_layout, sDQ_layout,
             ).launch(
@@ -2338,6 +2353,7 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
             I_dim: cutlass.Int32,
             K: cutlass.Int32,
             sd_ld: cutlass.Int32,
+            G_max: cutlass.Int32,
             grp_blocks: cutlass.Int32,
             grp_mul: cutlass.Int32,
             grp_sh1: cutlass.Int32,
@@ -2447,7 +2463,7 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
                             last_m, last_mul, last_sh1, last_sh2,
                         )
                         e_id = SE[n_blk * cutlass.Int32(BLOCK_N)]
-                        if e_id >= cutlass.Int32(0):
+                        if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                             # 64-row tile index: expert * (4 * n_blocks) + 2 * b_blk + cta_rank
                             tile_g64 = ((e_id * (n_blocks << cutlass.Int32(1)) + b_blk) << cutlass.Int32(1)) + cta_rank
                             tile_u64 = tile_g64 + (n_blocks << cutlass.Int32(1))
@@ -2518,7 +2534,7 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
                     )
                     n_global = n_blk * cutlass.Int32(BLOCK_N)
                     e_id = SE[n_global]
-                    if e_id >= cutlass.Int32(0):
+                    if (e_id >= cutlass.Int32(0)) and (e_id < G_max):
                         final_acc.fill(0.0)
                         sw_row_base = (e_id * (n_blocks << cutlass.Int32(1)) + b_blk + wg_u * n_blocks) * kb_total
                         peek = pipe.consumer_try_wait(cons_state)

@@ -800,7 +800,6 @@ _SM90_MOE_GEMM_LIST: tuple[tuple[str, int, object], ...] = (
     ("moe_grouped_masked_64x128_s8_sm90", 255, _moe_normal_masked_args),
     ("moe_grouped_masked_128x128_s5_sm90", 168, _moe_normal_masked_args),
     ("moe_grouped_contig_64x128_s8_sm90", 255, _moe_normal_contig_args),
-    ("moe_grouped_contig_64x64_s12_sm90", 255, _moe_normal_contig_args),
     # Family 2: 2-WG Contiguous FC1 (BF16 & Bit-Exact Fused SwiGLU + 1x128 FP8)
     ("moe_contig_2wg_64x128_s4_sm90", 168, _moe_2wg_args),
     ("moe_contig_2wg_swiglu_64x128_s5_sm90", 168, _moe_2wg_swiglu_args),

@@ -149,9 +149,12 @@ def moe_scatter_warp_enabled() -> bool:
 def swap_bn_override() -> Optional[int]:
     """FSO_SWAP_BN override (centralized from gemm/fp8.py)."""
     raw = os.environ.get("FSO_SWAP_BN")
-    if raw is None:
+    if raw is None or not raw.strip():
         return None
-    return int(raw)
+    val = int(raw.strip())
+    if val not in (0, 16, 32, 64):
+        raise ValueError(f"FSO_SWAP_BN must be 0, 16, 32, or 64; got {raw!r}")
+    return val
 
 
 def log_stderr(msg: str) -> None:
