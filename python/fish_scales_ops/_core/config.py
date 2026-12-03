@@ -41,6 +41,9 @@ class RuntimeConfig:
     # A/B compat switches (read once)
     moe_compact: bool
     disable_streamk: bool
+    disable_smm: bool
+    disable_dsl: bool
+    disable_decode_dsl: bool
     smallm_route: str          # "rules" | "off" | "on"
     routing_compact_path: Optional[str]
     moe_routing_multi: Optional[str]
@@ -106,6 +109,9 @@ def get_config() -> RuntimeConfig:
             pdl_enabled=not env_flag("FSO_DISABLE_PDL", default=False),
             moe_compact=env_flag("FSO_MOE_COMPACT", default=True),
             disable_streamk=env_flag("FSO_DISABLE_STREAMK", default=False),
+            disable_smm=env_flag("FSO_DISABLE_SMM", default=False),
+            disable_dsl=env_flag("FSO_DISABLE_DSL", default=False),
+            disable_decode_dsl=env_flag("FSO_DISABLE_DECODE_DSL", default=False),
             smallm_route=smallm_mode,
             routing_compact_path=_env_opt_str("FSO_ROUTING_COMPACT_PATH"),
             moe_routing_multi=_env_opt_str("FSO_MOE_ROUTING_MULTI"),

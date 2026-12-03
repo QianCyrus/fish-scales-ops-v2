@@ -18,12 +18,14 @@ import concurrent.futures
 import hashlib
 import importlib
 import json
+import multiprocessing as mp
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -83,76 +85,108 @@ def _source_hash(arch: str, spec_name: str, module_name: str, extra_files: list[
 
 
 def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any]:
-    """Subprocess worker: compile a single kernel on CPU with CUTE_DSL_ARCH=<arch>."""
+    """Subprocess worker: compile a single kernel on CPU with full dump/cache isolation."""
     arch, spec_name, out_dir_str, force = args_tuple
+    out_dir = pathlib.Path(out_dir_str)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir / ".work" / spec_name
+    if work_dir.exists():
+        shutil.rmtree(work_dir, ignore_errors=True)
+    cache_dir = work_dir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # CRITICAL: set ALL CuTe-DSL env vars and chdir BEFORE importing cutlass!
+    # CUTLASS 4.8.x caches Path.cwd() via @lru_cache in get_default_file_dump_root();
+    # running inside a fresh spawn worker (max_tasks_per_child=1) guarantees zero
+    # cross-kernel .cubin/.ptx or in-process cache collisions.
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["CUTE_DSL_ARCH"] = arch
+    os.environ["CUTE_DSL_NO_CACHE"] = "1"
+    os.environ["CUTE_DSL_DISABLE_FILE_CACHING"] = "1"
+    os.environ["CUTE_DSL_DUMP_DIR"] = str(work_dir)
+    os.environ["CUTE_DSL_CACHE_DIR"] = str(cache_dir)
+    prev_cwd = os.getcwd()
+    os.chdir(work_dir)
 
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
 
-    import cutlass
-    import cutlass.cute as cute
-    from build.manifest import SM120_KERNELS as _SM120
-    from build.manifest_sm100 import SM100_KERNELS as _SM100
+    try:
+        import cutlass
+        import cutlass.cute as cute
+        from build.manifest import SM120_KERNELS as _SM120
+        from build.manifest_sm100 import SM100_KERNELS as _SM100
 
-    pool = _SM120 if arch.startswith("sm_12") else _SM100
-    spec = next(k for k in pool if k.name == spec_name)
-    out_dir = pathlib.Path(out_dir_str)
-    out_dir.mkdir(parents=True, exist_ok=True)
+        pool = _SM120 if arch.startswith("sm_12") else _SM100
+        spec = next(k for k in pool if k.name == spec_name)
 
-    obj_path = out_dir / f"{spec.name}.o"
-    cubin_path = out_dir / f"{spec.name}.cubin"
-    ptx_path = out_dir / f"{spec.name}.ptx"
-    hash_path = out_dir / f"{spec.name}.sha256"
+        obj_path = out_dir / f"{spec.name}.o"
+        cubin_path = out_dir / f"{spec.name}.cubin"
+        ptx_path = out_dir / f"{spec.name}.ptx"
+        hash_path = out_dir / f"{spec.name}.sha256"
 
-    src_hash = _source_hash(arch, spec.name, spec.module, []) + f":dsl={cutlass.__version__}"
-    if not force and obj_path.exists() and cubin_path.exists() and hash_path.exists():
-        if hash_path.read_text(encoding="utf-8").strip() == src_hash:
-            return {
-                "name": spec.name,
-                "cached": True,
-                "elapsed_s": 0.0,
-                "obj": str(obj_path),
-                "cubin": str(cubin_path),
-                "hash": src_hash,
-            }
+        src_hash = _source_hash(arch, spec.name, spec.module, []) + f":dsl={cutlass.__version__}:iso=2"
+        if not force and obj_path.exists() and cubin_path.exists() and hash_path.exists():
+            if hash_path.read_text(encoding="utf-8").strip() == src_hash:
+                return {
+                    "name": spec.name,
+                    "cached": True,
+                    "elapsed_s": 0.0,
+                    "obj": str(obj_path),
+                    "cubin": str(cubin_path),
+                    "hash": src_hash,
+                }
 
-    t0 = time.perf_counter()
-    mod = importlib.import_module(spec.module)
-    fn = getattr(mod, spec.fn)
-    fake_args = spec.make_fake_args(cute, cutlass)
-    opts = f"--gpu-arch {arch} --enable-tvm-ffi --keep-ptx --keep-cubin"
-    compiled = cute.compile(fn, *fake_args, options=opts)
-    compiled.export_to_c(str(obj_path), function_name=spec.name, enable_pic=True)
+        t0 = time.perf_counter()
+        mod = importlib.import_module(spec.module)
+        fn = getattr(mod, spec.fn)
+        # Ensure unique entry symbol/dump basename even for closure factories.
+        if hasattr(fn, "_func") and getattr(fn._func, "__name__", None) == "entry":
+            fn._func.__name__ = spec.name
+            fn._func.__qualname__ = spec.name
+        elif getattr(fn, "__name__", None) == "entry":
+            fn.__name__ = spec.name
+            fn.__qualname__ = spec.name
+        fake_args = spec.make_fake_args(cute, cutlass)
+        opts = f"--gpu-arch {arch} --enable-tvm-ffi --keep-ptx --keep-cubin"
+        compiled = cute.compile(fn, *fake_args, options=opts)
+        compiled.export_to_c(str(obj_path), function_name=spec.name, enable_pic=True)
 
-    cubin_bytes = getattr(compiled, "__cubin__", None)
-    if cubin_bytes is None:
-        raise RuntimeError(f"Kernel {spec.name} did not expose __cubin__ after --keep-cubin")
-    cubin_path.write_bytes(cubin_bytes)
+        cubin_bytes = getattr(compiled, "__cubin__", None)
+        if cubin_bytes is None:
+            raise RuntimeError(f"Kernel {spec.name} did not expose __cubin__ after --keep-cubin")
+        if isinstance(cubin_bytes, (str, pathlib.Path)):
+            cubin_bytes = pathlib.Path(cubin_bytes).read_bytes()
+        cubin_path.write_bytes(cubin_bytes)
 
-    ptx_text = getattr(compiled, "__ptx__", None)
-    if ptx_text is not None:
-        if isinstance(ptx_text, bytes):
-            ptx_path.write_bytes(ptx_text)
-        else:
-            ptx_path.write_text(str(ptx_text), encoding="utf-8")
+        ptx_text = getattr(compiled, "__ptx__", None)
+        if ptx_text is not None:
+            if isinstance(ptx_text, bytes):
+                ptx_path.write_bytes(ptx_text)
+            else:
+                ptx_path.write_text(str(ptx_text), encoding="utf-8")
 
-    hash_path.write_text(src_hash + "\n", encoding="utf-8")
-    elapsed = time.perf_counter() - t0
-    return {
-        "name": spec.name,
-        "cached": False,
-        "elapsed_s": round(elapsed, 3),
-        "obj": str(obj_path),
-        "cubin": str(cubin_path),
-        "hash": src_hash,
-    }
+        hash_path.write_text(src_hash + "\n", encoding="utf-8")
+        elapsed = time.perf_counter() - t0
+        return {
+            "name": spec.name,
+            "cached": False,
+            "elapsed_s": round(elapsed, 3),
+            "obj": str(obj_path),
+            "cubin": str(cubin_path),
+            "hash": src_hash,
+        }
+    except Exception as exc:
+        raise RuntimeError(f"Failed compiling {spec_name}: {exc}\n{traceback.format_exc()}") from None
+    finally:
+        os.chdir(prev_cwd)
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _run_link(arch: str, obj_paths: list[str], so_path: pathlib.Path, lib_dir: pathlib.Path) -> dict[str, Any]:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["CUTE_DSL_ARCH"] = arch
+    os.environ["CUTE_DSL_NO_CACHE"] = "1"
     import cutlass
     import cutlass.cute as cute
 
@@ -207,24 +241,21 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
     build_dir.mkdir(parents=True, exist_ok=True)
     LIB_DIR.mkdir(parents=True, exist_ok=True)
 
+    os.environ["CUTE_DSL_NO_CACHE"] = "1"
     work = [(arch, s.name, str(build_dir), force) for s in specs]
     results: list[dict[str, Any]] = []
     n_workers = min(max(1, jobs), len(work))
-    print(f"[aot_build] Compiling {len(work)} {arch} kernels with {n_workers} worker(s) (CPU-only)...")
-    if n_workers == 1:
-        for item in work:
-            r = _compile_one_worker(item)
+    print(f"[aot_build] Compiling {len(work)} {arch} kernels with {n_workers} isolated spawn worker(s) (CPU-only)...")
+    ctx = mp.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=n_workers, mp_context=ctx, max_tasks_per_child=1
+    ) as pool:
+        futs = {pool.submit(_compile_one_worker, item): item[1] for item in work}
+        for fut in concurrent.futures.as_completed(futs):
+            r = fut.result()
             results.append(r)
             tag = "CACHED" if r["cached"] else f"{r['elapsed_s']:.2f}s"
-            print(f"  {r['name']:44s} [{tag}]")
-    else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
-            futs = {pool.submit(_compile_one_worker, item): item[1] for item in work}
-            for fut in concurrent.futures.as_completed(futs):
-                r = fut.result()
-                results.append(r)
-                tag = "CACHED" if r["cached"] else f"{r['elapsed_s']:.2f}s"
-                print(f"  {r['name']:44s} [{tag}]")
+            print(f"  {r['name']:44s} [{tag}]", flush=True)
 
     results.sort(key=lambda r: r["name"])
     obj_paths = [r["obj"] for r in results]
@@ -252,6 +283,7 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
                 "route_fields": list(s.route_fields),
                 "reg_cap": s.reg_cap,
                 "workspace_formula": s.workspace_formula,
+                "obj": str(pathlib.Path(by_name[s.name]["obj"]).relative_to(ROOT)),
                 "cubin": str(pathlib.Path(by_name[s.name]["cubin"]).relative_to(ROOT)),
                 "hash": by_name[s.name]["hash"],
             }

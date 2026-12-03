@@ -673,18 +673,36 @@ def quantize_1x32_grouped_gather(
     m_cap: int,
     use_ue8m0: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    ctx = _require_blackwell_quant("fish_scales_ops::quantize_1x32_grouped_gather", x.device)
-    K = int(x.shape[1]) if x.dim() == 2 else 0
+    op_name = "fish_scales_ops::quantize_1x32_grouped_gather"
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous()):
+        raise RuntimeError("x must be contiguous CUDA bf16")
+    if x.dim() != 2:
+        raise RuntimeError("x must be 2D [M, K]")
+    if not (slot_of_flat.is_cuda and slot_of_flat.dtype == torch.int32 and slot_of_flat.is_contiguous()):
+        raise RuntimeError("slot_of_flat must be contiguous CUDA int32")
+    if slot_of_flat.device != x.device:
+        raise RuntimeError(f"{op_name}: every tensor must be on {x.device}")
+    ctx = _require_blackwell_quant(op_name, x.device)
+    M, K = int(x.shape[0]), int(x.shape[1])
+    if K % 128 != 0:
+        raise RuntimeError("K must be a multiple of 128")
+    if topk < 1:
+        raise RuntimeError("topk must be >= 1")
+    if m_cap < 1 or m_cap % 4 != 0:
+        raise RuntimeError("m_cap must be a positive multiple of 4")
+    if slot_of_flat.numel() != M * topk:
+        raise RuntimeError("slot_of_flat must have M * topk entries")
+    require_bf16_vector_aligned(x, M, K, 8, op_name, "x")
     kp = K // 128
     x_q = torch.empty((num_groups, m_cap, K), dtype=torch.float8_e4m3fn, device=x.device)
     if ctx.sm_major == 10:
         m_cap_pad128 = _ceil_div(m_cap, 128) * 128
-        packed = torch.empty((num_groups, m_cap_pad128 * kp), dtype=torch.int32, device=x.device)
+        packed = torch.zeros((num_groups, m_cap_pad128 * kp), dtype=torch.int32, device=x.device)
     else:
         packed = torch.empty((num_groups, kp, m_cap), dtype=torch.int32, device=x.device)
     _run_grouped_gather(
         x, slot_of_flat, topk, num_groups, m_cap, use_ue8m0, x_q, packed,
-        "fish_scales_ops::quantize_1x32_grouped_gather",
+        op_name,
     )
     return x_q, packed
 
@@ -779,21 +797,36 @@ def silu_chunk_mul_quantize_1x32_grouped(
     use_ue8m0: bool = True,
     pairwise: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    op_name = "fish_scales_ops::silu_chunk_mul_quantize_1x32_grouped"
+    if not (gu.is_cuda and gu.dtype == torch.bfloat16 and gu.is_contiguous()):
+        raise RuntimeError("gu must be contiguous CUDA bf16")
     if gu.dim() != 3:
         raise RuntimeError("gu must be 3D [G, m_cap, 2*INTER]")
-    ctx = _require_blackwell_quant("fish_scales_ops::silu_chunk_mul_quantize_1x32_grouped", gu.device)
+    if not (slot_of_flat.is_cuda and slot_of_flat.dtype == torch.int32 and slot_of_flat.is_contiguous()):
+        raise RuntimeError("slot_of_flat must be contiguous CUDA int32")
+    if slot_of_flat.device != gu.device:
+        raise RuntimeError(f"{op_name}: every tensor must be on {gu.device}")
+    ctx = _require_blackwell_quant(op_name, gu.device)
     G, m_cap, two_inter = int(gu.shape[0]), int(gu.shape[1]), int(gu.shape[2])
+    if two_inter % 2 != 0:
+        raise RuntimeError("last dim must be even (gate || up)")
     inter = two_inter // 2
+    if inter % 128 != 0:
+        raise RuntimeError("INTER must be a multiple of 128")
+    if m_cap % 4 != 0:
+        raise RuntimeError("m_cap must be a multiple of 4")
+    if int(slot_of_flat.numel()) > 0:
+        require_bf16_vector_aligned(gu, G * m_cap, two_inter, 16 if pairwise else 8, op_name, "gu")
     kp = inter // 128
     dq = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=gu.device)
     if ctx.sm_major == 10:
         m_cap_pad128 = _ceil_div(m_cap, 128) * 128
-        sd = torch.empty((G, m_cap_pad128 * kp), dtype=torch.int32, device=gu.device)
+        sd = torch.zeros((G, m_cap_pad128 * kp), dtype=torch.int32, device=gu.device)
     else:
         sd = torch.empty((G, kp, m_cap), dtype=torch.int32, device=gu.device)
     _run_silu_grouped(
         gu, slot_of_flat, use_ue8m0, pairwise, dq, sd,
-        "fish_scales_ops::silu_chunk_mul_quantize_1x32_grouped",
+        op_name,
     )
     return dq, sd
 

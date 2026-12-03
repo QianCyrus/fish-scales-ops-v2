@@ -76,10 +76,13 @@ def linear_mxfp8(
             residual=residual,
             activation=activation,
         )
-        r = torch.ops.fish_scales_ops.sm120_smallm_rules(
-            int(x_fp8.shape[0]), int(w_fp8.shape[0]), int(w_fp8.shape[1]), _sm_count(w_fp8.device)
-        )
-        _epilogue.require("sm120.smallm" if r[0] else "sm120.mxfp8", epilogue, "linear_mxfp8")
+        if sm_major() == 10:
+            _epilogue.require("sm100.mxfp8", epilogue, "linear_mxfp8")
+        else:
+            r = torch.ops.fish_scales_ops.sm120_smallm_rules(
+                int(x_fp8.shape[0]), int(w_fp8.shape[0]), int(w_fp8.shape[1]), _sm_count(w_fp8.device)
+            )
+            _epilogue.require("sm120.smallm" if r[0] else "sm120.mxfp8", epilogue, "linear_mxfp8")
     return torch.ops.fish_scales_ops.linear_mxfp8_raw(
         x_fp8.contiguous(),
         w_fp8.contiguous(),

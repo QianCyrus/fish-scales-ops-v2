@@ -222,6 +222,7 @@ def _quantize16_and_store(
     sf_idx: cutlass.Int64,
     group_mask: cutlass.Uint32,
     j: cutlass.Int32,
+    use_ue8m0: cutlass.Int32,
 ):
     a0 = fmax_f32(fmax_f32(fabs_f32(f0), fabs_f32(f1)), fmax_f32(fabs_f32(f2), fabs_f32(f3)))
     a1 = fmax_f32(fmax_f32(fabs_f32(f4), fabs_f32(f5)), fmax_f32(fabs_f32(f6), fabs_f32(f7)))
@@ -231,7 +232,12 @@ def _quantize16_and_store(
     ax = fmax_f32(ax, _shfl_bfly_f32_w8(ax, cutlass.Int32(1), group_mask))
     ax = fmax_f32(ax, cutlass.Float32(1e-10))
 
-    qs, byte_v = _fast_ue8m0_from_bf16_amax(ax)
+    qs = cutlass.Float32(1.0)
+    byte_v = cutlass.Uint32(0)
+    if use_ue8m0 != cutlass.Int32(0):
+        qs, byte_v = _fast_ue8m0_from_bf16_amax(ax)
+    else:
+        qs, byte_v, _ = e8m0_from_amax(ax, cutlass.Int32(0))
     o0 = fp8x4_from_floats(mul_rn_f32(f0, qs), mul_rn_f32(f1, qs), mul_rn_f32(f2, qs), mul_rn_f32(f3, qs))
     o1 = fp8x4_from_floats(mul_rn_f32(f4, qs), mul_rn_f32(f5, qs), mul_rn_f32(f6, qs), mul_rn_f32(f7, qs))
     o2 = fp8x4_from_floats(mul_rn_f32(f8, qs), mul_rn_f32(f9, qs), mul_rn_f32(f10, qs), mul_rn_f32(f11, qs))
@@ -331,43 +337,48 @@ def _quantize_1x32_packed_wide_kernel(
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+    gdim, _, _ = cute.arch.grid_dim()
     pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     num_kp = K >> cutlass.Int32(7)
-    word = (bidx << cutlass.Int32(5)) + (tidx >> cutlass.Int32(3))
-    if word < m_pad * num_kp:
+    if num_kp > cutlass.Int32(0):
+        total_words = cutlass.Int64(m_pad) * cutlass.Int64(num_kp)
+        word_stride = cutlass.Int64(gdim) << cutlass.Int64(5)
+        word = (cutlass.Int64(bidx) << cutlass.Int64(5)) + cutlass.Int64(tidx >> cutlass.Int32(3))
         j = tidx & cutlass.Int32(7)
-        m = word // num_kp
-        kp = word - m * num_kp
-        sf_idx = sm100_atom_word_index(m, kp, num_kp)
-        if m >= M:
-            if j == cutlass.Int32(0):
-                out_sf[sf_idx] = cutlass.Int32(0)
-        else:
-            # 16 BF16 elements = 8 uint32 words; 16 FP8 elements = 4 uint32 words
-            in_u32_off = cutlass.Int64(m) * cutlass.Int64(K >> cutlass.Int32(1)) + cutlass.Int64(
-                (kp << cutlass.Int32(6)) + (j << cutlass.Int32(3))
-            )
-            a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
-            b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
-            f0, f1 = unpack_bf16x2_to_f32_pair(a0)
-            f2, f3 = unpack_bf16x2_to_f32_pair(a1)
-            f4, f5 = unpack_bf16x2_to_f32_pair(a2)
-            f6, f7 = unpack_bf16x2_to_f32_pair(a3)
-            f8, f9 = unpack_bf16x2_to_f32_pair(b0)
-            f10, f11 = unpack_bf16x2_to_f32_pair(b1)
-            f12, f13 = unpack_bf16x2_to_f32_pair(b2)
-            f14, f15 = unpack_bf16x2_to_f32_pair(b3)
+        group_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
+        while word < total_words:
+            m = cutlass.Int32(word // cutlass.Int64(num_kp))
+            kp = cutlass.Int32(word - cutlass.Int64(m) * cutlass.Int64(num_kp))
+            sf_idx = sm100_atom_word_index(m, kp, num_kp)
+            if m >= M:
+                if j == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(0)
+            else:
+                # 16 BF16 elements = 8 uint32 words; 16 FP8 elements = 4 uint32 words
+                in_u32_off = cutlass.Int64(m) * cutlass.Int64(K >> cutlass.Int32(1)) + cutlass.Int64(
+                    (kp << cutlass.Int32(6)) + (j << cutlass.Int32(3))
+                )
+                a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
+                b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
+                f0, f1 = unpack_bf16x2_to_f32_pair(a0)
+                f2, f3 = unpack_bf16x2_to_f32_pair(a1)
+                f4, f5 = unpack_bf16x2_to_f32_pair(a2)
+                f6, f7 = unpack_bf16x2_to_f32_pair(a3)
+                f8, f9 = unpack_bf16x2_to_f32_pair(b0)
+                f10, f11 = unpack_bf16x2_to_f32_pair(b1)
+                f12, f13 = unpack_bf16x2_to_f32_pair(b2)
+                f14, f15 = unpack_bf16x2_to_f32_pair(b3)
 
-            out_u32_off = cutlass.Int64(m) * cutlass.Int64(K >> cutlass.Int32(2)) + cutlass.Int64(
-                (kp << cutlass.Int32(5)) + (j << cutlass.Int32(2))
-            )
-            group_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
-            _quantize16_and_store(
-                f0, f1, f2, f3, f4, f5, f6, f7,
-                f8, f9, f10, f11, f12, f13, f14, f15,
-                out_u32, out_u32_off, out_sf, sf_idx, group_mask, j,
-            )
+                out_u32_off = cutlass.Int64(m) * cutlass.Int64(K >> cutlass.Int32(2)) + cutlass.Int64(
+                    (kp << cutlass.Int32(5)) + (j << cutlass.Int32(2))
+                )
+                _quantize16_and_store(
+                    f0, f1, f2, f3, f4, f5, f6, f7,
+                    f8, f9, f10, f11, f12, f13, f14, f15,
+                    out_u32, out_u32_off, out_sf, sf_idx, group_mask, j, use_ue8m0,
+                )
+            word = word + word_stride
 
 
 @cute.jit
@@ -497,46 +508,51 @@ def _silu_chunk_mul_quantize_1x32_wide_kernel(
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
+    gdim, _, _ = cute.arch.grid_dim()
     pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     num_kp = inter >> cutlass.Int32(7)
-    word = (bidx << cutlass.Int32(5)) + (tidx >> cutlass.Int32(3))
-    if word < m_pad * num_kp:
+    if num_kp > cutlass.Int32(0):
+        total_words = cutlass.Int64(m_pad) * cutlass.Int64(num_kp)
+        word_stride = cutlass.Int64(gdim) << cutlass.Int64(5)
+        word = (cutlass.Int64(bidx) << cutlass.Int64(5)) + cutlass.Int64(tidx >> cutlass.Int32(3))
         j = tidx & cutlass.Int32(7)
-        m = word // num_kp
-        kp = word - m * num_kp
-        sf_idx = sm100_atom_word_index(m, kp, num_kp)
-        if m >= M:
-            if j == cutlass.Int32(0):
-                out_sf[sf_idx] = cutlass.Int32(0)
-        else:
-            inter_u32 = cutlass.Int64(inter >> cutlass.Int32(1))
-            in_u32_off = cutlass.Int64(m) * (inter_u32 << cutlass.Int64(1)) + cutlass.Int64(
-                (kp << cutlass.Int32(6)) + (j << cutlass.Int32(3))
-            )
-            g0, g1, g2, g3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off)
-            g4, g5, g6, g7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + cutlass.Int64(4))
-            u0, u1, u2, u3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32)
-            u4, u5, u6, u7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32 + cutlass.Int64(4))
+        group_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
+        inter_u32 = cutlass.Int64(inter >> cutlass.Int32(1))
+        while word < total_words:
+            m = cutlass.Int32(word // cutlass.Int64(num_kp))
+            kp = cutlass.Int32(word - cutlass.Int64(m) * cutlass.Int64(num_kp))
+            sf_idx = sm100_atom_word_index(m, kp, num_kp)
+            if m >= M:
+                if j == cutlass.Int32(0):
+                    out_sf[sf_idx] = cutlass.Int32(0)
+            else:
+                in_u32_off = cutlass.Int64(m) * (inter_u32 << cutlass.Int64(1)) + cutlass.Int64(
+                    (kp << cutlass.Int32(6)) + (j << cutlass.Int32(3))
+                )
+                g0, g1, g2, g3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off)
+                g4, g5, g6, g7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + cutlass.Int64(4))
+                u0, u1, u2, u3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32)
+                u4, u5, u6, u7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32 + cutlass.Int64(4))
 
-            f0, f1 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g0, u0))
-            f2, f3 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g1, u1))
-            f4, f5 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g2, u2))
-            f6, f7 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g3, u3))
-            f8, f9 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g4, u4))
-            f10, f11 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g5, u5))
-            f12, f13 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g6, u6))
-            f14, f15 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g7, u7))
+                f0, f1 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g0, u0))
+                f2, f3 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g1, u1))
+                f4, f5 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g2, u2))
+                f6, f7 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g3, u3))
+                f8, f9 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g4, u4))
+                f10, f11 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g5, u5))
+                f12, f13 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g6, u6))
+                f14, f15 = unpack_bf16x2_to_f32_pair(silu2_mul_bf16x2(g7, u7))
 
-            out_u32_off = cutlass.Int64(m) * cutlass.Int64(inter >> cutlass.Int32(2)) + cutlass.Int64(
-                (kp << cutlass.Int32(5)) + (j << cutlass.Int32(2))
-            )
-            group_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
-            _quantize16_and_store(
-                f0, f1, f2, f3, f4, f5, f6, f7,
-                f8, f9, f10, f11, f12, f13, f14, f15,
-                out_u32, out_u32_off, out_sf, sf_idx, group_mask, j,
-            )
+                out_u32_off = cutlass.Int64(m) * cutlass.Int64(inter >> cutlass.Int32(2)) + cutlass.Int64(
+                    (kp << cutlass.Int32(5)) + (j << cutlass.Int32(2))
+                )
+                _quantize16_and_store(
+                    f0, f1, f2, f3, f4, f5, f6, f7,
+                    f8, f9, f10, f11, f12, f13, f14, f15,
+                    out_u32, out_u32_off, out_sf, sf_idx, group_mask, j, use_ue8m0,
+                )
+            word = word + word_stride
 
 
 @cute.jit

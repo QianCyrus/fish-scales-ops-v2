@@ -9,6 +9,7 @@ Usage (run under gpulock on B300):
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import torch
 
@@ -40,9 +41,9 @@ def _bench_graph_us(fn, warmup: int = 20, calls_per_graph: int = 30, replays: in
     return times[len(times) // 2]
 
 
-def _make_inputs(device: str = "cuda"):
+def _make_inputs(seed: int, device: str = "cuda"):
     g = torch.Generator(device=device)
-    g.manual_seed(20261202)
+    g.manual_seed(seed)
     data = {}
     for name, shape in [
         ("q_m1_k128", (1, 128)),
@@ -205,21 +206,25 @@ def _run_all(fso, data, shared_ref=None):
     s_idx_b, s_f2s_b = shared_ref["route_sorted_f2s_logits_bf16"] if shared_ref else out["route_sorted_f2s_logits_bf16"]
 
     x_ms = data["moe_x"][:8].contiguous()
-    gx_s0 = torch.zeros((64, 64, 512), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
-    gs_s0 = torch.zeros((64, 128 * (512 // 128)), dtype=torch.int32, device="cuda")
+    gx_s0 = torch.full((64, 64, 512), 0xA5, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    gs_s0 = torch.full((64, 128 * (512 // 128)), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
     compat.quantize_1x32_grouped_gather_out_fp8(x_ms, s2f_s, 8, 64, 64, gx_s0, gs_s0)
     out["gather_masked_small_full"] = (gx_s0.view(torch.uint8).cpu(), gs_s0.cpu())
 
+    # Allocating grouped gather must zero all unused scale padding words (no dirty words).
+    gx_alloc, gs_alloc = torch.ops.fish_scales_ops.quantize_1x32_grouped_gather(x_ms, s2f_s, 8, 64, 64, True)
+    out["gather_masked_small_alloc"] = (gx_alloc.view(torch.uint8).cpu(), gs_alloc.cpu())
+
     x_mb = data["moe_x_big"][:128].contiguous()
-    gx_b0 = torch.zeros((128, 128, 1024), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
-    gs_b0 = torch.zeros((128, 128 * (1024 // 128)), dtype=torch.int32, device="cuda")
+    gx_b0 = torch.full((128, 128, 1024), 0xA5, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    gs_b0 = torch.full((128, 128 * (1024 // 128)), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
     compat.quantize_1x32_grouped_gather_out_fp8(x_mb, s2f_b, 8, 128, 128, gx_b0, gs_b0)
     out["gather_masked_big_full"] = (gx_b0.view(torch.uint8).cpu(), gs_b0.cpu())
 
     num_blocks = max(1, (128 * 8 + 127 * min(128, 128 * 8)) // 128)
     m_cap_c = num_blocks * 128
-    out_q0 = torch.zeros((1, m_cap_c, 1024), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
-    out_s0 = torch.zeros((1, m_cap_c * (1024 // 128)), dtype=torch.int32, device="cuda")
+    out_q0 = torch.full((1, m_cap_c, 1024), 0xA5, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    out_s0 = torch.full((1, m_cap_c * (1024 // 128)), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
     compat.quantize_1x32_grouped_gather_out_fp8(x_mb, s2f_c, 8, 1, m_cap_c, out_q0, out_s0)
     out["gather_compact_full"] = (out_q0.view(torch.uint8).cpu(), out_s0.cpu())
 
@@ -227,10 +232,61 @@ def _run_all(fso, data, shared_ref=None):
     g_gu.manual_seed(999)
     gu_buf = torch.randn((1, m_cap_c, 1024), dtype=torch.bfloat16, device="cuda", generator=g_gu)
     for pw in (False, True):
-        sq0 = torch.zeros((1, m_cap_c, 512), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
-        ss0 = torch.zeros((1, m_cap_c * (512 // 128)), dtype=torch.int32, device="cuda")
+        sq0 = torch.full((1, m_cap_c, 512), 0xA5, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+        ss0 = torch.full((1, m_cap_c * (512 // 128)), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
         compat.silu_chunk_mul_quantize_1x32_grouped_out_fp8(gu_buf, s2f_c, sq0, ss0, pairwise=pw)
         out[f"silu_compact_pw{int(pw)}"] = (sq0.view(torch.uint8).cpu(), ss0.cpu())
+
+    # 7b. Hardened adversarial stress probes (KDA Defenses D3/D4/D5):
+    #     extreme values (NaN/Inf/subnormal/±65504), router all-NaN / all--Inf,
+    #     M=0 boundary, and post-capture in-place input mutation CUDA-Graph replay.
+    x_ext = torch.tensor(
+        [
+            [0.0] * 128,
+            [1e-20] * 32 + [1e-10] * 32 + [1000.0] * 32 + [-65504.0] * 32,
+            [float("nan")] * 32 + [float("inf")] * 32 + [float("-inf")] * 32 + [3.5] * 32,
+        ],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    qe, se = compat.quantize_1x32_fp8(x_ext)
+    out["stress_q32_ext"] = (qe.view(torch.uint8).cpu(), se.cpu())
+
+    lg_ext = torch.full((4, 64), float("-inf"), dtype=torch.float32, device="cuda")
+    lg_ext[1].fill_(float("nan"))
+    lg_ext[2, 3] = float("inf")
+    lg_ext[3, :8] = torch.linspace(-10.0, 10.0, 8, device="cuda")
+    tk_e_ids, tk_e_w, tk_e_sg = compat.moe_topk_from_logits(lg_ext, 8, renormalize=True)
+    out["stress_topk_ext_ids"] = (tk_e_ids.cpu(), tk_e_sg.cpu())
+    tk_e_bf_ids, _, tk_e_bf_sg = compat.moe_topk_from_logits(lg_ext.bfloat16(), 8, renormalize=True)
+    out["stress_topk_ext_bf16_ids"] = (tk_e_bf_ids.cpu(), tk_e_bf_sg.cpu())
+
+    # M=0 safe early return
+    x_empty = torch.empty((0, 256), dtype=torch.bfloat16, device="cuda")
+    q_em, s_em = compat.quantize_1x32_fp8(x_empty)
+    assert tuple(q_em.shape) == (0, 256) and s_em.numel() == 0
+
+    # Post-capture in-place input mutation + CUDA-Graph replay check (Defense D3)
+    mut_in = data["q_m364_k3072"].clone()
+    g_mut = torch.cuda.CUDAGraph()
+    s_mut = torch.cuda.Stream()
+    s_mut.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_mut):
+        _ = compat.quantize_1x32_fp8(mut_in)
+    torch.cuda.current_stream().wait_stream(s_mut)
+    with torch.cuda.graph(g_mut, stream=s_mut):
+        gq_m, gs_m = compat.quantize_1x32_fp8(mut_in)
+    torch.cuda.synchronize()
+    # Mutate input IN PLACE to a brand-new distribution and clobber outputs before replay
+    mut_in.mul_(-3.25).add_(0.75)
+    gq_m.view(torch.uint8).fill_(0xFF)
+    gs_m.fill_(0x5A5A5A5A)
+    g_mut.replay()
+    torch.cuda.synchronize()
+    eq_m, es_m = compat.quantize_1x32_fp8(mut_in)
+    assert torch.equal(gq_m.view(torch.uint8), eq_m.view(torch.uint8)), "D3 graph replay q mismatch after mutation"
+    assert torch.equal(gs_m, es_m), "D3 graph replay scale mismatch after mutation"
+    out["stress_graph_mut"] = (gq_m.view(torch.uint8).cpu(), gs_m.cpu())
 
     y_slots = torch.randn((1, m_cap_c, 1024), dtype=torch.bfloat16, device="cuda", generator=g_gu)
     bias = torch.randn((128, 1024), dtype=torch.bfloat16, device="cuda", generator=g_gu)
@@ -292,20 +348,24 @@ def main():
     ap.add_argument("--mode", choices=["ref", "check"], required=True)
     ap.add_argument("--out", default="/tmp/b1_ref.pt")
     ap.add_argument("--ref", default="/tmp/b1_ref.pt")
+    ap.add_argument("--seed", type=int, default=None, help="PRNG seed (defaults to fresh os.urandom)")
     args = ap.parse_args()
 
     import fish_scales_ops as fso
-    print(f"[verify_b1] mode={args.mode} fso={fso.__version__} path={fso.__file__}", flush=True)
-    data = _make_inputs()
-
     if args.mode == "ref":
+        seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
+        print(f"[verify_b1] mode=ref seed={seed} fso={fso.__version__} path={fso.__file__}", flush=True)
+        data = _make_inputs(seed)
         out, bench = _run_all(fso, data, shared_ref=None)
-        torch.save({"out": out, "bench": bench}, args.out)
+        torch.save({"seed": seed, "out": out, "bench": bench}, args.out)
         print(f"[verify_b1] saved {len(out)} reference tensors + {len(bench)} CUDA-Graph benches to {args.out}")
         for k, v in bench.items():
             print(f"  0.3.0 {k:20s}: {v['us']:7.3f} us | {v['tbs']:5.3f} TB/s ({v['mbu_pct']:5.2f}% MBU)")
     else:
         ref = torch.load(args.ref, weights_only=False)
+        seed = args.seed if args.seed is not None else int(ref.get("seed", 20261202))
+        print(f"[verify_b1] mode=check seed={seed} fso={fso.__version__} path={fso.__file__}", flush=True)
+        data = _make_inputs(seed)
         ref_out = ref["out"]
         ref_bench = ref["bench"]
         out, bench = _run_all(fso, data, shared_ref=ref_out)

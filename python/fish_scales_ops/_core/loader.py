@@ -45,7 +45,7 @@ _FN_CACHE: dict[tuple[int, str], Callable[..., Any]] = {}
 def _resolve_arch_major(arch_major: Optional[int], name_hint: str = "") -> int:
     if arch_major is not None:
         return int(arch_major)
-    if name_hint.endswith("_sm100") or "_sm100_" in name_hint:
+    if name_hint.endswith("_sm100") or "_sm100_" in name_hint or name_hint.startswith("sm100_"):
         return 10
     if name_hint.endswith("_sm120") or "_sm120_" in name_hint:
         return 12

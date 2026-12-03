@@ -105,6 +105,22 @@ def _ld_acquire_gpu_s32(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _fence_proxy_async_global(*, loc=None, ip=None) -> None:
+    """PTX ISA §9.7.12: order prior generic-proxy global stores before async-proxy (TMA) loads."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.async.global;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _st_release_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=None) -> None:
     addr = ptr.toint(loc=loc, ip=ip).ir_value()
     llvm.inline_asm(
@@ -146,9 +162,12 @@ def _silu_f32_exact(g: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @cute.jit
-def _sm100_atom_word_index(m: Int32, kp: Int32, num_kp: Int32) -> Int32:
+def _sm100_atom_word_index(m: Int32, kp: Int32, num_kp: Int32) -> Int64:
     r = m & Int32(127)
-    return ((m >> Int32(7)) * num_kp + kp) * Int32(128) + (r & Int32(31)) * Int32(4) + (r >> Int32(5))
+    return (
+        (Int64(m >> Int32(7)) * Int64(num_kp) + Int64(kp)) * Int64(128)
+        + Int64((r & Int32(31)) * Int32(4) + (r >> Int32(5)))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2144,18 +2163,20 @@ class Sm100AotFusedFc1Fc2Prototype(Sm100BlockScaledPersistentDenseGemmKernel):
                                 tTR_rSw[idx_sw] = sw_v
                                 amax = fmax_f32(amax, fabs_f32(sw_v))
                         qscale, b_u32, _ = e8m0_from_amax(amax, Int32(1))
+                        out_col_u32 = Int64((n_tile * Int32(64) + Int32(half * 32)) >> Int32(2))
+                        out_base = Int64(m_row) * Int64(dq_row_u32) + out_col_u32
                         if is_live:
-                            out_col_u32 = (n_tile * Int32(64) + Int32(half * 32)) >> Int32(2)
-                            out_base = m_row * dq_row_u32 + out_col_u32
                             for g4 in cutlass.range_constexpr(8):
                                 i0 = g4 * 4
-                                mDQ_u32[out_base + Int32(g4)] = fp8x4_from_floats(
+                                mDQ_u32[out_base + Int64(g4)] = fp8x4_from_floats(
                                     mul_rn_f32(tTR_rSw[i0], qscale),
                                     mul_rn_f32(tTR_rSw[i0 + 1], qscale),
                                     mul_rn_f32(tTR_rSw[i0 + 2], qscale),
                                     mul_rn_f32(tTR_rSw[i0 + 3], qscale),
                                 )
                         else:
+                            for g4 in cutlass.range_constexpr(8):
+                                mDQ_u32[out_base + Int64(g4)] = Uint32(0)
                             b_u32 = Uint32(0)
                         if cutlass.const_expr(half == 0):
                             b_lo = b_u32
@@ -2164,9 +2185,11 @@ class Sm100AotFusedFc1Fc2Prototype(Sm100BlockScaledPersistentDenseGemmKernel):
                     # Write 2 UE8M0 bytes (1 uint16) directly into SM100 atom scale word!
                     kp = n_tile >> Int32(1)
                     word_idx = _sm100_atom_word_index(m_row, kp, num_kp_i)
-                    half_sel = n_tile & Int32(1)
-                    mSD_u16[word_idx * Int32(2) + half_sel] = Uint16(b_lo | (b_hi << Uint32(8)))
+                    half_sel = Int64(n_tile & Int32(1))
+                    mSD_u16[word_idx * Int64(2) + half_sel] = Uint16(b_lo | (b_hi << Uint32(8)))
                     cute.arch.fence_view_async_tmem_load()
+                    # Make generic-proxy st.global writes to mDQ/mSD visible to FC2 async-proxy TMA!
+                    _fence_proxy_async_global()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
                     if epi_tidx == Int32(0):
                         _fence_acq_rel_gpu()
@@ -2178,10 +2201,10 @@ class Sm100AotFusedFc1Fc2Prototype(Sm100BlockScaledPersistentDenseGemmKernel):
                         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                         if is_live:
                             c0 = col_base + Int32(sub * 32)
-                            row_off = m_row * H + c0
+                            row_off = Int64(m_row) * Int64(H) + Int64(c0)
                             for j in cutlass.range_constexpr(32):
                                 bf = tTR_rAcc[j].to(cutlass.BFloat16)
-                                mDN_u16[row_off + Int32(j)] = bf.bitcast(Uint16)
+                                mDN_u16[row_off + Int64(j)] = bf.bitcast(Uint16)
                     cute.arch.fence_view_async_tmem_load()
                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
                     if epi_tidx == Int32(0):
