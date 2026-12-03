@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fish-scales-ops"
 version = "0.4.0"
-description = "CuTe-DSL AOT block-scaled FP8 / MXFP8 dense GEMM, MoE layer and Flash Attention kernels for sm_120/sm_121."
+description = "CuTe-DSL AOT block-scaled FP8 / MXFP8 dense GEMM, MoE layer, Flash Attention, and P2P comm kernels for sm_90 / sm_100 / sm_103 / sm_120 / sm_121."
 requires-python = ">=3.10"
 dependencies = ["torch>=2.11", "apache-tvm-ffi>=0.1.11"]
 license = { text = "Apache-2.0" }
@@ -17,12 +17,18 @@ packages = [
     "fish_scales_ops",
     "fish_scales_ops._core",
     "fish_scales_ops._ops",
+    "fish_scales_ops._ops.quant",
+    "fish_scales_ops._ops.dense",
+    "fish_scales_ops._ops.moe",
+    "fish_scales_ops._ops.attention",
+    "fish_scales_ops._ops.comm",
     "fish_scales_ops.dense",
     "fish_scales_ops.compat",
     "fish_scales_ops.gemm",
     "fish_scales_ops.moe",
     "fish_scales_ops.attention",
     "fish_scales_ops.attention.backends",
+    "fish_scales_ops.comm",
 ]
 
 [tool.setuptools.package-data]
@@ -30,4 +36,19 @@ packages = [
     "_lib/*",
     "BUILD_INFO.json",
     "include/fso/*.h",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["../tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "-ra --strict-markers"
+markers = [
+    "cpu: CPU-only unit tests (no GPU required)",
+    "sm90: Hopper sm_90 (H100/H200) GPU tests",
+    "sm100: Blackwell datacenter sm_100/sm_103 (B200/B300) GPU tests",
+    "sm120: Blackwell consumer sm_120/sm_121 (RTX 5090/GB10) GPU tests",
+    "multi_gpu: Tests requiring >= 2 CUDA GPUs",
+    "perf: Performance / roofline benchmarks (excluded from default correctness runs)",
+    "ref_030: Differential parity tests against fish-scales-ops 0.3.0",
 ]

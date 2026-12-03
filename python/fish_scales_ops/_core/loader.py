@@ -142,7 +142,7 @@ def _ensure_module(arch_major: int) -> Any:
 
 def get_kernel(name: str, arch_major: Optional[int] = None) -> Callable[..., Any]:
     """Return cached TVM-FFI callable for AOT kernel `name`."""
-    maj = _resolve_arch_major(arch_major, name)
+    maj = arch_major if arch_major is not None else _resolve_arch_major(None, name)
     key = (maj, name)
     fn = _FN_CACHE.get(key)
     if fn is not None:

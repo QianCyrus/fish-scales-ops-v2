@@ -35,6 +35,7 @@ runs/audit/*.json
 runs/audit/*.log
 runs/audit/*.pt
 runs/audit/*.csv
+temp/
 
 # Python, packaging & test caches
 __pycache__/

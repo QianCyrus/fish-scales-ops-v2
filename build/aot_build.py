@@ -99,6 +99,19 @@ def _source_hash(arch: str, spec_name: str, module_name: str, extra_files: list[
             if cdir.name == "common":
                 for common in sorted(cdir.glob("*.py")):
                     files.append(common)
+    # Cross-module kernel dependencies imported by sm_100 manifests/kernels.
+    if arch in ("sm_100f", "sm_103a"):
+        for dep in (
+            ROOT / "kernels" / "sm120" / "moe_glue.py",
+            ROOT / "kernels" / "sm100" / "epi_math_f32x2.py",
+            ROOT / "kernels" / "sm100" / "quant.py",
+        ):
+            if dep.exists():
+                files.append(dep)
+        vendor_dir = ROOT / "kernels" / "sm100" / "_vendor"
+        if vendor_dir.exists():
+            for vp in sorted(vendor_dir.rglob("*.py")):
+                files.append(vp)
     for manifest_file in sorted((ROOT / "build").glob("manifest*.py")):
         files.append(manifest_file)
     for spec_file in sorted((ROOT / "spec").glob("*.py")):

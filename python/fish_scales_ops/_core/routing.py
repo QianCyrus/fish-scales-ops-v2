@@ -1,4 +1,4 @@
-"""Thin host router for fso_v2 (Parameterized Hybrid Routing).
+"""Thin host router for fish-scales-ops (Parameterized Hybrid Routing).
 
 Host responsibilities are strictly bounded to:
 1. Reading declarative thresholds from tuned/<arch>.json

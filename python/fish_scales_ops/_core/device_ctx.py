@@ -122,3 +122,77 @@ def current_device_ctx(device=None) -> DeviceContext:
     if device is None and torch.cuda.is_available():
         return get_device_ctx(torch.cuda.current_device())
     return get_device_ctx(device)
+
+
+def require_arch(
+    op: str,
+    device,
+    allowed_majors: tuple[int, ...],
+    *,
+    err_cls: type[Exception] = NotImplementedError,
+    detail: Optional[str] = None,
+) -> DeviceContext:
+    """Resolve `DeviceContext` for `device` and enforce supported `sm_major` families."""
+    ctx = get_device_ctx(device)
+    if ctx.sm_major not in allowed_majors:
+        if detail is not None:
+            raise err_cls(detail.format(op=op, arch=ctx.arch_label))
+        fams = " / ".join(f"sm_{m}0" for m in allowed_majors)
+        raise err_cls(f"{op}: requires {fams}; got {ctx.arch_label}")
+    return ctx
+
+
+class ArchDispatcher:
+    """Lazy per-device-index backend dispatcher keyed by `sm_major`.
+
+    Zero CUDA calls happen at import or construction time (Gate 3 clean-import
+    safe).  On first execution on a device, resolves `get_device_ctx(device)`,
+    instantiates the matching architecture subclass (`sm_major -> cls(ctx)`),
+    and caches it per `device.index` so steady-state dispatch is a single dict
+    lookup (~30 ns) while supporting heterogeneous multi-GPU setups.
+    """
+
+    __slots__ = ("_op_family", "_registry", "_instances", "_err_cls")
+
+    def __init__(
+        self,
+        op_family: str,
+        registry: dict[int, type],
+        *,
+        err_cls: type[Exception] = NotImplementedError,
+    ) -> None:
+        self._op_family = op_family
+        self._registry = dict(registry)
+        self._instances: dict[int, object] = {}
+        self._err_cls = err_cls
+
+    def get(self, device, op_name: Optional[str] = None):
+        if isinstance(device, torch.device):
+            if device.type != "cuda":
+                idx = -1
+            else:
+                idx = device.index if device.index is not None else torch.cuda.current_device()
+        elif isinstance(device, int):
+            idx = device
+        else:
+            idx = _resolve_index(device)
+
+        inst = self._instances.get(idx)
+        if inst is not None:
+            return inst
+
+        ctx = get_device_ctx(device)
+        cls = self._registry.get(ctx.sm_major)
+        if cls is None:
+            label = op_name or self._op_family
+            supported = ", ".join(f"sm_{m}x" for m in sorted(self._registry))
+            raise self._err_cls(
+                f"{label}: unsupported architecture {ctx.arch_label} (supported: {supported})"
+            )
+        inst = cls(ctx)
+        if idx >= 0:
+            self._instances[idx] = inst
+        return inst
+
+    def clear_cache(self) -> None:
+        self._instances.clear()
