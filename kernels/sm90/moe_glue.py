@@ -683,8 +683,11 @@ def _make_topk_reg_sm90(k_slots: int, is_f32: bool):
 
                 j = cutlass.Int32(0)
                 while j < topk:
-                    bv = v0
-                    be = lane if v0 > neg_inf else cutlass.Int32(0x7FFFFFFF)
+                    bv = neg_inf
+                    be = cutlass.Int32(0x7FFFFFFF)
+                    if v0 > bv:
+                        bv = v0
+                        be = lane
                     if v1 > bv:
                         bv = v1
                         be = lane + cutlass.Int32(32)

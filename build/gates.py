@@ -136,6 +136,55 @@ def gate_host_routing_lint() -> tuple[bool, str]:
     return True, "routing.py AST lint clean (zero hard-coded M/N/K threshold cascades)"
 
 
+_INS_RE = re.compile(r"/\*([0-9a-f]{4,})\*/\s+(.*?);\s*/\* (0x[0-9a-f]+) \*/")
+_HI_RE = re.compile(r"^\s+/\* (0x[0-9a-f]+) \*/")
+_FN_RE = re.compile(r"Function : (\S+)")
+
+
+def _audit_sm90_unwaited_releases(sass_text: str) -> list[tuple[str, str, list[str]]]:
+    """Exact 0.3.0 test_stage_release_audit_sm90 check: zero unwaited LDS before SYNCS.ARRIVE."""
+    funcs: dict[str, list[tuple[int, str, int, int]]] = {}
+    cur = None
+    pend = None
+    for line in sass_text.splitlines():
+        m = _FN_RE.search(line)
+        if m:
+            cur = m.group(1)
+            funcs[cur] = []
+            pend = None
+            continue
+        if cur is None:
+            continue
+        m = _INS_RE.search(line)
+        if m:
+            pend = (int(m.group(1), 16), m.group(2).strip())
+            continue
+        m = _HI_RE.match(line)
+        if m and pend is not None:
+            hi = int(m.group(1), 16)
+            funcs[cur].append((pend[0], pend[1], (hi >> 46) & 7, (hi >> 52) & 0x3F))
+            pend = None
+    bad: list[tuple[str, str, list[str]]] = []
+    for name, ins in funcs.items():
+        for i, (off, txt, _, wait) in enumerate(ins):
+            if "SYNCS.ARRIVE.TRANS64.A1T0" not in txt or ".RED" in txt:
+                continue
+            out: dict[int, str] = {}
+            for _, t2, wbar, wt2 in ins[max(0, i - 80):i]:
+                op = t2.split()[1] if t2.startswith("@") else t2.split()[0]
+                for b in range(6):
+                    if (wt2 >> b) & 1:
+                        out.pop(b, None)
+                if op.startswith(("MEMBAR", "EXIT")):
+                    out.clear()
+                if op.startswith("LDS") and wbar != 7:
+                    out[wbar] = t2
+            left = [t for b, t in out.items() if not ((wait >> b) & 1)]
+            if left:
+                bad.append((name, hex(off), left))
+    return bad
+
+
 def gate_binary_cubins() -> tuple[bool, str]:
     meta_paths = [mp for _, mp in TUNED_FILES if mp.exists()]
     if not meta_paths:
@@ -155,12 +204,20 @@ def gate_binary_cubins() -> tuple[bool, str]:
     failures: list[str] = []
     for meta_path in meta_paths:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        lines.append(f"  [{meta_path.name} arch={meta.get('arch')}]")
+        arch = str(meta.get("arch", ""))
+        lines.append(f"  [{meta_path.name} arch={arch}]")
+        seen_hashes: dict[str, str] = {}
         for kname, kinfo in sorted(meta["kernels"].items()):
             cubin = ROOT / kinfo["cubin"]
             if not cubin.exists():
                 failures.append(f"{kname}: missing cubin {cubin}")
                 continue
+            import hashlib as _hashlib
+            chash = _hashlib.sha256(cubin.read_bytes()).hexdigest()[:16]
+            if chash in seen_hashes:
+                failures.append(f"{kname}: duplicate cubin hash {chash} (same as {seen_hashes[chash]})")
+            else:
+                seen_hashes[chash] = kname
             r = subprocess.run([cuobjdump, "-res-usage", str(cubin)], capture_output=True, text=True)
             if r.returncode != 0:
                 failures.append(f"{kname}: cuobjdump failed: {r.stderr.strip()}")
@@ -177,11 +234,29 @@ def gate_binary_cubins() -> tuple[bool, str]:
             local = int(local_m.group(1)) if local_m else 0
             smem = int(smem_m.group(1)) if smem_m else 0
             cap = int(kinfo["reg_cap"])
-            ok = (stack == 0 and local == 0 and reg <= cap)
+            unwaited_str = ""
+            unwaited_cnt = 0
+            c7514_bad = False
+            if arch.startswith("sm_90") and kinfo.get("family") in ("dense", "moe_gemm"):
+                rs = subprocess.run([cuobjdump, "-sass", str(cubin)], capture_output=True, text=True)
+                if rs.returncode != 0:
+                    failures.append(f"{kname}: cuobjdump -sass failed: {rs.stderr.strip()}")
+                    continue
+                unwaited = _audit_sm90_unwaited_releases(rs.stdout)
+                unwaited_cnt = len(unwaited)
+                n_qgmma = rs.stdout.count("QGMMA.")
+                n_dep0 = rs.stdout.count("WARPGROUP.DEPBAR.LE gsb0, 0x0")
+                c7514_bad = (n_qgmma >= 8 and (n_dep0 / max(1, n_qgmma)) > 0.35)
+                unwaited_str = f" UNWAITED={unwaited_cnt} DEP0={n_dep0}/{n_qgmma}"
+            ok = (stack == 0 and local == 0 and reg <= cap and unwaited_cnt == 0 and not c7514_bad)
             status = "OK" if ok else "FAIL"
-            lines.append(f"  {kname:46s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d} [{status}]")
+            lines.append(
+                f"  {kname:52s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d}{unwaited_str} [{status}]"
+            )
             if not ok:
-                failures.append(f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}")
+                failures.append(
+                    f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}, UNWAITED={unwaited_cnt}, C7514={c7514_bad}"
+                )
     summary = "\n".join(lines)
     if failures:
         return False, summary + "\nFAILURES: " + "; ".join(failures)

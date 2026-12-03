@@ -12,7 +12,15 @@ from .._core.loader import get_kernel, get_tuning_table
 from .._core.routing import resolve_force_and_bi, select_dense_family
 from .._core.workspace import alloc_workspace
 from ._align import require_bf16_vector_aligned, require_tma_aligned
-from ._quant_ops import quantize_1x128_packed, quantize_1x32_packed, repack_fp8_act_scales, repack_fp8_wgt_scales
+from ._dense_sm90 import launch_sm90_dense_fp8
+from ._quant_ops import (
+    quantize_1x128_contract,
+    quantize_1x128_packed,
+    quantize_1x32_packed,
+    quantize_128x128,
+    repack_fp8_act_scales,
+    repack_fp8_wgt_scales,
+)
 
 # Exact sm_120 small-M route constants from 0.3.0 smallm_route.h
 _K_MAX_M = 64
@@ -876,8 +884,9 @@ def linear_fp8(
     if K % 128 != 0:
         raise RuntimeError(f"K must be a multiple of 128 (1x128 activation scale blocks); got K={K}")
 
+    ctx = get_device_ctx(x_fp8.device)
     require_tma_aligned(x_fp8, op, "x_fp8")
-    if sx.dtype == torch.int32:
+    if sx.dtype == torch.int32 or ctx.sm_major == 9:
         require_tma_aligned(sx, op, "sx")
     if M > 0:
         require_tma_aligned(w_fp8, op, "w_fp8")
@@ -885,6 +894,30 @@ def linear_fp8(
             require_tma_aligned(sw, op, "sw")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
+
+    if ctx.sm_major == 9:
+        if sx.dtype != torch.float32 or sw.dtype != torch.float32:
+            raise ValueError(
+                "linear_fp8 on sm_90 takes FP32 scales from quantize_1x128_fp8 / quantize_128x128_fp8; "
+                f"got sx {sx.dtype} and sw {sw.dtype}. The int32 pre-packed scales are the Blackwell "
+                "(sm_100/103, sm_120/121) layout."
+            )
+        dev = x_fp8.device
+        if w_fp8.device != dev or sx.device != dev or sw.device != dev:
+            raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        m_pad = ((M + 3) // 4) * 4
+        n_blocks = (N + 127) // 128
+        k_blocks_in = int(sx.shape[1]) if sx.dim() == 2 else -1
+        if sx.dim() != 2 or int(sx.shape[0]) != m_pad or k_blocks_in != K // 128:
+            raise RuntimeError(f"sx must have shape [{m_pad}, {K // 128}]; got {list(sx.shape)}")
+        if sw.dim() != 2 or int(sw.shape[0]) != n_blocks or int(sw.shape[1]) != k_blocks_in:
+            raise RuntimeError(f"sw must have shape [{n_blocks}, {k_blocks_in}]; got {list(sw.shape)}")
+        return launch_sm90_dense_fp8(
+            x_fp8, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K, ctx
+        )
+
     ctx = _require_sm120_dense(op, x_fp8.device)
 
     if has_bias or has_res or act_code != 0:
@@ -958,6 +991,18 @@ def linear_qx(
         require_tma_aligned(w_fp8, op, "w_fp8")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_bf16.device)
+    ctx = get_device_ctx(x_bf16.device)
+    if ctx.sm_major == 9:
+        dev = x_bf16.device
+        if w_fp8.device != dev or sw.device != dev:
+            raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        x_q, sx = quantize_1x128_contract(x_bf16)
+        return launch_sm90_dense_fp8(
+            x_q, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K, ctx
+        )
+
     ctx = _require_sm120_dense(op, x_bf16.device)
 
     if has_bias or has_res or act_code != 0:
@@ -996,6 +1041,21 @@ def linear_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         raise RuntimeError("w.size(1) must match x.size(1)")
 
     require_bf16_vector_aligned(x, M, K, 4, op, "x")
+    ctx = get_device_ctx(x.device)
+    if ctx.sm_major == 9:
+        dev = x.device
+        if w.device != dev:
+            raise RuntimeError(f"{op}: x and w must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+        if K % 128 != 0:
+            raise RuntimeError(f"{op}: K must be a multiple of 128 on sm_90; got K={K}")
+        x_q, sx = quantize_1x128_contract(x)
+        w_q, sw = quantize_128x128(w, False)
+        return launch_sm90_dense_fp8(x_q, w_q, sx, sw, None, None, 0, 0, 0, M, N, K, ctx)
+
     ctx = _require_sm120_dense(op, x.device)
 
     dev = x.device

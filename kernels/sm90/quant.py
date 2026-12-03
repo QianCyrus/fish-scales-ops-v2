@@ -196,7 +196,7 @@ def quantize_1x128_lanes_sm90(
 
 @cute.kernel
 def _quantize_1x128_fallback_sm90_kernel(
-    x_u32: cute.Tensor,       # [M * K // 2] uint32 (4B aligned, K even)
+    x_u16: cute.Tensor,       # [M * K] uint16 (bf16 bits, 2B aligned, arbitrary K)
     out_u8: cute.Tensor,      # [M * K] uint8
     scales_f32: cute.Tensor,  # [k_blocks * m_pad] float32 (K-major)
     M: cutlass.Int32,
@@ -224,7 +224,6 @@ def _quantize_1x128_fallback_sm90_kernel(
     k_blocks64 = cutlass.Int64(k_blocks)
     m_pad64 = cutlass.Int64(m_pad)
     k64 = cutlass.Int64(K)
-    half_k64 = cutlass.Int64(K >> cutlass.Int32(1))
 
     while w < total_warps:
         m = cutlass.Int32(w // k_blocks64)
@@ -235,20 +234,24 @@ def _quantize_1x128_fallback_sm90_kernel(
         else:
             col0 = (kb << cutlass.Int32(7)) + (lane << cutlass.Int32(1))
             col1 = col0 + cutlass.Int32(64)
-            row_u32 = cutlass.Int64(m) * half_k64
+            row_u16 = cutlass.Int64(m) * k64
             x0 = cutlass.Float32(0.0)
             x1 = cutlass.Float32(0.0)
             x2 = cutlass.Float32(0.0)
             x3 = cutlass.Float32(0.0)
             my_ax = cutlass.Float32(0.0)
             if col0 < K:
-                p0 = x_u32[row_u32 + cutlass.Int64(col0 >> cutlass.Int32(1))]
-                x0, x1 = unpack_bf16x2_to_f32_pair(p0)
-                my_ax = fmax_f32(fabs_f32(x0), fabs_f32(x1))
+                x0 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col0)])
+                my_ax = fabs_f32(x0)
+                if col0 + cutlass.Int32(1) < K:
+                    x1 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col0 + cutlass.Int32(1))])
+                    my_ax = fmax_f32(my_ax, fabs_f32(x1))
             if col1 < K:
-                p1 = x_u32[row_u32 + cutlass.Int64(col1 >> cutlass.Int32(1))]
-                x2, x3 = unpack_bf16x2_to_f32_pair(p1)
-                my_ax = fmax_f32(my_ax, fmax_f32(fabs_f32(x2), fabs_f32(x3)))
+                x2 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col1)])
+                my_ax = fmax_f32(my_ax, fabs_f32(x2))
+                if col1 + cutlass.Int32(1) < K:
+                    x3 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col1 + cutlass.Int32(1))])
+                    my_ax = fmax_f32(my_ax, fabs_f32(x3))
 
             amax = reduce_max_32lanes(my_ax)
             amax = fmax_f32(amax, amax_floor)
@@ -261,21 +264,23 @@ def _quantize_1x128_fallback_sm90_kernel(
             if col0 < K:
                 q01 = fp8x2_from_floats(mul_rn_f32(x0, qs), mul_rn_f32(x1, qs))
                 out_u8[row_u8 + cutlass.Int64(col0)] = cutlass.Uint8(q01 & cutlass.Uint32(0xFF))
-                out_u8[row_u8 + cutlass.Int64(col0 + cutlass.Int32(1))] = cutlass.Uint8(
-                    (q01 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
-                )
+                if col0 + cutlass.Int32(1) < K:
+                    out_u8[row_u8 + cutlass.Int64(col0 + cutlass.Int32(1))] = cutlass.Uint8(
+                        (q01 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
+                    )
             if col1 < K:
                 q23 = fp8x2_from_floats(mul_rn_f32(x2, qs), mul_rn_f32(x3, qs))
                 out_u8[row_u8 + cutlass.Int64(col1)] = cutlass.Uint8(q23 & cutlass.Uint32(0xFF))
-                out_u8[row_u8 + cutlass.Int64(col1 + cutlass.Int32(1))] = cutlass.Uint8(
-                    (q23 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
-                )
+                if col1 + cutlass.Int32(1) < K:
+                    out_u8[row_u8 + cutlass.Int64(col1 + cutlass.Int32(1))] = cutlass.Uint8(
+                        (q23 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
+                    )
         w = w + n_warps
 
 
 @cute.jit
 def quantize_1x128_fallback_sm90(
-    x_u32: cute.Tensor,
+    x_u16: cute.Tensor,
     out_u8: cute.Tensor,
     scales_f32: cute.Tensor,
     M: cutlass.Int32,
@@ -289,7 +294,7 @@ def quantize_1x128_fallback_sm90(
     stream: cuda.CUstream,
 ):
     _quantize_1x128_fallback_sm90_kernel(
-        x_u32, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
     ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
 
 

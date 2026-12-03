@@ -96,6 +96,16 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
     os.environ["CUTE_DSL_ARCH"] = arch
     os.environ["CUTE_DSL_NO_CACHE"] = "1"
 
+    out_dir = pathlib.Path(out_dir_str)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Each ProcessPool worker MUST get its own CUTE_DSL_DUMP_DIR *before*
+    # importing cutlass, because cutlass caches dump_dir once at import time
+    # and writes --keep-cubin/--keep-ptx there; sharing cwd across parallel
+    # workers causes cross-contamination of cubin/ptx files.
+    worker_dump_dir = out_dir / ".work" / f"pid_{os.getpid()}"
+    worker_dump_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["CUTE_DSL_DUMP_DIR"] = str(worker_dump_dir)
+
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
 
@@ -104,15 +114,13 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
 
     pool = _load_arch_kernels(arch)
     spec = next(k for k in pool if k.name == spec_name)
-    out_dir = pathlib.Path(out_dir_str)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     obj_path = out_dir / f"{spec.name}.o"
     cubin_path = out_dir / f"{spec.name}.cubin"
     ptx_path = out_dir / f"{spec.name}.ptx"
     hash_path = out_dir / f"{spec.name}.sha256"
 
-    src_hash = _source_hash(arch, spec.name, spec.module, []) + f":dsl={cutlass.__version__}:nocache=1"
+    src_hash = _source_hash(arch, spec.name, spec.module, []) + f":dsl={cutlass.__version__}:nocache=1:dumpiso=1"
     if not force and obj_path.exists() and cubin_path.exists() and hash_path.exists():
         if hash_path.read_text(encoding="utf-8").strip() == src_hash:
             return {
@@ -125,11 +133,14 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
             }
 
     t0 = time.perf_counter()
-    work_dir = out_dir / ".work" / spec.name
-    work_dir.mkdir(parents=True, exist_ok=True)
     prev_cwd = os.getcwd()
     try:
-        os.chdir(work_dir)
+        for stale in worker_dump_dir.iterdir():
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+            else:
+                stale.unlink(missing_ok=True)
+        os.chdir(worker_dump_dir)
         mod = importlib.import_module(spec.module)
         fn = getattr(mod, spec.fn)
         fake_args = spec.make_fake_args(cute, cutlass)
@@ -150,7 +161,11 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
                 ptx_path.write_text(str(ptx_text), encoding="utf-8")
     finally:
         os.chdir(prev_cwd)
-        shutil.rmtree(work_dir, ignore_errors=True)
+        for stale in worker_dump_dir.iterdir():
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+            else:
+                stale.unlink(missing_ok=True)
 
     hash_path.write_text(src_hash + "\n", encoding="utf-8")
     elapsed = time.perf_counter() - t0
@@ -242,6 +257,7 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
                 tag = "CACHED" if r["cached"] else f"{r['elapsed_s']:.2f}s"
                 print(f"  {r['name']:44s} [{tag}]")
 
+    shutil.rmtree(build_dir / ".work", ignore_errors=True)
     results.sort(key=lambda r: r["name"])
     obj_paths = [r["obj"] for r in results]
     so_path = LIB_DIR / cfg["so_name"]

@@ -780,7 +780,7 @@ def _run_combine(
     else:
         out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
 
-    if M == 0:
+    if M == 0 or H == 0:
         return out
 
     total_items = M * (H // 8)

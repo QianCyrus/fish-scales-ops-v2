@@ -28,6 +28,17 @@ __all__ = ["dense", "moe", "attention", "compat", "build_info"]
 __version__ = "0.4.0"  # keep in step with python/pyproject.toml
 
 
+def _detected_arch_list() -> list[str]:
+    import os
+    lib_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_lib")
+    arches = []
+    if os.path.isdir(lib_dir):
+        for fn in sorted(os.listdir(lib_dir)):
+            if fn.startswith("libfso_kernels_") and fn.endswith(".so"):
+                arches.append(fn[len("libfso_kernels_"):-len(".so")])
+    return arches or ["sm_120a"]
+
+
 def build_info() -> dict:
     """How this copy of fish_scales_ops was built, as a new dict on every call."""
     if _BUILD_INFO is None:
@@ -36,6 +47,6 @@ def build_info() -> dict:
             "version": __version__,
             "torch": str(torch.__version__),
             "backend": "cutedsl_aot_tvm_ffi",
-            "arch_list": ["sm_120a"],
+            "arch_list": _detected_arch_list(),
         }
     return copy.deepcopy(_BUILD_INFO)

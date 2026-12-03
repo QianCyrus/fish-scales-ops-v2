@@ -217,6 +217,7 @@ def main() -> int:
     ap.add_argument("--out", type=pathlib.Path)
     ap.add_argument("--worker-single", nargs=2, metavar=("KIND", "JSON"))
     ap.add_argument("--worker-serving", type=str, choices=("dense", "moe"))
+    ap.add_argument("--dense-only", action="store_true", help="Measure only dense shapes & dense serving capture")
     args = ap.parse_args()
 
     if args.worker_single:
@@ -238,11 +239,14 @@ def main() -> int:
     }
     print(f"[cold_start] Measuring {args.label} ({fso_path})...")
     for name, kind, cfg in SINGLE_SHAPES:
+        if args.dense_only and kind == "moe":
+            continue
         r = _run_child(fso_path, ["--worker-single", kind, json.dumps(cfg)], cold_jit_cache=True)
         report["single_shapes_cold_jit"][name] = r
         print(f"  single {name:22s}: first={r['first_call_ms']:8.2f} ms  second={r['second_call_ms']:6.3f} ms  wall={r['process_wall_s']:.2f}s")
 
-    for domain in ("dense", "moe"):
+    domains = ("dense",) if args.dense_only else ("dense", "moe")
+    for domain in domains:
         r = _run_child(fso_path, ["--worker-serving", domain], cold_jit_cache=True)
         report["serving_capture_cold_jit"][domain] = r
         print(f"  serving {domain:6s} ({len(SERVING_MS)} buckets): warmup+capture={r['warmup_plus_capture_s']:.2f}s  wall={r['process_wall_s']:.2f}s")

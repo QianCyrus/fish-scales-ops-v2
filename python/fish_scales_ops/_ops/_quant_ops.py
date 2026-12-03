@@ -298,7 +298,7 @@ def quantize_1x128(x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tens
         grid_x = _fast_grid(rows_to_run * k_blocks, flat_cap, stride_cap)
         with device_guard(x.device):
             _cached_kernel("quantize_1x128_fallback_sm90")(
-                x2.view(-1).view(torch.uint32),
+                x2.view(-1).view(torch.uint16),
                 x_q.view(-1).view(torch.uint8),
                 scales.reshape(-1),
                 M,
@@ -394,7 +394,7 @@ def quantize_1x128_contract(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
         grid_x = _fast_grid(m_pad * k_blocks, flat_cap, stride_cap)
         with device_guard(x.device):
             _cached_kernel("quantize_1x128_fallback_sm90")(
-                x.view(-1).view(torch.uint32),
+                x.view(-1).view(torch.uint16),
                 x_q.view(-1).view(torch.uint8),
                 scales.reshape(-1),
                 M,
