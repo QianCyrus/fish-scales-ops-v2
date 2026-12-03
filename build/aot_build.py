@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline CPU-only AOT builder for fso_v2 (sm_120a / sm_100f / sm_103a).
+"""Offline CPU-only multi-arch AOT builder for fso_v2 (sm_90a / sm_100f / sm_103a / sm_120a).
 
 Compiles every kernel declared in the target arch manifest in parallel into its
 own PIC object file (.o) + .cubin + .ptx using content-hash caching, links them
@@ -9,7 +9,7 @@ kernels_meta*.json, copies tuned/<family>.json, and generates
 python/fish_scales_ops/include/fso/activation_contract.h.
 
 Usage:
-    CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py [--arch sm_120a|sm_100f|sm_103a] [--jobs 8] [--force] [--family quant]
+    CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py [--arch sm_90a|sm_100f|sm_103a|sm_120a] [--jobs 8] [--force] [--family quant]
 """
 from __future__ import annotations
 
@@ -32,8 +32,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from build.manifest import SM120_KERNELS  # noqa: E402
-from build.manifest_sm100 import SM100_KERNELS  # noqa: E402
 from spec.quant_contract import write_activation_contract_h  # noqa: E402
 
 ARCH = "sm_120a"
@@ -42,38 +40,65 @@ HEADER_PATH = ROOT / "python" / "fish_scales_ops" / "include" / "fso" / "activat
 
 _ARCH_CONFIGS: dict[str, dict[str, Any]] = {
     "sm_120a": {
-        "kernels": SM120_KERNELS,
+        "manifest_mod": "build.manifest",
+        "manifest_attr": "SM120_KERNELS",
         "so_name": "libfso_kernels_sm120a.so",
         "meta_name": "kernels_meta.json",
         "tuned_src": ROOT / "tuned" / "sm120a.json",
         "tuned_dst": "tuned_sm120a.json",
+        "common_dirs": (ROOT / "kernels" / "common",),
+    },
+    "sm_90a": {
+        "manifest_mod": "build.manifest_sm90",
+        "manifest_attr": "SM90_KERNELS",
+        "so_name": "libfso_kernels_sm90a.so",
+        "meta_name": "kernels_meta_sm90a.json",
+        "tuned_src": ROOT / "tuned" / "sm90a.json",
+        "tuned_dst": "tuned_sm90a.json",
+        "common_dirs": (ROOT / "kernels" / "sm90",),
     },
     "sm_100f": {
-        "kernels": SM100_KERNELS,
+        "manifest_mod": "build.manifest_sm100",
+        "manifest_attr": "SM100_KERNELS",
         "so_name": "libfso_kernels_sm100.so",
         "meta_name": "kernels_meta_sm100.json",
         "tuned_src": ROOT / "tuned" / "sm100.json",
         "tuned_dst": "tuned_sm100.json",
+        "common_dirs": (ROOT / "kernels" / "common", ROOT / "kernels" / "sm100"),
     },
     "sm_103a": {
-        "kernels": SM100_KERNELS,
+        "manifest_mod": "build.manifest_sm100",
+        "manifest_attr": "SM100_KERNELS",
         "so_name": "libfso_kernels_sm100.so",
         "meta_name": "kernels_meta_sm100.json",
         "tuned_src": ROOT / "tuned" / "sm100.json",
         "tuned_dst": "tuned_sm100.json",
+        "common_dirs": (ROOT / "kernels" / "common", ROOT / "kernels" / "sm100"),
     },
 }
 
 
+def _load_arch_kernels(arch: str):
+    cfg = _ARCH_CONFIGS[arch]
+    mod = importlib.import_module(cfg["manifest_mod"])
+    return getattr(mod, cfg["manifest_attr"])
+
+
 def _source_hash(arch: str, spec_name: str, module_name: str, extra_files: list[pathlib.Path]) -> str:
+    cfg = _ARCH_CONFIGS[arch]
     h = hashlib.sha256()
     h.update(f"{arch}:{spec_name}:{module_name}".encode())
     files = list(extra_files)
     mod_path = ROOT / (module_name.replace(".", "/") + ".py")
     if mod_path.exists():
         files.append(mod_path)
-    for common in sorted((ROOT / "kernels" / "common").glob("*.py")):
-        files.append(common)
+    for cdir in cfg["common_dirs"]:
+        if cdir.exists():
+            for common in sorted(cdir.glob("common*.py")):
+                files.append(common)
+            if cdir.name == "common":
+                for common in sorted(cdir.glob("*.py")):
+                    files.append(common)
     for manifest_file in sorted((ROOT / "build").glob("manifest*.py")):
         files.append(manifest_file)
     for spec_file in sorted((ROOT / "spec").glob("*.py")):
@@ -114,10 +139,8 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
     try:
         import cutlass
         import cutlass.cute as cute
-        from build.manifest import SM120_KERNELS as _SM120
-        from build.manifest_sm100 import SM100_KERNELS as _SM100
 
-        pool = _SM120 if arch.startswith("sm_12") else _SM100
+        pool = _load_arch_kernels(arch)
         spec = next(k for k in pool if k.name == spec_name)
 
         obj_path = out_dir / f"{spec.name}.o"
@@ -205,7 +228,7 @@ def _run_link(arch: str, obj_paths: list[str], so_path: pathlib.Path, lib_dir: p
         else:
             link_libs.append(str(p))
 
-    rpaths = [f"-Wl,-rpath,$ORIGIN"]
+    rpaths = ["-Wl,-rpath,$ORIGIN"]
     seen_dirs = {str(lib_dir)}
     for lib_str in link_libs:
         d = str(pathlib.Path(lib_str).parent)
@@ -229,10 +252,10 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
         return 1
     cfg = _ARCH_CONFIGS[arch]
     t_total = time.perf_counter()
-    # Always keep generated activation_contract.h in sync with spec/quant_contract.py
     write_activation_contract_h(HEADER_PATH)
 
-    specs = [s for s in cfg["kernels"] if family is None or s.family == family]
+    all_specs = _load_arch_kernels(arch)
+    specs = [s for s in all_specs if family is None or s.family == family]
     if not specs:
         print(f"No kernels matched arch={arch!r} family={family!r}")
         return 1
@@ -257,6 +280,7 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
             tag = "CACHED" if r["cached"] else f"{r['elapsed_s']:.2f}s"
             print(f"  {r['name']:44s} [{tag}]", flush=True)
 
+    shutil.rmtree(build_dir / ".work", ignore_errors=True)
     results.sort(key=lambda r: r["name"])
     obj_paths = [r["obj"] for r in results]
     so_path = LIB_DIR / cfg["so_name"]

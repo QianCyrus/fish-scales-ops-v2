@@ -1,0 +1,114 @@
+{
+  "label": "fso_v2_h2_dense",
+  "fso_path": "/home/aniya/fso_v2_h200/python",
+  "single_shapes_cold_jit": {
+    "dense_wo_m1": {
+      "prep_ms": 459.8,
+      "first_call_ms": 819.42,
+      "second_call_ms": 0.247,
+      "process_wall_s": 3.316
+    },
+    "dense_wo_m16": {
+      "prep_ms": 456.8,
+      "first_call_ms": 769.59,
+      "second_call_ms": 0.248,
+      "process_wall_s": 3.097
+    },
+    "dense_wo_m128": {
+      "prep_ms": 464.21,
+      "first_call_ms": 788.96,
+      "second_call_ms": 0.289,
+      "process_wall_s": 3.182
+    },
+    "dense_wo_m2048": {
+      "prep_ms": 392.33,
+      "first_call_ms": 738.09,
+      "second_call_ms": 0.529,
+      "process_wall_s": 3.017
+    },
+    "dense_conv_out_m117": {
+      "prep_ms": 390.18,
+      "first_call_ms": 699.19,
+      "second_call_ms": 0.281,
+      "process_wall_s": 2.967
+    },
+    "dense_fc1_gelu_m364": {
+      "prep_ms": 393.72,
+      "first_call_ms": 689.35,
+      "second_call_ms": 0.226,
+      "process_wall_s": 2.823
+    }
+  },
+  "serving_capture_cold_jit": {
+    "dense": {
+      "domain": "dense",
+      "buckets": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        96,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "prep_s": 0.394,
+      "warmup_plus_capture_s": 0.728,
+      "per_bucket": {
+        "1": {
+          "warmup_ms": 691.36,
+          "capture_and_replay_ms": 1.5
+        },
+        "2": {
+          "warmup_ms": 0.48,
+          "capture_and_replay_ms": 0.88
+        },
+        "4": {
+          "warmup_ms": 0.46,
+          "capture_and_replay_ms": 0.81
+        },
+        "8": {
+          "warmup_ms": 0.44,
+          "capture_and_replay_ms": 0.85
+        },
+        "16": {
+          "warmup_ms": 0.44,
+          "capture_and_replay_ms": 0.8
+        },
+        "32": {
+          "warmup_ms": 1.35,
+          "capture_and_replay_ms": 0.96
+        },
+        "64": {
+          "warmup_ms": 1.61,
+          "capture_and_replay_ms": 1.2
+        },
+        "96": {
+          "warmup_ms": 1.52,
+          "capture_and_replay_ms": 1.08
+        },
+        "128": {
+          "warmup_ms": 0.5,
+          "capture_and_replay_ms": 1.05
+        },
+        "256": {
+          "warmup_ms": 1.67,
+          "capture_and_replay_ms": 1.15
+        },
+        "512": {
+          "warmup_ms": 1.29,
+          "capture_and_replay_ms": 1.19
+        },
+        "1024": {
+          "warmup_ms": 1.62,
+          "capture_and_replay_ms": 1.79
+        }
+      },
+      "process_wall_s": 2.844
+    }
+  }
+}

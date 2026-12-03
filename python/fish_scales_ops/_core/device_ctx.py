@@ -32,6 +32,7 @@ class DeviceContext:
     smem_per_sm: int
     name: str
     _side_stream: Optional[torch.cuda.Stream] = None
+    _sm90_cluster_caps: Optional[tuple[dict[int, int], dict[int, int]]] = None
 
     @property
     def arch(self) -> int:
@@ -40,6 +41,20 @@ class DeviceContext:
     @property
     def arch_label(self) -> str:
         return f"sm_{self.arch}" if self.arch > 0 else "no CUDA device"
+
+    def sm90_cluster_caps(self) -> tuple[dict[int, int], dict[int, int]]:
+        """Cached (1-CTA/SM, 2-CTA/SM) active cluster counts for Hopper sm_90 (graph-capture safe)."""
+        if self._sm90_cluster_caps is None:
+            if self.sm_count == 132:
+                # Verified via cuOccupancyMaxActiveClusters on H200 SXM5 (132 SMs) in H0 PoC 8.
+                cap1 = {2: 66, 3: 39, 4: 30, 5: 22, 6: 17, 7: 15, 8: 15}
+                cap2 = {2: 132, 3: 79, 4: 62}
+            else:
+                sms = max(1, self.sm_count)
+                cap1 = {c: sms // c for c in range(2, 9)}
+                cap2 = {c: (2 * sms) // c for c in range(2, 5)}
+            self._sm90_cluster_caps = (cap1, cap2)
+        return self._sm90_cluster_caps
 
     def get_side_stream(self) -> torch.cuda.Stream:
         if self._side_stream is None:

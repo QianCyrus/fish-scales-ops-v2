@@ -1,11 +1,13 @@
-"""Lazy multi-arch TVM-FFI AOT kernel loader (sm_120a / sm_100f / sm_103a).
+"""Lazy multi-arch TVM-FFI AOT kernel loader (sm_90a / sm_100f / sm_103a / sm_120a).
 
 Key invariants:
 - Never imported or executed during `import fish_scales_ops`.
 - Never imports `cutlass` at runtime (loads bundled libcute_dsl_runtime.so with
   RTLD_GLOBAL, then calls tvm_ffi.load_module on libfso_kernels_<arch>.so).
+- Automatically routes to the active GPU's isolated AOT .so by compute
+  capability (`sm_major`: 9 -> sm_90a, 10 -> sm_100, 12 -> sm_120a) or symbol suffix.
 - Safe to call directly inside first-call CUDA Graph capture with zero eager
-  warmup (verified in Phase 0 & Stage B0 PoCs).
+  warmup (verified in Phase 0, Stage B0, & Stage H0 PoCs).
 """
 from __future__ import annotations
 
@@ -33,6 +35,13 @@ _ARCH_FILES: dict[int, dict[str, str]] = {
         "tuned_repo": "sm100.json",
         "build_flag": "--arch sm_100f",
     },
+    9: {
+        "so": "libfso_kernels_sm90a.so",
+        "meta": "kernels_meta_sm90a.json",
+        "tuned_pkg": "tuned_sm90a.json",
+        "tuned_repo": "sm90a.json",
+        "build_flag": "--arch sm_90a",
+    },
 }
 
 _MODULES: dict[int, Any] = {}
@@ -45,6 +54,8 @@ _FN_CACHE: dict[tuple[int, str], Callable[..., Any]] = {}
 def _resolve_arch_major(arch_major: Optional[int], name_hint: str = "") -> int:
     if arch_major is not None:
         return int(arch_major)
+    if name_hint.endswith("_sm90") or "_sm90_" in name_hint:
+        return 9
     if name_hint.endswith("_sm100") or "_sm100_" in name_hint or name_hint.startswith("sm100_"):
         return 10
     if name_hint.endswith("_sm120") or "_sm120_" in name_hint:

@@ -42,7 +42,7 @@ Tests copied into this directory are **read-only contract tests** (Category A + 
 - `test_dense_v1.py` — `fso.dense` interface v1 (`linear_quantized`, `quantize_activation`, `activation_contract`, `bias`/`residual`/`gelu_erf`, bit-exact `linear(xq, w, x_scale=sx) == linear(x, w)`). Mostly public contract; minor internal route sub-checks.
 - `test_env_knobs.py` — `fish_scales_ops._env.env_flag` boolean semantics (public/contract) + `sm_100` CuTe-DSL notice checks (internal/sm100-only).
 
-## Category C — Implementation / Non-SM120 Tests (23 files, NOT run directly on `fso_v2`)
+## Category C — Implementation / Non-Target Architecture Tests (13 files, NOT run directly on `fso_v2`)
 
 ### 0.3.0 SM120 Internal Implementation Tests (4 files)
 - `test_sm120_pack_pool_growth.py` — tests 0.3.0's `thread_local` `Sm120BfPackPool` (removed in v2; replaced by caching allocator).
@@ -50,12 +50,42 @@ Tests copied into this directory are **read-only contract tests** (Category A + 
 - `test_sm120_smallm_rules.py` — tests 0.3.0 host-side `sm120_smallm_rules` R1/R2 table internals.
 - `test_sm120_wave_fill.py` — tests 0.3.0 C++ wave-fill cascade tile selection.
 
+### 0.3.0 SM90 Internal Implementation Tests (5 files)
+- `test_jit_cache_sm90.py` — tests 0.3.0 DeepGEMM NVRTC JIT disk/memory cache (v2 is AOT, zero JIT).
+- `test_jit_nvrtc_pin_sm90.py` — tests 0.3.0 bundled NVRTC 13.0.88 pin (v2 does not bundle NVRTC).
+- `test_dense_dg2_sm90.py` — tests 0.3.0 DeepGEMM v2 (`sm90_fp8_gemm_1d2d`) internal tile dispatch.
+- `test_fp8_grouped_sm90.py` — compares 0.3.0 grouped masked GEMM bitwise against pip `deep_gemm`.
+- `test_stage_release_audit_sm90.py` — disassembles JIT-dumped cubins for unwaited `LDS` before `SYNCS.ARRIVE`; its exact SASS audit logic is ported into `fso_v2`'s AOT binary gate (`build/gates.py`) for `sm_90a` cubins.
+
 ### 0.3.0 Wheel Packaging Internal Test (1 file)
 - `test_wheel_layout.py` — asserts 0.3.0 internal bundle paths (`_nvrtc/`, `_jit_include/`, `_dsl/`). Its public assertions (`build_info()` 14 keys, `describe()` line 2 format, `torch` version mismatch `ImportError`) are ported into `tests/test_packaging_contract.py`.
 
-### Non-SM120 Architecture Tests (18 files)
-- SM90 (15 files): `test_dense_dg2_sm90.py`, `test_fp8_contiguous_2wg_sm90.py`, `test_fp8_contiguous_sm90.py`, `test_fp8_contiguous_swapab_sm90.py`, `test_fp8_fused_fc1_sm90.py`, `test_fp8_fused_fc1_swapab_sm90.py`, `test_fp8_grouped_sm90.py`, `test_jit_cache_sm90.py`, `test_jit_nvrtc_pin_sm90.py`, `test_moe_layer_determinism_sm90.py`, `test_moe_layer_dispatch_sm90.py`, `test_moe_layer_padded_ids_sm90.py`, `test_moe_sorted_sm90.py`, `test_stage_release_audit_sm90.py`, `test_stage_release_sm90.py`.
+### Non-Target Architecture Tests (3 files)
 - SM100 (3 files): `test_mxfp8_compact_sm100.py`, `test_mxfp8_decode_sm100.py`, `test_sm100_workspace_growth.py`.
+
+---
+
+## Stage 2 (H200 / `sm_90`) Test Classification (15 `*_sm90.py` + Arch-Agnostic Suite)
+
+### SM90 Category A — Contract Tests (5 SM90-specific files + arch-agnostic suite, run verbatim on H200)
+- Arch-agnostic: `test_public_surface.py` (exercises SM90 refusal branches), `test_dense.py` (includes `N = 320` non-128-multiple weights), `test_dense_v1.py`, `test_linear_qx.py`, `test_fp8_quantization.py` (PR #1 full 128×128 scan), `test_cuda_graph.py`, `test_moe_unified.py`, `test_moe_transient_bytes.py` (Issue #10), `test_correctness.py`, `test_misaligned_x.py`, `test_moe_router_topk.py`, `test_moe_routing_masked_ids.py`, `test_moe_routing_threads.py`, `attention/test_smoke.py`.
+- SM90-specific (copied into this directory):
+  - `test_moe_layer_determinism_sm90.py` — bitwise run-to-run & CUDA-graph replay determinism on `sm_90` (PR #2).
+  - `test_moe_layer_padded_ids_sm90.py` — `-1` and `num_experts` masked rows skipped without altering live rows (PR #2).
+  - `test_moe_sorted_sm90.py` — `moe_build_sorted` invariants and `quantize_1x128_sorted_gather_sm90` bit-parity.
+  - `test_fp8_contiguous_sm90.py` — end-to-end sorted contiguous grouped MoE step-ops vs BF16 reference & graph capture.
+  - `test_fp8_contiguous_swapab_sm90.py` — swap-AB sorted contiguous grouped MoE step-ops vs BF16 reference & graph capture.
+
+### SM90 Category B — Mixed Tests (6 files on H200, run verbatim; internal sub-checks evaluated individually)
+- `test_batch_invariance.py` — Parts 1 & 3 are hard H200 contracts (`FSO_BATCH_INVARIANT=1` bitwise M-invariance and override precedence over `FSO_SM90_DENSE_SPLITK=force` with single stderr line); Part 2 inspects 0.3.0 DeepGEMM kernel names (`splitk` / `splitk2`) and 0.3.0 band rules (implementation detail; mirrored in v2 via `route_out`).
+- `test_stage_release_sm90.py` — contract: 4,000-call multi-wave bitwise stability vs default route; uses `FSO_SM90_SWAP_MAX_M` & `FSO_SM90_SWAP_BN` overrides.
+- `test_moe_layer_dispatch_sm90.py` — contract: layer correctness across M; implementation: 16/32 swap-AB tile dispatch & `FSO_FC2_SWAP` A/B checks.
+- `test_fp8_fused_fc1_sm90.py` — bitwise parity of `linear_fp8_grouped_contiguous_swiglu` vs unfused FC1 + `silu_chunk_mul_quantize_1x128_sorted_sm90` (`FSO_FC1_FUSED`).
+- `test_fp8_fused_fc1_swapab_sm90.py` — bitwise parity of `linear_fp8_grouped_contiguous_swapab_swiglu` vs unfused (`FSO_SWAP_BN`, `FSO_FC1_FUSED`, `FSO_SWAPAB_SPLIT`).
+- `test_fp8_contiguous_2wg_sm90.py` — bitwise parity of `linear_fp8_grouped_contiguous_2wg` vs `linear_fp8_grouped_contiguous`.
+
+### SM90 Category C — Implementation Tests (5 files, NOT run against `fso_v2`)
+- `test_jit_cache_sm90.py`, `test_jit_nvrtc_pin_sm90.py`, `test_dense_dg2_sm90.py`, `test_fp8_grouped_sm90.py`, `test_stage_release_audit_sm90.py`.
 
 ---
 

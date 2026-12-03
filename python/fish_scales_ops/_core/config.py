@@ -65,6 +65,12 @@ class RuntimeConfig:
     gather_quant_once: int     # -1 auto, 0 pair-space, 1 token-scatter
     gather_quant_topk_static: bool
 
+    # sm_90 (H200) dense routing switches (read once, matching 0.3.0 dispatch.cuh)
+    sm90_dense_splitk_raw: Optional[str]
+    sm90_splitk_s: int         # 0 auto, 1..4 override
+    sm90_swap_max_m: int       # 0 auto, >0 override
+    sm90_swap_bn: int          # 0 auto, multiple of 8 in [16, 128]
+
     @property
     def has_cascade_force(self) -> bool:
         return any(
@@ -132,6 +138,10 @@ def get_config() -> RuntimeConfig:
             moe_group_block=_env_int("FSO_MOE_GROUP_BLOCK", -1),
             gather_quant_once=gqo,
             gather_quant_topk_static=env_flag("FSO_GATHER_QUANT_TOPK_STATIC", default=True),
+            sm90_dense_splitk_raw=_env_opt_str("FSO_SM90_DENSE_SPLITK"),
+            sm90_splitk_s=_env_int("FSO_SM90_SPLITK_S", 0),
+            sm90_swap_max_m=_env_int("FSO_SM90_SWAP_MAX_M", 0),
+            sm90_swap_bn=_env_int("FSO_SM90_SWAP_BN", 0),
         )
     return _CFG
 
@@ -149,9 +159,12 @@ def moe_scatter_warp_enabled() -> bool:
 def swap_bn_override() -> Optional[int]:
     """FSO_SWAP_BN override (centralized from gemm/fp8.py)."""
     raw = os.environ.get("FSO_SWAP_BN")
-    if raw is None:
+    if raw is None or not raw.strip():
         return None
-    return int(raw)
+    val = int(raw.strip())
+    if val not in (0, 16, 32, 64):
+        raise ValueError(f"FSO_SWAP_BN must be 0, 16, 32, or 64; got {raw!r}")
+    return val
 
 
 def log_stderr(msg: str) -> None:

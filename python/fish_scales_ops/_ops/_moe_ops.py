@@ -8,6 +8,7 @@ import torch
 
 from .._core.config import get_config, log_stderr
 from .._core.device_ctx import current_device_ctx, device_guard, get_device_ctx
+from .._core.fast_divmod import fast_divmod_u32_params
 from .._core.loader import get_kernel, get_tuning_table
 from .._core.routing import resolve_force_and_bi
 from ._align import (
@@ -46,7 +47,14 @@ def _ceil_div(a: int, b: int) -> int:
 def _require_sm120(op: str, device: torch.device):
     ctx = get_device_ctx(device)
     if ctx.sm_major != 12:
-        raise NotImplementedError(f"{op}: fso_v2 targets sm_120/sm_121 only, got {ctx.arch_label}")
+        raise NotImplementedError(f"{op}: requires sm_120/sm_121, got {ctx.arch_label}")
+    return ctx
+
+
+def _require_glue_arch(op: str, device: torch.device):
+    ctx = get_device_ctx(device)
+    if ctx.sm_major not in (9, 10, 12):
+        raise NotImplementedError(f"{op}: requires sm_90, sm_100/sm_103, or sm_120/sm_121, got {ctx.arch_label}")
     return ctx
 
 
@@ -58,6 +66,8 @@ def _require_blackwell(op: str, device: torch.device):
 
 
 def _arch_sfx(sm_major: int) -> str:
+    if sm_major == 9:
+        return "sm90"
     return "sm100" if sm_major == 10 else "sm120"
 
 
@@ -407,7 +417,7 @@ def moe_topk_from_logits(
         raise RuntimeError("logits must have a contiguous expert dimension")
     if logits.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise RuntimeError("logits must be bf16, fp16 or fp32")
-    ctx = _require_blackwell("fish_scales_ops::moe_topk_from_logits", logits.device)
+    ctx = _require_glue_arch("fish_scales_ops::moe_topk_from_logits", logits.device)
 
     M = int(logits.shape[0])
     width = int(logits.shape[1])
@@ -457,10 +467,16 @@ def moe_topk_from_logits(
     grid_x = min(ctas_needed, grid_cap)
     pdl = _moe_pdl_flag(ctx.sm_major)
     sfx = _arch_sfx(ctx.sm_major)
+    if ctx.sm_major == 9 and E <= 128:
+        reg_sfx = "_reg128"
+    elif ctx.sm_major == 9 and E <= 256:
+        reg_sfx = "_reg256"
+    else:
+        reg_sfx = ""
 
     with device_guard(dev):
         if logits.dtype == torch.float32:
-            _cached_kernel(f"moe_topk_from_logits_f32_{sfx}")(
+            _cached_kernel(f"moe_topk_from_logits_f32{reg_sfx}_{sfx}")(
                 logits,
                 nv_arg,
                 em_arg,
@@ -478,7 +494,7 @@ def moe_topk_from_logits(
                 pdl,
             )
         else:
-            _cached_kernel(f"moe_topk_from_logits_u16_{sfx}")(
+            _cached_kernel(f"moe_topk_from_logits_u16{reg_sfx}_{sfx}")(
                 logits.view(torch.uint16),
                 nv_arg,
                 em_arg,
@@ -517,7 +533,7 @@ def moe_build_routing(
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
     if m_cap < 1 or m_cap % 4 != 0:
         raise RuntimeError("m_cap must be a positive multiple of 4")
-    ctx = _require_blackwell("fish_scales_ops::moe_build_routing", topk_ids.device)
+    ctx = _require_glue_arch("fish_scales_ops::moe_build_routing", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -855,7 +871,7 @@ def moe_build_sorted(
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
     if block_m < 1 or (block_m & (block_m - 1)) != 0:
         raise RuntimeError("block_m must be a positive power of 2 (bitwise-ceil padding)")
-    ctx = _require_blackwell("fish_scales_ops::moe_build_sorted", topk_ids.device)
+    ctx = _require_glue_arch("fish_scales_ops::moe_build_sorted", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -874,18 +890,52 @@ def moe_build_sorted(
 
     ids_arg = topk_ids.reshape(-1) if R > 0 else num_padded_dev
     fts_arg = flat_to_sorted if R > 0 else num_padded_dev
+    pdl = _moe_pdl_flag(ctx.sm_major)
     with device_guard(dev):
-        _cached_kernel(f"moe_build_sorted_{_arch_sfx(ctx.sm_major)}")(
-            ids_arg,
-            sorted_expert_ids,
-            fts_arg,
-            num_padded_dev,
-            R,
-            int(num_groups),
-            bm,
-            p_max,
-            _moe_pdl_flag(ctx.sm_major),
-        )
+        if ctx.sm_major == 9:
+            E = int(num_groups)
+            if R <= 2048:
+                _cached_kernel("moe_build_sorted_sm90")(
+                    ids_arg,
+                    sorted_expert_ids,
+                    fts_arg,
+                    num_padded_dev,
+                    R,
+                    E,
+                    bm,
+                    p_max,
+                    pdl,
+                )
+            else:
+                max_warps_smem = max(1, (11520 - E) // (E + 1))
+                num_pair_warps = min(32, max(1, _ceil_div(R, 256)), max_warps_smem)
+                chunk = (_ceil_div(R, num_pair_warps) + 31) & ~31
+                num_blocks = p_max // bm
+                _cached_kernel("moe_build_sorted_private_sm90")(
+                    ids_arg,
+                    sorted_expert_ids,
+                    fts_arg,
+                    num_padded_dev,
+                    R,
+                    E,
+                    bm,
+                    num_blocks,
+                    num_pair_warps,
+                    chunk,
+                    pdl,
+                )
+        else:
+            _cached_kernel(f"moe_build_sorted_{_arch_sfx(ctx.sm_major)}")(
+                ids_arg,
+                sorted_expert_ids,
+                fts_arg,
+                num_padded_dev,
+                R,
+                int(num_groups),
+                bm,
+                p_max,
+                pdl,
+            )
     return sorted_expert_ids, flat_to_sorted, num_padded_dev
 
 
@@ -898,7 +948,7 @@ def _run_combine(
     out_opt: torch.Tensor | None,
     op_name: str,
 ) -> torch.Tensor:
-    ctx = _require_blackwell(op_name, dn.device)
+    ctx = _require_glue_arch(op_name, dn.device)
     dev = dn.device
     if slot_of_flat.device != dev or topk_w.device != dev:
         raise RuntimeError(f"{op_name}: every tensor must be on {dev}")
@@ -959,7 +1009,37 @@ def _run_combine(
         return out
 
     total_items = M * (H // 8)
+    pdl = _moe_pdl_flag(ctx.sm_major)
     bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
+
+    if ctx.sm_major == 9:
+        ctas = _ceil_div(total_items, 128)
+        wave = max(1, ctx.sm_count) * 8
+        grid_x = ctas if ctas <= wave * 16 else min(ctas, wave * 4)
+        hv_mul, hv_slo, hv_shi = fast_divmod_u32_params(H // 8)
+        dn_u32 = dn.view(-1).view(torch.uint32)
+        out_u32 = out.view(-1).view(torch.uint32)
+        bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
+        with device_guard(dev):
+            _cached_kernel("moe_combine_sm90")(
+                dn_u32,
+                slot_of_flat.reshape(-1),
+                topk_w.reshape(-1),
+                out_u32,
+                bias_u32,
+                bscale_arg,
+                M,
+                topk,
+                H,
+                hv_mul,
+                hv_slo,
+                hv_shi,
+                1 if has_bias else 0,
+                1 if has_bias_scale else 0,
+                grid_x,
+                pdl,
+            )
+        return out
 
     if ctx.sm_major == 10:
         ctas = M * _ceil_div(H // 8, 64)
@@ -2197,32 +2277,72 @@ def linear_mxfp8_grouped_compact_fc1_fc2(
 
 
 # -----------------------------------------------------------------------------
-# sm_90-only grouped FP8 raw ops (refused cleanly on sm_120)
+# sm_90-only grouped FP8 raw ops (dispatched on sm_90, refused cleanly elsewhere)
 # -----------------------------------------------------------------------------
 
+def _require_sm90_moe(op: str, device: torch.device):
+    ctx = get_device_ctx(device)
+    if ctx.sm_major != 9:
+        raise NotImplementedError(f"{op} is the sm_90 (H200) grouped path, got {ctx.arch_label}")
+    return ctx
+
+
 def linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_masked is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_masked", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_masked_sm90
+
+    return linear_fp8_grouped_masked_sm90(ctx, a_fp8, w_fp8, sa, sw, masked_m, int(expected_m))
 
 
 def linear_fp8_grouped_contiguous(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m, out=None):
-    raise NotImplementedError("linear_fp8_grouped_contiguous is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_sm90
+
+    return linear_fp8_grouped_contiguous_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m), out=out
+    )
 
 
 def linear_fp8_grouped_contiguous_2wg(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_2wg is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_2wg", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_2wg_sm90
+
+    return linear_fp8_grouped_contiguous_2wg_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m)
+    )
 
 
 def linear_fp8_grouped_contiguous_swapab(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m, out=None):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swapab is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swapab", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swapab_sm90
+
+    return linear_fp8_grouped_contiguous_swapab_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m), out=out
+    )
 
 
 def linear_fp8_grouped_contiguous_swapab_pair(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swapab_pair is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swapab_pair", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swapab_pair_sm90
+
+    return linear_fp8_grouped_contiguous_swapab_pair_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m)
+    )
 
 
 def linear_fp8_grouped_contiguous_swapab_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swapab_swiglu is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swapab_swiglu", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swapab_swiglu_sm90
+
+    return linear_fp8_grouped_contiguous_swapab_swiglu_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m)
+    )
 
 
 def linear_fp8_grouped_contiguous_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    raise NotImplementedError("linear_fp8_grouped_contiguous_swiglu is the sm_90 (H200) grouped path")
+    ctx = _require_sm90_moe("linear_fp8_grouped_contiguous_swiglu", a_fp8.device)
+    from ._moe_sm90 import linear_fp8_grouped_contiguous_swiglu_sm90
+
+    return linear_fp8_grouped_contiguous_swiglu_sm90(
+        ctx, a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m)
+    )

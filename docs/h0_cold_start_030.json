@@ -1,0 +1,202 @@
+{
+  "label": "fso_0.3.0",
+  "fso_path": "/home/aniya/fish-scales-ops/python",
+  "single_shapes_cold_jit": {
+    "dense_wo_m1": {
+      "prep_ms": 23.35,
+      "first_call_ms": 872.99,
+      "second_call_ms": 0.247,
+      "process_wall_s": 2.757
+    },
+    "dense_wo_m16": {
+      "prep_ms": 25.7,
+      "first_call_ms": 1009.47,
+      "second_call_ms": 0.187,
+      "process_wall_s": 2.964
+    },
+    "dense_wo_m128": {
+      "prep_ms": 25.56,
+      "first_call_ms": 1004.88,
+      "second_call_ms": 0.31,
+      "process_wall_s": 3.01
+    },
+    "dense_wo_m2048": {
+      "prep_ms": 23.08,
+      "first_call_ms": 1614.39,
+      "second_call_ms": 0.588,
+      "process_wall_s": 3.433
+    },
+    "dense_conv_out_m117": {
+      "prep_ms": 26.99,
+      "first_call_ms": 1009.36,
+      "second_call_ms": 0.176,
+      "process_wall_s": 3.045
+    },
+    "dense_fc1_gelu_m364": {
+      "prep_ms": 24.61,
+      "first_call_ms": 1653.22,
+      "second_call_ms": 0.243,
+      "process_wall_s": 3.64
+    },
+    "moe_35a3_m1": {
+      "prep_ms": 207.56,
+      "first_call_ms": 1434.48,
+      "second_call_ms": 0.319,
+      "process_wall_s": 3.428
+    },
+    "moe_35a3_m64": {
+      "prep_ms": 201.83,
+      "first_call_ms": 1595.67,
+      "second_call_ms": 0.414,
+      "process_wall_s": 3.741
+    },
+    "moe_35a3_m1024": {
+      "prep_ms": 201.63,
+      "first_call_ms": 1922.87,
+      "second_call_ms": 0.685,
+      "process_wall_s": 4.037
+    }
+  },
+  "serving_capture_cold_jit": {
+    "dense": {
+      "domain": "dense",
+      "buckets": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        96,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "prep_s": 0.019,
+      "warmup_plus_capture_s": 26.607,
+      "per_bucket": {
+        "1": {
+          "warmup_ms": 4602.08,
+          "capture_and_replay_ms": 1.81
+        },
+        "2": {
+          "warmup_ms": 0.28,
+          "capture_and_replay_ms": 0.72
+        },
+        "4": {
+          "warmup_ms": 0.21,
+          "capture_and_replay_ms": 0.68
+        },
+        "8": {
+          "warmup_ms": 221.18,
+          "capture_and_replay_ms": 0.71
+        },
+        "16": {
+          "warmup_ms": 0.22,
+          "capture_and_replay_ms": 0.67
+        },
+        "32": {
+          "warmup_ms": 4488.73,
+          "capture_and_replay_ms": 1.35
+        },
+        "64": {
+          "warmup_ms": 3829.97,
+          "capture_and_replay_ms": 14.53
+        },
+        "96": {
+          "warmup_ms": 2418.1,
+          "capture_and_replay_ms": 1.34
+        },
+        "128": {
+          "warmup_ms": 1976.61,
+          "capture_and_replay_ms": 1.26
+        },
+        "256": {
+          "warmup_ms": 1546.7,
+          "capture_and_replay_ms": 1.51
+        },
+        "512": {
+          "warmup_ms": 2475.4,
+          "capture_and_replay_ms": 1.43
+        },
+        "1024": {
+          "warmup_ms": 5003.34,
+          "capture_and_replay_ms": 1.67
+        }
+      },
+      "process_wall_s": 28.571
+    },
+    "moe": {
+      "domain": "moe",
+      "buckets": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        96,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "prep_s": 0.155,
+      "warmup_plus_capture_s": 3.069,
+      "per_bucket": {
+        "1": {
+          "warmup_ms": 1221.22,
+          "capture_and_replay_ms": 2.24
+        },
+        "2": {
+          "warmup_ms": 217.84,
+          "capture_and_replay_ms": 0.91
+        },
+        "4": {
+          "warmup_ms": 224.86,
+          "capture_and_replay_ms": 0.92
+        },
+        "8": {
+          "warmup_ms": 0.21,
+          "capture_and_replay_ms": 0.87
+        },
+        "16": {
+          "warmup_ms": 0.22,
+          "capture_and_replay_ms": 0.86
+        },
+        "32": {
+          "warmup_ms": 0.48,
+          "capture_and_replay_ms": 0.98
+        },
+        "64": {
+          "warmup_ms": 0.32,
+          "capture_and_replay_ms": 1.13
+        },
+        "96": {
+          "warmup_ms": 0.35,
+          "capture_and_replay_ms": 1.15
+        },
+        "128": {
+          "warmup_ms": 0.35,
+          "capture_and_replay_ms": 1.14
+        },
+        "256": {
+          "warmup_ms": 0.36,
+          "capture_and_replay_ms": 1.09
+        },
+        "512": {
+          "warmup_ms": 866.0,
+          "capture_and_replay_ms": 1.54
+        },
+        "1024": {
+          "warmup_ms": 452.05,
+          "capture_and_replay_ms": 1.53
+        }
+      },
+      "process_wall_s": 5.279
+    }
+  }
+}

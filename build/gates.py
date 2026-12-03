@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Automated CPU-only and binary gates for fso_v2.
+"""Automated CPU-only and binary gates for fso_v2 (multi-arch: sm_90a / sm_100 / sm_120a).
 
 Runs without any GPU lock:
   Gate 1: Frozen 0.3.0 contract snapshot check (59 op schemas, 85 signatures, __all__, fake registrations)
   Gate 2: Frozen 0.3.0 test_public_surface.py (CPU-only mode)
   Gate 3: Clean import check (-W error::DeprecationWarning + zero `cutlass` / `tvm_ffi` imported at import time)
-  Gate 4: Tuning table (tuned/sm120a.json) schema + provenance + alignment with kernels_meta.json
+  Gate 4: Tuning table (tuned/<arch>.json) schema + provenance + alignment with kernels_meta*.json
   Gate 5: Host-routing AST lint on _core/routing.py (no shape-threshold dispatch sprawl)
-  Gate 6: Binary inspection (cuobjdump -res-usage on every .cubin: STACK=0, LOCAL=0, REG<=cap, SASS/capmerc)
+  Gate 6: Binary inspection (cuobjdump -res-usage on every .cubin: STACK=0, LOCAL=0, REG<=cap)
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ LIB_DIR = PYTHON_DIR / "fish_scales_ops" / "_lib"
 TUNED_FILES: tuple[tuple[pathlib.Path, pathlib.Path], ...] = (
     (ROOT / "tuned" / "sm120a.json", LIB_DIR / "kernels_meta.json"),
     (ROOT / "tuned" / "sm100.json", LIB_DIR / "kernels_meta_sm100.json"),
+    (ROOT / "tuned" / "sm90a.json", LIB_DIR / "kernels_meta_sm90a.json"),
 )
 
 
@@ -139,6 +140,55 @@ def gate_host_routing_lint() -> tuple[bool, str]:
     return True, "routing.py AST lint clean (zero hard-coded M/N/K threshold cascades)"
 
 
+_INS_RE = re.compile(r"/\*([0-9a-f]{4,})\*/\s+(.*?);\s*/\* (0x[0-9a-f]+) \*/")
+_HI_RE = re.compile(r"^\s+/\* (0x[0-9a-f]+) \*/")
+_FN_RE = re.compile(r"Function : (\S+)")
+
+
+def _audit_sm90_unwaited_releases(sass_text: str) -> list[tuple[str, str, list[str]]]:
+    """Exact 0.3.0 test_stage_release_audit_sm90 check: zero unwaited LDS before SYNCS.ARRIVE."""
+    funcs: dict[str, list[tuple[int, str, int, int]]] = {}
+    cur = None
+    pend = None
+    for line in sass_text.splitlines():
+        m = _FN_RE.search(line)
+        if m:
+            cur = m.group(1)
+            funcs[cur] = []
+            pend = None
+            continue
+        if cur is None:
+            continue
+        m = _INS_RE.search(line)
+        if m:
+            pend = (int(m.group(1), 16), m.group(2).strip())
+            continue
+        m = _HI_RE.match(line)
+        if m and pend is not None:
+            hi = int(m.group(1), 16)
+            funcs[cur].append((pend[0], pend[1], (hi >> 46) & 7, (hi >> 52) & 0x3F))
+            pend = None
+    bad: list[tuple[str, str, list[str]]] = []
+    for name, ins in funcs.items():
+        for i, (off, txt, _, wait) in enumerate(ins):
+            if "SYNCS.ARRIVE.TRANS64.A1T0" not in txt or ".RED" in txt:
+                continue
+            out: dict[int, str] = {}
+            for _, t2, wbar, wt2 in ins[max(0, i - 80):i]:
+                op = t2.split()[1] if t2.startswith("@") else t2.split()[0]
+                for b in range(6):
+                    if (wt2 >> b) & 1:
+                        out.pop(b, None)
+                if op.startswith(("MEMBAR", "EXIT")):
+                    out.clear()
+                if op.startswith("LDS") and wbar != 7:
+                    out[wbar] = t2
+            left = [t for b, t in out.items() if not ((wait >> b) & 1)]
+            if left:
+                bad.append((name, hex(off), left))
+    return bad
+
+
 def _extract_embedded_cuda_elf(obj_path: pathlib.Path) -> bytes | None:
     """Extract the embedded 64-bit CUDA ELF (e_machine == 190) from an AOT .o file."""
     data = obj_path.read_bytes()
@@ -228,7 +278,8 @@ def gate_binary_cubins() -> tuple[bool, str]:
         tmp_path = pathlib.Path(tmp_dir)
         for meta_path in meta_paths:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            lines.append(f"  [{meta_path.name} arch={meta.get('arch')}]")
+            arch = str(meta.get("arch", ""))
+            lines.append(f"  [{meta_path.name} arch={arch}]")
             dense_hashes: dict[str, list[str]] = {}
             for kname, kinfo in sorted(meta["kernels"].items()):
                 cubin = ROOT / kinfo["cubin"]
@@ -272,19 +323,42 @@ def gate_binary_cubins() -> tuple[bool, str]:
                 sha = hashlib.sha256(cubin.read_bytes()).hexdigest()
                 dense_hashes.setdefault(sha, []).append(kname)
 
+                unwaited_str = ""
+                unwaited_cnt = 0
+                c7514_bad = False
+                if arch.startswith("sm_90") and kinfo.get("family") in ("dense", "moe_gemm"):
+                    rs = subprocess.run([cuobjdump, "-sass", str(cubin)], capture_output=True, text=True)
+                    if rs.returncode != 0:
+                        failures.append(f"{kname}: cuobjdump -sass failed: {rs.stderr.strip()}")
+                        continue
+                    unwaited = _audit_sm90_unwaited_releases(rs.stdout)
+                    unwaited_cnt = len(unwaited)
+                    n_qgmma = rs.stdout.count("QGMMA.")
+                    n_dep0 = rs.stdout.count("WARPGROUP.DEPBAR.LE gsb0, 0x0")
+                    c7514_bad = (n_qgmma >= 8 and (n_dep0 / max(1, n_qgmma)) > 0.35)
+                    unwaited_str = f" UNWAITED={unwaited_cnt} DEP0={n_dep0}/{n_qgmma}"
+
                 cap = int(kinfo["reg_cap"])
-                ok = (stack == 0 and local == 0 and reg <= cap and not o_mismatch)
+                ok = (
+                    stack == 0
+                    and local == 0
+                    and reg <= cap
+                    and not o_mismatch
+                    and unwaited_cnt == 0
+                    and not c7514_bad
+                )
                 status = "OK" if ok else "FAIL"
                 lines.append(
-                    f"  {kname:46s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d} [{status}]"
+                    f"  {kname:52s} REG={reg:3d}/{cap:<3d} STACK={stack} LOCAL={local} SMEM={smem:5d}{unwaited_str} [{status}]"
                 )
-                if stack != 0 or local != 0 or reg > cap:
-                    failures.append(f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}")
+                if not ok and not o_mismatch:
+                    failures.append(
+                        f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}, UNWAITED={unwaited_cnt}, C7514={c7514_bad}"
+                    )
 
             for sha, names in dense_hashes.items():
                 if len(names) > 1:
                     failures.append(f"duplicate cubin SHA256 {sha[:12]}: {names}")
-
     summary = "\n".join(lines)
     if failures:
         return False, summary + "\nFAILURES: " + "; ".join(failures)
