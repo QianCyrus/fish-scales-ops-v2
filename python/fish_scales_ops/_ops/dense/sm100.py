@@ -99,19 +99,25 @@ def _sm100_pick_dense_kernel(
             return f"sm100_sp_128x64{suf}", "sp", wf
 
     # Tier 1: Mid-M & Large-M Peak-MFU Non-Swap-AB kernels
+    tiles_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
     if has_epi:
-        if M <= 512 and N <= 2048:
+        if (M <= 1079 and N <= 2048) or tiles_128x64 <= sm_count:
             return "sm100_peak_128x64_c1x1_epi", "peak", mac_1x1
         if M >= 1024 and N >= 2048 and K % 256 == 0:
             return "sm100_peak_256x192_k256_c2x1_epi", "peak", mac_2x1
         if M >= 512 and N >= 1280:
+            # Prefer 1-SM 128x192 when it fits in 1 wave while 2-SM 256x192 spills into 2 waves (e.g. M=533, N=5120)
+            ctas_128x192 = ((M + 127) // 128) * ((N + 191) // 192)
+            cl_256x192 = ((M + 255) // 256) * ((N + 191) // 192)
+            if ctas_128x192 <= sm_count and cl_256x192 * 2 > sm_count:
+                return "sm100_peak_128x192_c1x1_epi", "peak", mac_1x1
             return "sm100_peak_256x192_c2x1_epi", "peak", mac_2x1
         if M >= 256 and N >= 1280:
             return "sm100_peak_128x192_c1x1_epi", "peak", mac_1x1
         return "sm100_peak_128x64_c1x1_epi", "peak", mac_1x1
 
     # Identity peak routing
-    if (M <= 512 and N <= 2048) or (((M + 127) // 128) * ((N + 63) // 64) <= sm_count):
+    if (M <= 1079 and N <= 2048) or tiles_128x64 <= sm_count:
         return "sm100_peak_128x64_c1x1_id", "peak", mac_1x1
     if M >= 8192 and N >= 8192 and K >= 4096 and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 8) <= 65535:
         return "sm100_peak_256x256_c2x1_ns_clc_sw8_id", "peak", mac_2x1

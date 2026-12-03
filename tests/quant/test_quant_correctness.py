@@ -36,8 +36,10 @@ def _dequant_1x32_packed_i32(q: torch.Tensor, packed_i32: torch.Tensor, sm_major
     m, k = int(q.shape[0]), int(q.shape[1])
     dev = q.device
     if sm_major == 12:
-        # packed_i32 is [m_pad, kp] view of [kp, m_pad] contiguous -> flatten before uint8 view (handles kp==1)
-        sw_u8 = packed_i32[:m].reshape(-1).contiguous().view(torch.uint8).reshape(m, k // 32)
+        # packed_i32 is [m_pad, kp] view of [kp, m_pad]; copy into fresh [m, kp] so stride(-1) == 1 even when m==1, kp==1.
+        buf = torch.empty((m, k // 128), dtype=torch.int32, device=dev)
+        buf.copy_(packed_i32[:m])
+        sw_u8 = buf.view(torch.uint8).reshape(m, k // 32)
     else:
         sw_u8 = _unpack_sm100_scales_u8(packed_i32, 1, m, k).squeeze(0).to(dev)
     exps = sw_u8.to(torch.int64) - 127
@@ -302,7 +304,7 @@ def test_quant_parity_vs_030(fso_030_session: Fso030Session) -> None:
                 qp128, sp128 = fso_mod.compat.quantize_1x128_fp8_packed(x)
                 out[f"q32_{key}"] = (q32.view(torch.uint8), s32)
                 out[f"q32p_{key}"] = (qp.view(torch.uint8), sp.t().contiguous() if sp.dim() == 2 else sp)
-                out[f"q128p_{key}"] = (qp128.view(torch.uint8), sp128.t().contiguous() if sp128.dim() == 2 else sp128)
+                out[f"q128p_{key}"] = (qp128.view(torch.uint8), sp128)
         w = payload["w"]
         wq0, sw0 = ops_m.quantize_128x128(w, False)
         wq1, sw1 = ops_m.quantize_128x128(w, True)
@@ -351,8 +353,9 @@ def test_quant_parity_vs_030(fso_030_session: Fso030Session) -> None:
             assert_bit_exact(v2[f"q32p_{key}"][1], ref[f"q32p_{key}"][1], msg=f"q32p s {key}")
             assert_bit_exact(v2[f"q128p_{key}"][0], ref[f"q128p_{key}"][0], msg=f"q128p q {key}")
             if sm == 12:
-                sp128_km = v2[f"q128p_{key}"][1].cpu()
-                ref128_km = ref[f"q128p_{key}"][1].cpu()
+                k_words = (kb + 3) // 4
+                sp128_km = v2[f"q128p_{key}"][1].cpu().reshape(k_words, m_pad)
+                ref128_km = ref[f"q128p_{key}"][1].cpu().reshape(k_words, m_pad)
                 if k_val % 512 == 0:
                     assert_bit_exact(sp128_km, ref128_km, msg=f"q128p s {key}")
                 else:

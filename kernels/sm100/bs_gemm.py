@@ -32,7 +32,14 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import CacheEvictionPriority
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from kernels.common.quant_math import fabs_f32, fmax_f32, fp8x4_from_floats, mul_rn_f32
+from kernels.common.epilogue import ldg128_nc_noalloc
+from kernels.common.quant_math import (
+    fabs_f32,
+    fmax_f32,
+    fp8x4_from_floats,
+    mul_rn_f32,
+    unpack_bf16x2_to_f32_pair,
+)
 from kernels.sm100.epi_math_f32x2 import add_rn_f32x2, gelu_erf_pair_f32x2, mul_rn_f32x2
 from kernels.sm100.quant import _fast_ue8m0_from_bf16_amax, _stg_v4_u32, sm100_atom_word_index
 from kernels.sm100._vendor.flashinfer_sm100_blockscaled.dense_blockscaled_gemm_sm100_common import (
@@ -1060,12 +1067,32 @@ class Sm100PeakGemm:
                                         tTR_rAcc[p], tTR_rAcc[p + 1]
                                     )
                             if has_res != Int32(0):
-                                # Scalar add.rn.f32 prevents ptxas contracting GELU's final mul2 + res add2 -> fma2
-                                for i in cutlass.range_constexpr(n_vals):
-                                    c = tTR_cC_sub[i]
-                                    m_i = _fso_clamp_index(c[0], m_total)
-                                    n_i = _fso_clamp_index(c[1], n_total)
-                                    tTR_rAcc[i] = _fso_add_rn(tTR_rAcc[i], fso_res[(m_i, n_i, 0)].to(Float32))
+                                # Vectorized 128-bit streaming residual loads (4x LDG.128 = 32 BF16) +
+                                # scalar add.rn.f32 (prevents ptxas contracting GELU mul2 + res add2 -> fma2).
+                                c0 = tTR_cC_sub[0]
+                                m_row = Int32(c0[0])
+                                n_col0 = Int32(c0[1])
+                                if m_row < m_total:
+                                    res_base = cutlass.Uint64(fso_res.iterator.toint())
+                                    row_off = Int64(m_row) * Int64(n_total)
+                                    for q in cutlass.range_constexpr(0, n_vals, 8):
+                                        col = n_col0 + Int32(q)
+                                        if col < n_total:
+                                            r0, r1, r2, r3 = ldg128_nc_noalloc(
+                                                res_base + cutlass.Uint64((row_off + Int64(col)) << Int64(1))
+                                            )
+                                            f0, f1 = unpack_bf16x2_to_f32_pair(r0)
+                                            f2, f3 = unpack_bf16x2_to_f32_pair(r1)
+                                            f4, f5 = unpack_bf16x2_to_f32_pair(r2)
+                                            f6, f7 = unpack_bf16x2_to_f32_pair(r3)
+                                            tTR_rAcc[q + 0] = _fso_add_rn(tTR_rAcc[q + 0], f0)
+                                            tTR_rAcc[q + 1] = _fso_add_rn(tTR_rAcc[q + 1], f1)
+                                            tTR_rAcc[q + 2] = _fso_add_rn(tTR_rAcc[q + 2], f2)
+                                            tTR_rAcc[q + 3] = _fso_add_rn(tTR_rAcc[q + 3], f3)
+                                            tTR_rAcc[q + 4] = _fso_add_rn(tTR_rAcc[q + 4], f4)
+                                            tTR_rAcc[q + 5] = _fso_add_rn(tTR_rAcc[q + 5], f5)
+                                            tTR_rAcc[q + 6] = _fso_add_rn(tTR_rAcc[q + 6], f6)
+                                            tTR_rAcc[q + 7] = _fso_add_rn(tTR_rAcc[q + 7], f7)
 
                         if cutlass.const_expr(self.use_tma_store):
                             acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()

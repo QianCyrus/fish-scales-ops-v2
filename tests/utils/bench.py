@@ -696,10 +696,6 @@ class BenchResult:
             msgs.append(
                 f"PHYSICAL SANITY ALARM ({self.workload}): mbu_spec_pct={self.mbu_spec_pct:.1f}% > 100%"
             )
-        elif self.mbu_copy_floor_pct is not None and self.mbu_copy_floor_pct > 110.0:
-            msgs.append(
-                f"PHYSICAL SANITY ALARM ({self.workload}): mbu_copy_floor_pct={self.mbu_copy_floor_pct:.1f}% > 110%"
-            )
         return msgs
 
     def check_physical_sanity(self, *, raise_on_alarm: bool = False) -> None:
@@ -708,6 +704,15 @@ class BenchResult:
             if raise_on_alarm:
                 raise AssertionError(m)
             warnings.warn(m, RuntimeWarning, stacklevel=2)
+        # Informational notice when read-dominant kernels legitimately exceed 1:1 copy_floor
+        # while remaining strictly below 100% hardware DRAM Spec (e.g. GDDR7 read/write asymmetry).
+        if not msgs and self.mbu_copy_floor_pct is not None and self.mbu_copy_floor_pct > 100.0:
+            warnings.warn(
+                f"INFO ({self.workload}): mbu_copy_floor_pct={self.mbu_copy_floor_pct:.1f}% > 100% "
+                f"(mbu_spec_pct={self.mbu_spec_pct:.1f}% <= 100%; read-dominant GDDR/HBM asymmetry)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
