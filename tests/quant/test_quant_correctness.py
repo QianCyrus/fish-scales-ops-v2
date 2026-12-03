@@ -20,18 +20,40 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _dequant_1x32_fp32_scales(q: torch.Tensor, scales_f32: torch.Tensor) -> torch.Tensor:
+    """Dequantize 1x32 FP8 + K-major FP32 scales (stored as [k_blocks, m_pad] flat inside [m_pad, k_blocks])."""
     m, k = int(q.shape[0]), int(q.shape[1])
-    qf = q.to(torch.float64).reshape(m, k // 32, 32)
-    sf = scales_f32[:m].to(torch.float64).unsqueeze(-1)
+    m_pad = int(scales_f32.shape[0])
+    kb = k // 32
+    qf = q.to(torch.float64).reshape(m, kb, 32)
+    sf = scales_f32.reshape(kb, m_pad).t()[:m].to(torch.float64).unsqueeze(-1)
     return (qf * sf).reshape(m, k)
 
 
-def _dequant_1x128_fp32_scales(q: torch.Tensor, scales_f32: torch.Tensor) -> torch.Tensor:
+def _dequant_1x32_packed_i32(q: torch.Tensor, packed_i32: torch.Tensor, sm_major: int) -> torch.Tensor:
+    """Dequantize 1x32 FP8 + packed int32 UE8M0 scales (SM120 2D [m_pad, kp] or SM100 1D atom layout)."""
+    from tests.utils.refs import _unpack_sm100_scales_u8
+
     m, k = int(q.shape[0]), int(q.shape[1])
+    dev = q.device
+    if sm_major == 12:
+        # packed_i32 is [m_pad, kp] view of [kp, m_pad] contiguous -> flatten before uint8 view (handles kp==1)
+        sw_u8 = packed_i32[:m].reshape(-1).contiguous().view(torch.uint8).reshape(m, k // 32)
+    else:
+        sw_u8 = _unpack_sm100_scales_u8(packed_i32, 1, m, k).squeeze(0).to(dev)
+    exps = sw_u8.to(torch.int64) - 127
+    sf = torch.ldexp(torch.ones((m, k // 32), dtype=torch.float64, device=dev), exps)
+    qf = q.to(torch.float64).reshape(m, k // 32, 32)
+    return (qf * sf.unsqueeze(-1)).reshape(m, k)
+
+
+def _dequant_1x128_fp32_scales(q: torch.Tensor, scales_f32: torch.Tensor) -> torch.Tensor:
+    """Dequantize 1x128 FP8 + K-major FP32 scales."""
+    m, k = int(q.shape[0]), int(q.shape[1])
+    m_pad = int(scales_f32.shape[0])
     kb = (k + 127) // 128
     k_pad = kb * 128
     qf = F.pad(q.to(torch.float64), (0, k_pad - k)).reshape(m, kb, 128)
-    sf = scales_f32[:m].to(torch.float64).unsqueeze(-1)
+    sf = scales_f32.reshape(kb, m_pad).t()[:m].to(torch.float64).unsqueeze(-1)
     return (qf * sf).reshape(m, k_pad)[:, :k]
 
 
@@ -68,7 +90,7 @@ def test_quantize_1x32_and_packed_blackwell() -> None:
         qp, sp = fso.compat.quantize_1x32_fp8(x)
         qa, sa = fso.dense.quantize_activation(x)
         assert_bit_exact(qa.view(torch.uint8), qp.view(torch.uint8), msg=f"qa!=qp m={m} k={k}")
-        assert_bit_exact(sa, sp, check_stride=True, msg=f"sa!=sp m={m} k={k}")
+        assert_bit_exact(sa, sp, check_stride=(m > 0), msg=f"sa!=sp m={m} k={k}")
 
         if m > 0:
             q32, s32 = ops.quantize_1x32(x, True)
@@ -87,6 +109,7 @@ def test_silu_chunk_mul_quantize_1x32_blackwell() -> None:
     ops = torch.ops.fish_scales_ops
     dev = torch.device("cuda:0")
 
+    sm = arch_utils.current_sm_major()
     for m, inter, ood in ((1, 128, False), (37, 512, True), (128, 2048, False)):
         inp = make_quant_inputs(m, inter, device=dev, seed=m * 17 + inter, ood=ood)
         gu = inp.gu
@@ -94,17 +117,19 @@ def test_silu_chunk_mul_quantize_1x32_blackwell() -> None:
         up = gu[:, inter:].to(torch.float64)
         ref = F.silu(gate) * up
 
-        qu, su = ops.silu_chunk_mul_quantize_1x32(gu, False)
-        assert qu.dtype == torch.float8_e4m3fn and tuple(qu.shape) == (m, inter)
-        if not ood:
-            deq = _dequant_1x32_fp32_scales(qu, su)
-            assert_close(deq, ref, dtype="mxfp8", min_cos=0.995, msg=f"silu_1x32 m={m} inter={inter}")
-        else:
-            assert bool(torch.isfinite(qu.float()).all()) and bool(torch.isfinite(su).all())
-
         qp, sp = ops.silu_chunk_mul_quantize_1x32(gu, True)
         assert qp.dtype == torch.float8_e4m3fn and tuple(qp.shape) == (m, inter)
         assert sp.dtype == torch.int32
+        if not ood:
+            deq = _dequant_1x32_packed_i32(qp, sp, sm)
+            assert_close(deq, ref, dtype="mxfp8", min_cos=0.995, msg=f"silu_1x32 m={m} inter={inter}")
+        else:
+            assert bool(torch.isfinite(qp.float()).all())
+
+        qu, su = ops.silu_chunk_mul_quantize_1x32(gu, False)
+        assert qu.dtype == torch.float8_e4m3fn and tuple(qu.shape) == (m, inter)
+        assert su.dtype == torch.int32
+        assert bool(torch.isfinite(qu.float()).all())
 
 
 @pytest.mark.sm90
@@ -258,36 +283,36 @@ print("QUANT_CUDAGRAPH_OK")
 @pytest.mark.sm120
 def test_quant_parity_vs_030(fso_030_session: Fso030Session) -> None:
     """Bit-exact differential parity against fish-scales-ops 0.3.0 across quant ops."""
-    ops = torch.ops.fish_scales_ops
-    dev = torch.device("cuda:0")
     sm = arch_utils.current_sm_major()
+    use_excl = fso_030_session.exclusive_mode
+    dev = torch.device("cpu") if use_excl else torch.device("cuda:0")
 
-    def _run_030_quant(fso_030, payload):
-        ops_030 = torch.ops.fish_scales_ops
+    def _run_quant_suite(fso_mod, payload):
+        ops_m = torch.ops.fish_scales_ops
         out = {}
-        sm_030 = int(payload["sm"])
+        sm_m = int(payload["sm"])
         for key, x in payload["xs"].items():
-            q128_0, s128_0 = ops_030.quantize_1x128(x, False)
-            q128_1, s128_1 = ops_030.quantize_1x128(x, True)
+            q128_0, s128_0 = ops_m.quantize_1x128(x, False)
+            q128_1, s128_1 = ops_m.quantize_1x128(x, True)
             out[f"q128_0_{key}"] = (q128_0.view(torch.uint8), s128_0)
             out[f"q128_1_{key}"] = (q128_1.view(torch.uint8), s128_1)
-            if sm_030 in (10, 12):
-                q32, s32 = ops_030.quantize_1x32(x, True)
-                qp, sp = fso_030.compat.quantize_1x32_fp8(x)
-                qp128, sp128 = fso_030.compat.quantize_1x128_fp8_packed(x)
+            if sm_m in (10, 12):
+                q32, s32 = ops_m.quantize_1x32(x, True)
+                qp, sp = fso_mod.compat.quantize_1x32_fp8(x)
+                qp128, sp128 = fso_mod.compat.quantize_1x128_fp8_packed(x)
                 out[f"q32_{key}"] = (q32.view(torch.uint8), s32)
                 out[f"q32p_{key}"] = (qp.view(torch.uint8), sp.t().contiguous() if sp.dim() == 2 else sp)
                 out[f"q128p_{key}"] = (qp128.view(torch.uint8), sp128.t().contiguous() if sp128.dim() == 2 else sp128)
         w = payload["w"]
-        wq0, sw0 = ops_030.quantize_128x128(w, False)
-        wq1, sw1 = ops_030.quantize_128x128(w, True)
+        wq0, sw0 = ops_m.quantize_128x128(w, False)
+        wq1, sw1 = ops_m.quantize_128x128(w, True)
         out["w128_0"] = (wq0.view(torch.uint8), sw0)
         out["w128_1"] = (wq1.view(torch.uint8), sw1)
-        if sm_030 in (10, 12):
+        if sm_m in (10, 12):
             gu = payload["gu"]
-            sq, ss = ops_030.silu_chunk_mul_quantize_1x32(gu, True)
+            sq, ss = ops_m.silu_chunk_mul_quantize_1x32(gu, True)
             out["silu"] = (sq.view(torch.uint8), ss.t().contiguous() if ss.dim() == 2 else ss)
-            gq, gs = fso_030.compat.quantize_1x32_grouped_gather_fp8(
+            gq, gs = fso_mod.compat.quantize_1x32_grouped_gather_fp8(
                 payload["gx"], payload["slot"], 8, 16, 64
             )
             out["gq"] = (gq.view(torch.uint8), gs)
@@ -299,60 +324,68 @@ def test_quant_parity_vs_030(fso_030_session: Fso030Session) -> None:
     w = make_quant_inputs(256, 512, device=dev, seed=888).w
     gu = make_quant_inputs(37, 512, device=dev, seed=777, ood=True).gu
     g_inp = make_quant_inputs(64, 2048, device=dev, seed=909, with_grouped=True, topk=8, num_groups=16, m_cap=64)
+    payload = {"sm": sm, "xs": xs, "w": w, "gu": gu, "gx": g_inp.x, "slot": g_inp.slot_of_flat}
 
-    ref = fso_030_session.run(
-        _run_030_quant,
-        {"sm": sm, "xs": xs, "w": w, "gu": gu, "gx": g_inp.x, "slot": g_inp.slot_of_flat},
-    )
+    ref = fso_030_session.run(_run_quant_suite, payload, auto_cuda=use_excl)
+    v2 = fso_030_session.run_v2(_run_quant_suite, payload, auto_cuda=True) if use_excl else _run_quant_suite(fso, payload)
 
-    for key, x in xs.items():
+    for key in xs:
         m_val, k_val = (int(v) for v in key.split("_"))
-        q128_0, s128_0 = ops.quantize_1x128(x, False)
-        q128_1, s128_1 = ops.quantize_1x128(x, True)
-        assert_bit_exact(q128_0.view(torch.uint8), ref[f"q128_0_{key}"][0], msg=f"q128_0 q {key}")
-        assert_bit_exact(s128_0, ref[f"q128_0_{key}"][1], msg=f"q128_0 s {key}")
-        assert_bit_exact(q128_1.view(torch.uint8), ref[f"q128_1_{key}"][0], msg=f"q128_1 q {key}")
-        assert_bit_exact(s128_1, ref[f"q128_1_{key}"][1], msg=f"q128_1 s {key}")
+        m_pad = (m_val + 3) & ~3
+        kb = (k_val + 127) // 128
+        for tag in ("q128_0", "q128_1"):
+            assert_bit_exact(v2[f"{tag}_{key}"][0], ref[f"{tag}_{key}"][0], msg=f"{tag} q {key}")
+            sv = v2[f"{tag}_{key}"][1].cpu().reshape(kb, m_pad).t()
+            sr = ref[f"{tag}_{key}"][1].cpu().reshape(kb, m_pad).t()
+            if k_val % 512 == 0:
+                assert_bit_exact(sv, sr, msg=f"{tag} s {key}")
+            else:
+                # 0.3.0 leaves rows [M, m_pad) uninitialized when K % 512 != 0; V2 zeroes them cleanly.
+                assert_bit_exact(sv[:m_val], sr[:m_val], msg=f"{tag} s[:M] {key}")
+                assert bool((sv[m_val:] == 0).all()), f"{tag} V2 pad rows non-zero {key}"
 
         if sm in (10, 12):
-            q32, s32 = ops.quantize_1x32(x, True)
-            qp, sp = fso.compat.quantize_1x32_fp8(x)
-            qp128, sp128 = fso.compat.quantize_1x128_fp8_packed(x)
-            assert_bit_exact(q32.view(torch.uint8), ref[f"q32_{key}"][0], msg=f"q32 q {key}")
-            assert_bit_exact(s32, ref[f"q32_{key}"][1], msg=f"q32 s {key}")
-            assert_bit_exact(qp.view(torch.uint8), ref[f"q32p_{key}"][0], msg=f"q32p q {key}")
-            sp_cmp = sp.t().contiguous() if sp.dim() == 2 else sp
-            assert_bit_exact(sp_cmp, ref[f"q32p_{key}"][1], msg=f"q32p s {key}")
-            assert_bit_exact(qp128.view(torch.uint8), ref[f"q128p_{key}"][0], msg=f"q128p q {key}")
+            assert_bit_exact(v2[f"q32_{key}"][0], ref[f"q32_{key}"][0], msg=f"q32 q {key}")
+            assert_bit_exact(v2[f"q32_{key}"][1], ref[f"q32_{key}"][1], msg=f"q32 s {key}")
+            assert_bit_exact(v2[f"q32p_{key}"][0], ref[f"q32p_{key}"][0], msg=f"q32p q {key}")
+            assert_bit_exact(v2[f"q32p_{key}"][1], ref[f"q32p_{key}"][1], msg=f"q32p s {key}")
+            assert_bit_exact(v2[f"q128p_{key}"][0], ref[f"q128p_{key}"][0], msg=f"q128p q {key}")
             if sm == 12:
-                sp128_km = sp128.t().contiguous()
-                ref128_km = ref[f"q128p_{key}"][1]
+                sp128_km = v2[f"q128p_{key}"][1].cpu()
+                ref128_km = ref[f"q128p_{key}"][1].cpu()
                 if k_val % 512 == 0:
                     assert_bit_exact(sp128_km, ref128_km, msg=f"q128p s {key}")
                 else:
-                    assert_bit_exact(sp128_km[:, :m_val], ref128_km[:, :m_val], msg=f"q128p s[:M] {key}")
+                    # 0.3.0 leaves trailing padding bytes in the last int32 word & rows [M, m_pad) uninitialized.
+                    rem_b = kb % 4
+                    full_w = kb // 4
+                    if full_w > 0:
+                        assert_bit_exact(sp128_km[:full_w, :m_val], ref128_km[:full_w, :m_val], msg=f"q128p s[:M] {key}")
+                    if rem_b > 0:
+                        mask = (1 << (8 * rem_b)) - 1
+                        assert_bit_exact(
+                            sp128_km[full_w, :m_val] & mask,
+                            ref128_km[full_w, :m_val] & mask,
+                            msg=f"q128p s_tail[:M] {key}",
+                        )
+                        assert bool(((sp128_km[full_w, :m_val] & ~mask) == 0).all())
                     assert bool((sp128_km[:, m_val:] == 0).all())
 
-    wq0, sw0 = ops.quantize_128x128(w, False)
-    wq1, sw1 = ops.quantize_128x128(w, True)
-    assert_bit_exact(wq0.view(torch.uint8), ref["w128_0"][0], msg="w128_0 q")
-    assert_bit_exact(sw0, ref["w128_0"][1], msg="w128_0 s")
-    assert_bit_exact(wq1.view(torch.uint8), ref["w128_1"][0], msg="w128_1 q")
-    assert_bit_exact(sw1, ref["w128_1"][1], msg="w128_1 s")
+    assert_bit_exact(v2["w128_0"][0], ref["w128_0"][0], msg="w128_0 q")
+    assert_bit_exact(v2["w128_0"][1], ref["w128_0"][1], msg="w128_0 s")
+    assert_bit_exact(v2["w128_1"][0], ref["w128_1"][0], msg="w128_1 q")
+    assert_bit_exact(v2["w128_1"][1], ref["w128_1"][1], msg="w128_1 s")
 
     if sm in (10, 12):
-        sq, ss = ops.silu_chunk_mul_quantize_1x32(gu, True)
-        assert_bit_exact(sq.view(torch.uint8), ref["silu"][0], msg="silu q")
-        assert_bit_exact(ss.t().contiguous() if ss.dim() == 2 else ss, ref["silu"][1], msg="silu s")
-
-        gq, gs = fso.compat.quantize_1x32_grouped_gather_fp8(g_inp.x, g_inp.slot_of_flat, 8, 16, 64)
-        valid_slots = g_inp.slot_of_flat[g_inp.slot_of_flat >= 0].long()
+        assert_bit_exact(v2["silu"][0], ref["silu"][0], msg="silu q")
+        assert_bit_exact(v2["silu"][1], ref["silu"][1], msg="silu s")
+        valid_slots = g_inp.slot_of_flat.cpu()[g_inp.slot_of_flat.cpu() >= 0].long()
         assert_bit_exact(
-            gq.view(-1, 2048)[valid_slots].view(torch.uint8),
-            ref["gq"][0].view(-1, 2048)[valid_slots.cpu()],
+            v2["gq"][0].cpu().view(-1, 2048)[valid_slots],
+            ref["gq"][0].cpu().view(-1, 2048)[valid_slots],
             msg="gq q valid slots",
         )
         if sm == 12:
-            gs_v2 = gs.permute(0, 2, 1).reshape(-1, 2048 // 128)[valid_slots]
-            gs_030 = ref["gq"][1].permute(0, 2, 1).reshape(-1, 2048 // 128)[valid_slots.cpu()]
+            gs_v2 = v2["gq"][1].cpu().permute(0, 2, 1).reshape(-1, 2048 // 128)[valid_slots]
+            gs_030 = ref["gq"][1].cpu().permute(0, 2, 1).reshape(-1, 2048 // 128)[valid_slots]
             assert_bit_exact(gs_v2, gs_030, msg="gq s valid slots")

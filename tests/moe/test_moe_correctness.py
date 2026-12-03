@@ -208,7 +208,7 @@ def test_moe_masked_vs_compact_and_swiglu_blackwell() -> None:
         assert bool((gu_c.view(torch.int16)[dead_mask] == _SENT_I16).all().item())
 
         # Fused SwiGLU FC1 vs plain + silu_grouped(pairwise=True) AND masked == compact.
-        dq_ref, _ = fso.compat.silu_chunk_mul_quantize_1x32_grouped_fp8(gu_m, slot_m, pairwise=True)
+        dq_ref, sd_ref = fso.compat.silu_chunk_mul_quantize_1x32_grouped_fp8(gu_m, slot_m, pairwise=True)
         dq_m, sd_m = fso.compat.linear_mxfp8_grouped_masked_swiglu(
             aq_m, w13i, sa_m, sw13i, masked_m, em, max_active_groups=mag
         )
@@ -218,14 +218,21 @@ def test_moe_masked_vs_compact_and_swiglu_blackwell() -> None:
         fso.compat.linear_mxfp8_grouped_compact_swiglu(
             aq_c, w13i, sa_c, sw13i, masked_m, blk0_i32, m_cap, em, mag, dq=dq_c, sd=sd_c
         )
-        assert_bit_exact(dq_m.view(-1, inter)[sm_l], dq_ref.view(-1, inter)[sm_l], msg=f"swiglu!=plain+silu m={m}")
+        if sm == 12:
+            assert_bit_exact(dq_m.view(-1, inter)[sm_l], dq_ref.view(-1, inter)[sm_l], msg=f"swiglu!=plain+silu m={m}")
         assert_bit_exact(dq_c[sc_l], dq_m.view(-1, inter)[sm_l], msg=f"compact!=masked swiglu m={m}")
         assert bool((dq_c.view(torch.uint8)[dead_mask] == _SENT_U8).all().item())
         if sm == 12:
             assert bool((sd_c[0, :, dead_mask] == _SENT_I32).all().item())
 
-        # Plain FC2 + moe_combine compact == masked.
+        # Plain FC2 + moe_combine compact == masked (and on SM100, verify FP32-fused SwiGLU matches plain+silu via FC2).
         dn_m = fso.compat.linear_mxfp8_grouped_masked(dq_m, w2f, sd_m, sw2, masked_m, em, max_active_groups=mag)
+        if sm == 10:
+            dn_ref = fso.compat.linear_mxfp8_grouped_masked(dq_ref, w2f, sd_ref, sw2, masked_m, em, max_active_groups=mag)
+            assert_close(
+                dn_m.view(-1, h)[sm_l], dn_ref.view(-1, h)[sm_l],
+                dtype="bf16", min_cos=0.999, max_rel_l2=0.03, msg=f"sm100 swiglu!=plain+silu FC2 m={m}",
+            )
         dn_c = torch.empty((r, h), dtype=torch.bfloat16, device=dev)
         dn_c.view(torch.int16).fill_(_SENT_I16)
         fso.compat.linear_mxfp8_grouped_compact(
@@ -248,8 +255,12 @@ def test_moe_masked_vs_compact_and_swiglu_blackwell() -> None:
     dn1 = fso.compat.linear_mxfp8_grouped_masked(dq1, w2_1, sd1, sw2_1, mm1, 16)
     y_det1 = fso.compat.moe_combine(dn1, sof1, inp1.topk_w)
     y_f1 = torch.zeros((64, 2048), dtype=torch.bfloat16, device=dev)
-    fso.compat.linear_mxfp8_grouped_masked_combine(dq1, w2_1, sd1, sw2_1, mm1, rm1, ws1, y_f1, 16)
-    assert_bit_exact(y_f1, y_det1, msg="single-live-entry fused combine != deterministic chain")
+    if sm == 12:
+        fso.compat.linear_mxfp8_grouped_masked_combine(dq1, w2_1, sd1, sw2_1, mm1, rm1, ws1, y_f1, 16)
+        assert_bit_exact(y_f1, y_det1, msg="single-live-entry fused combine != deterministic chain")
+    else:
+        with pytest.raises(NotImplementedError, match="sm_120"):
+            fso.compat.linear_mxfp8_grouped_masked_combine(dq1, w2_1, sd1, sw2_1, mm1, rm1, ws1, y_f1, 16)
 
 
 @pytest.mark.sm120
@@ -308,7 +319,7 @@ def test_moe_slot_fc1_fc2_overlap_refusal_sm100() -> None:
     a_ov.copy_(aq.view(r, h))
     dn_ov = arena[: r * h * 2].view(torch.bfloat16).view(r, h)
     with pytest.raises(RuntimeError, match="overlap"):
-        fso.compat.linear_mxfp8_grouped_compact_fc1_fc2(
+        ops.linear_mxfp8_grouped_compact_fc1_fc2(
             a_ov, ex.w13, sa, ex.sw13, ex.w2, ex.sw2, mm, blk0,
             8, 2, min(m * topk, g), ste, sched, dq, sd, dn_ov,
         )
@@ -484,7 +495,8 @@ def _ref030_moe_case(fso_030, payload):
 @pytest.mark.sm120
 def test_moe_parity_030(fso_030_session: Fso030Session) -> None:
     """Compare MoE routing, combine, and full layer against 0.3.0 in an isolated worker."""
-    dev = torch.device("cuda:0")
+    use_excl = fso_030_session.exclusive_mode
+    dev = torch.device("cpu") if use_excl else torch.device("cuda:0")
     sm = arch_utils.current_sm_major()
     g = torch.Generator(device="cpu").manual_seed(7777)
 
@@ -552,46 +564,23 @@ def test_moe_parity_030(fso_030_session: Fso030Session) -> None:
         payload["sw2"] = sw2_bs.cpu()
 
     ref = fso_030_session.run(_ref030_moe_case, payload)
-
-    ids_v2, w_v2, sg_v2 = fso.compat.moe_topk_from_logits(logits.to(dev), topk, renormalize=True)
-    assert sg_v2.numel() == 0
-    assert_bit_exact(ids_v2.cpu(), ref["topk_ids"], msg="topk ids vs 0.3.0")
-    assert_close(w_v2.cpu(), ref["topk_w"], dtype="fp32", rtol=1e-5, atol=1e-6, msg="topk w vs 0.3.0")
-
-    ids_f, w_f, sg_f = fso.compat.moe_topk_from_logits(
-        wide.to(dev), topk, renormalize=True, with_shared_gate=True,
-        num_token_non_padded=n_valid.to(dev), expert_map=emap.to(dev),
-    )
-    assert_bit_exact(ids_f.cpu(), ref["topk_full_ids"], msg="topk full ids vs 0.3.0")
-    assert_close(w_f.cpu(), ref["topk_full_w"], dtype="fp32", rtol=1e-5, atol=1e-6)
-    assert_close(sg_f.cpu(), ref["topk_full_sg"], dtype="fp32", rtol=1e-5, atol=1e-6)
-
-    rout_m = torch.ops.fish_scales_ops.moe_build_routing(ids_r.to(dev), g_cnt, m_cap, True, [], wts_r.to(dev))
-    assert_bit_exact(rout_m[0].cpu(), ref["rout_mm"], msg="routing masked_m vs 0.3.0")
-    assert_bit_exact(rout_m[3].cpu(), ref["rout_ste"], msg="routing slot_to_expert vs 0.3.0")
-
-    if sm in (10, 12):
-        rout_c = fso.compat.moe_build_routing_compact(
-            ids_r.to(dev), g_cnt, payload["nb_max"], with_slots=True, with_row_map=True, topk_w=wts_r.to(dev), with_tiles=True
-        )
-        assert_bit_exact(rout_c[0].cpu(), ref["rout_c_mm"], msg="compact masked_m vs 0.3.0")
-        assert_bit_exact(rout_c[1].cpu(), ref["rout_c_blk0"], msg="compact blk0 vs 0.3.0")
-        assert_bit_exact(rout_c[9].cpu(), ref["rout_c_tiles"], msg="compact slot_tiles vs 0.3.0")
-
-    comb_v2 = fso.compat.moe_combine(
-        dn_c.to(dev), slot_det.to(dev), wts_c.to(dev), bias=bias_c.to(dev), bias_scale=bscale_c.to(dev)
-    )
-    assert_bit_exact(comb_v2.cpu(), ref["comb_bias"], msg="moe_combine vs 0.3.0")
-
-    if sm in (10, 12):
-        ex_v2 = fso.moe.prepare_experts(inp_l.w13.to(dev), inp_l.w2.to(dev), format="mxfp8")
+    if use_excl:
+        v2 = fso_030_session.run_v2(_ref030_moe_case, payload)
     else:
-        ex_v2 = fso.moe.prepare_experts(
-            payload["w13"].to(dev), payload["w2"].to(dev), format="bsfp8",
-            sw13=payload["sw13"].to(dev), sw2=payload["sw2"].to(dev),
-        )
-    y_v2 = fso.moe.layer(
-        inp_l.hidden.to(dev), ex_v2, inp_l.topk_ids.to(dev), inp_l.topk_w.to(dev),
-        bias=inp_l.bias.to(dev), bias_scale=inp_l.bias_scale.to(dev),
-    )
-    assert_close(y_v2.cpu(), ref["layer_y"], dtype="mxfp8", min_cos=0.9998, max_rel_l2=0.02, msg="moe.layer vs 0.3.0")
+        v2 = _ref030_moe_case(fso, payload)
+
+    assert_bit_exact(v2["topk_ids"], ref["topk_ids"], msg="topk ids vs 0.3.0")
+    assert_close(v2["topk_w"], ref["topk_w"], dtype="fp32", rtol=1e-5, atol=1e-6, msg="topk w vs 0.3.0")
+    assert_bit_exact(v2["topk_full_ids"], ref["topk_full_ids"], msg="topk full ids vs 0.3.0")
+    assert_close(v2["topk_full_w"], ref["topk_full_w"], dtype="fp32", rtol=1e-5, atol=1e-6)
+    assert_close(v2["topk_full_sg"], ref["topk_full_sg"], dtype="fp32", rtol=1e-5, atol=1e-6)
+    assert_bit_exact(v2["rout_mm"], ref["rout_mm"], msg="routing masked_m vs 0.3.0")
+    assert_bit_exact(v2["rout_ste"], ref["rout_ste"], msg="routing slot_to_expert vs 0.3.0")
+
+    if sm in (10, 12):
+        assert_bit_exact(v2["rout_c_mm"], ref["rout_c_mm"], msg="compact masked_m vs 0.3.0")
+        assert_bit_exact(v2["rout_c_blk0"], ref["rout_c_blk0"], msg="compact blk0 vs 0.3.0")
+        assert_bit_exact(v2["rout_c_tiles"], ref["rout_c_tiles"], msg="compact slot_tiles vs 0.3.0")
+
+    assert_bit_exact(v2["comb_bias"], ref["comb_bias"], msg="moe_combine vs 0.3.0")
+    assert_close(v2["layer_y"], ref["layer_y"], dtype="mxfp8", min_cos=0.9998, max_rel_l2=0.02, msg="moe.layer vs 0.3.0")

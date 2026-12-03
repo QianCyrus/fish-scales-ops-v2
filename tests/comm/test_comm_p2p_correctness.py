@@ -333,5 +333,4 @@ def test_comm_p2p_2gpu_correctness() -> None:
     if not fso.comm.supported(2, device="cuda:0"):
         pytest.skip("BAR1 P2P is unavailable across visible GPUs (fso.comm.supported(2) is False)")
     port = _find_free_port()
-    mp_ctx = torch.multiprocessing.get_context("spawn")
-    mp_ctx.spawn(_worker_comm_correctness, args=(2, port), nprocs=2, join=True)
+    torch.multiprocessing.spawn(_worker_comm_correctness, args=(2, port), nprocs=2, join=True)

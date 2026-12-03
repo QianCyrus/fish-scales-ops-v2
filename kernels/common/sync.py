@@ -44,6 +44,22 @@ def pdl_launch_dependents_fence(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def sync_warp(*, loc=None, ip=None):
+    """bar.warp.sync 0xffffffff; — force full 32-lane warp reconvergence."""
+    llvm.inline_asm(
+        None,
+        [],
+        "bar.warp.sync 0xffffffff;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def fence_proxy_async_cta(*, loc=None, ip=None):
     """fence.proxy.async.shared::cta; — required before TMA reads/writes shared memory."""
     llvm.inline_asm(

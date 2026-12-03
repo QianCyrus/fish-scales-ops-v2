@@ -58,7 +58,7 @@ from kernels.common.quant_math import (
     shfl_bfly_f32,
     unpack_bf16x2_to_f32_pair,
 )
-from kernels.common.sync import pdl_prologue
+from kernels.common.sync import pdl_prologue, sync_warp
 
 _THREADS = 256
 _KW = 8
@@ -243,28 +243,21 @@ def _quantize_4lane_store(
     """4-lane-per-block MXFP8 quantization (bit-identical to quantize_1x32_packed_sm120).
 
     All 32 lanes of every warp execute shfl_bfly_f32 uniformly; only valid lanes write SMEM.
+    Invalid lanes pass w0=w1=w2=w3=0 so abs_max evaluates to 0.0 without divergence before shfl.
     """
-    my_ax = cutlass.Float32(0.0)
-    x0 = cutlass.Float32(0.0)
-    x1 = cutlass.Float32(0.0)
-    x2 = cutlass.Float32(0.0)
-    x3 = cutlass.Float32(0.0)
-    x4 = cutlass.Float32(0.0)
-    x5 = cutlass.Float32(0.0)
-    x6 = cutlass.Float32(0.0)
-    x7 = cutlass.Float32(0.0)
-    if valid != cutlass.Int32(0):
-        my_ax = fmax_f32(abs_max_bf16x4_f32(w0, w1), abs_max_bf16x4_f32(w2, w3))
-        x0, x1 = unpack_bf16x2_to_f32_pair(w0)
-        x2, x3 = unpack_bf16x2_to_f32_pair(w1)
-        x4, x5 = unpack_bf16x2_to_f32_pair(w2)
-        x6, x7 = unpack_bf16x2_to_f32_pair(w3)
-
+    # Force full 32-lane warp reconvergence after caller's `if bl < nbc:` load guard;
+    # prevents ptxas WARPSYNC.COLLECTIVE deadlock when K % 256 != 0 splits a warp.
+    sync_warp()
+    my_ax = fmax_f32(abs_max_bf16x4_f32(w0, w1), abs_max_bf16x4_f32(w2, w3))
     ax = fmax_f32(my_ax, shfl_bfly_f32(my_ax, cutlass.Int32(1)))
     ax = fmax_f32(ax, shfl_bfly_f32(ax, cutlass.Int32(2)))
     amax = fmax_f32(ax, cutlass.Float32(1e-10))
     qs, byte_v, _ = e8m0_from_amax_ue8m0(amax)
     if valid != cutlass.Int32(0):
+        x0, x1 = unpack_bf16x2_to_f32_pair(w0)
+        x2, x3 = unpack_bf16x2_to_f32_pair(w1)
+        x4, x5 = unpack_bf16x2_to_f32_pair(w2)
+        x6, x7 = unpack_bf16x2_to_f32_pair(w3)
         fp0 = fp8x4_from_scaled_f32(x0, x1, x2, x3, qs)
         fp1 = fp8x4_from_scaled_f32(x4, x5, x6, x7, qs)
         _sts64_u32(q_addr, fp0, fp1)

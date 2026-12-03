@@ -60,6 +60,7 @@ def test_dense_mxfp8_smallm_and_prefill_blackwell() -> None:
 def test_dense_epilogues_exact_and_ood_blackwell() -> None:
     """Verify bias/residual/gelu_erf exact epilogues, -0.0 corner, odd-aligned views, and OOD inputs."""
     dev = torch.device("cuda:0")
+    sm = arch_utils.current_sm_major()
     for m, n, k in ((1, 1280, 1280), (7, 2560, 4096), (32, 2048, 2048), (78, 1280, 5120), (129, 5120, 1280)):
         inp = make_dense_inputs(m, n, k, device=dev, seed=m * 31 + n + k, mode="exact", with_epilogue=True)
         dw = fso.dense.prepare_weight(inp.w, format="mxfp8")
@@ -76,7 +77,7 @@ def test_dense_epilogues_exact_and_ood_blackwell() -> None:
         ):
             y1 = fso.dense.linear(inp.x, dw, **kw)
             y2 = fso.dense.linear(xq, dw, x_scale=sx, **kw)
-            exp = ref_dense_linear(inp.x, inp.w, dtype=torch.float64, **kw)
+            exp = ref_dense_linear(inp.x, inp.w, dtype=torch.float32, **kw)
             assert_bit_exact(y1, y2, msg=f"epi 2b!=bf16x {tag} m={m}")
             assert_bit_exact(y1, exp, msg=f"epi exact {tag} m={m}")
 
@@ -89,7 +90,7 @@ def test_dense_epilogues_exact_and_ood_blackwell() -> None:
         y_zero_b = fso.dense.linear(x_neg0, dw_neg, bias=torch.zeros(n, dtype=torch.bfloat16, device=dev))
         assert_bit_exact(y_none, y_zero_b, msg=f"-0.0 bias corner m={m}")
 
-        # 2-byte odd-element aligned bias & residual views.
+        # 2-byte odd-element aligned bias & residual views (SM120 supports scalar unaligned; SM100 TMA requires 16B).
         b_buf = torch.empty(n + 4, dtype=torch.bfloat16, device=dev)
         b_odd = b_buf[1 : 1 + n]
         b_odd.copy_(inp.bias)
@@ -97,8 +98,12 @@ def test_dense_epilogues_exact_and_ood_blackwell() -> None:
         r_odd = r_buf[1 : 1 + m * n].view(m, n)
         r_odd.copy_(inp.residual)
         y_al = fso.dense.linear(inp.x, dw, bias=inp.bias, residual=inp.residual, activation="gelu_erf")
-        y_od = fso.dense.linear(inp.x, dw, bias=b_odd, residual=r_odd, activation="gelu_erf")
-        assert_bit_exact(y_al, y_od, msg=f"odd-offset epilogue m={m}")
+        if sm == 12:
+            y_od = fso.dense.linear(inp.x, dw, bias=b_odd, residual=r_odd, activation="gelu_erf")
+            assert_bit_exact(y_al, y_od, msg=f"odd-offset epilogue m={m}")
+        else:
+            with pytest.raises(NotImplementedError, match="16-byte aligned"):
+                fso.dense.linear(inp.x, dw, bias=inp.bias, residual=r_odd, activation="gelu_erf")
 
     # OOD / saturated gelu_erf & cancellation.
     ood_inp = make_dense_inputs(17, 1280, 1280, device=dev, seed=4242, mode="ood", with_epilogue=True)
@@ -263,7 +268,8 @@ print("DENSE_CUDAGRAPH_OK")
 @pytest.mark.sm120
 def test_dense_parity_vs_030(fso_030_session: Fso030Session) -> None:
     """Compare V2 dense GEMM & exact epilogues against fish-scales-ops 0.3.0."""
-    dev = torch.device("cuda:0")
+    use_excl = fso_030_session.exclusive_mode
+    dev = torch.device("cpu") if use_excl else torch.device("cuda:0")
     sm = arch_utils.current_sm_major()
     fmt = "bsfp8" if sm == 9 else "mxfp8"
 
@@ -298,17 +304,22 @@ def test_dense_parity_vs_030(fso_030_session: Fso030Session) -> None:
             "activation": "gelu_erf",
         }
 
-    ref = fso_030_session.run(_run_030_dense, {"sm": sm, "cases": cases})
+    ref = fso_030_session.run(_run_030_dense, {"sm": sm, "cases": cases}, auto_cuda=use_excl)
+    if use_excl:
+        v2_outs = fso_030_session.run_v2(_run_030_dense, {"sm": sm, "cases": cases}, auto_cuda=True)
+    else:
+        v2_outs = {}
+        for key, item in cases.items():
+            dw = fso.dense.prepare_weight(item["w"], format=fmt)
+            v2_outs[key] = fso.dense.linear(
+                item["x"],
+                dw,
+                bias=item.get("bias"),
+                residual=item.get("residual"),
+                activation=item.get("activation"),
+            )
 
-    for key, item in cases.items():
-        dw = fso.dense.prepare_weight(item["w"], format=fmt)
-        y = fso.dense.linear(
-            item["x"],
-            dw,
-            bias=item.get("bias"),
-            residual=item.get("residual"),
-            activation=item.get("activation"),
-        )
+    for key, y in v2_outs.items():
         if key.startswith("exact_"):
             assert_bit_exact(y, ref[key], msg=key)
         else:

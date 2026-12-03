@@ -26,7 +26,12 @@ if str(_REPO_ROOT) not in sys.path:
 if importlib.util.find_spec("fish_scales_ops") is None and _PYTHON_DIR.is_dir():
     sys.path.append(str(_PYTHON_DIR))
 
-from tests.utils.arch import current_arch_label, current_sm_major, gpu_count  # noqa: E402
+from tests.utils.arch import (  # noqa: E402
+    current_arch_label,
+    current_sm_major,
+    gpu_count,
+    is_exclusive_process_gpu,
+)
 from tests.utils.subproc_030 import Fso030Session, resolve_fso_030_path  # noqa: E402
 
 _ARCH_MARKER_TO_MAJOR = {
@@ -91,6 +96,19 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         if item.get_closest_marker("multi_gpu") is not None and ngpu < 2:
             item.add_marker(skip_multi)
 
+    # On Exclusive_Process GPUs (e.g. B300), execute CPU tests and subprocess-isolated
+    # tests (ref_030 + direct CUDA-Graph child tests) BEFORE any in-process GPU test
+    # initializes the parent's exclusive CUDA context.
+    if is_exclusive_process_gpu():
+        def _exclusive_order(item: pytest.Item) -> int:
+            if item.get_closest_marker("cpu") is not None:
+                return 0
+            if item.get_closest_marker("ref_030") is not None or "cudagraph" in item.name:
+                return 1
+            return 2
+
+        items.sort(key=_exclusive_order)
+
 
 @pytest.fixture(scope="session")
 def fso_030_path(request: pytest.FixtureRequest) -> str | None:
@@ -101,8 +119,8 @@ def fso_030_path(request: pytest.FixtureRequest) -> str | None:
 
 @pytest.fixture(scope="session")
 def fso_030_session(fso_030_path: str | None) -> Iterator[Fso030Session]:
-    """Session fixture reusing a single isolated 0.3.0 worker process across tests."""
+    """Session fixture reusing an isolated 0.3.0 worker (sequential one-shot on Exclusive_Process GPUs)."""
     if fso_030_path is None:
         pytest.skip("fish-scales-ops 0.3.0 path not found (set FSO_030_PATH or --fso-030-path)")
-    with Fso030Session(fso_030_path) as sess:
+    with Fso030Session(fso_030_path, exclusive_mode=is_exclusive_process_gpu()) as sess:
         yield sess

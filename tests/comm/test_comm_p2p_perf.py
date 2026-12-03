@@ -220,8 +220,7 @@ def test_comm_p2p_2gpu_perf() -> None:
         out_json = tf.name
 
     try:
-        mp_ctx = torch.multiprocessing.get_context("spawn")
-        mp_ctx.spawn(_worker_comm_perf, args=(2, port, out_json), nprocs=2, join=True)
+        torch.multiprocessing.spawn(_worker_comm_perf, args=(2, port, out_json), nprocs=2, join=True)
         with open(out_json, "r", encoding="utf-8") as f:
             records = json.load(f)
     finally:

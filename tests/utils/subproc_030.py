@@ -128,19 +128,21 @@ if not (got_file == expected_root or got_file.startswith(expected_root + os.sep)
 _DEFAULT_CUDA = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-def _restore_payload(obj):
+def _restore_payload(obj, auto_cuda=False):
     if isinstance(obj, dict):
         if obj.get("__fso_tensor__"):
             t = obj["data"]
             dev_str = str(obj.get("device", "cpu"))
             if dev_str.startswith("cuda") and torch.cuda.is_available():
                 return t.to(dev_str)
+            if auto_cuda and torch.cuda.is_available():
+                return t.to(_DEFAULT_CUDA)
             return t
         if "__fso_tuple__" in obj:
-            return tuple(_restore_payload(v) for v in obj["__fso_tuple__"])
-        return {k: _restore_payload(v) for k, v in obj.items()}
+            return tuple(_restore_payload(v, auto_cuda=auto_cuda) for v in obj["__fso_tuple__"])
+        return {k: _restore_payload(v, auto_cuda=auto_cuda) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_restore_payload(v) for v in obj]
+        return [_restore_payload(v, auto_cuda=auto_cuda) for v in obj]
     return obj
 
 
@@ -162,7 +164,7 @@ def _cpuize_result(obj):
 def _exec_one(req_path, resp_path, state):
     req = torch.load(req_path, weights_only=False)
     spec = req["fn_spec"]
-    payload = _restore_payload(req["payload"])
+    payload = _restore_payload(req["payload"], auto_cuda=bool(req.get("auto_cuda", False)))
     kind = spec["kind"]
     if kind == "import":
         mod = importlib.import_module(spec["module"])
@@ -225,37 +227,35 @@ elif mode == "--serve":
 """
 
 
-def _worker_env(fso_030_path: str) -> dict[str, str]:
-    real_030 = os.path.realpath(fso_030_path)
+def _worker_env(pkg_root: str, *, extra_pythonpath: str | None = None) -> dict[str, str]:
+    real_root = os.path.realpath(pkg_root)
     env = dict(os.environ)
-    env["PYTHONPATH"] = real_030
-    env["FSO_030_EXPECTED_PATH"] = real_030
+    env["PYTHONPATH"] = f"{real_root}{os.pathsep}{extra_pythonpath}" if extra_pythonpath else real_root
+    env["FSO_030_EXPECTED_PATH"] = real_root
     return env
 
 
-def run_in_fso_030(
-    fso_030_path: str,
+def _run_oneshot_with_root(
+    pkg_root: str,
     fn_code_or_module_callable: str | tuple[str, str] | Callable[..., Any],
     payload_tensors: dict[str, Any] | None = None,
     *,
+    auto_cuda: bool = False,
+    extra_pythonpath: str | None = None,
     timeout_s: float = 180.0,
 ) -> Any:
-    """Execute ``fn_code_or_module_callable`` in an isolated 0.3.0 worker subprocess."""
-    real_030 = resolve_fso_030_path(fso_030_path)
-    if real_030 is None:
-        raise FileNotFoundError(f"Cannot locate fish-scales-ops 0.3.0 at {fso_030_path!r}")
-
     fn_spec = _encode_fn_spec(fn_code_or_module_callable)
     packed = _pack_obj(payload_tensors or {})
+    real_root = os.path.realpath(pkg_root)
 
-    with tempfile.TemporaryDirectory(prefix="fso_030_") as td:
+    with tempfile.TemporaryDirectory(prefix="fso_worker_") as td:
         req_path = os.path.join(td, "req.pt")
         resp_path = os.path.join(td, "resp.pt")
-        torch.save({"fn_spec": fn_spec, "payload": packed}, req_path)
+        torch.save({"fn_spec": fn_spec, "payload": packed, "auto_cuda": bool(auto_cuda)}, req_path)
 
         proc = subprocess.run(
             [sys.executable, "-c", _WORKER_BOOTSTRAP, "--oneshot", req_path, resp_path],
-            env=_worker_env(real_030),
+            env=_worker_env(real_root, extra_pythonpath=extra_pythonpath),
             cwd=td,
             capture_output=True,
             text=True,
@@ -263,25 +263,77 @@ def run_in_fso_030(
         )
         if proc.returncode != 0:
             raise RuntimeError(
-                f"0.3.0 worker failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+                f"isolated worker ({real_root}) failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
         raw = torch.load(resp_path, weights_only=False)
         return _unpack_obj(raw)
 
 
-class Fso030Session:
-    """Persistent isolated 0.3.0 worker process reusing one process across tests."""
+def run_in_fso_030(
+    fso_030_path: str,
+    fn_code_or_module_callable: str | tuple[str, str] | Callable[..., Any],
+    payload_tensors: dict[str, Any] | None = None,
+    *,
+    auto_cuda: bool = False,
+    timeout_s: float = 180.0,
+) -> Any:
+    """Execute ``fn_code_or_module_callable`` in an isolated 0.3.0 worker subprocess."""
+    real_030 = resolve_fso_030_path(fso_030_path)
+    if real_030 is None:
+        raise FileNotFoundError(f"Cannot locate fish-scales-ops 0.3.0 at {fso_030_path!r}")
+    return _run_oneshot_with_root(
+        real_030, fn_code_or_module_callable, payload_tensors, auto_cuda=auto_cuda, timeout_s=timeout_s
+    )
 
-    def __init__(self, fso_030_path: str, *, startup_timeout_s: float = 60.0) -> None:
+
+def run_in_fso_v2(
+    fn_code_or_module_callable: str | tuple[str, str] | Callable[..., Any],
+    payload_tensors: dict[str, Any] | None = None,
+    *,
+    auto_cuda: bool = False,
+    timeout_s: float = 180.0,
+) -> Any:
+    """Execute ``fn_code_or_module_callable`` in an isolated V2 worker subprocess."""
+    repo_root = os.path.dirname(_V2_PYTHON_DIR)
+    return _run_oneshot_with_root(
+        _V2_PYTHON_DIR,
+        fn_code_or_module_callable,
+        payload_tensors,
+        auto_cuda=auto_cuda,
+        extra_pythonpath=repo_root,
+        timeout_s=timeout_s,
+    )
+
+
+class Fso030Session:
+    """Isolated 0.3.0 worker session (persistent on Default GPUs, sequential one-shot on Exclusive_Process GPUs)."""
+
+    def __init__(
+        self,
+        fso_030_path: str,
+        *,
+        startup_timeout_s: float = 60.0,
+        exclusive_mode: bool = False,
+    ) -> None:
         real_030 = resolve_fso_030_path(fso_030_path)
         if real_030 is None:
             raise FileNotFoundError(f"Cannot locate fish-scales-ops 0.3.0 at {fso_030_path!r}")
         self.fso_030_path = real_030
+        self.exclusive_mode = bool(exclusive_mode)
+        self._closed = False
+        self._counter = 0
+        self._proc = None
+        self._tx = None
+        self._rx = None
+        self._log_file = None
+        self._tmpdir_obj = None
+
+        if self.exclusive_mode:
+            self.fso_file = os.path.join(real_030, "fish_scales_ops", "__init__.py")
+            return
+
         self._tmpdir_obj = tempfile.TemporaryDirectory(prefix="fso_030_sess_")
         self._tmpdir = self._tmpdir_obj.name
-        self._counter = 0
-        self._closed = False
-
         req_r, req_w = os.pipe()
         resp_r, resp_w = os.pipe()
         self._log_path = os.path.join(self._tmpdir, "worker.log")
@@ -336,11 +388,20 @@ class Fso030Session:
         fn_code_or_module_callable: str | tuple[str, str] | Callable[..., Any],
         payload_tensors: dict[str, Any] | None = None,
         *,
+        auto_cuda: bool = False,
         timeout_s: float = 180.0,
     ) -> Any:
-        """Execute a function or code snippet in the persistent 0.3.0 worker."""
+        """Execute a function or code snippet in the 0.3.0 worker."""
         if self._closed:
             raise RuntimeError("Fso030Session is closed")
+        if self.exclusive_mode:
+            return run_in_fso_030(
+                self.fso_030_path,
+                fn_code_or_module_callable,
+                payload_tensors,
+                auto_cuda=auto_cuda,
+                timeout_s=timeout_s,
+            )
         self._counter += 1
         idx = self._counter
         req_path = os.path.join(self._tmpdir, f"req_{idx}.pt")
@@ -348,7 +409,7 @@ class Fso030Session:
 
         fn_spec = _encode_fn_spec(fn_code_or_module_callable)
         packed = _pack_obj(payload_tensors or {})
-        torch.save({"fn_spec": fn_spec, "payload": packed}, req_path)
+        torch.save({"fn_spec": fn_spec, "payload": packed, "auto_cuda": bool(auto_cuda)}, req_path)
 
         try:
             self._tx.write(json.dumps({"cmd": "run", "req": req_path, "resp": resp_path}) + "\n")
@@ -366,12 +427,30 @@ class Fso030Session:
                     except OSError:
                         pass
 
+    def run_v2(
+        self,
+        fn_code_or_module_callable: str | tuple[str, str] | Callable[..., Any],
+        payload_tensors: dict[str, Any] | None = None,
+        *,
+        auto_cuda: bool = False,
+        timeout_s: float = 180.0,
+    ) -> Any:
+        """Execute a function in an isolated V2 worker (used on Exclusive_Process GPUs)."""
+        return run_in_fso_v2(
+            fn_code_or_module_callable,
+            payload_tensors,
+            auto_cuda=auto_cuda,
+            timeout_s=timeout_s,
+        )
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        if self.exclusive_mode:
+            return
         try:
-            if self._proc.poll() is None:
+            if self._proc is not None and self._proc.poll() is None:
                 try:
                     self._tx.write(json.dumps({"cmd": "quit"}) + "\n")
                     self._tx.flush()
@@ -384,11 +463,13 @@ class Fso030Session:
                         self._proc.kill()
         finally:
             for f in (self._tx, self._rx, self._log_file):
-                try:
-                    f.close()
-                except Exception:
-                    pass
-            self._tmpdir_obj.cleanup()
+                if f is not None:
+                    try:
+                        f.close()
+                    except Exception:
+                        pass
+            if self._tmpdir_obj is not None:
+                self._tmpdir_obj.cleanup()
 
     def __enter__(self) -> "Fso030Session":
         return self
@@ -499,6 +580,7 @@ def compare_against_030(
 __all__ = [
     "resolve_fso_030_path",
     "run_in_fso_030",
+    "run_in_fso_v2",
     "Fso030Session",
     "compare_against_030",
 ]

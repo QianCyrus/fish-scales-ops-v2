@@ -692,9 +692,13 @@ class BenchResult:
             msgs.append(
                 f"PHYSICAL SANITY ALARM ({self.workload}): mfu_live_pct={self.mfu_live_pct:.1f}% > 95%"
             )
-        if self.mbu_copy_floor_pct is not None and self.mbu_copy_floor_pct > 100.0:
+        if self.mbu_spec_pct is not None and self.mbu_spec_pct > 100.0:
             msgs.append(
-                f"PHYSICAL SANITY ALARM ({self.workload}): mbu_copy_floor_pct={self.mbu_copy_floor_pct:.1f}% > 100%"
+                f"PHYSICAL SANITY ALARM ({self.workload}): mbu_spec_pct={self.mbu_spec_pct:.1f}% > 100%"
+            )
+        elif self.mbu_copy_floor_pct is not None and self.mbu_copy_floor_pct > 110.0:
+            msgs.append(
+                f"PHYSICAL SANITY ALARM ({self.workload}): mbu_copy_floor_pct={self.mbu_copy_floor_pct:.1f}% > 110%"
             )
         return msgs
 

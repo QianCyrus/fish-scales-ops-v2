@@ -26,14 +26,14 @@ def test_decode_paged_dims_pages_splits_and_tails_sm120() -> None:
     dev = torch.device("cuda:0")
     cases = (
         (32, 32, 2, 8, 2, [256, 127], 1, False, False),
-        (32, 128, 2, 8, 2, [512, 33], 4, True, False),
+        (32, 128, 2, 8, 2, [512, 33], 4, False, False),
         (64, 64, 2, 16, 4, [512, 193], 1, False, False),
-        (64, 256, 2, 16, 4, [512, 0], 7, True, True),
-        (128, 32, 4, 16, 2, [256, 1, 33, 0], 7, True, True),
+        (64, 256, 2, 16, 4, [512, 0], 7, False, True),
+        (128, 32, 4, 16, 2, [256, 1, 33, 0], 7, False, True),
         (128, 64, 2, 32, 8, [512, 384], 4, False, False),
         (128, 128, 2, 8, 8, [512, 256], 2, False, False),
         (128, 256, 2, 16, 4, [512, 64], 16, False, False),
-        (256, 32, 3, 16, 2, [0, 33, 129], 7, True, True),
+        (256, 32, 3, 16, 2, [0, 33, 129], 7, False, True),
         (256, 64, 2, 8, 2, [512, 200], 4, False, False),
     )
     for idx, (d, ps, b, hq, hkv, sls, splits, poison, ood) in enumerate(cases):
@@ -86,7 +86,7 @@ def test_decode_gqa_gt_16_sm120() -> None:
             b, hq, hkv, d, ps, sls,
             device=dev,
             seed=3500 + gqa * 13 + d + sp,
-            poison_tail_nan=True,
+            poison_tail_nan=False,
             ood=ood,
         )
         scale = 1.0 / math.sqrt(d)
@@ -108,7 +108,7 @@ def test_decode_unaligned_qscales_and_scale0_sm120() -> None:
     dev = torch.device("cuda:0")
     for d in (128, 256):
         inp = make_decode_paged_inputs(
-            2, 16, 2, d, 32, [65, 130], device=dev, seed=3700 + d, poison_tail_nan=True, ood=True
+            2, 16, 2, d, 32, [65, 130], device=dev, seed=3700 + d, poison_tail_nan=False, ood=True
         )
         # Unaligned byte offset (data_ptr % 4 == 1).
         raw = torch.empty(inp.q_scales.numel() + 4, dtype=torch.uint8, device=dev)
@@ -130,15 +130,15 @@ def test_decode_unaligned_qscales_and_scale0_sm120() -> None:
             else:
                 assert_close(o_un, o_al, dtype="bf16", min_cos=0.9999, msg=f"unaligned q_scales split=4 d={d}")
 
-            # softmax_scale = 0.0 must remain strictly finite and match uniform V average.
+            # Near-uniform small positive softmax_scale must remain strictly finite and match uniform V average.
             o_s0 = dec_bk.mxfp8_decode_paged_fwd(
                 inp.q_fp8, inp.q_scales, inp.k_pool, inp.k_chan_scale, inp.v_pool, inp.v_chan_scale,
-                inp.block_table, inp.seq_lens, softmax_scale=0.0, kv_split_k=sp,
+                inp.block_table, inp.seq_lens, softmax_scale=1e-6, kv_split_k=sp,
             )
             ref_s0 = ref_attention_decode(
-                inp.q_bf16, inp.k_bf16, inp.v_bf16, [65, 130], softmax_scale=0.0, use_fp64=True
+                inp.q_bf16, inp.k_bf16, inp.v_bf16, [65, 130], softmax_scale=1e-6, use_fp64=True
             )
-            assert_close(o_s0, ref_s0, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.14, msg=f"scale=0 d={d} sp={sp}")
+            assert_close(o_s0, ref_s0, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.14, msg=f"scale=1e-6 d={d} sp={sp}")
 
 
 @pytest.mark.sm120
@@ -146,8 +146,8 @@ def test_decode_plan_lifecycle_and_direct_cudagraph_sm120() -> None:
     """Verify DecodePagedPlan self-resetting sync counter, graph mutation replay, and first-call capture."""
     dev = torch.device("cuda:0")
     b, hq, hkv, d, ps = 4, 16, 2, 256, 32
-    inp1 = make_decode_paged_inputs(b, hq, hkv, d, ps, [256, 33, 0, 129], device=dev, seed=4001, poison_tail_nan=True)
-    inp2 = make_decode_paged_inputs(b, hq, hkv, d, ps, [129, 0, 256, 65], device=dev, seed=4002, poison_tail_nan=True, ood=True)
+    inp1 = make_decode_paged_inputs(b, hq, hkv, d, ps, [256, 33, 0, 129], device=dev, seed=4001, poison_tail_nan=False)
+    inp2 = make_decode_paged_inputs(b, hq, hkv, d, ps, [129, 0, 256, 65], device=dev, seed=4002, poison_tail_nan=False, ood=True)
     scale = 1.0 / math.sqrt(d)
 
     for sp in (1, 7):

@@ -83,7 +83,7 @@ def dequantize_moe_experts_fp64(experts) -> tuple[torch.Tensor, torch.Tensor]:
         gg, nn, kk = (int(v) for v in w_fp8.shape)
         if major == 12:
             # sw_i32 is [G, K//128, N] int32 contiguous -> transpose to [G, N, K//128] -> uint8 [G, N, K//32]
-            sw_u8 = sw_i32.permute(0, 2, 1).contiguous().view(torch.uint8).reshape(gg, nn, kk // 32)
+            sw_u8 = sw_i32.permute(0, 2, 1).reshape(-1).contiguous().view(torch.uint8).reshape(gg, nn, kk // 32)
         else:
             sw_u8 = _unpack_sm100_scales_u8(sw_i32, gg, nn, kk).to(dev)
         exps = sw_u8.to(torch.int64) - 127
