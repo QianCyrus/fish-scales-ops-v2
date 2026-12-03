@@ -28,6 +28,28 @@ from .base import (
 )
 
 
+def _zero_k_dense_bf16(
+    M: int,
+    N: int,
+    dev: torch.device,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    act_code: int,
+) -> torch.Tensor:
+    """Exact zero-GEMM result for K == 0 with optional bias / erf-GELU / residual."""
+    if bias is None and residual is None:
+        return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+    with device_guard(dev):
+        acc = torch.zeros((M, N), dtype=torch.float32, device=dev)
+        if bias is not None:
+            acc = acc + bias.to(torch.float32)
+        if act_code == 1:
+            acc = torch.nn.functional.gelu(acc, approximate="none")
+        if residual is not None:
+            acc = acc + residual.to(torch.float32)
+        return acc.to(torch.bfloat16)
+
+
 def plan_hybrid_sk(
     tiles: int,
     total_kp: int,
@@ -429,6 +451,8 @@ class DenseSM120(DenseBase):
         dev = x_fp8.device
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
 
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
@@ -600,6 +624,8 @@ class DenseSM120(DenseBase):
             raise RuntimeError(f"{op}: all tensors must be on {dev}")
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
 
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
         x_vec16 = (x.data_ptr() % 16 == 0)
@@ -630,10 +656,15 @@ class DenseSM120(DenseBase):
         dev = x_fp8.device
         m_pad = (M + 3) & ~3
         kb_out = N >> 7
+        if M == 0 or N == 0:
+            xq = torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev)
+            sq_km = torch.empty((kb_out, m_pad), dtype=torch.int32, device=dev)
+            return xq, sq_km.t()
+        if K == 0:
+            y_bf16 = _zero_k_dense_bf16(M, N, dev, bias, None, act_code)
+            return quantize_1x32_packed(y_bf16, True)
         xq = torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev)
         sq_km = torch.empty((kb_out, m_pad), dtype=torch.int32, device=dev)
-        if M == 0 or N == 0:
-            return xq, sq_km.t()
 
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
@@ -750,10 +781,14 @@ class DenseSM120(DenseBase):
                 raise RuntimeError(f"sx.size(1) must be K/128; got {k_blocks_in} for K={K}")
             if int(sw.shape[1]) != k_blocks_in:
                 raise RuntimeError(f"sw must have same K/128 as sx; got {int(sw.shape[1])}")
+            if K == 0:
+                return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
             # check=False avoids host sync so linear_fp8 stays CUDA-Graph capturable.
             sx_use = repack_fp8_act_scales(sx, check=False)
             sw_use = repack_fp8_wgt_scales(sw, check=False)
         else:
+            if K == 0:
+                return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
             sx_use = sx
             sw_use = sw
 
@@ -784,6 +819,8 @@ class DenseSM120(DenseBase):
             raise RuntimeError(f"{op}: all tensors must be on {dev}")
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
 
         # 4-byte aligned x_bf16 (e.g. offset 4 or 12 when K % 512 == 0) is accepted by linear_qx;
         # clone once into 16B-aligned storage before quantize_1x128_packed (LDG.64).

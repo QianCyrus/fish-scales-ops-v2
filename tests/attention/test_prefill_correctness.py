@@ -136,6 +136,124 @@ def test_prefill_paged_ragged_edges_sm120() -> None:
 
 
 @pytest.mark.sm120
+def test_prefill_paged_0x7f_vtail_poison_sm120() -> None:
+    """Regression test: 0x7F (FP8 NaN) in unused paged KV-cache V tail slots across ALL D={32,64,128,256}."""
+    dev = torch.device("cuda:0")
+    for d in (32, 64, 128, 256):
+        inp = make_paged_prefill_inputs(
+            [17, 65], [0, 97], 8, 2, d, 32,
+            device=dev, seed=2800 + d, shuffle_pages=True, poison_tail_nan=True, ood=False,
+        )
+        scale = 1.0 / math.sqrt(d)
+        out = pp_bk.mxfp8_paged_prefill_fwd(
+            inp.q_fp8, inp.q_scales,
+            inp.k_pool, inp.k_chan_scale, inp.v_pool, inp.v_chan_scale,
+            inp.qo_indptr, inp.paged_kv_indices, inp.paged_kv_indptr, inp.paged_kv_last_page_len,
+            softmax_scale=scale, causal=True,
+        )
+        assert bool(torch.isfinite(out.float()).all().item()), f"paged prefill 0x7F V-tail NaN/Inf d={d}"
+        assert_bit_exact(out[:17], torch.zeros_like(out[:17]), msg=f"paged prefill 0x7F kv_len=0 not zero d={d}")
+        ref64 = ref_attention_paged_prefill(
+            inp.q_list, inp.k_list, inp.v_list, softmax_scale=scale, causal=True, use_fp64=True
+        )
+        assert_close(
+            out[17:], ref64[17:], dtype="mxfp8", min_cos=0.985, max_rel_l2=0.18,
+            msg=f"paged prefill 0x7F V-tail d={d}",
+        )
+
+
+@pytest.mark.sm120
+def test_prefill_and_paged_scale0_sm120() -> None:
+    """Regression test: REAL softmax_scale=0.0 across ALL D={32,64,128,256} for contiguous & paged prefill."""
+    dev = torch.device("cuda:0")
+    for d in (32, 64, 128, 256):
+        inp = make_prefill_inputs(1, 128, 128, 8, 2, d, device=dev, seed=2850 + d, ood=True)
+        qf, qsc = pf_bk.pre_quantize_q(inp.q)
+        kf, ksc = pf_bk.pre_quantize_k(inp.k)
+        vf, vsc = pf_bk.pre_quantize_v(inp.v)
+        for causal in (False, True):
+            out_pf = pf_bk.mxfp8_fwd(qf, qsc, kf, ksc, vf, vsc, softmax_scale=0.0, causal=causal)
+            assert bool(torch.isfinite(out_pf.float()).all().item()), f"prefill scale=0.0 NaN/Inf d={d} c={causal}"
+            ref_pf = ref_attention_prefill(
+                inp.q, inp.k, inp.v, softmax_scale=0.0, causal=causal, use_fp64=True, top_left_causal=True
+            )
+            assert_close(
+                out_pf, ref_pf, dtype="mxfp8", min_cos=0.98, max_rel_l2=0.18,
+                msg=f"prefill scale=0.0 d={d} c={causal}",
+            )
+
+        inp_p = make_paged_prefill_inputs(
+            [17, 65], [0, 97], 8, 2, d, 32,
+            device=dev, seed=2870 + d, shuffle_pages=True, poison_tail_nan=True, ood=True,
+        )
+        for causal in (False, True):
+            out_pp = pp_bk.mxfp8_paged_prefill_fwd(
+                inp_p.q_fp8, inp_p.q_scales,
+                inp_p.k_pool, inp_p.k_chan_scale, inp_p.v_pool, inp_p.v_chan_scale,
+                inp_p.qo_indptr, inp_p.paged_kv_indices, inp_p.paged_kv_indptr, inp_p.paged_kv_last_page_len,
+                softmax_scale=0.0, causal=causal,
+            )
+            assert bool(torch.isfinite(out_pp.float()).all().item()), f"paged prefill scale=0.0 NaN/Inf d={d} c={causal}"
+            assert_bit_exact(out_pp[:17], torch.zeros_like(out_pp[:17]), msg=f"paged scale=0.0 kv=0 d={d} c={causal}")
+            ref_pp = ref_attention_paged_prefill(
+                inp_p.q_list, inp_p.k_list, inp_p.v_list, softmax_scale=0.0, causal=causal, use_fp64=True
+            )
+            assert_close(
+                out_pp[17:], ref_pp[17:], dtype="mxfp8", min_cos=0.985, max_rel_l2=0.18,
+                msg=f"paged prefill scale=0.0 d={d} c={causal}",
+            )
+
+
+@pytest.mark.sm120
+def test_prefill_and_paged_r2c1_huge_logit_sm120() -> None:
+    """R2-C1 regression: FP8-exact huge logits (~1.3e8) for contiguous & paged prefill across D={64,128,256}."""
+    from fish_scales_ops.attention.backends import sm120_mxfp8_decode as dec_bk
+
+    dev = torch.device("cuda:0")
+    for d, q_val, k_val in ((64, 4096.0, 4096.0), (128, 4096.0, 3072.0), (256, 4096.0, 2048.0)):
+        gen = torch.Generator(device="cpu").manual_seed(2950 + d)
+        q_big = torch.full((1, 64, 8, d), q_val, dtype=torch.bfloat16, device=dev)
+        k_big = torch.full((1, 64, 2, d), k_val, dtype=torch.bfloat16, device=dev)
+        v_big = (torch.randn((1, 64, 2, d), generator=gen, dtype=torch.float32) * 1.0).to(torch.bfloat16).to(dev)
+        scale = 1.0 / math.sqrt(d)
+
+        # 1. Contiguous prefill
+        qf, qsc = pf_bk.pre_quantize_q(q_big)
+        kf, ksc = pf_bk.pre_quantize_k(k_big)
+        vf, vsc = pf_bk.pre_quantize_v(v_big)
+        out_pf = pf_bk.mxfp8_fwd(qf, qsc, kf, ksc, vf, vsc, softmax_scale=scale, causal=False)
+        assert bool(torch.isfinite(out_pf.float()).all().item()), f"prefill R2-C1 non-finite d={d}"
+        ref_pf = ref_attention_prefill(q_big, k_big, v_big, softmax_scale=scale, causal=False, use_fp64=True)
+        assert_close(
+            out_pf, ref_pf, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.08,
+            msg=f"prefill R2-C1 huge-logit d={d}",
+        )
+
+        # 2. Paged prefill
+        qpf, qps = pp_bk.quantize_q_ragged(q_big.squeeze(0).contiguous(), 8)
+        kc, kcs, vc, vcs = dec_bk.quantize_kv_to_paged(k_big, v_big, 32)
+        kp = kc.reshape(2, 32, 2, d).contiguous()
+        vp = vc.reshape(2, d, 2, 32).contiguous()
+        qo_ind = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+        kv_idx = torch.arange(2, dtype=torch.int32, device=dev)
+        kv_ind = torch.tensor([0, 2], dtype=torch.int32, device=dev)
+        kv_last = torch.tensor([32], dtype=torch.int32, device=dev)
+        out_pp = pp_bk.mxfp8_paged_prefill_fwd(
+            qpf, qps, kp, kcs, vp, vcs, qo_ind, kv_idx, kv_ind, kv_last,
+            softmax_scale=scale, causal=False,
+        )
+        assert bool(torch.isfinite(out_pp.float()).all().item()), f"paged prefill R2-C1 non-finite d={d}"
+        ref_pp = ref_attention_paged_prefill(
+            [q_big.squeeze(0)], [k_big.squeeze(0)], [v_big.squeeze(0)],
+            softmax_scale=scale, causal=False, use_fp64=True,
+        )
+        assert_close(
+            out_pp, ref_pp, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.08,
+            msg=f"paged prefill R2-C1 huge-logit d={d}",
+        )
+
+
+@pytest.mark.sm120
 def test_prefill_direct_cudagraph_and_mutation_sm120() -> None:
     """Capture mxfp8_fwd + PrefillPagedPlan.run on VERY FIRST call in subprocess, then mutate buffers & replay."""
     code = """

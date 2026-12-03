@@ -29,21 +29,27 @@ def _dequant_1x32_fp32_scales(q: torch.Tensor, scales_f32: torch.Tensor) -> torc
     return (qf * sf).reshape(m, k)
 
 
-def _dequant_1x32_packed_i32(q: torch.Tensor, packed_i32: torch.Tensor, sm_major: int) -> torch.Tensor:
-    """Dequantize 1x32 FP8 + packed int32 UE8M0 scales (SM120 2D [m_pad, kp] or SM100 1D atom layout)."""
+def _unpack_1x32_packed_i32_u8(packed_i32: torch.Tensor, m: int, k: int, sm_major: int) -> torch.Tensor:
+    """Unpack packed int32 UE8M0 scales into ``[m, k // 32]`` uint8 exponent bytes."""
     from tests.utils.refs import _unpack_sm100_scales_u8
 
-    m, k = int(q.shape[0]), int(q.shape[1])
-    dev = q.device
+    dev = packed_i32.device
     if sm_major == 12:
         # packed_i32 is [m_pad, kp] view of [kp, m_pad]; copy into fresh [m, kp] so stride(-1) == 1 even when m==1, kp==1.
         buf = torch.empty((m, k // 128), dtype=torch.int32, device=dev)
         buf.copy_(packed_i32[:m])
-        sw_u8 = buf.view(torch.uint8).reshape(m, k // 32)
-    else:
-        sw_u8 = _unpack_sm100_scales_u8(packed_i32, 1, m, k).squeeze(0).to(dev)
+        return buf.view(torch.uint8).reshape(m, k // 32)
+    return _unpack_sm100_scales_u8(packed_i32, 1, m, k).squeeze(0).to(dev)
+
+
+def _dequant_1x32_packed_i32(q: torch.Tensor, packed_i32: torch.Tensor, sm_major: int) -> torch.Tensor:
+    """Dequantize 1x32 FP8 + packed int32 UE8M0 scales (SM120 2D [m_pad, kp] or SM100 1D atom layout)."""
+    m, k = int(q.shape[0]), int(q.shape[1])
+    dev = q.device
+    sw_u8 = _unpack_1x32_packed_i32_u8(packed_i32, m, k, sm_major)
     exps = sw_u8.to(torch.int64) - 127
     sf = torch.ldexp(torch.ones((m, k // 32), dtype=torch.float64, device=dev), exps)
+    sf = torch.where(sw_u8 == 255, torch.full_like(sf, float("nan")), sf)
     qf = q.to(torch.float64).reshape(m, k // 32, 32)
     return (qf * sf.unsqueeze(-1)).reshape(m, k)
 
@@ -59,12 +65,23 @@ def _dequant_1x128_fp32_scales(q: torch.Tensor, scales_f32: torch.Tensor) -> tor
     return (qf * sf).reshape(m, k_pad)[:, :k]
 
 
+def _dequant_128x128_fp32_scales(wq: torch.Tensor, sw_f32: torch.Tensor) -> torch.Tensor:
+    """Dequantize 128x128 block-FP8 weight tensor + FP32 block scales."""
+    n, k = int(wq.shape[0]), int(wq.shape[1])
+    nb, kb = (n + 127) // 128, (k + 127) // 128
+    n_pad, k_pad = nb * 128, kb * 128
+    wf = F.pad(wq.to(torch.float64), (0, k_pad - k, 0, n_pad - n)).reshape(nb, 128, kb, 128)
+    sf = sw_f32.to(torch.float64).reshape(nb, 1, kb, 1)
+    return (wf * sf).reshape(n_pad, k_pad)[:n, :k]
+
+
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_quantize_1x32_and_packed_blackwell() -> None:
     """Verify quantize_1x32, quantize_1x32_packed, dense.quantize_activation, and repack_mxfp8_scales."""
     ops = torch.ops.fish_scales_ops
     dev = torch.device("cuda:0")
+    sm = arch_utils.current_sm_major()
 
     for m, k, ood in (
         (0, 128, False),
@@ -83,11 +100,16 @@ def test_quantize_1x32_and_packed_blackwell() -> None:
             assert q.dtype == torch.float8_e4m3fn and tuple(q.shape) == (m, k)
             m_pad = (m + 3) & ~3
             assert s.dtype == torch.float32 and tuple(s.shape) == (m_pad, k // 32)
-            if m > 0 and not ood:
+            if m > 0:
                 deq = _dequant_1x32_fp32_scales(q, s)
-                assert_close(deq.to(torch.bfloat16), x, dtype="mxfp8", min_cos=0.995, msg=f"q1x32 m={m} k={k} ue={ue}")
-            elif m > 0:
-                assert bool(torch.isfinite(q.float()).all()) and bool(torch.isfinite(s).all())
+                assert_close(
+                    deq.to(torch.bfloat16),
+                    x,
+                    dtype="mxfp8",
+                    min_cos=0.995 if not ood else 0.99,
+                    max_rel_l2=0.10 if not ood else 0.12,
+                    msg=f"q1x32 m={m} k={k} ue={ue} ood={ood}",
+                )
 
         qp, sp = fso.compat.quantize_1x32_fp8(x)
         qa, sa = fso.dense.quantize_activation(x)
@@ -95,19 +117,33 @@ def test_quantize_1x32_and_packed_blackwell() -> None:
         assert_bit_exact(sa, sp, check_stride=(m > 0), msg=f"sa!=sp m={m} k={k}")
 
         if m > 0:
+            deq_p = _dequant_1x32_packed_i32(qp, sp, sm)
+            assert_close(
+                deq_p.to(torch.bfloat16),
+                x,
+                dtype="mxfp8",
+                min_cos=0.995 if not ood else 0.99,
+                max_rel_l2=0.10 if not ood else 0.12,
+                msg=f"q1x32_packed m={m} k={k} ood={ood}",
+            )
+
             q32, s32 = ops.quantize_1x32(x, True)
             sr = ops.repack_mxfp8_scales(s32)
             assert_bit_exact(q32.view(torch.uint8), qp.view(torch.uint8), msg=f"q32!=qp m={m} k={k}")
-            if arch_utils.current_sm_major() == 12:
-                assert_bit_exact(sr, sp, check_stride=True, msg=f"repack!=sp sm120 m={m} k={k}")
-            else:
-                assert sr.shape[0] >= sp.shape[0] or sr.numel() >= m * (k // 128)
+            assert_bit_exact(sr, sp, check_stride=True, msg=f"repack!=sp sm{sm} m={m} k={k}")
+
+            # Feed repacked scales directly into linear_mxfp8_raw on BOTH SM120 and SM100.
+            w_chk = (torch.randn((128, k), device=dev, dtype=torch.float32) / (k ** 0.5)).to(torch.bfloat16)
+            dw_chk = fso.dense.prepare_weight(w_chk, format="mxfp8")
+            y_repack = ops.linear_mxfp8_raw(q32, dw_chk.weight, sr, dw_chk.scale)
+            y_packed = ops.linear_mxfp8_raw(qp, dw_chk.weight, sp, dw_chk.scale)
+            assert_bit_exact(y_repack, y_packed, msg=f"linear_mxfp8_raw(repack)!=packed sm{sm} m={m} k={k}")
 
 
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_silu_chunk_mul_quantize_1x32_blackwell() -> None:
-    """Verify fused SiLU*up + 1x32 MXFP8 quantization against FP64 reference."""
+    """Verify fused SiLU*up + 1x32 MXFP8 quantization (ue=True and ue=False, normal and OOD) against FP64."""
     ops = torch.ops.fish_scales_ops
     dev = torch.device("cuda:0")
 
@@ -122,56 +158,107 @@ def test_silu_chunk_mul_quantize_1x32_blackwell() -> None:
         qp, sp = ops.silu_chunk_mul_quantize_1x32(gu, True)
         assert qp.dtype == torch.float8_e4m3fn and tuple(qp.shape) == (m, inter)
         assert sp.dtype == torch.int32
-        if not ood:
-            deq = _dequant_1x32_packed_i32(qp, sp, sm)
-            assert_close(deq, ref, dtype="mxfp8", min_cos=0.995, msg=f"silu_1x32 m={m} inter={inter}")
-        else:
-            assert bool(torch.isfinite(qp.float()).all())
+        deq = _dequant_1x32_packed_i32(qp, sp, sm)
+        assert_close(
+            deq,
+            ref,
+            dtype="mxfp8",
+            min_cos=0.995 if not ood else 0.99,
+            max_rel_l2=0.10 if not ood else 0.12,
+            msg=f"silu_1x32 ue=True m={m} inter={inter} ood={ood}",
+        )
 
+        # ue=False quantizes qu with exact FP32 scale d_raw = max(amax, 1e-10) / 448 and stores
+        # truncated IEEE-754 exponent bytes exp_f(d_raw) in packed su. Verify BOTH numerically!
         qu, su = ops.silu_chunk_mul_quantize_1x32(gu, False)
         assert qu.dtype == torch.float8_e4m3fn and tuple(qu.shape) == (m, inter)
         assert su.dtype == torch.int32
         assert bool(torch.isfinite(qu.float()).all())
+        ref_amax = ref.reshape(m, inter // 32, 32).abs().amax(dim=-1).clamp_min(1e-10)
+        d_raw = ref_amax / 448.0
+        deq_u = (qu.to(torch.float64).reshape(m, inter // 32, 32) * d_raw.unsqueeze(-1)).reshape(m, inter)
+        assert_close(
+            deq_u,
+            ref,
+            dtype="mxfp8",
+            min_cos=0.995 if not ood else 0.99,
+            max_rel_l2=0.08 if not ood else 0.10,
+            msg=f"silu_1x32 ue=False qu round-trip m={m} inter={inter} ood={ood}",
+        )
+        su_u8 = _unpack_1x32_packed_i32_u8(su, m, inter, sm).to(torch.int32)
+        exp_ref = (d_raw.to(torch.float32).contiguous().view(torch.int32) >> 23) & 0xFF
+        max_exp_diff = int((su_u8 - exp_ref).abs().max().item())
+        exact_frac = float((su_u8 == exp_ref).float().mean().item())
+        assert max_exp_diff <= 1 and exact_frac >= 0.98, (
+            f"silu_1x32 ue=False su exponent mismatch m={m} inter={inter}: "
+            f"max_exp_diff={max_exp_diff}, exact_frac={exact_frac:.4f}"
+        )
 
 
 @pytest.mark.sm90
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_quantize_1x128_and_128x128_multi_arch() -> None:
-    """Verify BSFP8 1x128 and 128x128 quantizers across sm_90, sm_100, and sm_120."""
+    """Verify BSFP8 1x128 and 128x128 quantizers (normal + OOD round-trip) across sm_90, sm_100, and sm_120."""
     ops = torch.ops.fish_scales_ops
     dev = torch.device("cuda:0")
     sm = arch_utils.current_sm_major()
 
     for m, k, ood in ((3, 256, False), (4, 384, True), (7, 512, False), (16, 640, True), (127, 1280, False)):
         inp = make_quant_inputs(m, k, device=dev, seed=m * 19 + k, ood=ood)
+        q_ue_true = None
         for ue in (False, True):
             q, s = ops.quantize_1x128(inp.x, ue)
             assert q.dtype == torch.float8_e4m3fn and tuple(q.shape) == (m, k)
-            if not ood:
-                deq = _dequant_1x128_fp32_scales(q, s)
-                assert_close(deq.to(torch.bfloat16), inp.x, dtype="fp8", min_cos=0.99, msg=f"q1x128 m={m} k={k} ue={ue}")
-            else:
-                assert bool(torch.isfinite(q.float()).all()) and bool(torch.isfinite(s).all())
+            deq = _dequant_1x128_fp32_scales(q, s)
+            assert_close(
+                deq.to(torch.bfloat16),
+                inp.x,
+                dtype="fp8",
+                min_cos=0.99,
+                max_rel_l2=0.12,
+                msg=f"q1x128 m={m} k={k} ue={ue} ood={ood}",
+            )
+            if ue:
+                q_ue_true = q
 
         if sm == 9:
             qc, sc = ops.quantize_1x128_contract(inp.x)
             assert qc.dtype == torch.float8_e4m3fn and sc.dtype == torch.float32
+            deq_c = _dequant_1x128_fp32_scales(qc, sc)
+            assert_close(
+                deq_c.to(torch.bfloat16),
+                inp.x,
+                dtype="fp8",
+                min_cos=0.99,
+                max_rel_l2=0.12,
+                msg=f"q1x128_contract m={m} k={k} ood={ood}",
+            )
         else:
             qp, sp = fso.compat.quantize_1x128_fp8_packed(inp.x)
             assert qp.dtype == torch.float8_e4m3fn and sp.dtype == torch.int32
+            assert q_ue_true is not None
+            assert_bit_exact(qp.view(torch.uint8), q_ue_true.view(torch.uint8), msg=f"q1x128p!=q1x128 m={m} k={k}")
             if k % 512 == 0 and sm == 12:
                 _, sx_f32 = ops.quantize_1x128(inp.x, True)
                 sr = fso.compat.repack_fp8_act_scales(sx_f32)
                 assert_bit_exact(sr, sp, msg=f"repack_fp8_act m={m} k={k}")
 
-    for n, k in ((128, 128), (256, 512), (192, 384)):
-        w_inp = make_quant_inputs(n, k, device=dev, seed=n + k)
+    for n, k, ood in ((128, 128, False), (256, 512, False), (192, 384, False), (128, 256, True)):
+        w_inp = make_quant_inputs(n, k, device=dev, seed=n + k, ood=ood)
         for ue in (False, True):
             wq, sw = ops.quantize_128x128(w_inp.w, ue)
             assert wq.dtype == torch.float8_e4m3fn and tuple(wq.shape) == (n, k)
             assert sw.dtype == torch.float32 and tuple(sw.shape) == ((n + 127) // 128, (k + 127) // 128)
-            assert bool(torch.isfinite(wq.float()).all()) and bool(torch.isfinite(sw).all())
+            deq_w = _dequant_128x128_fp32_scales(wq, sw)
+            assert_close(
+                deq_w.to(torch.bfloat16),
+                w_inp.w,
+                dtype="fp8",
+                min_cos=0.99,
+                max_rel_l2=0.14,
+                msg=f"q128x128 n={n} k={k} ue={ue} ood={ood}",
+            )
 
 
 @pytest.mark.sm100

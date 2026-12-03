@@ -102,6 +102,29 @@ def rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
     return float((a64 - r64).norm().item() / rn)
 
 
+def max_row_rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
+    """Compute worst per-row relative L2 error across dim 0 in float64.
+
+    For zero-norm reference rows (``||ref[i]||_2 <= 1e-12``), uses absolute L2 norm
+    ``||actual[i] - ref[i]||_2`` so dead/unmasked rows cannot hide behind zero refs.
+    """
+    assert tuple(actual.shape) == tuple(ref.shape), (
+        f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}"
+    )
+    if actual.numel() == 0:
+        return 0.0
+    if actual.dim() < 2 or actual.shape[0] == 0:
+        return rel_l2(actual, ref)
+    a2 = actual.detach().to(torch.float64).reshape(actual.shape[0], -1)
+    r2 = ref.detach().to(device=actual.device, dtype=torch.float64).reshape(ref.shape[0], -1)
+    if not (bool(torch.isfinite(a2).all()) and bool(torch.isfinite(r2).all())):
+        return float("inf")
+    rn2 = r2.norm(dim=1)
+    dn2 = (a2 - r2).norm(dim=1)
+    row_err = torch.where(rn2 > 1e-12, dn2 / rn2.clamp_min(1e-12), dn2)
+    return float(row_err.max().item())
+
+
 def max_bf16_ulp(actual: torch.Tensor, ref: torch.Tensor) -> int:
     """Compute maximum IEEE-754 bfloat16 ULP distance between ``actual`` and ``ref``."""
     assert tuple(actual.shape) == tuple(ref.shape), (
@@ -157,6 +180,7 @@ def assert_close(
     atol: float | None = None,
     min_cos: float | None = None,
     max_rel_l2: float | None = None,
+    max_row_rel_l2: float | None = None,
     bit_exact: bool = False,
     msg: str = "",
 ) -> None:
@@ -170,15 +194,15 @@ def assert_close(
 
     ref_dev = ref.to(actual.device) if ref.device != actual.device else ref
 
-    # Mandatory finiteness check for floating-point tensors.
+    # Mandatory finiteness check for floating-point tensors (in float64 to avoid fp32 overflow).
     if actual.is_floating_point():
-        af = actual.detach().to(torch.float32)
+        af = actual.detach().to(torch.float64)
         assert bool(torch.isfinite(af).all()), (
             f"{prefix}actual contains non-finite values "
             f"(nan={int(torch.isnan(af).sum())}, inf={int(torch.isinf(af).sum())})"
         )
     if ref_dev.is_floating_point():
-        rf = ref_dev.detach().to(torch.float32)
+        rf = ref_dev.detach().to(torch.float64)
         assert bool(torch.isfinite(rf).all()), (
             f"{prefix}ref contains non-finite values "
             f"(nan={int(torch.isnan(rf).sum())}, inf={int(torch.isinf(rf).sum())})"
@@ -197,18 +221,34 @@ def assert_close(
     eff_atol = spec.atol if atol is None else float(atol)
     eff_min_cos = spec.min_cos if min_cos is None else float(min_cos)
     eff_max_rel_l2 = spec.max_rel_l2 if max_rel_l2 is None else float(max_rel_l2)
+    eff_max_row_rel_l2 = (1.5 * eff_max_rel_l2) if max_row_rel_l2 is None else float(max_row_rel_l2)
 
     cos = cosine_sim(actual, ref_dev)
     rl2 = rel_l2(actual, ref_dev)
 
-    if cos < eff_min_cos:
+    if not (cos >= eff_min_cos):
         raise AssertionError(
             f"{prefix}cosine_sim={cos:.6f} < {eff_min_cos:.6f} (rel_l2={rl2:.4e})"
         )
-    if rl2 > eff_max_rel_l2:
+    if not (rl2 <= eff_max_rel_l2):
         raise AssertionError(
             f"{prefix}rel_l2={rl2:.4e} > {eff_max_rel_l2:.4e} (cosine_sim={cos:.6f})"
         )
+
+    if actual.dim() >= 2 and actual.shape[0] > 0:
+        a2 = actual.detach().to(torch.float64).reshape(actual.shape[0], -1)
+        r2 = ref_dev.detach().to(torch.float64).reshape(ref_dev.shape[0], -1)
+        rn2 = r2.norm(dim=1)
+        dn2 = (a2 - r2).norm(dim=1)
+        row_err = torch.where(rn2 > 1e-12, dn2 / rn2.clamp_min(1e-12), dn2)
+        worst_val = float(row_err.max().item())
+        if not (worst_val <= eff_max_row_rel_l2):
+            worst_row = int(row_err.argmax().item())
+            raise AssertionError(
+                f"{prefix}max_row_rel_l2={worst_val:.4e} > {eff_max_row_rel_l2:.4e} "
+                f"at row={worst_row} (ref_norm={float(rn2[worst_row].item()):.4e}, "
+                f"diff_norm={float(dn2[worst_row].item()):.4e}, cos={cos:.6f}, rel_l2={rl2:.4e})"
+            )
 
     if eff_rtol is not None or eff_atol is not None:
         r_tol = 0.0 if eff_rtol is None else eff_rtol
@@ -228,10 +268,41 @@ def assert_close(
             )
 
 
+def assert_dequant_fp64_close(
+    actual: torch.Tensor,
+    ref_fp64: torch.Tensor,
+    *,
+    max_rel_l2: float = 0.015,
+    max_row_rel_l2: float = 0.025,
+    min_cosine: float = 0.9995,
+    rtol: float | None = None,
+    atol: float | None = None,
+    msg: str = "",
+) -> None:
+    """Verify ``actual`` tightly matches an exact dequantized-FP64 reference.
+
+    Eliminates quantization noise so tight global + per-row tolerances immediately catch
+    kernel math, scale-layout, reduction-order, or single-row corruption bugs.
+    """
+    assert_close(
+        actual,
+        ref_fp64,
+        dtype="mxfp8",
+        rtol=rtol,
+        atol=atol,
+        min_cos=min_cosine,
+        max_rel_l2=max_rel_l2,
+        max_row_rel_l2=max_row_rel_l2,
+        msg=msg,
+    )
+
+
 __all__ = [
     "assert_close",
+    "assert_dequant_fp64_close",
     "assert_bit_exact",
     "cosine_sim",
     "rel_l2",
+    "max_row_rel_l2",
     "max_bf16_ulp",
 ]

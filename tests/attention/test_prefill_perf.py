@@ -170,6 +170,7 @@ def test_prefill_and_paged_perf_vs_030(fso_030_path: str | None) -> None:
             fns, warmup_eager=5, warmup_graph=3, iters=15, rounds=3,
             mutate_verify_fn=_mut, cold_bytes=rot * unit_bytes, l2_bytes=spec.l2_bytes, device=dev,
         )
+        assert timing.replay_ok is True
         flops = 4.0 * b * hq * s * s * d * (0.5 if causal else 1.0)
         nbytes = float(_tensor_bytes(qf) + unit_bytes + _tensor_bytes(outs[0]))
 
@@ -221,10 +222,14 @@ def test_prefill_and_paged_perf_vs_030(fso_030_path: str | None) -> None:
         )
         for i in range(rot_p)
     ]
+    def _mut_pp(qb=inp_p.q_fp8) -> None:
+        qb.copy_(torch.randn((b * ql, hq, d), device=dev, dtype=torch.bfloat16).clamp(-448, 448).to(torch.float8_e4m3fn))
+
     timing_pp = time_cudagraph(
         fns_pp, warmup_eager=5, warmup_graph=3, iters=15, rounds=3,
-        cold_bytes=rot_p * kv_bytes, l2_bytes=spec.l2_bytes, device=dev,
+        mutate_verify_fn=_mut_pp, cold_bytes=rot_p * kv_bytes, l2_bytes=spec.l2_bytes, device=dev,
     )
+    assert timing_pp.replay_ok is True
     eff_pairs = ql * (kvl - ql) + 0.5 * ql * ql
     flops_pp = 4.0 * b * hq * eff_pairs * d
     nbytes_pp = float(_tensor_bytes(inp_p.q_fp8) + kv_bytes + _tensor_bytes(outs_pp[0]))

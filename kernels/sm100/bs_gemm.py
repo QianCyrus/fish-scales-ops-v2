@@ -87,6 +87,9 @@ class Sm100PeakGemm:
         self.enable_pdl = bool(enable_pdl)
         self.force_ab_stages = force_ab_stages
         self.num_epi_wg = int(num_epi_wg)
+        assert not (
+            self.num_epi_wg == 2 and self.with_epilogue
+        ), "sRes is single-WG; 2-WG with_epilogue requires per-WG sRes slicing"
 
         # Warp specialization: epilogue (4 or 8 warps), mma, tma, [sched if CLC]
         if self.num_epi_wg == 2:

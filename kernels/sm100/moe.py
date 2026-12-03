@@ -2015,13 +2015,6 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                 sSchedQ[base_s + Int32(1)] = Int32(-1)
                 cute.arch.mbarrier_arrive(sq_full_ptr + sq_idx)
 
-            # Reset counter head [0..1] to 0 on last finishing CTA (exact 0.3.0 contract)
-            if lane == Int32(0):
-                done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
-                if done_prev == Int32(gdimx) - Int32(1):
-                    _st_release_gpu_s32(mSched.iterator, Int32(0))
-                    _st_release_gpu_s32(mSched.iterator + Int32(1), Int32(0))
-
         # =====================================================================
         # TMA Load Warp (Warp 5): Pure TMA Feeder consuming sSchedQ -> sTileQ
         # =====================================================================
@@ -2556,6 +2549,47 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
+
+        # Wait for all warps in this CTA (sched draws, TMA _wait_fc1_done reads,
+        # MMA, and all epilogue FC1 _red_add_release_gpu_u32 / FC2 stores) before
+        # retiring the CTA so the last finishing CTA can safely reset mSched.
+        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
+        if Int32(tidx) == Int32(0):
+            done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
+            sSchedQ[Int32(0)] = Int32(1) if done_prev == Int32(gdimx) - Int32(1) else Int32(0)
+        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
+        is_last = cute.arch.make_warp_uniform(sSchedQ[Int32(0)])
+        if is_last != Int32(0):
+            # All 224 threads perform coalesced plain stores (no per-word release stalls;
+            # kernel completion / PDL griddepcontrol_wait guarantees GPU-scope visibility
+            # before any subsequent kernel reads mSched):
+            #   - slot mode (list_mode == 0): zero mSched[2 .. 2 + n_rst), where
+            #     n_rst = min(mBlk0[G], max_active, G) bounds every slot touched in this launch
+            #     (mSched[2 + G .. 2 + 2*G) read-only slot facts stay intact)
+            #   - list mode (list_mode != 0): clear low 20 counter bits of
+            #     mSched[2 + 2*G .. 2 + 2*G + blocks_total), preserving immutable h << 20
+            if list_mode != Int32(0):
+                blk_base = Int32(2) + (G << Int32(1))
+                num_blks = cute.arch.make_warp_uniform(mBlk0[G])
+                b = Int32(tidx)
+                while b < num_blks:
+                    w_idx = blk_base + b
+                    w_old = mSched[w_idx]
+                    mSched[w_idx] = (w_old >> Int32(20)) << Int32(20)
+                    b = b + Int32(self.threads_per_cta)
+            else:
+                n_rst = cute.arch.make_warp_uniform(mBlk0[G])
+                if n_rst > max_active:
+                    n_rst = max_active
+                if n_rst > G:
+                    n_rst = G
+                i = Int32(tidx)
+                while i < n_rst:
+                    mSched[Int32(2) + i] = Int32(0)
+                    i = i + Int32(self.threads_per_cta)
+            if Int32(tidx) == Int32(0):
+                mSched[Int32(0)] = Int32(0)
+                mSched[Int32(1)] = Int32(0)
 
 
 # =============================================================================

@@ -325,6 +325,141 @@ def test_moe_slot_fc1_fc2_overlap_refusal_sm100() -> None:
         )
 
 
+@pytest.mark.sm100
+def test_moe_fused_fc1_fc2_sched_reuse_sm100() -> None:
+    """SM100 regression (Confirmed Bug #4): repeated calls & in-process graph OOD replay reusing slot_sched."""
+    dev = torch.device("cuda:0")
+    ops = torch.ops.fish_scales_ops
+
+    # Cover BOTH slot mode (m_cap <= 64, barriers in sched[2:2+G]) and list mode (m_cap > 64, sched[2+2*G:]).
+    for mode_name, g_cnt, m, topk, h, inter, use_tiles in (
+        ("slot", 64, 16, 8, 2048, 512, False),
+        ("list", 16, 65, 4, 512, 256, True),
+    ):
+        gen = torch.Generator(device="cpu").manual_seed(88001 + m * 17 + g_cnt)
+        w13 = (torch.randn((g_cnt, 2 * inter, h), generator=gen, dtype=torch.float32) * 0.03).to(torch.bfloat16).to(dev)
+        w2 = (torch.randn((g_cnt, h, inter), generator=gen, dtype=torch.float32) * 0.03).to(torch.bfloat16).to(dev)
+        ex = fso.moe.prepare_experts(w13, w2, format="mxfp8")
+        del w13, w2
+
+        hidden1 = (torch.randn((m, h), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16).to(dev)
+        hidden2 = (torch.randn((m, h), generator=gen, dtype=torch.float32) * 6.0 - 2.0).to(torch.bfloat16).to(dev)
+        ids = torch.stack([torch.randperm(g_cnt, generator=gen)[:topk] for _ in range(m)]).to(torch.int32).to(dev)
+        wts = torch.softmax(torch.randn((m, topk), generator=gen, dtype=torch.float32), dim=-1).to(dev)
+
+        pairs = m * topk
+        nb = _b_max(m, topk, g_cnt)
+        r_rows = 128 * (nb + 1)
+        m_cap = ((m + 3) // 4) * 4
+        em = max(1, (pairs + g_cnt - 1) // g_cnt)
+        mag = min(pairs, g_cnt)
+
+        mm, blk0, sof, ste, _ps, _ptrs, _rm, _ws, sched, tiles = ops.moe_build_routing_compact(
+            ids, g_cnt, nb, True, False, None, [], None, [], use_tiles
+        )
+        tiles_arg = tiles if use_tiles else None
+        sched_fresh = sched.clone()
+
+        a1_q, sa1 = fso.compat.quantize_1x32_grouped_gather_fp8(hidden1, sof, topk, 1, r_rows)
+        a2_q, sa2 = fso.compat.quantize_1x32_grouped_gather_fp8(hidden2, sof, topk, 1, r_rows)
+        a1_2d = a1_q.view(r_rows, h)
+        a2_2d = a2_q.view(r_rows, h)
+
+        dq = torch.empty((r_rows, inter), dtype=torch.float8_e4m3fn, device=dev)
+        sd = torch.empty((1, r_rows * (inter // 128)), dtype=torch.int32, device=dev)
+        dn1 = torch.empty((r_rows, h), dtype=torch.bfloat16, device=dev)
+        dn2 = torch.empty((r_rows, h), dtype=torch.bfloat16, device=dev)
+
+        # Exact reference for hidden2 using fresh zeroed slot_sched.
+        dq_ref = torch.empty_like(dq)
+        sd_ref = torch.empty_like(sd)
+        dn_ref = torch.empty_like(dn2)
+        ops.linear_mxfp8_grouped_compact_fc1_fc2(
+            a2_2d, ex.w13, sa2, ex.sw13, ex.w2, ex.sw2,
+            mm, blk0, m_cap, em, mag, ste, sched_fresh, dq_ref, sd_ref, dn_ref, tiles_arg,
+        )
+        torch.cuda.synchronize(dev)
+        y_ref2 = ops.moe_combine(dn_ref.unsqueeze(0), sof, wts, None, None, None)
+
+        # Call 1 on hidden1: verify counter head [0:2], FC1-done barrier counter bits reset to 0,
+        # and read-only metadata in slot_sched preserved bit-for-bit against sched_fresh.
+        sched_init_cpu = sched.cpu().clone()
+        ops.linear_mxfp8_grouped_compact_fc1_fc2(
+            a1_2d, ex.w13, sa1, ex.sw13, ex.w2, ex.sw2,
+            mm, blk0, m_cap, em, mag, ste, sched, dq, sd, dn1, tiles_arg,
+        )
+        torch.cuda.synchronize(dev)
+        sched_cpu = sched.cpu()
+        num_active_blks = int(blk0[g_cnt].item())
+        assert sched_cpu[:2].tolist() == [0, 0], f"{mode_name}: sched[0:2]={sched_cpu[:2].tolist()} != [0, 0]"
+        if use_tiles:
+            active_end = 2 + 2 * g_cnt + num_active_blks
+            barrier_slice = sched_cpu[2 + 2 * g_cnt : active_end] & 0xFFFFF
+        else:
+            active_end = 2 + 2 * g_cnt
+            barrier_slice = sched_cpu[2 : 2 + g_cnt]
+        assert int((barrier_slice != 0).sum().item()) == 0, (
+            f"{mode_name}: {int((barrier_slice != 0).sum().item())} un-reset FC1 barrier words in slot_sched"
+        )
+        assert_bit_exact(
+            sched_cpu[:active_end],
+            sched_init_cpu[:active_end],
+            msg=f"{mode_name}: slot_sched not cleanly restored after call 1",
+        )
+
+        # 10 repeated alternating calls reusing the SAME slot_sched, dq, sd buffers.
+        for trial in range(10):
+            ops.linear_mxfp8_grouped_compact_fc1_fc2(
+                a1_2d, ex.w13, sa1, ex.sw13, ex.w2, ex.sw2,
+                mm, blk0, m_cap, em, mag, ste, sched, dq, sd, dn1, tiles_arg,
+            )
+            ops.linear_mxfp8_grouped_compact_fc1_fc2(
+                a2_2d, ex.w13, sa2, ex.sw13, ex.w2, ex.sw2,
+                mm, blk0, m_cap, em, mag, ste, sched, dq, sd, dn2, tiles_arg,
+            )
+            torch.cuda.synchronize(dev)
+            y_reused = ops.moe_combine(dn2.unsqueeze(0), sof, wts, None, None, None)
+            assert_bit_exact(y_reused, y_ref2, msg=f"{mode_name} reused-sched trial {trial}")
+
+        # CUDA Graph capture & OOD in-place mutation replay reusing the SAME slot_sched.
+        a_buf = a1_2d.clone()
+        sa_buf = sa1.clone()
+        dn_cg = torch.empty((r_rows, h), dtype=torch.bfloat16, device=dev)
+        s = torch.cuda.Stream(device=dev)
+        s.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(s):
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg, stream=s):
+                ops.linear_mxfp8_grouped_compact_fc1_fc2(
+                    a_buf, ex.w13, sa_buf, ex.sw13, ex.w2, ex.sw2,
+                    mm, blk0, m_cap, em, mag, ste, sched, dq, sd, dn_cg, tiles_arg,
+                )
+            cg.replay()
+            s.synchronize()
+            pre_y = ops.moe_combine(dn_cg.unsqueeze(0), sof, wts, None, None, None).clone()
+
+            a_buf.copy_(a2_2d)
+            sa_buf.copy_(sa2)
+            for _ in range(3):
+                cg.replay()
+            s.synchronize()
+            post_y = ops.moe_combine(dn_cg.unsqueeze(0), sof, wts, None, None, None)
+        torch.cuda.current_stream(dev).wait_stream(s)
+
+        assert not torch.equal(pre_y.view(torch.uint16), post_y.view(torch.uint16)), (
+            f"{mode_name}: fused fc1_fc2 graph output stale after OOD mutation"
+        )
+        assert_bit_exact(post_y, y_ref2, msg=f"{mode_name} fused fc1_fc2 graph OOD replay != fresh ref")
+        sched_post_cpu = sched.cpu()
+        barrier_post = (
+            (sched_post_cpu[2 + 2 * g_cnt : active_end] & 0xFFFFF)
+            if use_tiles
+            else sched_post_cpu[2 : 2 + g_cnt]
+        )
+        assert int((barrier_post != 0).sum().item()) == 0, f"{mode_name}: non-zero barriers after graph replay"
+        assert_bit_exact(sched_post_cpu, sched_init_cpu, msg=f"{mode_name}: slot_sched not restored after graph replay")
+
+
 @pytest.mark.sm90
 def test_moe_sm90_sorted_and_contiguous() -> None:
     """Verify SM90 moe_build_sorted, moe_combine_sorted, linear_fp8_grouped_contiguous(_swapab), and MXFP8 refusal."""
@@ -356,7 +491,7 @@ def test_moe_sm90_sorted_and_contiguous() -> None:
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_moe_direct_cudagraph_and_routing_mutation() -> None:
-    """Capture fso.moe.layer on VERY FIRST call in isolated subprocess, mutate routing IDs, and check 2-GPU isolation."""
+    """Capture fso.moe.layer on VERY FIRST call across decode (M=32) & prefill (M=257), OOD + all-(-1) replay, and 2-GPU isolation."""
     sm = arch_utils.current_sm_major()
     fmt = "bsfp8" if sm == 9 else "mxfp8"
     code = f"""
@@ -365,7 +500,7 @@ import fish_scales_ops as fso
 assert 'cutlass' not in sys.modules, 'cutlass leaked at import'
 dev = torch.device('cuda:0')
 g = torch.Generator(device=dev).manual_seed(42)
-G, M, topk, H, I = 16, 32, 4, 256, 128
+G, topk, H, I = 16, 4, 256, 128
 w13 = (torch.randn(G, 2 * I, H, device=dev, generator=g) * 0.05).to(torch.bfloat16)
 w2 = (torch.randn(G, H, I, device=dev, generator=g) * 0.05).to(torch.bfloat16)
 if {fmt!r} == 'bsfp8':
@@ -380,48 +515,68 @@ if {fmt!r} == 'bsfp8':
 else:
     experts = fso.moe.prepare_experts(w13, w2, format='mxfp8')
 
-hidden = torch.randn(M, H, device=dev, dtype=torch.bfloat16, generator=g)
-ids = torch.rand(M, G, device=dev, generator=g).topk(topk, dim=1).indices.to(torch.int32)
-wts = torch.softmax(torch.rand(M, topk, device=dev, generator=g), dim=1).float().contiguous()
+last_hidden = None
+last_ids = None
+last_wts = None
 
-cg = torch.cuda.CUDAGraph()
-s = torch.cuda.Stream(device=dev)
-s.wait_stream(torch.cuda.current_stream(dev))
-with torch.cuda.stream(s):
-    with torch.cuda.graph(cg, stream=s):
-        y_cap = fso.moe.layer(hidden, experts, ids, wts)
-torch.cuda.current_stream(dev).wait_stream(s)
+for M in (32, 257):
+    hidden = torch.randn(M, H, device=dev, dtype=torch.bfloat16, generator=g)
+    ids = torch.rand(M, G, device=dev, generator=g).topk(topk, dim=1).indices.to(torch.int32)
+    wts = torch.softmax(torch.rand(M, topk, device=dev, generator=g), dim=1).float().contiguous()
 
-cg.replay()
-torch.cuda.synchronize()
-assert 'cutlass' not in sys.modules, 'cutlass leaked during graph capture/replay'
-y_ref1 = fso.moe.layer(hidden, experts, ids, wts)
-assert torch.equal(y_cap, y_ref1), 'first-call capture moe.layer mismatch'
+    cg = torch.cuda.CUDAGraph()
+    s = torch.cuda.Stream(device=dev)
+    s.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(s):
+        with torch.cuda.graph(cg, stream=s):
+            y_cap = fso.moe.layer(hidden, experts, ids, wts)
+    torch.cuda.current_stream(dev).wait_stream(s)
 
-ids_new = torch.rand(M, G, device=dev, generator=g).topk(topk, dim=1).indices.to(torch.int32)
-ids_new[M // 2:] = -1
-ids.copy_(ids_new)
-hidden.mul_(1.5)
-cg.replay()
-torch.cuda.synchronize()
-y_ref2 = fso.moe.layer(hidden, experts, ids_new, wts)
-assert torch.equal(y_cap, y_ref2), 'replayed moe.layer mismatch after routing rewrite'
-assert bool((y_cap[M // 2:] == 0).all().item()), 'replayed all-skip tail not zero'
+    cg.replay()
+    torch.cuda.synchronize()
+    assert 'cutlass' not in sys.modules, 'cutlass leaked during graph capture/replay'
+    y_ref1 = fso.moe.layer(hidden, experts, ids, wts)
+    assert torch.equal(y_cap, y_ref1), f'first-call capture moe.layer mismatch at M={{M}}'
+    pre_y = y_cap.clone()
+
+    # Mutation 1: OOD hidden + partial -1 routing rewrite + new weights.
+    ids_new = torch.rand(M, G, device=dev, generator=g).topk(topk, dim=1).indices.to(torch.int32)
+    ids_new[M // 2:] = -1
+    ids.copy_(ids_new)
+    hidden.copy_((torch.randn_like(hidden) * 15.0 + 4.0).to(torch.bfloat16))
+    wts.copy_(torch.softmax(torch.rand(M, topk, device=dev, generator=g), dim=1).float())
+    cg.replay()
+    torch.cuda.synchronize()
+    y_ref2 = fso.moe.layer(hidden, experts, ids_new, wts)
+    assert not torch.equal(pre_y, y_cap), f'stale moe.layer replay at M={{M}}'
+    assert torch.equal(y_cap, y_ref2), f'replayed moe.layer mismatch after OOD routing rewrite at M={{M}}'
+    assert bool((y_cap[M // 2:] == 0).all().item()), f'replayed all-skip tail not zero at M={{M}}'
+
+    last_hidden = hidden.clone()
+    last_ids = ids_new.clone()
+    last_wts = wts.clone()
+
+    # Mutation 2: ALL -1 experts in-place replay must produce exact zeros everywhere!
+    ids.fill_(-1)
+    cg.replay()
+    torch.cuda.synchronize()
+    assert bool((y_cap == 0).all().item()), f'replayed all-(-1) experts not exact zero at M={{M}}'
+    del cg, y_cap, pre_y, y_ref1, y_ref2
 
 if torch.cuda.device_count() >= 2:
     if {fmt!r} == 'bsfp8':
         ex1 = fso.moe.prepare_experts(w13_q.to('cuda:1'), w2_q.to('cuda:1'), format='bsfp8', sw13=sw13.to('cuda:1'), sw2=sw2.to('cuda:1'))
     else:
         ex1 = fso.moe.prepare_experts(w13.to('cuda:1'), w2.to('cuda:1'), format='mxfp8')
-    y0 = fso.moe.layer(hidden, experts, ids_new, wts)
-    y1 = fso.moe.layer(hidden.to('cuda:1'), ex1, ids_new.to('cuda:1'), wts.to('cuda:1'))
+    y0 = fso.moe.layer(last_hidden, experts, last_ids, last_wts)
+    y1 = fso.moe.layer(last_hidden.to('cuda:1'), ex1, last_ids.to('cuda:1'), last_wts.to('cuda:1'))
     assert y0.device.index == 0 and y1.device.index == 1
     assert torch.equal(y0.cpu(), y1.cpu()), '2-GPU isolation mismatch'
 print('DIRECT_MOE_CUDAGRAPH_OK')
 """
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{_REPO_ROOT / 'python'}:{env.get('PYTHONPATH', '')}".rstrip(":")
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, f"Child failed:\n{proc.stdout}\n{proc.stderr}"
     assert "DIRECT_MOE_CUDAGRAPH_OK" in proc.stdout
 

@@ -130,6 +130,40 @@ class QuantSM100(QuantBase):
                 )
         return x_q, packed
 
+    def repack_mxfp8_scales(self, scales_f32: torch.Tensor) -> torch.Tensor:
+        m_pad4 = int(scales_f32.shape[0])
+        k_blocks_in = int(scales_f32.shape[1])
+        if m_pad4 % 4 != 0:
+            raise RuntimeError("scales.size(0) must be a multiple of 4")
+        if k_blocks_in % 4 != 0:
+            raise RuntimeError("K/32 must be a multiple of 4 (= K%128 == 0)")
+
+        k_blocks_out = k_blocks_in // 4
+        m_pad128 = ceil_div(m_pad4, 128) * 128
+        dev = scales_f32.device
+        if m_pad4 == 0 or k_blocks_out == 0:
+            return torch.empty((m_pad128 * k_blocks_out,), dtype=torch.int32, device=dev)
+
+        with device_guard(dev):
+            # quantize_1x32 stores FP32 scales physically in [k_blocks_in, m_pad4] order.
+            s_km = scales_f32.contiguous().view(torch.int32).reshape(k_blocks_out, 4, m_pad4)
+            exp_u8 = torch.bitwise_and(torch.bitwise_right_shift(s_km, 23), 0xFF).to(torch.uint8)
+            # Pack 4 consecutive K/32 UE8M0 bytes into little-endian int32 -> [m_pad4, k_blocks_out].
+            words_mk = exp_u8.permute(2, 0, 1).contiguous().view(torch.int32).squeeze(-1)
+            if m_pad4 < m_pad128:
+                words_pad = torch.zeros((m_pad128, k_blocks_out), dtype=torch.int32, device=dev)
+                words_pad[:m_pad4].copy_(words_mk)
+            else:
+                words_pad = words_mk
+            # Scatter [m_blocks, r4=4, r32=32, kp] -> SM100 128x4 atom [m_blocks, kp, r32, r4] flat.
+            m_blocks = m_pad128 >> 7
+            return (
+                words_pad.view(m_blocks, 4, 32, k_blocks_out)
+                .permute(0, 3, 2, 1)
+                .contiguous()
+                .reshape(-1)
+            )
+
     def repack_fp8_act_scales(self, sx_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
         m_pad = int(sx_f32.shape[0])
         k_blocks_in = int(sx_f32.shape[1])

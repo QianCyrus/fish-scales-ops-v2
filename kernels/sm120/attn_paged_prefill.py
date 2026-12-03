@@ -474,6 +474,52 @@ def _issue_paged_kv_stage_ptrs(
             v_src = v_src + v_src_step
 
 
+@cute.jit
+def _v_tail_mask_word(rem: cutlass.Int32) -> cutlass.Uint32:
+    """Byte mask keeping valid FP8 lanes [0..rem-1] in a 4-byte MMA B-fragment word."""
+    m = cutlass.Uint32(0xFFFFFFFF)
+    if rem <= cutlass.Int32(0):
+        m = cutlass.Uint32(0)
+    elif rem == cutlass.Int32(1):
+        m = cutlass.Uint32(0x000000FF)
+    elif rem == cutlass.Int32(2):
+        m = cutlass.Uint32(0x0000FFFF)
+    elif rem == cutlass.Int32(3):
+        m = cutlass.Uint32(0x00FFFFFF)
+    return m
+
+
+@cute.jit
+def _zero_v_tile_tail_smem(
+    v_dst0: cutlass.Uint32,
+    valid_kv: cutlass.Int32,
+    tidx: cutlass.Int32,
+    head_dim: cutlass.Constexpr[int],
+):
+    """Zero out-of-range FP8 V tail bytes (col >= valid_kv) in a (head_dim, 32) swizzled SMEM tile."""
+    v_ops = (head_dim * _BC) // 16
+    k0 = (tidx & cutlass.Int32(1)) << cutlass.Int32(4)
+    m0 = _v_tail_mask_word(valid_kv - k0)
+    m1 = _v_tail_mask_word(valid_kv - (k0 + cutlass.Int32(4)))
+    m2 = _v_tail_mask_word(valid_kv - (k0 + cutlass.Int32(8)))
+    m3 = _v_tail_mask_word(valid_kv - (k0 + cutlass.Int32(12)))
+    a = v_dst0
+    if cutlass.const_expr(v_ops < _THREADS):
+        if tidx < cutlass.Int32(v_ops):
+            sts32(a, lds32(a) & m0)
+            sts32(a + cutlass.Uint32(4), lds32(a + cutlass.Uint32(4)) & m1)
+            sts32(a + cutlass.Uint32(8), lds32(a + cutlass.Uint32(8)) & m2)
+            sts32(a + cutlass.Uint32(12), lds32(a + cutlass.Uint32(12)) & m3)
+    else:
+        v_iters = v_ops // _THREADS
+        for _ in cutlass.range_constexpr(v_iters):
+            sts32(a, lds32(a) & m0)
+            sts32(a + cutlass.Uint32(4), lds32(a + cutlass.Uint32(4)) & m1)
+            sts32(a + cutlass.Uint32(8), lds32(a + cutlass.Uint32(8)) & m2)
+            sts32(a + cutlass.Uint32(12), lds32(a + cutlass.Uint32(12)) & m3)
+            a = a + cutlass.Uint32(2048)
+
+
 @cute.kernel
 def _mxfp8_attn_paged_kernel(
     Q_u32: cute.Tensor,
@@ -831,6 +877,18 @@ def _mxfp8_attn_paged_kernel(
                         pf_page = pf_page + cutlass.Int32(1)
                 cute.arch.cp_async_commit_group()
 
+            # Cold-only tail V sanitization: zero out-of-range V_pool tail bytes in SMEM
+            # only on the final partial tile (kv_col_start + _BC > kv_seq_len) -> 0% cost on full tiles.
+            if (kv_tile << cutlass.Int32(5)) + cutlass.Int32(_BC) > kv_seq_len:
+                _no_ifcvt_fence()
+                _zero_v_tile_tail_smem(
+                    k_st_cur + v_k_delta + v_dst_rel,
+                    kv_seq_len - (kv_tile << cutlass.Int32(5)),
+                    tidx,
+                    head_dim,
+                )
+                cute.arch.barrier()
+
             # QK with OUTER-kb, INNER-np ordering (eliminates RAW accumulator hazards)
             if cutlass.const_expr(use_smem_q):
                 for kb in cutlass.range_constexpr(n_kblk):
@@ -934,7 +992,14 @@ def _mxfp8_attn_paged_kernel(
                     if kc1 > k_max_hi:
                         s_frag[nt, 3] = neg_inf
 
-            # Online softmax: deferred scale + exponent-folded x256 + true branch rescale skip
+            if softmax_scale_log2 == cutlass.Float32(0.0):
+                _no_ifcvt_fence()
+                for nt in cutlass.range_constexpr(n_qk_tiles):
+                    for j in cutlass.range_constexpr(4):
+                        if s_frag[nt, j] != neg_inf:
+                            s_frag[nt, j] = s_frag[nt, j] * cutlass.Float32(0.0)
+
+            # Online softmax: deferred scale + unfolded (s - m) * eff_scale_log2 + 8.0 + true branch rescale skip
             lmax_lo = neg_inf
             lmax_hi = neg_inf
             for nt in cutlass.range_constexpr(n_qk_tiles):
@@ -950,17 +1015,19 @@ def _mxfp8_attn_paged_kernel(
 
             alpha_lo = cutlass.Float32(1.0)
             if m_lo != neg_inf and new_max_lo > m_lo:
-                alpha_lo = ex2_approx_f32((m_lo - new_max_lo) * softmax_scale_log2)
+                alpha_lo = ex2_approx_f32((m_lo - new_max_lo) * eff_scale_log2)
             alpha_hi = cutlass.Float32(1.0)
             if m_hi != neg_inf and new_max_hi > m_hi:
-                alpha_hi = ex2_approx_f32((m_hi - new_max_hi) * softmax_scale_log2)
+                alpha_hi = ex2_approx_f32((m_hi - new_max_hi) * eff_scale_log2)
 
-            m_bias_lo = cutlass.Float32(0.0)
+            # Unfolded (s - m) * eff_scale_log2 + 8.0 avoids R2-C1 FP32 cancellation at huge |m| & scale=0 NaNs
+            neg_m_lo = cutlass.Float32(0.0)
             if new_max_lo != neg_inf:
-                m_bias_lo = cutlass.Float32(_P_EXP_BIAS_F32) - new_max_lo * softmax_scale_log2
-            m_bias_hi = cutlass.Float32(0.0)
+                neg_m_lo = cutlass.Float32(0.0) - new_max_lo
+            neg_m_hi = cutlass.Float32(0.0)
             if new_max_hi != neg_inf:
-                m_bias_hi = cutlass.Float32(_P_EXP_BIAS_F32) - new_max_hi * softmax_scale_log2
+                neg_m_hi = cutlass.Float32(0.0) - new_max_hi
+            p_bias = cutlass.Float32(_P_EXP_BIAS_F32)
 
             m_lo = new_max_lo
             m_hi = new_max_hi
@@ -973,15 +1040,19 @@ def _mxfp8_attn_paged_kernel(
                     pv_acc[nt, 0], pv_acc[nt, 1] = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], alpha_lo, alpha_lo)
                     pv_acc[nt, 2], pv_acc[nt, 3] = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], alpha_hi, alpha_hi)
 
-            e00, e01 = fma_rn_f32x2(s_frag[0, 0], s_frag[0, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e02, e03 = fma_rn_f32x2(s_frag[0, 2], s_frag[0, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d00, d01 = add_rn_f32x2(s_frag[0, 0], s_frag[0, 1], neg_m_lo, neg_m_lo)
+            d02, d03 = add_rn_f32x2(s_frag[0, 2], s_frag[0, 3], neg_m_hi, neg_m_hi)
+            e00, e01 = fma_rn_f32x2(d00, d01, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e02, e03 = fma_rn_f32x2(d02, d03, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p00 = ex2_approx_f32(e00)
             p01 = ex2_approx_f32(e01)
             p02 = ex2_approx_f32(e02)
             p03 = ex2_approx_f32(e03)
 
-            e10, e11 = fma_rn_f32x2(s_frag[1, 0], s_frag[1, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e12, e13 = fma_rn_f32x2(s_frag[1, 2], s_frag[1, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d10, d11 = add_rn_f32x2(s_frag[1, 0], s_frag[1, 1], neg_m_lo, neg_m_lo)
+            d12, d13 = add_rn_f32x2(s_frag[1, 2], s_frag[1, 3], neg_m_hi, neg_m_hi)
+            e10, e11 = fma_rn_f32x2(d10, d11, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e12, e13 = fma_rn_f32x2(d12, d13, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p10 = ex2_approx_f32(e10)
             p11 = ex2_approx_f32(e11)
             p12 = ex2_approx_f32(e12)
@@ -991,8 +1062,10 @@ def _mxfp8_attn_paged_kernel(
             u01_lo = fp8x4_from_floats(p00, p01, p10, p11)
             u01_hi = fp8x4_from_floats(p02, p03, p12, p13)
 
-            e20, e21 = fma_rn_f32x2(s_frag[2, 0], s_frag[2, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e22, e23 = fma_rn_f32x2(s_frag[2, 2], s_frag[2, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d20, d21 = add_rn_f32x2(s_frag[2, 0], s_frag[2, 1], neg_m_lo, neg_m_lo)
+            d22, d23 = add_rn_f32x2(s_frag[2, 2], s_frag[2, 3], neg_m_hi, neg_m_hi)
+            e20, e21 = fma_rn_f32x2(d20, d21, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e22, e23 = fma_rn_f32x2(d22, d23, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p20 = ex2_approx_f32(e20)
             p21 = ex2_approx_f32(e21)
             p22 = ex2_approx_f32(e22)
@@ -1000,8 +1073,10 @@ def _mxfp8_attn_paged_kernel(
             lsum_lo0, lsum_lo1 = add_rn_f32x2(lsum_lo0, lsum_lo1, p20, p21)
             lsum_hi0, lsum_hi1 = add_rn_f32x2(lsum_hi0, lsum_hi1, p22, p23)
 
-            e30, e31 = fma_rn_f32x2(s_frag[3, 0], s_frag[3, 1], softmax_scale_log2, softmax_scale_log2, m_bias_lo, m_bias_lo)
-            e32, e33 = fma_rn_f32x2(s_frag[3, 2], s_frag[3, 3], softmax_scale_log2, softmax_scale_log2, m_bias_hi, m_bias_hi)
+            d30, d31 = add_rn_f32x2(s_frag[3, 0], s_frag[3, 1], neg_m_lo, neg_m_lo)
+            d32, d33 = add_rn_f32x2(s_frag[3, 2], s_frag[3, 3], neg_m_hi, neg_m_hi)
+            e30, e31 = fma_rn_f32x2(d30, d31, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
+            e32, e33 = fma_rn_f32x2(d32, d33, eff_scale_log2, eff_scale_log2, p_bias, p_bias)
             p30 = ex2_approx_f32(e30)
             p31 = ex2_approx_f32(e31)
             p32 = ex2_approx_f32(e32)
@@ -1545,21 +1620,6 @@ def _tma_load_v_paged_d256_fast32(
         )
         tVs1, tVg1 = cpasync.tma_partition(tma_v, cutlass.Int32(0), cute.make_layout(1), sV1_g, gV1)
         cute.copy(tma_v, tVg1, tVs1, tma_bar_ptr=mbar_ptr)
-
-
-@cute.jit
-def _v_tail_mask_word(rem: cutlass.Int32) -> cutlass.Uint32:
-    """Byte mask keeping valid FP8 lanes [0..rem-1] in a 4-byte MMA B-fragment word."""
-    m = cutlass.Uint32(0xFFFFFFFF)
-    if rem <= cutlass.Int32(0):
-        m = cutlass.Uint32(0)
-    elif rem == cutlass.Int32(1):
-        m = cutlass.Uint32(0x000000FF)
-    elif rem == cutlass.Int32(2):
-        m = cutlass.Uint32(0x0000FFFF)
-    elif rem == cutlass.Int32(3):
-        m = cutlass.Uint32(0x00FFFFFF)
-    return m
 
 
 @cute.jit

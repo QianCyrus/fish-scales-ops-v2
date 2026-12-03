@@ -11,29 +11,56 @@ import torch
 
 import fish_scales_ops as fso
 from tests.utils import arch as arch_utils
-from tests.utils.check import assert_bit_exact, assert_close
+from tests.utils.check import assert_bit_exact, assert_close, assert_dequant_fp64_close
 from tests.utils.inputs import make_dense_inputs
-from tests.utils.refs import ref_dense_linear
+from tests.utils.refs import _unpack_sm100_scales_u8, gelu_erf, ref_dense_linear
 from tests.utils.subproc_030 import Fso030Session
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _dequant_mxfp8_fp64(
+    q_fp8: torch.Tensor,
+    s_i32: torch.Tensor,
+    m: int,
+    k: int,
+    sm_major: int,
+) -> torch.Tensor:
+    """Dequantize Blackwell MXFP8 ``(q_fp8 [m, k], packed_i32)`` into exact float64."""
+    dev = q_fp8.device
+    if sm_major == 12:
+        buf = torch.empty((m, k // 128), dtype=torch.int32, device=dev)
+        buf.copy_(s_i32[:m, :])
+        s_u8 = buf.reshape(-1).view(torch.uint8).reshape(m, k // 32)
+    else:
+        s_u8 = _unpack_sm100_scales_u8(s_i32, 1, m, k).squeeze(0).to(dev)
+    exps = s_u8.to(torch.int64) - 127
+    sf = torch.ldexp(torch.ones((m, k // 32), dtype=torch.float64, device=dev), exps)
+    sf = torch.where(s_u8 == 255, torch.full_like(sf, float("nan")), sf)
+    return (q_fp8.to(torch.float64).reshape(m, k // 32, 32) * sf.unsqueeze(-1)).reshape(m, k)
+
+
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_dense_mxfp8_smallm_and_prefill_blackwell() -> None:
-    """Verify fso.dense.linear (bf16x and 2b) across decode small-M and prefill shapes."""
+    """Verify fso.dense.linear (bf16x and 2b) across decode small-M, K%256!=0, and prefill shapes."""
     dev = torch.device("cuda:0")
     sm = arch_utils.current_sm_major()
     shapes = (
         (0, 256, 256),
+        (1, 1280, 128),
         (1, 2560, 4096),
         (4, 6144, 2560),
+        (7, 1280, 384),
         (7, 1280, 5120),
+        (16, 2048, 640),
         (16, 2048, 2048),
+        (33, 2560, 1408),
         (48, 2560, 4096),
+        (64, 5120, 384),
         (64, 2560, 4096),
         (78, 1280, 5120),
+        (129, 2048, 640),
         (129, 5120, 1280),
         (512, 2560, 4096),
     )
@@ -53,6 +80,8 @@ def test_dense_mxfp8_smallm_and_prefill_blackwell() -> None:
         if m > 0:
             ref = ref_dense_linear(inp.x, inp.w)
             assert_close(y_bf16x, ref, dtype="mxfp8", min_cos=0.9985, max_rel_l2=0.06, msg=f"mxfp8 m={m} n={n} k={k}")
+            ref_dq64 = _dequant_mxfp8_fp64(xq, sx, m, k, sm) @ _dequant_mxfp8_fp64(dw.weight, dw.scale, n, k, sm).t()
+            assert_dequant_fp64_close(y_bf16x, ref_dq64, msg=f"mxfp8 deq-fp64 m={m} n={n} k={k}")
 
 
 @pytest.mark.sm100
@@ -118,15 +147,26 @@ def test_dense_epilogues_exact_and_ood_blackwell() -> None:
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_dense_linear_quantized_blackwell() -> None:
-    """Verify fso.dense.linear_quantized matches quantize_activation(linear) and zeros pad rows."""
+    """Verify fso.dense.linear_quantized pad-row zero scales and numerical parity on BOTH SM100 and SM120 across ALL M."""
+    import fish_scales_ops._core.config as fso_cfg
+
     ops = torch.ops.fish_scales_ops
     dev = torch.device("cuda:0")
     sm = arch_utils.current_sm_major()
 
-    for m, n, k in ((1, 1280, 1280), (7, 1280, 5120), (78, 5120, 1280), (129, 2048, 1280)):
+    shapes = (
+        (1, 1280, 384),
+        (7, 1280, 5120),
+        (64, 5120, 384),
+        (78, 5120, 1280),
+        (129, 2048, 1280),
+        (533, 5120, 1280),
+    )
+    for m, n, k in shapes:
         inp = make_dense_inputs(m, n, k, device=dev, seed=m * 101 + n * 7 + k, mode="normal", with_epilogue=True)
         dw = fso.dense.prepare_weight(inp.w, format="mxfp8")
         xq, sx = fso.dense.quantize_activation(inp.x)
+        acc_dq64 = _dequant_mxfp8_fp64(xq, sx, m, k, sm) @ _dequant_mxfp8_fp64(dw.weight, dw.scale, n, k, sm).t()
 
         for tag, bias_arg, act_arg in (
             ("id", None, None),
@@ -134,21 +174,77 @@ def test_dense_linear_quantized_blackwell() -> None:
             ("gelu", None, "gelu_erf"),
             ("bias_gelu", inp.bias, "gelu_erf"),
         ):
+            # Poison allocator pool with non-zero bytes first to catch un-zeroed scale padding rows.
+            m_pad = ((m + 3) & ~3) if sm == 12 else (((m + 127) // 128) * 128)
+            poison = torch.full((m_pad * (n // 128),), 0x5A5A5A5A, dtype=torch.int32, device=dev)
+            del poison
+
             gq, gs = fso.dense.linear_quantized(xq, dw, x_scale=sx, bias=bias_arg, activation=act_arg)
             gq_x, gs_x = fso.dense.linear_quantized(inp.x, dw, bias=bias_arg, activation=act_arg)
             assert_bit_exact(gq.view(torch.uint8), gq_x.view(torch.uint8), msg=f"lq q {tag} m={m}")
             assert_bit_exact(gs, gs_x, msg=f"lq s {tag} m={m}")
-            if sm == 12:
-                m_pad = (m + 3) & ~3
-                if m_pad > m:
-                    assert bool((gs[m:, :] == 0).all()), f"lq padded rows non-zero m={m}"
-                if m > 64:
-                    y_raw = ops.linear_mxfp8_raw(
-                        xq, dw.weight, sx, dw.scale, bias_arg, None, 1 if act_arg == "gelu_erf" else 0
+
+            # Mandatory pad-row zero-scale verification on BOTH SM120 (m_pad4) and SM100 (m_pad128).
+            if m_pad > m:
+                if sm == 12:
+                    assert bool((gs[m:, :] == 0).all().item()), f"sm120 lq pad rows non-zero m={m} {tag}"
+                else:
+                    all_sf = _unpack_sm100_scales_u8(gs, 1, m_pad, n).squeeze(0)
+                    assert bool((all_sf[m:, :] == 0).all().item()), f"sm100 lq pad rows non-zero m={m} {tag}"
+
+            # Mandatory numerical parity against quantize_activation(linear) AND exact dequantized FP64 across ALL M.
+            act_code = 1 if act_arg == "gelu_erf" else 0
+            y_raw = ops.linear_mxfp8_raw(xq, dw.weight, sx, dw.scale, bias_arg, None, act_code)
+            wq_ref, ws_ref = fso.dense.quantize_activation(y_raw)
+            dq_got = _dequant_mxfp8_fp64(gq, gs, m, n, sm)
+            dq_ref = _dequant_mxfp8_fp64(wq_ref, ws_ref, m, n, sm)
+            assert_dequant_fp64_close(
+                dq_got,
+                dq_ref,
+                max_rel_l2=5e-3,
+                max_row_rel_l2=1.5e-2,
+                min_cosine=0.9995,
+                msg=f"lq deq vs q(lin) sm{sm} {tag} ({m},{n},{k})",
+            )
+
+            ref_math64 = acc_dq64
+            if bias_arg is not None:
+                ref_math64 = ref_math64 + bias_arg.to(torch.float64)
+            if act_arg == "gelu_erf":
+                ref_math64 = gelu_erf(ref_math64)
+            assert_close(
+                dq_got,
+                ref_math64,
+                dtype="mxfp8",
+                min_cos=0.995,
+                max_rel_l2=0.08,
+                msg=f"lq deq vs exact fp64 sm{sm} {tag} ({m},{n},{k})",
+            )
+
+            # On SM120 for m > 64: bit-exact vs DP linear (accounting for Hybrid Stream-K when tiles > sm_count).
+            if sm == 12 and m > 64:
+                exact_default = bool(
+                    torch.equal(gq.view(torch.uint8), wq_ref.view(torch.uint8)) and torch.equal(gs, ws_ref)
+                )
+                if not exact_default:
+                    prev_sk = os.environ.get("FSO_DISABLE_STREAMK")
+                    os.environ["FSO_DISABLE_STREAMK"] = "1"
+                    fso_cfg._CFG = None
+                    try:
+                        y_dp = ops.linear_mxfp8_raw(xq, dw.weight, sx, dw.scale, bias_arg, None, act_code)
+                        wq_dp, ws_dp = fso.dense.quantize_activation(y_dp)
+                    finally:
+                        if prev_sk is None:
+                            os.environ.pop("FSO_DISABLE_STREAMK", None)
+                        else:
+                            os.environ["FSO_DISABLE_STREAMK"] = prev_sk
+                        fso_cfg._CFG = None
+                    assert_bit_exact(
+                        gq.view(torch.uint8),
+                        wq_dp.view(torch.uint8),
+                        msg=f"sm120 lq!=q(dp_lin) {tag} ({m},{n},{k})",
                     )
-                    wq_ref, ws_ref = fso.dense.quantize_activation(y_raw)
-                    assert_bit_exact(gq.view(torch.uint8), wq_ref.view(torch.uint8), msg=f"lq!=q(lin) {tag} m={m}")
-                    assert_bit_exact(gs, ws_ref, msg=f"lq_s!=q(lin) {tag} m={m}")
+                    assert_bit_exact(gs, ws_dp, msg=f"sm120 lq_s!=q(dp_lin) {tag} ({m},{n},{k})")
 
 
 @pytest.mark.sm90
@@ -206,49 +302,89 @@ def test_dense_bsfp8_and_linear_bf16_multi_arch() -> None:
 @pytest.mark.sm100
 @pytest.mark.sm120
 def test_dense_cudagraph_capture_and_mutation_replay() -> None:
-    """Verify first-call CUDA Graph capture in fresh subprocess and in-place mutation replay."""
+    """Verify first-call CUDA Graph capture across small-M & prefill + linear_quantized with OOD mutation replay."""
     sm = arch_utils.current_sm_major()
     fmt = "bsfp8" if sm == 9 else "mxfp8"
     code = f"""
-import sys, torch
+import math, sys, torch
 import fish_scales_ops as fso
 assert "cutlass" not in sys.modules
 dev = torch.device("cuda:0")
-x = (torch.randn(16, 1024, device=dev) * 0.1).bfloat16()
-w = (torch.randn(1024, 1024, device=dev) / 32.0).bfloat16()
-bias = torch.randn(1024, device=dev, dtype=torch.bfloat16)
-res = torch.randn(16, 1024, device=dev, dtype=torch.bfloat16)
-dw = fso.dense.prepare_weight(w, format={fmt!r})
-xq, sx = fso.dense.quantize_activation(x)
+sm = {sm}
+fmt = {fmt!r}
 
-g = torch.cuda.CUDAGraph()
-s = torch.cuda.Stream(device=dev)
-s.wait_stream(torch.cuda.current_stream(dev))
-with torch.cuda.stream(s):
-    with torch.cuda.graph(g):
-        y1 = fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf")
-        y2 = fso.dense.linear(xq, dw, x_scale=sx, bias=bias, activation="gelu_erf")
-    y1.fill_(float("nan"))
-    y2.fill_(float("nan"))
-    g.replay()
-    s.synchronize()
-torch.cuda.current_stream(dev).wait_stream(s)
+for m, n, k in ((16, 1024, 1024), (182, 2048, 1280), (533, 5120, 1280)):
+    torch.manual_seed(m * 1009 + n * 17 + k)
+    x = (torch.randn(m, k, device=dev) * 0.1).bfloat16()
+    w = (torch.randn(n, k, device=dev) / math.sqrt(k)).bfloat16()
+    bias = (torch.randn(n, device=dev) * 0.25).bfloat16()
+    res = (torch.randn(m, n, device=dev) * 0.25).bfloat16()
+    dw = fso.dense.prepare_weight(w, format=fmt)
+    xq, sx = fso.dense.quantize_activation(x)
 
-r1 = fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf")
-r2 = fso.dense.linear(xq, dw, x_scale=sx, bias=bias, activation="gelu_erf")
-assert torch.equal(y1, r1) and torch.equal(y2, r2)
+    g = torch.cuda.CUDAGraph()
+    s = torch.cuda.Stream(device=dev)
+    s.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(s):
+        with torch.cuda.graph(g, stream=s):
+            y1 = fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf")
+            y2 = fso.dense.linear(xq, dw, x_scale=sx, bias=bias, activation="gelu_erf")
+            if sm in (10, 12):
+                gq, gs = fso.dense.linear_quantized(x, dw, bias=bias, activation="gelu_erf")
+        y1.fill_(float("nan"))
+        y2.fill_(float("nan"))
+        if sm in (10, 12):
+            gq.view(torch.uint8).fill_(0x7F)
+            gs.fill_(0x5A5A5A5A)
+        g.replay()
+        s.synchronize()
+    torch.cuda.current_stream(dev).wait_stream(s)
 
-# Mutate inputs in-place and replay.
-x.copy_(torch.randn_like(x) * 0.5 + 0.1)
-xq_n, sx_n = fso.dense.quantize_activation(x)
-xq.copy_(xq_n)
-sx.copy_(sx_n)
-with torch.cuda.stream(s):
-    g.replay()
-    s.synchronize()
-r1_new = fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf")
-r2_new = fso.dense.linear(xq, dw, x_scale=sx, bias=bias, activation="gelu_erf")
-assert torch.equal(y1, r1_new) and torch.equal(y2, r2_new)
+    r1 = fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf")
+    r2 = fso.dense.linear(xq, dw, x_scale=sx, bias=bias, activation="gelu_erf")
+    assert torch.equal(y1.view(torch.uint16), r1.view(torch.uint16)), f"cap y1 mismatch ({{m}},{{n}},{{k}})"
+    assert torch.equal(y2.view(torch.uint16), r2.view(torch.uint16)), f"cap y2 mismatch ({{m}},{{n}},{{k}})"
+    if sm in (10, 12):
+        rq, rs = fso.dense.linear_quantized(x, dw, bias=bias, activation="gelu_erf")
+        assert torch.equal(gq.view(torch.uint8), rq.view(torch.uint8)), f"cap gq mismatch ({{m}},{{n}},{{k}})"
+        assert torch.equal(gs, rs), f"cap gs mismatch ({{m}},{{n}},{{k}})"
+
+    # Snapshot pre-mutation outputs, then mutate x, bias, AND residual in-place to OOD values.
+    pre_y1 = y1.clone()
+    pre_y2 = y2.clone()
+    pre_gq = gq.clone() if sm in (10, 12) else None
+
+    x.copy_((torch.randn_like(x) * 37.5 - 12.25).bfloat16())
+    bias.copy_((torch.randn_like(bias) * 19.0 + 3.0).bfloat16())
+    res.copy_((torch.randn_like(res) * 23.0 - 7.0).bfloat16())
+    xq_n, sx_n = fso.dense.quantize_activation(x)
+    xq.copy_(xq_n)
+    sx.copy_(sx_n)
+
+    with torch.cuda.stream(s):
+        g.replay()
+        s.synchronize()
+    torch.cuda.current_stream(dev).wait_stream(s)
+
+    r1_new = fso.dense.linear(x, dw, bias=bias, residual=res, activation="gelu_erf")
+    r2_new = fso.dense.linear(xq, dw, x_scale=sx, bias=bias, activation="gelu_erf")
+    assert not torch.equal(pre_y1.view(torch.uint16), y1.view(torch.uint16)), f"stale y1 ({{m}},{{n}},{{k}})"
+    assert not torch.equal(pre_y2.view(torch.uint16), y2.view(torch.uint16)), f"stale y2 ({{m}},{{n}},{{k}})"
+    assert torch.isfinite(y1.float()).all() and torch.isfinite(y2.float()).all()
+    assert torch.equal(y1.view(torch.uint16), r1_new.view(torch.uint16)), f"ood replay y1 mismatch ({{m}},{{n}},{{k}})"
+    assert torch.equal(y2.view(torch.uint16), r2_new.view(torch.uint16)), f"ood replay y2 mismatch ({{m}},{{n}},{{k}})"
+    if sm in (10, 12):
+        rq_new, rs_new = fso.dense.linear_quantized(x, dw, bias=bias, activation="gelu_erf")
+        assert not torch.equal(pre_gq.view(torch.uint8), gq.view(torch.uint8)), f"stale gq ({{m}},{{n}},{{k}})"
+        assert torch.isfinite(gq.float()).all()
+        assert torch.equal(gq.view(torch.uint8), rq_new.view(torch.uint8)), f"ood replay gq mismatch ({{m}},{{n}},{{k}})"
+        assert torch.equal(gs, rs_new), f"ood replay gs mismatch ({{m}},{{n}},{{k}})"
+
+    del g, dw, x, w, bias, res, xq, sx, y1, y2, pre_y1, pre_y2, r1, r2, r1_new, r2_new
+    if sm in (10, 12):
+        del gq, gs, pre_gq, rq, rs, rq_new, rs_new
+    torch.cuda.empty_cache()
+
 assert "cutlass" not in sys.modules
 print("DENSE_CUDAGRAPH_OK")
 """
@@ -257,9 +393,128 @@ print("DENSE_CUDAGRAPH_OK")
     py_dir = str(_REPO_ROOT / "python")
     if py_dir not in pp.split(os.pathsep):
         env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{pp}" if pp else py_dir
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, f"Dense CUDA graph child failed:\n{proc.stdout}\n{proc.stderr}"
     assert "DENSE_CUDAGRAPH_OK" in proc.stdout
+
+
+@pytest.mark.sm90
+@pytest.mark.sm100
+@pytest.mark.sm120
+def test_dense_k0_and_sm100_linear_fp8_misaligned_residual() -> None:
+    """Regression tests for K==0 across dense entrypoints and SM100 linear_fp8 misaligned residual guard."""
+    ops = torch.ops.fish_scales_ops
+    dev = torch.device("cuda:0")
+    sm = arch_utils.current_sm_major()
+    m, n = 8, 128
+
+    def _poison_allocator() -> None:
+        p_bf = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=dev)
+        p_u8 = torch.full((m, n), 0x7F, dtype=torch.uint8, device=dev)
+        p_i32 = torch.full((((m + 127) // 128) * 128 * (n // 128),), 0x5A5A5A5A, dtype=torch.int32, device=dev)
+        del p_bf, p_u8, p_i32
+
+    # 1. linear_bf16(K=0) must return exact zeros across every architecture.
+    _poison_allocator()
+    y_bf0 = ops.linear_bf16(
+        torch.empty((m, 0), dtype=torch.bfloat16, device=dev),
+        torch.empty((n, 0), dtype=torch.bfloat16, device=dev),
+    )
+    assert y_bf0.shape == (m, n) and y_bf0.dtype == torch.bfloat16
+    assert_bit_exact(y_bf0, torch.zeros((m, n), dtype=torch.bfloat16, device=dev), msg="linear_bf16 K=0")
+
+    # 2. K == 0 on linear_fp8 & Blackwell MXFP8 entrypoints must either return exact zeros
+    #    or raise an explicit RuntimeError (NEVER crash with TVM-FFI ValueError or uninitialized NaNs).
+    k0_cases: list[tuple[str, object, tuple[int, int]]] = [
+        (
+            "linear_fp8(K=0)",
+            lambda: ops.linear_fp8(
+                torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((m, 0), dtype=torch.float32, device=dev),
+                torch.empty((1, 0), dtype=torch.float32, device=dev),
+            ),
+            (m, n),
+        ),
+    ]
+    if sm in (10, 12):
+        s_rows = ((m + 3) & ~3) if sm == 12 else (((m + 127) // 128) * 128)
+        k0_cases.extend(
+            [
+                (
+                    "linear_mxfp8_raw(K=0)",
+                    lambda: ops.linear_mxfp8_raw(
+                        torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=dev),
+                        torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=dev),
+                        torch.empty((s_rows, 0), dtype=torch.int32, device=dev),
+                        torch.empty((n, 0), dtype=torch.int32, device=dev),
+                    ),
+                    (m, n),
+                ),
+                (
+                    "linear_mxfp8_bf16x(K=0)",
+                    lambda: ops.linear_mxfp8_bf16x(
+                        torch.empty((m, 0), dtype=torch.bfloat16, device=dev),
+                        torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=dev),
+                        torch.empty((n, 0), dtype=torch.int32, device=dev),
+                    ),
+                    (m, n),
+                ),
+                (
+                    "linear_mxfp8_quantized_raw(K=0)",
+                    lambda: ops.linear_mxfp8_quantized_raw(
+                        torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=dev),
+                        torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=dev),
+                        torch.empty((s_rows, 0), dtype=torch.int32, device=dev),
+                        torch.empty((n, 0), dtype=torch.int32, device=dev),
+                    ),
+                    (m, n),
+                ),
+            ]
+        )
+
+    for label, fn, exp_shape in k0_cases:
+        _poison_allocator()
+        try:
+            res = fn()
+            torch.cuda.synchronize(dev)
+        except RuntimeError as exc:
+            assert "K" in str(exc) or "k" in str(exc).lower() or "empty" in str(exc).lower(), (
+                f"{label}: unexpected RuntimeError message: {exc}"
+            )
+            continue
+        except ValueError as exc:
+            raise AssertionError(f"{label} crashed with TVM-FFI/stride ValueError instead of clean K=0 handling: {exc}") from exc
+
+        if isinstance(res, tuple):
+            q_out, s_out = res
+            assert tuple(q_out.shape) == exp_shape and q_out.dtype == torch.float8_e4m3fn, f"{label}: bad q shape/dtype"
+            q_exp, s_exp = fso.dense.quantize_activation(torch.zeros(exp_shape, dtype=torch.bfloat16, device=dev))
+            assert_bit_exact(q_out.view(torch.uint8), q_exp.view(torch.uint8), msg=f"{label} q_out")
+            assert_bit_exact(s_out, s_exp, check_stride=True, msg=f"{label} s_out")
+        else:
+            assert tuple(res.shape) == exp_shape and res.dtype == torch.bfloat16, f"{label}: bad shape/dtype"
+            assert_bit_exact(res, torch.zeros(exp_shape, dtype=torch.bfloat16, device=dev), msg=label)
+
+    # 3. SM100 linear_fp8 misaligned residual (ptr % 16 != 0) must raise NotImplementedError, NOT cudaErrorMisalignedAddress.
+    if sm == 10:
+        m_a, n_a, k_a = 256, 256, 256
+        inp = make_dense_inputs(m_a, n_a, k_a, device=dev, seed=8123, mode="normal", with_epilogue=True)
+        xq, sx = ops.quantize_1x128(inp.x, True)
+        wq, sw = ops.quantize_128x128(inp.w, True)
+        r_buf = torch.empty(m_a * n_a + 4, dtype=torch.bfloat16, device=dev)
+        r_odd = r_buf[1 : 1 + m_a * n_a].view(m_a, n_a)
+        r_odd.copy_(inp.residual)
+        assert r_odd.is_contiguous() and (r_odd.data_ptr() % 16) != 0
+
+        with pytest.raises(NotImplementedError, match="16-byte aligned"):
+            ops.linear_fp8(xq, wq, sx, sw, inp.bias, r_odd, 1)
+
+        # Verify CUDA context remains clean and unpoisoned after refusal.
+        y_ok = ops.linear_fp8(xq, wq, sx, sw, inp.bias, inp.residual, 1)
+        torch.cuda.synchronize(dev)
+        ref_ok = ref_dense_linear(inp.x, inp.w, bias=inp.bias, residual=inp.residual, activation="gelu_erf")
+        assert_close(y_ok, ref_ok, dtype="fp8", min_cos=0.985, msg="sm100 linear_fp8 after misaligned refusal")
 
 
 @pytest.mark.ref_030

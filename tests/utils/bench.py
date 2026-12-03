@@ -30,7 +30,7 @@ from typing import Any, Callable, Sequence
 
 import torch
 
-from .check import cosine_sim
+from .check import cosine_sim, rel_l2
 
 MIB = 1024 * 1024
 
@@ -476,8 +476,16 @@ def _tensors_bit_equal(a: Any, b: Any) -> bool:
     return all(_tensors_bit_equal(x, y) for x, y in zip(ta, tb))
 
 
-def _verify_mutation_replay(pre_out: Any, post_out: Any, eager_out: Any) -> tuple[bool, str | None]:
-    if _tensors_bit_equal(pre_out, post_out):
+def _verify_mutation_replay(
+    pre_out: Any,
+    post_out: Any,
+    eager_out: Any,
+    *,
+    require_changed: bool = True,
+) -> tuple[bool, str | None]:
+    if require_changed and _tensors_bit_equal(pre_out, post_out):
+        return False, "replay output unchanged after in-place input mutation (stale capture)"
+    if not _tensors_bit_equal(pre_out, eager_out) and _tensors_bit_equal(pre_out, post_out):
         return False, "replay output unchanged after in-place input mutation (stale capture)"
     ta = post_out if isinstance(post_out, (tuple, list)) else (post_out,)
     tb = eager_out if isinstance(eager_out, (tuple, list)) else (eager_out,)
@@ -495,9 +503,44 @@ def _verify_mutation_replay(pre_out: Any, post_out: Any, eager_out: Any) -> tupl
             continue
         if not a.is_floating_point() or a.dtype == torch.float8_e4m3fn:
             return False, f"out[{idx}] ({a.dtype}) not bit-exact between replay and eager"
+        rl2 = rel_l2(a, b)
         cos = cosine_sim(a, b)
-        if not math.isfinite(cos) or cos < 0.9999:
-            return False, f"out[{idx}] replay vs eager cos={cos:.6f} < 0.9999"
+        if not math.isfinite(rl2) or not math.isfinite(cos) or rl2 > 1e-3 or cos < 0.99999:
+            return (
+                False,
+                f"out[{idx}] replay vs eager rl2={rl2:.4e} (max 1e-3) cos={cos:.6f} (min 0.99999)",
+            )
+    return True, None
+
+
+def _verify_graph_mutation_replay(
+    g: torch.cuda.CUDAGraph,
+    s: torch.cuda.Stream,
+    outs_holder: list[Any],
+    fn_list: Sequence[Callable[[], Any]],
+    mutate_verify_fn: Callable[[], None],
+    *,
+    label: str = "",
+) -> tuple[bool, str | None]:
+    """Mutate inputs in-place, replay graph, and verify ALL rotation slots ``0..rotations-1``."""
+    pre_outs: list[Any] = [_clone_out(o) for o in outs_holder]
+    mutate_verify_fn()
+    g.replay()
+    s.synchronize()
+    post_outs: list[Any] = [_clone_out(o) for o in outs_holder]
+    prefix = f"{label} " if label else ""
+    for slot_idx, fn_i in enumerate(fn_list):
+        pre_o = pre_outs[slot_idx]
+        post_o = post_outs[slot_idx]
+        pre_outs[slot_idx] = None
+        post_outs[slot_idx] = None
+        eager_o = fn_i()
+        s.synchronize()
+        ok, err = _verify_mutation_replay(
+            pre_o, post_o, eager_o, require_changed=(slot_idx == 0)
+        )
+        if not ok:
+            return False, f"{prefix}slot[{slot_idx}/{len(fn_list)}]: {err}"
     return True, None
 
 
@@ -581,14 +624,9 @@ def time_cudagraph(
                 telemetry = sampler.stop()
 
         if mutate_verify_fn is not None:
-            pre_out0 = _clone_out(outs_holder[0])
-            mutate_verify_fn()
-            g.replay()
-            s.synchronize()
-            post_out0 = _clone_out(outs_holder[0])
-            eager_out0 = fn_list[0]()
-            s.synchronize()
-            replay_ok, replay_error = _verify_mutation_replay(pre_out0, post_out0, eager_out0)
+            replay_ok, replay_error = _verify_graph_mutation_replay(
+                g, s, outs_holder, fn_list, mutate_verify_fn
+            )
             if not replay_ok:
                 raise AssertionError(f"CUDA Graph replay verification failed: {replay_error}")
 
@@ -782,6 +820,9 @@ def bench_abba(
     warmup_graph: int = 3,
     iters: int = 50,
     rounds: int = 4,
+    mutate_verify_fn: Callable[[], None] | None = None,
+    mutate_verify_fn_a: Callable[[], None] | None = None,
+    mutate_verify_fn_b: Callable[[], None] | None = None,
     cold_bytes: int = 0,
     l2_bytes: int = 0,
     device=None,
@@ -795,6 +836,12 @@ def bench_abba(
 
     us_a: list[float] = []
     us_b: list[float] = []
+    outs_a: list[Any] = []
+    outs_b: list[Any] = []
+    replay_ok_a: bool | None = None
+    replay_err_a: str | None = None
+    replay_ok_b: bool | None = None
+    replay_err_b: str | None = None
     telemetry = TelemetrySummary()
 
     with torch.cuda.stream(s):
@@ -807,10 +854,10 @@ def bench_abba(
 
         ga = torch.cuda.CUDAGraph()
         with torch.cuda.graph(ga, stream=s):
-            _ = [f() for f in list_a]
+            outs_a = [f() for f in list_a]
         gb = torch.cuda.CUDAGraph()
         with torch.cuda.graph(gb, stream=s):
-            _ = [f() for f in list_b]
+            outs_b = [f() for f in list_b]
         s.synchronize()
 
         for _ in range(warmup_graph):
@@ -839,6 +886,21 @@ def bench_abba(
         finally:
             telemetry = sampler.stop()
 
+        mut_a = mutate_verify_fn_a if mutate_verify_fn_a is not None else mutate_verify_fn
+        mut_b = mutate_verify_fn_b if mutate_verify_fn_b is not None else mutate_verify_fn
+        if mut_a is not None:
+            replay_ok_a, replay_err_a = _verify_graph_mutation_replay(
+                ga, s, outs_a, list_a, mut_a, label="arm A"
+            )
+            if not replay_ok_a:
+                raise AssertionError(f"CUDA Graph replay verification failed: {replay_err_a}")
+        if mut_b is not None:
+            replay_ok_b, replay_err_b = _verify_graph_mutation_replay(
+                gb, s, outs_b, list_b, mut_b, label="arm B"
+            )
+            if not replay_ok_b:
+                raise AssertionError(f"CUDA Graph replay verification failed: {replay_err_b}")
+
     torch.cuda.current_stream(dev).wait_stream(s)
     l2_hot = bool(l2_bytes > 0 and cold_bytes < 2 * l2_bytes)
     res_a = TimingResult(
@@ -849,6 +911,8 @@ def bench_abba(
         l2_bytes=int(l2_bytes),
         l2_hot=l2_hot,
         telemetry=telemetry,
+        replay_ok=replay_ok_a,
+        replay_error=replay_err_a,
     )
     res_b = TimingResult(
         us=round(float(statistics.median(us_b)), 4),
@@ -858,6 +922,8 @@ def bench_abba(
         l2_bytes=int(l2_bytes),
         l2_hot=l2_hot,
         telemetry=telemetry,
+        replay_ok=replay_ok_b,
+        replay_error=replay_err_b,
     )
     return res_a, res_b
 

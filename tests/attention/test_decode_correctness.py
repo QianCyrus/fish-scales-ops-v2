@@ -104,9 +104,9 @@ def test_decode_gqa_gt_16_sm120() -> None:
 
 @pytest.mark.sm120
 def test_decode_unaligned_qscales_and_scale0_sm120() -> None:
-    """Verify byte-unaligned q_scales (data_ptr%4==1) and softmax_scale=0.0 uniform attention on D=128/256."""
+    """Verify byte-unaligned q_scales (data_ptr%4==1) and REAL softmax_scale=0.0 across D={32,64,128,256}."""
     dev = torch.device("cuda:0")
-    for d in (128, 256):
+    for d in (32, 64, 128, 256):
         inp = make_decode_paged_inputs(
             2, 16, 2, d, 32, [65, 130], device=dev, seed=3700 + d, poison_tail_nan=False, ood=True
         )
@@ -130,15 +130,88 @@ def test_decode_unaligned_qscales_and_scale0_sm120() -> None:
             else:
                 assert_close(o_un, o_al, dtype="bf16", min_cos=0.9999, msg=f"unaligned q_scales split=4 d={d}")
 
-            # Near-uniform small positive softmax_scale must remain strictly finite and match uniform V average.
+            # REAL softmax_scale=0.0 must remain strictly finite and match uniform mean of V.
             o_s0 = dec_bk.mxfp8_decode_paged_fwd(
                 inp.q_fp8, inp.q_scales, inp.k_pool, inp.k_chan_scale, inp.v_pool, inp.v_chan_scale,
-                inp.block_table, inp.seq_lens, softmax_scale=1e-6, kv_split_k=sp,
+                inp.block_table, inp.seq_lens, softmax_scale=0.0, kv_split_k=sp,
             )
+            assert bool(torch.isfinite(o_s0.float()).all().item()), f"decode scale=0.0 non-finite d={d} sp={sp}"
             ref_s0 = ref_attention_decode(
-                inp.q_bf16, inp.k_bf16, inp.v_bf16, [65, 130], softmax_scale=1e-6, use_fp64=True
+                inp.q_bf16, inp.k_bf16, inp.v_bf16, [65, 130], softmax_scale=0.0, use_fp64=True
             )
-            assert_close(o_s0, ref_s0, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.14, msg=f"scale=1e-6 d={d} sp={sp}")
+            assert_close(o_s0, ref_s0, dtype="mxfp8", min_cos=0.985, max_rel_l2=0.16, msg=f"scale=0.0 d={d} sp={sp}")
+
+        # Split-K silent-drop regression: seq_len=1, sp=4, softmax_scale=0.0 MUST NOT erase valid token to zero.
+        inp1 = make_decode_paged_inputs(
+            1, 16, 2, d, 32, [1], device=dev, seed=3750 + d, poison_tail_nan=False, ood=False
+        )
+        o_seq1 = dec_bk.mxfp8_decode_paged_fwd(
+            inp1.q_fp8, inp1.q_scales, inp1.k_pool, inp1.k_chan_scale, inp1.v_pool, inp1.v_chan_scale,
+            inp1.block_table, inp1.seq_lens, softmax_scale=0.0, kv_split_k=4,
+        )
+        assert bool(torch.isfinite(o_seq1.float()).all().item()), f"decode scale=0.0 seq=1 sp=4 non-finite d={d}"
+        assert not bool((o_seq1 == 0).all().item()), f"decode scale=0.0 seq=1 sp=4 silent all-zero drop d={d}"
+        ref_seq1 = ref_attention_decode(
+            inp1.q_bf16, inp1.k_bf16, inp1.v_bf16, [1], softmax_scale=0.0, use_fp64=True
+        )
+        assert_close(o_seq1, ref_seq1, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.14, msg=f"scale=0.0 seq=1 sp=4 d={d}")
+
+
+@pytest.mark.sm120
+def test_decode_0x7f_vtail_poison_sm120() -> None:
+    """Regression test: 0x7F (FP8 NaN) in unused paged KV-cache V tail slots at normal softmax_scale=1/sqrt(D)."""
+    dev = torch.device("cuda:0")
+    for d in (32, 64, 128, 256):
+        inp = make_decode_paged_inputs(
+            2, 16, 2, d, 32, [65, 0], device=dev, seed=3800 + d, shuffle_pages=True, poison_tail_nan=True, ood=False
+        )
+        scale = 1.0 / math.sqrt(d)
+        ref64 = ref_attention_decode(
+            inp.q_bf16, inp.k_bf16, inp.v_bf16, [65, 0], softmax_scale=scale, use_fp64=True
+        )
+        for sp in (1, 4):
+            out = dec_bk.mxfp8_decode_paged_fwd(
+                inp.q_fp8, inp.q_scales, inp.k_pool, inp.k_chan_scale, inp.v_pool, inp.v_chan_scale,
+                inp.block_table, inp.seq_lens, softmax_scale=scale, kv_split_k=sp,
+            )
+            assert bool(torch.isfinite(out.float()).all().item()), (
+                f"decode 0x7F V-tail poison produced NaN/Inf d={d} sp={sp}"
+            )
+            assert_bit_exact(out[1], torch.zeros_like(out[1]), msg=f"0x7F V-tail seq_len=0 not zero d={d} sp={sp}")
+            assert_close(
+                out[0:1], ref64[0:1], dtype="mxfp8", min_cos=0.985, max_rel_l2=0.16,
+                msg=f"decode 0x7F V-tail poison d={d} sp={sp}",
+            )
+
+
+@pytest.mark.sm120
+def test_decode_r2c1_huge_logit_sm120() -> None:
+    """R2-C1 regression: FP8-exact huge logits (~1.3e8) must not suffer 99.3% FP32 m_bias cancellation collapse."""
+    dev = torch.device("cuda:0")
+    for d, q_val, k_val in ((64, 4096.0, 4096.0), (128, 4096.0, 3072.0), (256, 4096.0, 2048.0)):
+        gen = torch.Generator(device="cpu").manual_seed(3900 + d)
+        q_big = torch.full((1, 8, d), q_val, dtype=torch.bfloat16, device=dev)
+        k_big = torch.full((1, 64, 2, d), k_val, dtype=torch.bfloat16, device=dev)
+        v_big = (torch.randn((1, 64, 2, d), generator=gen, dtype=torch.float32) * 1.0).to(torch.bfloat16).to(dev)
+        scale = 1.0 / math.sqrt(d)
+
+        qf, qs = dec_bk.quantize_q_grouped(q_big, 2)
+        kc, kcs, vc, vcs = dec_bk.quantize_kv_to_paged(k_big, v_big, 32)
+        kp = kc.reshape(2, 32, 2, d).contiguous()
+        vp = vc.reshape(2, d, 2, 32).contiguous()
+        bt = torch.arange(2, dtype=torch.int32, device=dev).unsqueeze(0)
+        sl = torch.tensor([64], dtype=torch.int32, device=dev)
+        ref64 = ref_attention_decode(q_big, k_big, v_big, [64], softmax_scale=scale, use_fp64=True)
+
+        for sp in (1, 4):
+            out = dec_bk.mxfp8_decode_paged_fwd(
+                qf, qs, kp, kcs, vp, vcs, bt, sl, softmax_scale=scale, kv_split_k=sp
+            )
+            assert bool(torch.isfinite(out.float()).all().item()), f"decode R2-C1 non-finite d={d} sp={sp}"
+            assert_close(
+                out, ref64, dtype="mxfp8", min_cos=0.99, max_rel_l2=0.08,
+                msg=f"decode R2-C1 huge-logit d={d} sp={sp}",
+            )
 
 
 @pytest.mark.sm120

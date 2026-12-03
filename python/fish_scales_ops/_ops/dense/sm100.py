@@ -11,12 +11,35 @@ from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.loader import get_kernel, get_tuning_table
 from .._align import require_bf16_vector_aligned
 from .._quant_ops import (
+    quantize_1x32_packed,
     quantize_1x128_packed,
     quantize_128x128,
     repack_fp8_act_scales,
     repack_fp8_wgt_scales,
 )
 from .base import DenseBase, dense_pdl_flag, raw_flat_i32
+
+
+def _zero_k_dense_bf16(
+    M: int,
+    N: int,
+    dev: torch.device,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    act_code: int,
+) -> torch.Tensor:
+    """Exact zero-GEMM result for K == 0 with optional bias / erf-GELU / residual."""
+    if bias is None and residual is None:
+        return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+    with device_guard(dev):
+        acc = torch.zeros((M, N), dtype=torch.float32, device=dev)
+        if bias is not None:
+            acc = acc + bias.to(torch.float32)
+        if act_code == 1:
+            acc = torch.nn.functional.gelu(acc, approximate="none")
+        if residual is not None:
+            acc = acc + residual.to(torch.float32)
+        return acc.to(torch.bfloat16)
 
 
 def _sm100_clc_clusters(M: int, N: int, tm: int, tn: int, cm: int, cn: int, sw: int) -> int:
@@ -155,6 +178,15 @@ def _sm100_pick_dense_kernel(
 class DenseSM100(DenseBase):
     """Blackwell datacenter (sm_100f / sm_103a) dense MXFP8 / BSFP8 GEMM launcher."""
 
+    def _require_residual_aligned16(
+        self, op: str, residual: Optional[torch.Tensor], M: int, N: int
+    ) -> None:
+        if residual is not None and (residual.data_ptr() % 16 != 0 or (M > 1 and (N * 2) % 16 != 0)):
+            raise NotImplementedError(
+                f"{op} ({self.ctx.arch_label}): residual rows must be 16-byte aligned "
+                f"(got ptr%16={residual.data_ptr() % 16})"
+            )
+
     def _launch_dense_mxfp8(
         self,
         x_fp8: torch.Tensor,
@@ -170,6 +202,7 @@ class DenseSM100(DenseBase):
         N: int,
         K: int,
     ) -> torch.Tensor:
+        self._require_residual_aligned16("fish_scales_ops::linear_mxfp8_raw", residual, M, N)
         dev = x_fp8.device
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         has_epi = (has_bias != 0) or (has_res != 0) or (act_code != 0)
@@ -251,13 +284,11 @@ class DenseSM100(DenseBase):
     ) -> torch.Tensor:
         op = "fish_scales_ops::linear_mxfp8_raw"
         dev = x_fp8.device
-        if residual is not None and (residual.data_ptr() % 16 != 0 or (M > 1 and (N * 2) % 16 != 0)):
-            raise NotImplementedError(
-                f"{op} ({self.ctx.arch_label}): residual rows must be 16-byte aligned "
-                f"(got ptr%16={residual.data_ptr() % 16})"
-            )
+        self._require_residual_aligned16(op, residual, M, N)
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
         return self._launch_dense_mxfp8(
@@ -277,6 +308,16 @@ class DenseSM100(DenseBase):
         N: int,
         K: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        dev = x_fp8.device
+        if M == 0 or N == 0:
+            m_pad = ((M + 127) // 128) * 128
+            return (
+                torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((m_pad * (N >> 7),), dtype=torch.int32, device=dev),
+            )
+        if K == 0:
+            y_bf16 = _zero_k_dense_bf16(M, N, dev, bias, None, act_code)
+            return quantize_1x32_packed(y_bf16, True)
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
         return self._launch_dense_mxfp8_qout(
@@ -304,12 +345,13 @@ class DenseSM100(DenseBase):
             raise RuntimeError(f"{op}: all tensors must be on {dev}")
         if N % 16 != 0:
             raise RuntimeError(f"{op}: N must be a multiple of 16 on sm_100/sm_103, got N={N}")
+        self._require_residual_aligned16(op, residual, M, N)
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         if sx.dtype == torch.float32:
             if int(sx.shape[1]) != K // 128:
                 raise RuntimeError(f"sx.size(1) must be K/128; got {int(sx.shape[1])} for K={K}")
-            sx_use = repack_fp8_act_scales(sx, check=False)
+            sx_use = None if K == 0 else repack_fp8_act_scales(sx, check=False)
         elif sx.dtype == torch.int32:
             sx_use = sx
         else:
@@ -320,7 +362,7 @@ class DenseSM100(DenseBase):
         if sw.dtype == torch.float32:
             if int(sw.shape[1]) != K // 128:
                 raise RuntimeError(f"sw.size(1) must be K/128; got {int(sw.shape[1])} for K={K}")
-            sw_use = repack_fp8_wgt_scales(sw, check=False)
+            sw_use = None if K == 0 else repack_fp8_wgt_scales(sw, check=False)
         elif sw.dtype == torch.int32:
             sw_use = sw
         else:
@@ -328,6 +370,8 @@ class DenseSM100(DenseBase):
                 "sm_100/sm_103 FP8 weight scales must be FP32 (quantize_128x128_fp8) or int32 "
                 "(repack_fp8_wgt_scales)"
             )
+        if K == 0:
+            return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         return self._launch_dense_mxfp8(
             x_fp8, w_fp8, sx_use, sw_use, bias, residual, has_bias, has_res, act_code, M, N, K
         )
