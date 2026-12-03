@@ -8,6 +8,7 @@ import torch
 
 from .._core.config import get_config, log_stderr
 from .._core.device_ctx import current_device_ctx, device_guard, get_device_ctx
+from .._core.fast_divmod import fast_divmod_u32_params
 from .._core.loader import get_kernel, get_tuning_table
 from .._core.routing import resolve_force_and_bi
 from ._align import (
@@ -46,13 +47,24 @@ def _ceil_div(a: int, b: int) -> int:
 def _require_sm120(op: str, device: torch.device):
     ctx = get_device_ctx(device)
     if ctx.sm_major != 12:
-        raise NotImplementedError(f"{op}: fso_v2 targets sm_120/sm_121 only, got {ctx.arch_label}")
+        raise NotImplementedError(f"{op}: requires sm_120/sm_121, got {ctx.arch_label}")
     return ctx
 
 
-def _moe_pdl_flag() -> int:
+def _require_glue_arch(op: str, device: torch.device):
+    ctx = get_device_ctx(device)
+    if ctx.sm_major not in (9, 12):
+        raise NotImplementedError(f"{op}: requires sm_90 or sm_120/sm_121, got {ctx.arch_label}")
+    return ctx
+
+
+def _arch_sfx(sm_major: int) -> str:
+    return "sm90" if sm_major == 9 else "sm120"
+
+
+def _moe_pdl_flag(arch_major: int | None = None) -> int:
     cfg = get_config()
-    m_cfg = get_tuning_table()["families"]["moe_grouped"]
+    m_cfg = get_tuning_table(arch_major)["families"]["moe_grouped"]
     return 1 if (cfg.pdl_enabled and int(m_cfg.get("pdl_enabled", 1)) != 0) else 0
 
 
@@ -225,7 +237,7 @@ def moe_topk_from_logits(
         raise RuntimeError("logits must have a contiguous expert dimension")
     if logits.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise RuntimeError("logits must be bf16, fp16 or fp32")
-    ctx = _require_sm120("fish_scales_ops::moe_topk_from_logits", logits.device)
+    ctx = _require_glue_arch("fish_scales_ops::moe_topk_from_logits", logits.device)
 
     M = int(logits.shape[0])
     width = int(logits.shape[1])
@@ -273,11 +285,18 @@ def moe_topk_from_logits(
     ctas_needed = _ceil_div(M, 4)
     grid_cap = max(1, ctx.sm_count) * 24
     grid_x = min(ctas_needed, grid_cap)
-    pdl = _moe_pdl_flag()
+    pdl = _moe_pdl_flag(ctx.sm_major)
+    sfx = _arch_sfx(ctx.sm_major)
+    if ctx.sm_major == 9 and E <= 128:
+        reg_sfx = "_reg128"
+    elif ctx.sm_major == 9 and E <= 256:
+        reg_sfx = "_reg256"
+    else:
+        reg_sfx = ""
 
     with device_guard(dev):
         if logits.dtype == torch.float32:
-            _cached_kernel("moe_topk_from_logits_f32_sm120")(
+            _cached_kernel(f"moe_topk_from_logits_f32{reg_sfx}_{sfx}")(
                 logits,
                 nv_arg,
                 em_arg,
@@ -295,7 +314,7 @@ def moe_topk_from_logits(
                 pdl,
             )
         else:
-            _cached_kernel("moe_topk_from_logits_u16_sm120")(
+            _cached_kernel(f"moe_topk_from_logits_u16{reg_sfx}_{sfx}")(
                 logits.view(torch.uint16),
                 nv_arg,
                 em_arg,
@@ -334,7 +353,7 @@ def moe_build_routing(
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
     if m_cap < 1 or m_cap % 4 != 0:
         raise RuntimeError("m_cap must be a positive multiple of 4")
-    _require_sm120("fish_scales_ops::moe_build_routing", topk_ids.device)
+    ctx = _require_glue_arch("fish_scales_ops::moe_build_routing", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -372,13 +391,14 @@ def moe_build_routing(
     dummy_f32 = masked_m.view(torch.float32)
     tw_arg = topk_w.reshape(-1) if want_w else dummy_f32
     wos_arg = weight_of_slot if want_w else dummy_f32
-    pdl = _moe_pdl_flag()
+    pdl = _moe_pdl_flag(ctx.sm_major)
+    sfx = _arch_sfx(ctx.sm_major)
 
     with device_guard(dev):
         if _moe_multi_routing_enabled() and n_pairs >= _ROUTING_MULTI_MIN_PAIRS:
             g_scratch = torch.zeros((num_groups + 1,), dtype=torch.int32, device=dev)
             blocks = max(1, min(_ROUTING_MULTI_MAX_CTAS, _ceil_div(n_pairs, _ROUTING_MULTI_PAIRS_PER_CTA)))
-            _cached_kernel("moe_build_routing_multi_sm120")(
+            _cached_kernel(f"moe_build_routing_multi_{sfx}")(
                 ids_arg,
                 masked_m,
                 row_map,
@@ -400,7 +420,7 @@ def moe_build_routing(
                 pdl,
             )
         else:
-            _cached_kernel("moe_build_routing_sm120")(
+            _cached_kernel(f"moe_build_routing_{sfx}")(
                 ids_arg,
                 masked_m,
                 row_map,
@@ -633,7 +653,7 @@ def moe_build_sorted(
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
     if block_m < 1 or (block_m & (block_m - 1)) != 0:
         raise RuntimeError("block_m must be a positive power of 2 (bitwise-ceil padding)")
-    _require_sm120("fish_scales_ops::moe_build_sorted", topk_ids.device)
+    ctx = _require_glue_arch("fish_scales_ops::moe_build_sorted", topk_ids.device)
 
     M = int(topk_ids.shape[0])
     topk = int(topk_ids.shape[1])
@@ -652,18 +672,52 @@ def moe_build_sorted(
 
     ids_arg = topk_ids.reshape(-1) if R > 0 else num_padded_dev
     fts_arg = flat_to_sorted if R > 0 else num_padded_dev
+    pdl = _moe_pdl_flag(ctx.sm_major)
     with device_guard(dev):
-        _cached_kernel("moe_build_sorted_sm120")(
-            ids_arg,
-            sorted_expert_ids,
-            fts_arg,
-            num_padded_dev,
-            R,
-            int(num_groups),
-            bm,
-            p_max,
-            _moe_pdl_flag(),
-        )
+        if ctx.sm_major == 9:
+            E = int(num_groups)
+            if R <= 2048:
+                _cached_kernel("moe_build_sorted_sm90")(
+                    ids_arg,
+                    sorted_expert_ids,
+                    fts_arg,
+                    num_padded_dev,
+                    R,
+                    E,
+                    bm,
+                    p_max,
+                    pdl,
+                )
+            else:
+                max_warps_smem = max(1, (11520 - E) // (E + 1))
+                num_pair_warps = min(32, max(1, _ceil_div(R, 256)), max_warps_smem)
+                chunk = (_ceil_div(R, num_pair_warps) + 31) & ~31
+                num_blocks = p_max // bm
+                _cached_kernel("moe_build_sorted_private_sm90")(
+                    ids_arg,
+                    sorted_expert_ids,
+                    fts_arg,
+                    num_padded_dev,
+                    R,
+                    E,
+                    bm,
+                    num_blocks,
+                    num_pair_warps,
+                    chunk,
+                    pdl,
+                )
+        else:
+            _cached_kernel("moe_build_sorted_sm120")(
+                ids_arg,
+                sorted_expert_ids,
+                fts_arg,
+                num_padded_dev,
+                R,
+                int(num_groups),
+                bm,
+                p_max,
+                pdl,
+            )
     return sorted_expert_ids, flat_to_sorted, num_padded_dev
 
 
@@ -676,7 +730,7 @@ def _run_combine(
     out_opt: torch.Tensor | None,
     op_name: str,
 ) -> torch.Tensor:
-    ctx = _require_sm120(op_name, dn.device)
+    ctx = _require_glue_arch(op_name, dn.device)
     dev = dn.device
     if slot_of_flat.device != dev or topk_w.device != dev:
         raise RuntimeError(f"{op_name}: every tensor must be on {dev}")
@@ -730,6 +784,38 @@ def _run_combine(
         return out
 
     total_items = M * (H // 8)
+    pdl = _moe_pdl_flag(ctx.sm_major)
+
+    if ctx.sm_major == 9:
+        ctas = _ceil_div(total_items, 128)
+        wave = max(1, ctx.sm_count) * 8
+        grid_x = ctas if ctas <= wave * 16 else min(ctas, wave * 4)
+        hv_mul, hv_slo, hv_shi = fast_divmod_u32_params(H // 8)
+        dn_u32 = dn.view(-1).view(torch.uint32)
+        out_u32 = out.view(-1).view(torch.uint32)
+        bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
+        bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
+        with device_guard(dev):
+            _cached_kernel("moe_combine_sm90")(
+                dn_u32,
+                slot_of_flat.reshape(-1),
+                topk_w.reshape(-1),
+                out_u32,
+                bias_u32,
+                bscale_arg,
+                M,
+                topk,
+                H,
+                hv_mul,
+                hv_slo,
+                hv_shi,
+                1 if has_bias else 0,
+                1 if has_bias_scale else 0,
+                grid_x,
+                pdl,
+            )
+        return out
+
     ctas = _ceil_div(total_items, 128)
     grid_cap = max(1, ctx.sm_count) * 24
     grid_x = min(ctas, grid_cap)
@@ -753,7 +839,7 @@ def _run_combine(
             1 if has_bias else 0,
             1 if has_bias_scale else 0,
             grid_x,
-            _moe_pdl_flag(),
+            pdl,
         )
     return out
 

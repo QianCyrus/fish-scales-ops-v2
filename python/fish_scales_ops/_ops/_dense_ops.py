@@ -332,7 +332,11 @@ def mxfp8_dense_route_sm120(M: int, N: int, K: int) -> list[int]:
 
 
 def jit_compiler_sm90() -> str:
-    raise RuntimeError("sm_90 JIT compiler is not built in fso_v2 (Phase 1 targets sm_120/sm_121 AOT only)")
+    from .._core.loader import has_aot_library
+
+    if current_device_ctx().sm_major == 9 or has_aot_library(9):
+        return "CuTe-DSL AOT (sm_90a, TVM-FFI; zero runtime JIT)"
+    raise RuntimeError("sm_90 AOT kernel library is not built in this copy of fish_scales_ops")
 
 
 # =============================================================================

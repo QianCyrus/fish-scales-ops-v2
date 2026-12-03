@@ -1,11 +1,13 @@
-"""Lazy TVM-FFI AOT kernel loader.
+"""Lazy multi-arch TVM-FFI AOT kernel loader (sm_90a / sm_120a).
 
 Key invariants:
 - Never imported or executed during `import fish_scales_ops`.
 - Never imports `cutlass` at runtime (loads bundled libcute_dsl_runtime.so with
-  RTLD_GLOBAL, then calls tvm_ffi.load_module on libfso_kernels_sm120a.so).
+  RTLD_GLOBAL, then calls tvm_ffi.load_module on libfso_kernels_<arch>.so).
+- Automatically routes to the active GPU's isolated AOT .so by compute
+  capability (`sm_major`: 9 -> sm_90a, 12 -> sm_120a) or symbol suffix.
 - Safe to call directly inside first-call CUDA Graph capture with zero eager
-  warmup (verified in Phase 0 PoC 7).
+  warmup (verified in Phase 0 & H0 PoC 8).
 """
 from __future__ import annotations
 
@@ -16,25 +18,60 @@ from typing import Any, Callable, Optional
 
 _PKG_DIR = pathlib.Path(__file__).resolve().parent.parent
 _LIB_DIR = _PKG_DIR / "_lib"
-_REPO_TUNED = _PKG_DIR.parent.parent / "tuned" / "sm120a.json"
+_REPO_TUNED_DIR = _PKG_DIR.parent.parent / "tuned"
 
-_MODULE: Any = None
-_META: Optional[dict[str, Any]] = None
-_TUNING: Optional[dict[str, Any]] = None
+_ARCH_FILES: dict[int, dict[str, str]] = {
+    12: {
+        "so": "libfso_kernels_sm120a.so",
+        "meta": "kernels_meta.json",
+        "tuned_pkg": "tuned_sm120a.json",
+        "tuned_repo": "sm120a.json",
+        "build_flag": "--arch sm_120a",
+    },
+    9: {
+        "so": "libfso_kernels_sm90a.so",
+        "meta": "kernels_meta_sm90a.json",
+        "tuned_pkg": "tuned_sm90a.json",
+        "tuned_repo": "sm90a.json",
+        "build_flag": "--arch sm_90a",
+    },
+}
+
+_MODULES: dict[int, Any] = {}
+_METAS: dict[int, dict[str, Any]] = {}
+_TUNINGS: dict[int, dict[str, Any]] = {}
 _RT_HANDLE: Optional[ctypes.CDLL] = None
-_FN_CACHE: dict[str, Callable[..., Any]] = {}
+_FN_CACHE: dict[tuple[int, str], Callable[..., Any]] = {}
+
+
+def _resolve_arch_major(arch_major: Optional[int], name_hint: str = "") -> int:
+    if arch_major is not None:
+        return int(arch_major)
+    if name_hint.endswith("_sm90") or "_sm90_" in name_hint:
+        return 9
+    if name_hint.endswith("_sm120") or "_sm120_" in name_hint:
+        return 12
+    from .._arch import sm_major
+
+    maj = sm_major()
+    return maj if maj in _ARCH_FILES else 12
+
+
+def _arch_spec(arch_major: int) -> dict[str, str]:
+    spec = _ARCH_FILES.get(arch_major)
+    if spec is None:
+        raise NotImplementedError(f"fish_scales_ops: no AOT kernel library registered for sm_{arch_major}x")
+    return spec
 
 
 def _load_runtime_library() -> None:
     global _RT_HANDLE
     if _RT_HANDLE is not None:
         return
-    # Prefer bundled libcute_dsl_runtime.so next to libfso_kernels_sm120a.so
     cand = _LIB_DIR / "libcute_dsl_runtime.so"
     if cand.exists():
         _RT_HANDLE = ctypes.CDLL(str(cand), mode=ctypes.RTLD_GLOBAL)
         return
-    # Fallback: search standard loader paths without importing cutlass
     try:
         _RT_HANDLE = ctypes.CDLL("libcute_dsl_runtime.so", mode=ctypes.RTLD_GLOBAL)
     except OSError as exc:
@@ -44,59 +81,73 @@ def _load_runtime_library() -> None:
         ) from exc
 
 
-def get_kernels_meta() -> dict[str, Any]:
-    global _META
-    if _META is None:
-        meta_path = _LIB_DIR / "kernels_meta.json"
+def get_kernels_meta(arch_major: Optional[int] = None) -> dict[str, Any]:
+    maj = _resolve_arch_major(arch_major)
+    meta = _METAS.get(maj)
+    if meta is None:
+        spec = _arch_spec(maj)
+        meta_path = _LIB_DIR / spec["meta"]
         if not meta_path.exists():
             raise RuntimeError(
                 f"fish_scales_ops: AOT metadata {meta_path} is missing. "
-                "Run `CUDA_VISIBLE_DEVICES='' python3 build/aot_build.py` first."
+                f"Run `CUDA_VISIBLE_DEVICES='' python3 build/aot_build.py {spec['build_flag']}` first."
             )
-        _META = json.loads(meta_path.read_text(encoding="utf-8"))
-    return _META
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        _METAS[maj] = meta
+    return meta
 
 
-def get_tuning_table() -> dict[str, Any]:
-    global _TUNING
-    if _TUNING is None:
-        packaged = _LIB_DIR / "tuned_sm120a.json"
-        path = packaged if packaged.exists() else _REPO_TUNED
+def get_tuning_table(arch_major: Optional[int] = None) -> dict[str, Any]:
+    maj = _resolve_arch_major(arch_major)
+    tuning = _TUNINGS.get(maj)
+    if tuning is None:
+        spec = _arch_spec(maj)
+        packaged = _LIB_DIR / spec["tuned_pkg"]
+        repo_path = _REPO_TUNED_DIR / spec["tuned_repo"]
+        path = packaged if packaged.exists() else repo_path
         if not path.exists():
-            raise RuntimeError(f"fish_scales_ops: tuning table not found at {packaged} or {_REPO_TUNED}")
-        _TUNING = json.loads(path.read_text(encoding="utf-8"))
-    return _TUNING
+            raise RuntimeError(f"fish_scales_ops: tuning table not found at {packaged} or {repo_path}")
+        tuning = json.loads(path.read_text(encoding="utf-8"))
+        _TUNINGS[maj] = tuning
+    return tuning
 
 
-def _ensure_module() -> Any:
-    global _MODULE
-    if _MODULE is not None:
-        return _MODULE
-    so_path = _LIB_DIR / "libfso_kernels_sm120a.so"
+def _ensure_module(arch_major: int) -> Any:
+    mod = _MODULES.get(arch_major)
+    if mod is not None:
+        return mod
+    spec = _arch_spec(arch_major)
+    so_path = _LIB_DIR / spec["so"]
     if not so_path.exists():
         raise RuntimeError(
             f"fish_scales_ops: AOT kernel library {so_path} is missing. "
-            "Run `CUDA_VISIBLE_DEVICES='' python3 build/aot_build.py` first."
+            f"Run `CUDA_VISIBLE_DEVICES='' python3 build/aot_build.py {spec['build_flag']}` first."
         )
     _load_runtime_library()
     import tvm_ffi
 
-    _MODULE = tvm_ffi.load_module(str(so_path))
-    return _MODULE
+    mod = tvm_ffi.load_module(str(so_path))
+    _MODULES[arch_major] = mod
+    return mod
 
 
-def get_kernel(name: str) -> Callable[..., Any]:
+def get_kernel(name: str, arch_major: Optional[int] = None) -> Callable[..., Any]:
     """Return cached TVM-FFI callable for AOT kernel `name`."""
-    fn = _FN_CACHE.get(name)
+    maj = _resolve_arch_major(arch_major, name)
+    key = (maj, name)
+    fn = _FN_CACHE.get(key)
     if fn is not None:
         return fn
-    mod = _ensure_module()
+    mod = _ensure_module(maj)
     fn = mod.get_function(name)
     if fn is None:
-        raise RuntimeError(f"fish_scales_ops: AOT kernel symbol {name!r} not found in libfso_kernels_sm120a.so")
-    _FN_CACHE[name] = fn
+        so_name = _arch_spec(maj)["so"]
+        raise RuntimeError(f"fish_scales_ops: AOT kernel symbol {name!r} not found in {so_name}")
+    _FN_CACHE[key] = fn
     return fn
 
 
-def has_aot_library() -> bool:
-    return (_LIB_DIR / "libfso_kernels_sm120a.so").exists()
+def has_aot_library(arch_major: Optional[int] = None) -> bool:
+    maj = _resolve_arch_major(arch_major)
+    spec = _ARCH_FILES.get(maj)
+    return spec is not None and (_LIB_DIR / spec["so"]).exists()
