@@ -32,7 +32,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import CacheEvictionPriority
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from kernels.common.epilogue import ldg128_nc_noalloc
+from kernels.common.epilogue import cp_async16, lds128
 from kernels.common.quant_math import (
     fabs_f32,
     fmax_f32,
@@ -216,9 +216,9 @@ class Sm100PeakGemm:
             c_bytes_per_stage = cute.size_in_bytes(self.c_dtype, c1)
             c_bytes = c_bytes_per_stage * self.num_c_stage
 
-        # Reserve 4096B for mbarriers + CLC response + 1024B alignment gaps + per-WG sBias + coalesced sRes
+        # Reserve 4096B for mbarriers + CLC response + 1024B alignment gaps + per-WG sBias + 2-stage swizzled sRes
         s_bias_bytes = self.num_epi_wg * self.cta_tile_shape_mnk[1] * 4 if self.with_epilogue else 0
-        s_res_bytes = (128 * 17 * 4) if self.with_epilogue else 0
+        s_res_bytes = (2 * 128 * 16 * 4) if self.with_epilogue else 0
         reserved = 4096 + s_bias_bytes + s_res_bytes
         if self.force_ab_stages is not None:
             self.num_ab_stage = int(self.force_ab_stages)
@@ -336,7 +336,7 @@ class Sm100PeakGemm:
         clc_resp_cnt = max(4, 4 * self.num_clc_stage)
         c_smem_elems = cute.cosize(self.c_smem_layout_staged.outer) if self.use_tma_store else 1
         bias_smem_elems = self.num_epi_wg * self.cta_tile_shape_mnk[1] if self.with_epilogue else 1
-        res_smem_elems = (128 * 17) if self.with_epilogue else 1
+        res_smem_elems = (2 * 128 * 16) if self.with_epilogue else 1
 
         @cute.struct
         class SharedStorage:
@@ -963,6 +963,7 @@ class Sm100PeakGemm:
 
             sBias = None
             sRes = None
+            sRes_base = cutlass.Uint32(0)
             if cutlass.const_expr(self.with_epilogue):
                 m_total = cute.size(mC_mnl, mode=[0])
                 n_total = cute.size(mC_mnl, mode=[1])
@@ -970,7 +971,8 @@ class Sm100PeakGemm:
                 sBias = storage.sBias.get_tensor(
                     cute.make_layout((self.num_epi_wg, self.cta_tile_shape_mnk[1]))
                 )
-                sRes = storage.sRes.get_tensor(cute.make_layout((128 * 17,)))
+                sRes = storage.sRes.get_tensor(cute.make_layout((2 * 128 * 16,)))
+                sRes_base = cutlass.Uint32(sRes.iterator.toint())
 
             epi_tiles_executed = Int32(0)
 
@@ -984,6 +986,7 @@ class Sm100PeakGemm:
                         cur_tile_coord[1],
                         cur_tile_coord[2],
                     )
+                    reverse_subtile = Boolean(0)
                     if cutlass.const_expr(self.overlapping_accum):
                         acc_stage_index = acc_consumer_state.phase
                         reverse_subtile = acc_stage_index == 0
@@ -1006,7 +1009,11 @@ class Sm100PeakGemm:
                             tTR_cC_all[(None, None, None, None, None, *mma_tile_coord_mnl)], 3, 5
                         )
 
-                    # Stage per-tile bias into per-WG SMEM once (normalizes -0.0 once per column!)
+                    subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
+                    my_subtile_cnt = subtile_cnt // self.num_epi_wg
+
+                    # Stage per-tile bias & async-prefetch residual subtile 0 BEFORE acc_pipeline wait
+                    # so subtile 0's global residual load overlaps completely with the MMA K-loop!
                     if cutlass.const_expr(self.with_epilogue):
                         if has_bias != Int32(0):
                             col_base = Int32(cur_tile_coord[1]) * Int32(self.cta_tile_shape_mnk[1])
@@ -1024,10 +1031,34 @@ class Sm100PeakGemm:
                                     cute.arch.barrier(barrier_id=self.wg1_bias_bar_id, number_of_threads=128)
                             else:
                                 epilog_sync_barrier.arrive_and_wait()
+                        if has_res != Int32(0):
+                            real_idx0 = wg_id if cutlass.const_expr(self.num_epi_wg == 2) else Int32(0)
+                            if cutlass.const_expr(self.overlapping_accum):
+                                if reverse_subtile:
+                                    real_idx0 = Int32(subtile_cnt - 1) - real_idx0
+                            c0_pf = tTR_cC[(None, None, None, real_idx0)][0]
+                            m_tile_base_pf = Int32(c0_pf[0]) & Int32(-128)
+                            n_col0_pf = Int32(c0_pf[1])
+                            res_base = cutlass.Uint64(fso_res.iterator.toint())
+                            g_lane = wg_tidx & Int32(3)
+                            g_row0 = wg_tidx >> Int32(2)
+                            col_g_pf = n_col0_pf + (g_lane << Int32(3))
+                            if col_g_pf < n_total:
+                                for p in cutlass.range_constexpr(4):
+                                    r_loc = g_row0 + Int32(p * 32)
+                                    m_g = m_tile_base_pf + r_loc
+                                    if m_g < m_total:
+                                        swz_g = g_lane ^ ((r_loc >> Int32(1)) & Int32(3))
+                                        dst_smem = sRes_base + cutlass.Uint32(
+                                            ((r_loc << Int32(4)) + (swz_g << Int32(2))) << Int32(2)
+                                        )
+                                        src_gmem = res_base + cutlass.Uint64(
+                                            (Int64(m_g) * Int64(n_total) + Int64(col_g_pf)) << Int64(1)
+                                        )
+                                        cp_async16(dst_smem, src_gmem, Int32(16))
+                            cute.arch.cp_async_commit_group()
 
                     acc_pipeline.consumer_wait(acc_consumer_state)
-                    subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-                    my_subtile_cnt = subtile_cnt // self.num_epi_wg
                     num_prev_subtiles = epi_tiles_executed * Int32(subtile_cnt)
 
                     # Keep epilogue subtile loop rolled (unroll=1) so heavy f32x2 GELU stays inside L1 I-cache!
@@ -1041,6 +1072,44 @@ class Sm100PeakGemm:
                         if cutlass.const_expr(self.overlapping_accum):
                             if reverse_subtile:
                                 real_idx = Int32(subtile_cnt - 1) - subtile_idx
+
+                        # Double-buffered cp.async prefetch for subtile my_idx + 1 (overlaps with TMEM load + ALU + TMA store!)
+                        if cutlass.const_expr(self.with_epilogue):
+                            if has_res != Int32(0) and my_idx + Int32(1) < Int32(my_subtile_cnt):
+                                next_sub = (
+                                    ((Int32(my_idx) + Int32(1)) * Int32(2) + wg_id)
+                                    if cutlass.const_expr(self.num_epi_wg == 2)
+                                    else (Int32(my_idx) + Int32(1))
+                                )
+                                next_real = next_sub
+                                if cutlass.const_expr(self.overlapping_accum):
+                                    if reverse_subtile:
+                                        next_real = Int32(subtile_cnt - 1) - next_sub
+                                c0_nx = tTR_cC[(None, None, None, next_real)][0]
+                                m_tile_base_nx = Int32(c0_nx[0]) & Int32(-128)
+                                n_col0_nx = Int32(c0_nx[1])
+                                res_base = cutlass.Uint64(fso_res.iterator.toint())
+                                g_lane = wg_tidx & Int32(3)
+                                g_row0 = wg_tidx >> Int32(2)
+                                col_g_nx = n_col0_nx + (g_lane << Int32(3))
+                                nx_stage_off = cutlass.Uint32(((Int32(my_idx) + Int32(1)) & Int32(1)) << Int32(13))
+                                if col_g_nx < n_total:
+                                    for p in cutlass.range_constexpr(4):
+                                        r_loc = g_row0 + Int32(p * 32)
+                                        m_g = m_tile_base_nx + r_loc
+                                        if m_g < m_total:
+                                            swz_g = g_lane ^ ((r_loc >> Int32(1)) & Int32(3))
+                                            dst_smem = (
+                                                sRes_base
+                                                + nx_stage_off
+                                                + cutlass.Uint32(((r_loc << Int32(4)) + (swz_g << Int32(2))) << Int32(2))
+                                            )
+                                            src_gmem = res_base + cutlass.Uint64(
+                                                (Int64(m_g) * Int64(n_total) + Int64(col_g_nx)) << Int64(1)
+                                            )
+                                            cp_async16(dst_smem, src_gmem, Int32(16))
+                                cute.arch.cp_async_commit_group()
+
                         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, real_idx)], tTR_rAcc)
 
                         # Early TMEM release so MMA starts next tile immediately!
@@ -1075,38 +1144,45 @@ class Sm100PeakGemm:
                                         tTR_rAcc[p], tTR_rAcc[p + 1]
                                     )
                             if has_res != Int32(0):
-                                # 100% coalesced 4-threads-per-row (64B contiguous) streaming residual load
-                                # into padded sRes (stride 17 u32 -> 0 bank conflicts on 32-row epilogue read).
+                                # Wait for current stage's prefetched cp.async group (keeping next stage in flight)
+                                if my_idx + Int32(1) < Int32(my_subtile_cnt):
+                                    cute.arch.cp_async_wait_group(1)
+                                else:
+                                    cute.arch.cp_async_wait_group(0)
+                                epilog_sync_barrier.arrive_and_wait()
                                 c0 = tTR_cC_sub[0]
                                 m_row = Int32(c0[0])
-                                m_tile_base = m_row & Int32(-128)
                                 r_my = m_row & Int32(127)
                                 n_col0 = Int32(c0[1])
-                                res_base = cutlass.Uint64(fso_res.iterator.toint())
-                                g_lane = wg_tidx & Int32(3)
-                                g_row0 = wg_tidx >> Int32(2)
-                                col_g = n_col0 + (g_lane << Int32(3))
-                                if col_g < n_total:
-                                    for p in cutlass.range_constexpr(4):
-                                        r_loc = g_row0 + Int32(p * 32)
-                                        m_g = m_tile_base + r_loc
-                                        if m_g < m_total:
-                                            r0, r1, r2, r3 = ldg128_nc_noalloc(
-                                                res_base + cutlass.Uint64((Int64(m_g) * Int64(n_total) + Int64(col_g)) << Int64(1))
-                                            )
-                                            s_off = r_loc * Int32(17) + (g_lane << Int32(2))
-                                            sRes[s_off + Int32(0)] = r0
-                                            sRes[s_off + Int32(1)] = r1
-                                            sRes[s_off + Int32(2)] = r2
-                                            sRes[s_off + Int32(3)] = r3
-                                epilog_sync_barrier.arrive_and_wait()
+                                cur_stage_off = cutlass.Uint32((Int32(my_idx) & Int32(1)) << Int32(13))
                                 if m_row < m_total:
-                                    my_s_off = r_my * Int32(17)
-                                    for q in cutlass.range_constexpr(0, n_vals, 2):
-                                        if n_col0 + Int32(q) < n_total:
-                                            f0, f1 = unpack_bf16x2_to_f32_pair(sRes[my_s_off + Int32(q >> 1)])
-                                            tTR_rAcc[q] = _fso_add_rn(tTR_rAcc[q], f0)
-                                            tTR_rAcc[q + 1] = _fso_add_rn(tTR_rAcc[q + 1], f1)
+                                    row_swz = (r_my >> Int32(1)) & Int32(3)
+                                    row_base_u32 = r_my << Int32(4)
+                                    for chunk in cutlass.range_constexpr(4):
+                                        q0 = chunk * 8
+                                        if n_col0 + Int32(q0) < n_total:
+                                            swz_c = Int32(chunk) ^ row_swz
+                                            v0, v1, v2, v3 = lds128(
+                                                sRes_base
+                                                + cur_stage_off
+                                                + cutlass.Uint32((row_base_u32 + (swz_c << Int32(2))) << Int32(2))
+                                            )
+                                            f0, f1 = unpack_bf16x2_to_f32_pair(v0)
+                                            tTR_rAcc[q0 + 0], tTR_rAcc[q0 + 1] = add_rn_f32x2(
+                                                tTR_rAcc[q0 + 0], tTR_rAcc[q0 + 1], f0, f1
+                                            )
+                                            f2, f3 = unpack_bf16x2_to_f32_pair(v1)
+                                            tTR_rAcc[q0 + 2], tTR_rAcc[q0 + 3] = add_rn_f32x2(
+                                                tTR_rAcc[q0 + 2], tTR_rAcc[q0 + 3], f2, f3
+                                            )
+                                            f4, f5 = unpack_bf16x2_to_f32_pair(v2)
+                                            tTR_rAcc[q0 + 4], tTR_rAcc[q0 + 5] = add_rn_f32x2(
+                                                tTR_rAcc[q0 + 4], tTR_rAcc[q0 + 5], f4, f5
+                                            )
+                                            f6, f7 = unpack_bf16x2_to_f32_pair(v3)
+                                            tTR_rAcc[q0 + 6], tTR_rAcc[q0 + 7] = add_rn_f32x2(
+                                                tTR_rAcc[q0 + 6], tTR_rAcc[q0 + 7], f6, f7
+                                            )
                                 if cutlass.const_expr(not self.use_tma_store):
                                     epilog_sync_barrier.arrive_and_wait()
 
@@ -1988,40 +2064,25 @@ def make_quant_out_entry(
 
 
 # =============================================================================
-# Production Peak-MFU & Quantized-Out AOT Entries (empirically selected on B300)
+# Production Peak-MFU & Quantized-Out AOT Entries (Pareto-optimal B200/B300 set)
 # =============================================================================
 sm100_peak_128x64_c1x1_id = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x64_c1x1_id")
 sm100_peak_128x64_c1x1_epi = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x64_c1x1_epi")
 sm100_peak_128x128_c1x1_id = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x128_c1x1_id")
 sm100_peak_128x128_c1x1_epi = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x128_c1x1_epi")
-sm100_peak_256x64_c2x1_id = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x64_c2x1_id")
-sm100_peak_256x64_c2x1_epi = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x64_c2x1_epi")
 sm100_peak_128x192_c1x1_id = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x192_c1x1_id")
 sm100_peak_128x192_c1x1_epi = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x192_c1x1_epi")
-sm100_peak_128x192_c2x1_id = make_peak_gemm_entry((128, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x192_c2x1_id")
-sm100_peak_128x192_c2x1_epi = make_peak_gemm_entry((128, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x192_c2x1_epi")
+sm100_peak_128x256_c1x1_id = make_peak_gemm_entry((128, 256), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x256_c1x1_id")
 sm100_peak_256x128_c2x1_st_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_c2x1_st_id")
 sm100_peak_256x128_c2x1_st_epi = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x128_c2x1_st_epi")
-sm100_peak_256x128_c2x1_clc_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x128_c2x1_clc_id")
-sm100_peak_256x128_c2x1_clc_epi = make_peak_gemm_entry((256, 128), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, with_epilogue=True, name="sm100_peak_256x128_c2x1_clc_epi")
+sm100_peak_256x192_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_c2x1_id")
+sm100_peak_256x192_c2x1_epi = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x192_c2x1_epi")
+sm100_peak_256x192_k256_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_k256_c2x1_id")
+sm100_peak_256x192_k256_c2x1_epi = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x192_k256_c2x1_epi")
 sm100_peak_256x256_c2x1_clc_sw4_id = make_peak_gemm_entry((256, 256), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x256_c2x1_clc_sw4_id")
 sm100_peak_256x256_c2x1_clc_sw4_epi = make_peak_gemm_entry((256, 256), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, with_epilogue=True, name="sm100_peak_256x256_c2x1_clc_sw4_epi")
 sm100_peak_256x256_c2x1_st_sw8_id = make_peak_gemm_entry((256, 256), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=8, name="sm100_peak_256x256_c2x1_st_sw8_id")
 sm100_peak_256x256_c2x1_ns_clc_sw8_id = make_peak_gemm_entry((256, 256), (2, 1), use_clc=True, use_tma_store=False, swizzle_size=8, name="sm100_peak_256x256_c2x1_ns_clc_sw8_id")
-sm100_peak_256x256_c2x2_clc_sw4_id = make_peak_gemm_entry((256, 256), (2, 2), use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x256_c2x2_clc_sw4_id")
-sm100_peak_256x256_c4x1_clc_sw8_id = make_peak_gemm_entry((256, 256), (4, 1), use_clc=True, use_tma_store=True, swizzle_size=8, name="sm100_peak_256x256_c4x1_clc_sw8_id")
-# Audio Tower & narrow-N / short-K / TileK=256 / 256x192 peak powerhouses
-sm100_peak_128x256_c1x1_id = make_peak_gemm_entry((128, 256), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x256_c1x1_id")
-sm100_peak_256x128_k256_c2x1_clc_sw1_id = make_peak_gemm_entry((256, 128), (2, 1), mma_inst_tile_k=8, use_clc=True, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_k256_c2x1_clc_sw1_id")
-sm100_peak_256x128_k256_c2x1_st_sw1_id = make_peak_gemm_entry((256, 128), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_k256_c2x1_st_sw1_id")
-sm100_peak_256x192_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_c2x1_id")
-sm100_peak_256x192_c2x1_epi = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x192_c2x1_epi")
-sm100_peak_256x192_k256_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_k256_c2x1_id")
-sm100_peak_256x192_k256_c2x1_clc_sw1_id = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=True, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_k256_c2x1_clc_sw1_id")
-sm100_peak_256x192_k256_c2x1_epi = make_peak_gemm_entry((256, 192), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x192_k256_c2x1_epi")
-sm100_peak_256x256_k256_c2x1_clc_sw4_id = make_peak_gemm_entry((256, 256), (2, 1), mma_inst_tile_k=8, use_clc=True, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x256_k256_c2x1_clc_sw4_id")
 sm100_qout_128x64_c1x1 = make_quant_out_entry((128, 64), (1, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_128x64_c1x1")
 sm100_qout_128x128_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_128x128_c1x1")
 sm100_qout_256x128_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_256x128_c2x1")
-sm100_qout_128x128_k256_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=8, swizzle_size=1, name="sm100_qout_128x128_k256_c1x1")
-sm100_qout_256x128_k256_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=8, swizzle_size=1, name="sm100_qout_256x128_k256_c2x1")

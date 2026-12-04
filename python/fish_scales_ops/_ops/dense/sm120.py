@@ -114,14 +114,14 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
     if (M >= 128 and tiles_64 * ratio_den >= sm_count * ratio_num) or (M >= 64 and tiles_32 > sm_count):
         return 64, 64, 4, 2, 1, swizzle_log2, pdl
 
-    # Under-filled mid/small M: prefer zero-reduce single-launch 32x64 (6-stage, 2 CTAs/SM) once grid fills >= 64 CTAs
+    # Under-filled mid/small M: prefer zero-reduce single-launch 32x64 (6-stage, 2 CTAs/SM) once grid fills >= 32 CTAs
     if (
         bi != 0
         or cfg.disable_streamk
         or force == 1
         or k_blocks < min_kb
         or tiles_32 * ratio_den >= sm_count * ratio_num
-        or (M >= 16 and tiles_32 >= 64)
+        or (M >= 16 and tiles_32 >= 32)
     ):
         if M <= 128 or tiles_64 * ratio_den < sm_count * ratio_num:
             return 32, 64, 6, 2, 1, swizzle_log2, pdl

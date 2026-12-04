@@ -8,6 +8,7 @@ Runs without any GPU lock:
   Gate 4: Tuning table (tuned/<arch>.json) schema + provenance + alignment with kernels_meta*.json
   Gate 5: Host-routing AST lint on _core/routing.py (no shape-threshold dispatch sprawl)
   Gate 6: Binary inspection (cuobjdump -res-usage on every .cubin: STACK=0, LOCAL=0, REG<=cap)
+  Gate 7: Manifest reachability (every AOT kernel in sm_90a / sm_100f / sm_120a is routed in _ops/)
 """
 from __future__ import annotations
 
@@ -365,6 +366,48 @@ def gate_binary_cubins() -> tuple[bool, str]:
     return True, summary
 
 
+def _kernel_reachable_in_ops(kname: str, ops_src: str) -> bool:
+    """Return True iff `kname` is referenced directly or via a known _ops/ f-string dispatch pattern."""
+    if kname in ops_src:
+        return True
+    for suf in ("_id", "_epi"):
+        if kname.endswith(suf) and (kname[: -len(suf)] + "{suf}") in ops_src:
+            return True
+    if re.match(r"^sm100_moe_prefill_128x(128|192|256)_(plain|swiglu)$", kname):
+        return "sm100_moe_prefill_128x{" in ops_src
+    m = re.match(r"^(.+)_(sm90|sm100|sm120)$", kname)
+    if m:
+        stem = m.group(1)
+        if f"{stem}_{{" in ops_src or f"{stem}_sm{{" in ops_src:
+            return True
+        if stem.startswith("moe_topk_from_logits_") and "moe_topk_from_logits_" in ops_src:
+            return True
+        m2 = re.match(r"^(mxfp8_(?:attn_fwd|attn_paged|decode_paged)_d)(32|64|128|256)$", stem)
+        if m2 and (m2.group(1) + "{") in ops_src:
+            return True
+    return False
+
+
+def gate_manifest_reachability() -> tuple[bool, str]:
+    """Ensure zero dead / unrouted AOT cubins exist in any architecture manifest."""
+    import build.aot_build as aot_build
+
+    ops_root = PYTHON_DIR / "fish_scales_ops" / "_ops"
+    ops_src = "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(ops_root.rglob("*.py"))
+    )
+    lines: list[str] = []
+    dead_all: list[str] = []
+    for arch in ("sm_90a", "sm_100f", "sm_120a"):
+        specs = aot_build._load_arch_kernels(arch)
+        dead = [s.name for s in specs if not _kernel_reachable_in_ops(s.name, ops_src)]
+        lines.append(f"  {arch}: {len(specs)} manifest kernels, {len(dead)} unreachable")
+        dead_all.extend(f"{arch}:{name}" for name in dead)
+    if dead_all:
+        return False, "\n".join(lines) + "\nUNREACHABLE: " + ", ".join(dead_all)
+    return True, "\n".join(lines)
+
+
 def main() -> int:
     gates = [
         ("Gate 1: Contract Snapshot (59 schemas, 85 sigs, __all__, fakes)", gate_snapshot_contract),
@@ -373,6 +416,7 @@ def main() -> int:
         ("Gate 4: Tuning Table Schema & Kernel Meta Alignment", gate_tuning_schema),
         ("Gate 5: Host-Routing AST Lint", gate_host_routing_lint),
         ("Gate 6: Binary Resource Usage (cuobjdump -res-usage on .cubins)", gate_binary_cubins),
+        ("Gate 7: Manifest Reachability (Zero Dead / Unrouted Cubins)", gate_manifest_reachability),
     ]
     failed = []
     for title, fn in gates:

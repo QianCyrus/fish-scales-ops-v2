@@ -102,7 +102,7 @@ def _sm100_pick_dense_kernel(
                 return f"sm100_sk_128x16_s2{suf}", "sk", wf
             return f"sm100_sp_128x16{suf}", "sp", wf
         if M <= 32:
-            if tiles_n * 4 <= sm_count and k_blks >= 40:
+            if tiles_n * 4 <= sm_count and k_blks >= 32:
                 return f"sm100_sk_128x32_s4{suf}", "sk", wf
             if tiles_n * 2 <= sm_count and k_blks >= 16:
                 return f"sm100_sk_128x32_s2{suf}", "sk", wf
@@ -135,6 +135,7 @@ def _sm100_pick_dense_kernel(
     ctas_128x128 = ((M + 127) // 128) * ((N + 127) // 128)
     ctas_256x192 = ((M + 255) // 256) * ((N + 191) // 192) * 2
     ctas_128x192 = ((M + 127) // 128) * ((N + 191) // 192)
+    ctas_256x256 = ((M + 255) // 256) * ((N + 255) // 256) * 2
 
     if ctas_128x64 <= sm_count:
         return f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1
@@ -142,8 +143,6 @@ def _sm100_pick_dense_kernel(
     if has_epi and K <= 2560 and ctas_128x128 <= sm_count:
         return "sm100_peak_128x128_c1x1_epi", "peak", mac_1x1
     if ctas_256x128 <= sm_count:
-        if not has_epi and K >= 4096 and K % 256 == 0:
-            return "sm100_peak_256x128_k256_c2x1_st_sw1_id", "peak", mac_2x1
         return f"sm100_peak_256x128_c2x1_st{suf}", "peak", mac_2x1
     if ctas_128x128 <= sm_count:
         return f"sm100_peak_128x128_c1x1{suf}", "peak", mac_1x1
@@ -151,6 +150,8 @@ def _sm100_pick_dense_kernel(
         return f"sm100_peak_256x192_c2x1{suf}", "peak", mac_2x1
     if ctas_128x192 <= sm_count:
         return f"sm100_peak_128x192_c1x1{suf}", "peak", mac_1x1
+    if not has_epi and N % 256 == 0 and ctas_256x256 <= sm_count:
+        return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
 
     # Tier 2: Multi-Wave Peak-MFU Non-Swap-AB kernels
     if has_epi:

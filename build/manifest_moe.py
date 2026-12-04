@@ -530,37 +530,6 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         reg_cap=128,
         make_fake_args=_grouped_combine_decode_args,
     ),
-    # --- MoE Native SM120 Grouped MXFP8 GEMMs (Warp-Specialized 3D TMA Mid-M BM=32 BN=128, masked+compact) ---
-    KernelSpec(
-        name="moe_grouped_bf16_mid32_sm120",
-        module="kernels.sm120.moe_grouped",
-        fn="moe_grouped_bf16_mid32_sm120",
-        family="moe",
-        tuning_family="moe_grouped",
-        route_fields=_MOE_GROUPED_FIELDS,
-        reg_cap=128,
-        make_fake_args=_grouped_bf16_decode_args,
-    ),
-    KernelSpec(
-        name="moe_grouped_swiglu_mid32_sm120",
-        module="kernels.sm120.moe_grouped",
-        fn="moe_grouped_swiglu_mid32_sm120",
-        family="moe",
-        tuning_family="moe_grouped",
-        route_fields=_MOE_GROUPED_FIELDS,
-        reg_cap=128,
-        make_fake_args=_grouped_swiglu_decode_args,
-    ),
-    KernelSpec(
-        name="moe_grouped_combine_mid32_sm120",
-        module="kernels.sm120.moe_grouped",
-        fn="moe_grouped_combine_mid32_sm120",
-        family="moe",
-        tuning_family="moe_grouped",
-        route_fields=_MOE_GROUPED_FIELDS,
-        reg_cap=128,
-        make_fake_args=_grouped_combine_decode_args,
-    ),
     # --- MoE Native SM120 Grouped MXFP8 GEMMs (Wide-N Solo Decode BM=16 BN=128, masked+compact) ---
     KernelSpec(
         name="moe_grouped_bf16_dec16x128_sm120",

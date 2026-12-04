@@ -656,7 +656,7 @@ def _dense_spec(name: str, module: str, fn: str, make_args, tuning_family: str, 
 
 
 SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
-    # In-cluster DSMEM Split-K Swap-AB (narrow-N decode & mid-M)
+    # In-cluster DSMEM Split-K Swap-AB (narrow-N decode & mid-M: s2, s4)
     *tuple(
         _dense_spec(nm, "kernels.sm100.smallm_gemm", nm, _sm100_swapab_splitk_args, "dense_smallm", 168)
         for nm in (
@@ -670,20 +670,17 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_sk_128x64_s2_epi", "sm100_sk_128x64_s4_epi",
         )
     ),
-    # Persistent Swap-AB (wide-N decode, exact-divisor grid, 2-SM wide-token)
+    # Persistent Swap-AB (1-SM wide-N decode & short-K)
     *tuple(
         _dense_spec(nm, "kernels.sm100.smallm_gemm", nm, _sm100_swapab_pers_args, "dense_smallm", 168)
         for nm in (
             "sm100_sp_128x8_id", "sm100_sp_128x16_id",
             "sm100_sp_128x32_id", "sm100_sp_128x64_id",
-            "sm100_sp_256x64_c2x1_id", "sm100_sp_256x128_c2x1_id",
             "sm100_sp_128x8_epi", "sm100_sp_128x16_epi",
             "sm100_sp_128x32_epi", "sm100_sp_128x64_epi",
-            "sm100_sp_256x64_c2x1_epi", "sm100_sp_256x128_c2x1_epi",
-            "sm100_sp_128x16_k256_id", "sm100_sp_128x64_k256_id",
         )
     ),
-    # Peak-MFU Non-Swap-AB (TMA-Store + 4-Stage CLC + NoSmem STG.E.NA.128 + TileK=256 + Packed f32x2 Epilogue)
+    # Peak-MFU Non-Swap-AB (Pareto-optimal B200/B300 production set)
     *tuple(
         _dense_spec(
             nm, "kernels.sm100.bs_gemm", nm, _sm100_peak_args, "dense_mxfp8",
@@ -692,30 +689,20 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
         for nm in (
             "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi",
             "sm100_peak_128x128_c1x1_id", "sm100_peak_128x128_c1x1_epi",
-            "sm100_peak_256x64_c2x1_id", "sm100_peak_256x64_c2x1_epi",
             "sm100_peak_128x192_c1x1_id", "sm100_peak_128x192_c1x1_epi",
-            "sm100_peak_128x192_c2x1_id", "sm100_peak_128x192_c2x1_epi",
             "sm100_peak_128x256_c1x1_id",
             "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_epi",
-            "sm100_peak_256x128_c2x1_clc_id", "sm100_peak_256x128_c2x1_clc_epi",
-            "sm100_peak_256x128_k256_c2x1_clc_sw1_id", "sm100_peak_256x128_k256_c2x1_st_sw1_id",
             "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi",
-            "sm100_peak_256x192_k256_c2x1_id", "sm100_peak_256x192_k256_c2x1_clc_sw1_id",
-            "sm100_peak_256x192_k256_c2x1_epi",
+            "sm100_peak_256x192_k256_c2x1_id", "sm100_peak_256x192_k256_c2x1_epi",
             "sm100_peak_256x256_c2x1_clc_sw4_id", "sm100_peak_256x256_c2x1_clc_sw4_epi",
-            "sm100_peak_256x256_k256_c2x1_clc_sw4_id",
             "sm100_peak_256x256_c2x1_st_sw8_id",
             "sm100_peak_256x256_c2x1_ns_clc_sw8_id",
-            "sm100_peak_256x256_c2x2_clc_sw4_id",
-            "sm100_peak_256x256_c4x1_clc_sw8_id",
         )
     ),
-    # Fused 1-WG / 2-WG Quantized-Output MXFP8 GEMMs (linear_quantized, TileK=128 & TileK=256)
+    # Fused 1-WG / 2-WG Quantized-Output MXFP8 GEMMs (linear_quantized)
     _dense_spec("sm100_qout_128x64_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x64_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_128x128_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_256x128_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1", _sm100_qout_args, "dense_mxfp8", 192),
-    _dense_spec("sm100_qout_128x128_k256_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_k256_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
-    _dense_spec("sm100_qout_256x128_k256_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_k256_c2x1", _sm100_qout_args, "dense_mxfp8", 192),
 )
 
 SM100_KERNELS: tuple[KernelSpec, ...] = (

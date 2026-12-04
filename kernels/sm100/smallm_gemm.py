@@ -178,7 +178,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
             self.cta_tile_shape_mnk, False, self.c_layout, self.c_dtype
         )
-        # Keep 128x64 Split-K epilogue <= 168 regs (zero spill) & balance all 4 Split-K ranks (4 subtiles, 24KB mailbox)!
+        # Keep Split-K epilogue <= 168 regs (zero spill) & compact DSMEM mailbox across Split-K ranks!
         if self.cta_tile_shape_mnk[1] == 64 and (self.with_epilogue or self.split_k_slices >= 4):
             self.epi_tile = (self.epi_tile[0], 16)
         self.epi_tile_n = cute.size(self.epi_tile[1])
@@ -1826,9 +1826,9 @@ def make_persistent_entry(
 
 
 # =============================================================================
-# Production AOT Decode / Narrow-N Swap-AB Entries
+# Production AOT Decode / Narrow-N Swap-AB Entries (Pareto-optimal set)
 # =============================================================================
-# In-cluster DSMEM Split-K (identity + unified epilogue)
+# In-cluster DSMEM Split-K (s2, s4 — identity + unified epilogue)
 sm100_sk_128x8_s2_id = make_splitk_entry((128, 8), 2, with_epilogue=False, name="sm100_sk_128x8_s2_id")
 sm100_sk_128x8_s4_id = make_splitk_entry((128, 8), 4, with_epilogue=False, name="sm100_sk_128x8_s4_id")
 sm100_sk_128x16_s2_id = make_splitk_entry((128, 16), 2, with_epilogue=False, name="sm100_sk_128x16_s2_id")
@@ -1847,21 +1847,13 @@ sm100_sk_128x32_s4_epi = make_splitk_entry((128, 32), 4, with_epilogue=True, nam
 sm100_sk_128x64_s2_epi = make_splitk_entry((128, 64), 2, with_epilogue=True, name="sm100_sk_128x64_s2_epi")
 sm100_sk_128x64_s4_epi = make_splitk_entry((128, 64), 4, with_epilogue=True, name="sm100_sk_128x64_s4_epi")
 
-# Persistent Swap-AB (1-SM wide-N decode & short-K + 2-SM wide-token)
+# Persistent Swap-AB (1-SM wide-N decode & short-K)
 sm100_sp_128x8_id = make_persistent_entry((128, 8), (1, 1), with_epilogue=False, name="sm100_sp_128x8_id")
 sm100_sp_128x16_id = make_persistent_entry((128, 16), (1, 1), with_epilogue=False, name="sm100_sp_128x16_id")
 sm100_sp_128x32_id = make_persistent_entry((128, 32), (1, 1), with_epilogue=False, name="sm100_sp_128x32_id")
 sm100_sp_128x64_id = make_persistent_entry((128, 64), (1, 1), with_epilogue=False, name="sm100_sp_128x64_id")
-sm100_sp_256x64_c2x1_id = make_persistent_entry((256, 64), (2, 1), with_epilogue=False, name="sm100_sp_256x64_c2x1_id")
-sm100_sp_256x128_c2x1_id = make_persistent_entry((256, 128), (2, 1), with_epilogue=False, name="sm100_sp_256x128_c2x1_id")
 
 sm100_sp_128x8_epi = make_persistent_entry((128, 8), (1, 1), with_epilogue=True, name="sm100_sp_128x8_epi")
 sm100_sp_128x16_epi = make_persistent_entry((128, 16), (1, 1), with_epilogue=True, name="sm100_sp_128x16_epi")
 sm100_sp_128x32_epi = make_persistent_entry((128, 32), (1, 1), with_epilogue=True, name="sm100_sp_128x32_epi")
 sm100_sp_128x64_epi = make_persistent_entry((128, 64), (1, 1), with_epilogue=True, name="sm100_sp_128x64_epi")
-sm100_sp_256x64_c2x1_epi = make_persistent_entry((256, 64), (2, 1), with_epilogue=True, name="sm100_sp_256x64_c2x1_epi")
-sm100_sp_256x128_c2x1_epi = make_persistent_entry((256, 128), (2, 1), with_epilogue=True, name="sm100_sp_256x128_c2x1_epi")
-
-# TileK=256 wide-N decode probe (128x16 / 128x64 for K % 256 == 0)
-sm100_sp_128x16_k256_id = make_persistent_entry((128, 16), (1, 1), mma_inst_tile_k=8, with_epilogue=False, name="sm100_sp_128x16_k256_id")
-sm100_sp_128x64_k256_id = make_persistent_entry((128, 64), (1, 1), mma_inst_tile_k=8, with_epilogue=False, name="sm100_sp_128x64_k256_id")
