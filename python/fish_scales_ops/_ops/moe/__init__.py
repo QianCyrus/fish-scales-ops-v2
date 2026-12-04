@@ -118,7 +118,7 @@ def moe_topk_from_logits(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if not (logits.is_cuda and logits.dim() == 2):
         raise RuntimeError("logits must be a CUDA [M, E] tensor")
-    if logits.stride(1) != 1:
+    if logits.numel() > 0 and logits.shape[1] > 1 and logits.stride(1) != 1:
         raise RuntimeError("logits must have a contiguous expert dimension")
     if logits.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise RuntimeError("logits must be bf16, fp16 or fp32")

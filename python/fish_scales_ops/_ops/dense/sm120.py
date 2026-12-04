@@ -20,12 +20,27 @@ from ..quant import (
 )
 from .base import (
     DenseBase,
+    _plan_smallm_launch,
     _validate_dense_epilogue,
     compute_split_k,
     dense_pdl_flag,
     parse_force_ksplit,
     raw_flat_i32,
 )
+
+_SMALLM_PREQUANT_KERNELS: dict[str, str] = {
+    "m8_rt2": "dense_smallm_prequant_m8_sm120",
+    "m8_rt1": "dense_smallm_prequant_m8_rt1_sm120",
+    "m16_rt1": "dense_smallm_prequant_m16_rt1_sm120",
+    "m64": "dense_smallm_prequant_sm120",
+}
+
+_SMALLM_BF16X_KERNELS: dict[str, str] = {
+    "m8_rt2": "dense_smallm_bf16x_m8_sm120",
+    "m8_rt1": "dense_smallm_bf16x_m8_rt1_sm120",
+    "m16_rt1": "dense_smallm_bf16x_m16_rt1_sm120",
+    "m64": "dense_smallm_bf16x_sm120",
+}
 
 
 def _zero_k_dense_bf16(
@@ -162,98 +177,30 @@ class DenseSM120(DenseBase):
         b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
         r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
         pdl = dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
-        sm_count = self.sm_count
+        plan = _plan_smallm_launch(M, N, K, self.sm_count)
+        kname = _SMALLM_PREQUANT_KERNELS[plan.variant]
 
         with device_guard(dev):
-            if M <= 8:
-                use_rt2 = (N % 32 == 0) and (K <= 1024)
-                if not use_rt2:
-                    ntg_rt1 = N // 16
-                    passes = (ntg_rt1 + sm_count - 1) // sm_count
-                    grid_x = (ntg_rt1 + passes - 1) // passes
-                    get_kernel("dense_smallm_prequant_m8_rt1_sm120", 12)(
-                        x_fp8.view(torch.uint8).view(-1),
-                        raw_flat_i32(sx_int32),
-                        w_fp8.view(torch.uint8).view(-1),
-                        raw_flat_i32(sw_int32),
-                        b_u16,
-                        r_u16,
-                        y.view(torch.uint16).view(-1),
-                        M,
-                        N,
-                        K,
-                        m_pad,
-                        has_bias,
-                        has_res,
-                        act_code,
-                        grid_x,
-                        pdl,
-                    )
-                else:
-                    ntg = N // 32
-                    grid_x = min(ntg, sm_count * 2)
-                    get_kernel("dense_smallm_prequant_m8_sm120", 12)(
-                        x_fp8.view(torch.uint8).view(-1),
-                        raw_flat_i32(sx_int32),
-                        w_fp8.view(torch.uint8).view(-1),
-                        raw_flat_i32(sw_int32),
-                        b_u16,
-                        r_u16,
-                        y.view(torch.uint16).view(-1),
-                        M,
-                        N,
-                        K,
-                        m_pad,
-                        has_bias,
-                        has_res,
-                        act_code,
-                        grid_x,
-                        pdl,
-                    )
-            elif M <= 16 and (N % 32 == 0) and K <= 2048 and (K <= 1024 or (N // 16) > sm_count):
-                ntg = N // 32
-                grid_x = min(ntg, sm_count * 2)
-                get_kernel("dense_smallm_prequant_m16_rt2_sm120", 12)(
-                    x_fp8.view(torch.uint8).view(-1),
-                    raw_flat_i32(sx_int32),
-                    w_fp8.view(torch.uint8).view(-1),
-                    raw_flat_i32(sw_int32),
-                    b_u16,
-                    r_u16,
-                    y.view(torch.uint16).view(-1),
-                    M,
-                    N,
-                    K,
-                    m_pad,
-                    has_bias,
-                    has_res,
-                    act_code,
-                    grid_x,
-                    pdl,
-                )
+            common_args = (
+                x_fp8.view(torch.uint8).view(-1),
+                raw_flat_i32(sx_int32),
+                w_fp8.view(torch.uint8).view(-1),
+                raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                m_pad,
+                has_bias,
+                has_res,
+                act_code,
+            )
+            if plan.variant.startswith("m8"):
+                get_kernel(kname, 12)(*common_args, plan.grid_x, pdl)
             else:
-                ntg = N // 16
-                grid_y = 1 if M <= 32 else 2
-                grid_x = min(ntg, max(1, sm_count // grid_y))
-                get_kernel("dense_smallm_prequant_sm120", 12)(
-                    x_fp8.view(torch.uint8).view(-1),
-                    raw_flat_i32(sx_int32),
-                    w_fp8.view(torch.uint8).view(-1),
-                    raw_flat_i32(sw_int32),
-                    b_u16,
-                    r_u16,
-                    y.view(torch.uint16).view(-1),
-                    M,
-                    N,
-                    K,
-                    m_pad,
-                    has_bias,
-                    has_res,
-                    act_code,
-                    grid_x,
-                    grid_y,
-                    pdl,
-                )
+                get_kernel(kname, 12)(*common_args, plan.grid_x, plan.grid_y, pdl)
         return y
 
     def _launch_smallm_bf16x(
@@ -275,90 +222,28 @@ class DenseSM120(DenseBase):
         b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
         r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
         pdl = dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
-        sm_count = self.sm_count
+        plan = _plan_smallm_launch(M, N, K, self.sm_count)
+        kname = _SMALLM_BF16X_KERNELS[plan.variant]
 
         with device_guard(dev):
-            if M <= 8:
-                use_rt2 = (N % 32 == 0) and (K <= 1024)
-                if not use_rt2:
-                    ntg_rt1 = N // 16
-                    passes = (ntg_rt1 + sm_count - 1) // sm_count
-                    grid_x = (ntg_rt1 + passes - 1) // passes
-                    get_kernel("dense_smallm_bf16x_m8_rt1_sm120", 12)(
-                        x.view(-1).view(torch.int64),
-                        w_fp8.view(torch.uint8).view(-1),
-                        raw_flat_i32(sw_int32),
-                        b_u16,
-                        r_u16,
-                        y.view(torch.uint16).view(-1),
-                        M,
-                        N,
-                        K,
-                        has_bias,
-                        has_res,
-                        act_code,
-                        grid_x,
-                        pdl,
-                    )
-                else:
-                    ntg = N // 32
-                    grid_x = min(ntg, sm_count * 2)
-                    get_kernel("dense_smallm_bf16x_m8_sm120", 12)(
-                        x.view(-1).view(torch.int64),
-                        w_fp8.view(torch.uint8).view(-1),
-                        raw_flat_i32(sw_int32),
-                        b_u16,
-                        r_u16,
-                        y.view(torch.uint16).view(-1),
-                        M,
-                        N,
-                        K,
-                        has_bias,
-                        has_res,
-                        act_code,
-                        grid_x,
-                        pdl,
-                    )
-            elif M <= 16 and (N % 32 == 0) and K <= 2048 and (K <= 1024 or (N // 16) > sm_count):
-                ntg = N // 32
-                grid_x = min(ntg, sm_count * 2)
-                get_kernel("dense_smallm_bf16x_m16_rt2_sm120", 12)(
-                    x.view(-1).view(torch.int64),
-                    w_fp8.view(torch.uint8).view(-1),
-                    raw_flat_i32(sw_int32),
-                    b_u16,
-                    r_u16,
-                    y.view(torch.uint16).view(-1),
-                    M,
-                    N,
-                    K,
-                    has_bias,
-                    has_res,
-                    act_code,
-                    grid_x,
-                    pdl,
-                )
+            common_args = (
+                x.view(-1).view(torch.int64),
+                w_fp8.view(torch.uint8).view(-1),
+                raw_flat_i32(sw_int32),
+                b_u16,
+                r_u16,
+                y.view(torch.uint16).view(-1),
+                M,
+                N,
+                K,
+                has_bias,
+                has_res,
+                act_code,
+            )
+            if plan.variant.startswith("m8"):
+                get_kernel(kname, 12)(*common_args, plan.grid_x, pdl)
             else:
-                ntg = N // 16
-                grid_y = 1 if M <= 32 else 2
-                grid_x = min(ntg, max(1, sm_count // grid_y))
-                get_kernel("dense_smallm_bf16x_sm120", 12)(
-                    x.view(-1).view(torch.int64),
-                    w_fp8.view(torch.uint8).view(-1),
-                    raw_flat_i32(sw_int32),
-                    b_u16,
-                    r_u16,
-                    y.view(torch.uint16).view(-1),
-                    M,
-                    N,
-                    K,
-                    has_bias,
-                    has_res,
-                    act_code,
-                    grid_x,
-                    grid_y,
-                    pdl,
-                )
+                get_kernel(kname, 12)(*common_args, plan.grid_x, plan.grid_y, pdl)
         return y
 
     def _launch_bsfp8_gemm(

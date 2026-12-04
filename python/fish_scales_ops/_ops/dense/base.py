@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -17,7 +17,6 @@ _K_MAX_M = 64
 _K_SMEM_MAX = 101376
 _K_SMEM_MARGIN = 1024
 _K_RING = 8
-_K_RED_STRIDE = 20
 _K_BUDGET_R1 = 73728.0
 _K_N0_R1 = 16384.0
 _K_R1_NC_MAX = 5
@@ -25,6 +24,17 @@ _K_R1_DRAM_TGS = 128
 _K_BUDGET_R2 = 65536.0
 _K_N0_R2 = 24576.0
 _K_R2_TGS0 = 96.0
+
+
+class SmallMLaunchPlan(NamedTuple):
+    variant: str
+    nc: int
+    rt: int
+    wk: int
+    cj: int
+    smem: int
+    grid_x: int
+    grid_y: int
 
 
 def raw_flat_i32(t: torch.Tensor) -> torch.Tensor:
@@ -153,70 +163,62 @@ def _validate_dense_epilogue(
 # Host Query Helpers (exact 0.3.0 sm120 small-M rules & route queries)
 # =============================================================================
 
-def _smallm_smem_total(nc: int, rt: int, wk: int, k: int, cj: int) -> int:
-    nb = k // 32
-    cb = nb if cj == 0 else min(nb, cj * wk)
-    rs = cb * 32 + 32
-    xq_bytes = 8 * nc * rs
-    xb_bytes = (8 * nc * cb + 15) // 16 * 16
-    red_bytes = wk * rt * 8 * nc * _K_RED_STRIDE * 4
-    x = xq_bytes + xb_bytes
-    return (x + red_bytes) if cj == 0 else max(x, red_bytes)
+def _smallm_m16_tiled_ok(m: int, n: int, k: int, sms: int) -> bool:
+    """Grid-Y M-tiled m16_rt1 (43.5 KiB, 2 CTAs/SM): wins when total L2 activation traffic <= 16 MiB."""
+    ntg = n // 16
+    return 9 <= m <= _K_MAX_M and k <= 2048 and ntg <= sms and (ntg * m * k) <= 8_388_608
 
 
-def _smallm_fits(nc: int, rt: int, wk: int, k: int, cj: int) -> bool:
-    return _smallm_smem_total(nc, rt, wk, k, cj) <= _K_SMEM_MAX - _K_SMEM_MARGIN
+def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLaunchPlan:
+    """Single source of truth for SM120 small-M kernel variant, SMEM, and (grid_x, grid_y)."""
+    sm = max(1, int(sm_count))
+    nb = K // 32
+    if M <= 8:
+        if (N % 32 == 0) and (K <= 1024):
+            ntg = max(1, N // 32)
+            grid_x = min(ntg, sm * 2)
+            return SmallMLaunchPlan("m8_rt2", 1, 2, 8, 0, 44288, grid_x, 1)
+        ntg = max(1, N // 16)
+        passes = (ntg + sm - 1) // sm
+        grid_x = (ntg + passes - 1) // passes
+        cj = 0 if nb <= 160 else 20
+        return SmallMLaunchPlan("m8_rt1", 1, 1, 8, cj, 52224, grid_x, 1)
+    if K <= 2048 and (M > 16 or K <= 512 or N < 1024):
+        ntg = max(1, N // 16)
+        grid_y = (M + 15) // 16
+        max_gx = max(1, (sm * 2) // grid_y)
+        passes = (ntg + max_gx - 1) // max_gx
+        grid_x = (ntg + passes - 1) // passes
+        return SmallMLaunchPlan("m16_rt1", 2, 1, 8, 0, 44544, grid_x, grid_y)
+    ntg = max(1, N // 16)
+    grid_y = 1 if M <= 32 else 2
+    max_gx = max(1, sm // grid_y)
+    passes = (ntg + max_gx - 1) // max_gx
+    grid_x = (ntg + passes - 1) // passes
+    if M <= 16:
+        nc, cj = 2, (0 if nb <= 128 else 16)
+    else:
+        nc, cj = 4, (0 if nb <= 64 else 8)
+    return SmallMLaunchPlan("m64", nc, 1, 8, cj, 89088, grid_x, grid_y)
 
 
 def _smallm_config(m: int, n: int, k: int, sms: int = 170) -> tuple[int, int, int, int, int]:
-    """Return (nc, rt, wk, cj, smem)."""
-    nc0 = (m + 7) // 8
-    nb = k // 32
-    short_k = (nb // 8) <= 4
-    # Wide-N M<=8 decode (e.g. wqkv 4608x2048, gdn_in 6144x2048):
-    # K<=1024 uses RT=2 (single-wave 2 CTAs/SM); K>1024 uses balanced-wave RT=1 (matches _launch_smallm_*).
-    wide_n = (
-        n > 16 * sms
-        and (n // 32) <= (sms * 6) // 5
-        and (m <= 8 and k <= 4096)
-    )
-    wide_n_rt2 = wide_n and (k <= 1024)
-    nc = 2 if (nc0 == 1 and n >= 4096 and not wide_n) else nc0
-    if short_k or wide_n_rt2:
-        order = ((8, 2), (4, 2), (8, 1), (4, 1))
-    else:
-        order = ((8, 1), (4, 1))
-    wk = rt = cj = 0
-    for c_wk, c_rt in order:
-        if _smallm_fits(nc, c_rt, c_wk, k, 0):
-            wk, rt, cj = c_wk, c_rt, 0
-            break
-    if wk == 0:
-        wk = 8
-        rt = 2 if short_k else 1
-        if nc > nc0 and _smallm_fits(nc0, rt, wk, k, 0):
-            nc = nc0
-            cj = 0
-        else:
-            nbw = (nb + wk - 1) // wk
-            cj = 0
-            for cand in range(1, nbw + 1):
-                if _smallm_fits(nc, rt, wk, k, cand):
-                    cj = cand
-            if cj == 0:
-                return nc, rt, wk, 0, _K_SMEM_MAX + 1
-    return nc, rt, wk, cj, _smallm_smem_total(nc, rt, wk, k, cj)
+    """Return (nc, rt, wk, cj, smem) synchronized with _plan_smallm_launch."""
+    plan = _plan_smallm_launch(m, n, k, sms)
+    return plan.nc, plan.rt, plan.wk, plan.cj, plan.smem
 
 
 def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
     if m < 1 or m > _K_MAX_M:
         return False
+    if _smallm_m16_tiled_ok(m, n, k, sms):
+        return True
     nc, rt, wk, cj, _ = _smallm_config(m, n, k, sms)
     if cj != 0 or nc > _K_R1_NC_MAX:
         return False
     ntg = n // (16 * rt)
-    # RT=1 runs balanced-wave M<=8 up to 2.4x sms (same N cap as RT=2: n//32 <= 1.2*sms); M>8 caps at 1 wave.
-    if rt == 1 and m <= 8 and k <= 4096:
+    # RT=1 runs balanced-wave up to 2.4x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M caps at 1 wave.
+    if rt == 1 and ((m <= 8 and k <= 4096) or (m <= 16 and k <= 2048)):
         max_tgs = (sms * 12) // 5
     elif rt == 1:
         max_tgs = sms
@@ -236,6 +238,8 @@ def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
 def _smallm_rule_r2(m: int, n: int, k: int, sms: int) -> bool:
     if m < 1 or m > _K_MAX_M:
         return False
+    if _smallm_m16_tiled_ok(m, n, k, sms):
+        return True
     _, rt, _, _, _ = _smallm_config(m, n, k, sms)
     t = float(n // (16 * rt))
     budget = _K_BUDGET_R2 * (t / _K_R2_TGS0) if t > _K_R2_TGS0 else _K_BUDGET_R2
@@ -285,16 +289,14 @@ def mxfp8_dense_smallm_route_sm120(M: int, N: int, K: int, bf16x: bool) -> list[
         raise RuntimeError("mxfp8_dense_smallm_route_sm120: the current device is not sm_120/sm_121")
     if M < 0 or N <= 0 or K <= 0:
         raise RuntimeError(f"mxfp8_dense_smallm_route_sm120: M >= 0, N > 0, K > 0, got {M}, {N}, {K}")
-    r = sm120_smallm_rules_impl(M, N, K, max(1, ctx.sm_count))
+    sm = max(1, ctx.sm_count)
+    r = sm120_smallm_rules_impl(M, N, K, sm)
     use = r[1] if bf16x else r[0]
     nc, rt, wk, cj, layout_smem = r[4], r[5], r[6], r[7], r[8]
     if rt > 0:
-        ntg = N // (16 * rt)
-        sm = max(1, ctx.sm_count)
-        passes = (ntg + sm - 1) // sm if ntg > 0 else 1
-        grid = (ntg + passes - 1) // passes if ntg > 0 else 1
-        half = ctx.smem_per_sm // 2 + 1
-        launch_smem = min(max(layout_smem, half), _K_SMEM_MAX)
+        plan = _plan_smallm_launch(M, N, K, sm)
+        grid = plan.grid_x * plan.grid_y
+        launch_smem = plan.smem
     else:
         grid = 0
         launch_smem = 0
