@@ -23,7 +23,7 @@ from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel, get_tuning_table
 from .._align import require_bf16_vector_aligned
-from .._quant_ops import quantize_1x128_contract, quantize_128x128
+from ..quant import quantize_1x128_contract, quantize_128x128
 from .base import DenseBase
 
 _SPLITK_MODE_RESOLVED: Optional[str] = None

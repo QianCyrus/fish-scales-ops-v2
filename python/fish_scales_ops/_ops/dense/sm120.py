@@ -12,7 +12,7 @@ from ..._core.loader import get_kernel, get_tuning_table
 from ..._core.routing import resolve_force_and_bi, select_dense_family
 from ..._core.workspace import alloc_workspace
 from .._align import require_bf16_vector_aligned, require_tma_aligned
-from .._quant_ops import (
+from ..quant import (
     quantize_1x32_packed,
     quantize_1x128_packed,
     repack_fp8_act_scales,

@@ -67,7 +67,7 @@
 │   │   └── fast_divmod.py                   #     宿主侧魔数快速整除辅助
 │   ├── _ops/                                #   [第 2 层] 纯 Python torch.library 注册与模块化 Base+Arch 分发
 │   │   ├── register.py                      #     59 个 torch.ops schema + 5 个 FakeTensor 注册（支持 fullgraph compile）
-│   │   ├── _align.py, _*_ops.py             #     Schema 入口适配与 TMA/向量对齐保护
+│   │   ├── _align.py                        #     TMA 与向量内存对齐保护
 │   │   ├── quant/{__init__,base,sm90,sm100,sm120}.py      # QuantBase 模板基类 + 分架构量化发射器
 │   │   ├── dense/{__init__,base,sm90,sm100,sm120}.py      # DenseBase 契约基类 + 分架构帕累托路由与发射器
 │   │   ├── moe/{__init__,base,sm90,sm100,sm120}.py        # MoEBase 脚手架基类 + 分架构路由/分组 GEMM/Combine
@@ -81,9 +81,8 @@
 ├── contracts/0.3.0/                         # 冻结 0.3.0 契约快照（59 schemas、85 签名、架构矩阵）与 31 个回归测试
 ├── tests/                                   # 硬化模块化 Pytest 套件（conftest, utils/, cpu/, quant/, dense/, moe/, attention/, comm/）
 ├── bench/                                   # 冷 L2 MBU & 双时钟 MFU 基准脚本 + README{,_zh}.md + 全平台总表 BENCHMARK_SUMMARY.md
-├── runs/audit/                              # 独立 KDA 对抗式 FP64/OOD/TMA 泄漏/入图篡改探针脚本
-├── tools/                                   # 契约快照工具、冷启动基准与分阶段验收脚本
-└── docs/                                    # H200 Stage H0–H4 验收报告与独立 KDA 审计报告（hack-audit*.md）
+├── tools/                                   # 契约快照工具（snapshot_contract.py）、冻结测试运行器与冷启动基准
+└── docs/                                    # H200 终版验收（h4_sm90_report.md）与 KDA 审计报告（hack-audit*.md）
 ```
 
 ### 核心协作机制说明
@@ -104,7 +103,7 @@
 | `python/fish_scales_ops/_ops/` | **运行时** | 纯 Python `torch.library` schema + `{base,sm90,sm100,sm120}` 帕累托路由 | 全部 manifest cubin 必须在此可达（Gate 7 强制把关） |
 | `python/fish_scales_ops/{dense,moe,attention,comm,compat}/` | **运行时** | 面向用户的稳定公共接口与 `0.3.0` 向后兼容层 | 严格冻结对齐 `contracts/0.3.0/`（Gate 1–2 强制把关） |
 | `tuned/` + `spec/` | **构建 & 运行时** | 声明式路由阈值与单源量化/激活契约 | 由 Gate 4 自动做 Schema 校验，配置与二进制彻底解耦 |
-| `tests/` + `contracts/` + `runs/audit/` + `bench/` | **质量与性能验证** | 硬化 FP64/OOD/CUDA Graph 正确性、冷 L2 MBU / 双时钟 MFU 基准与 KDA 探针 | 子进程隔离 `0.3.0` 对照 + 计时后原地篡改 replay 复验 |
+| `tests/` + `contracts/` + `bench/` | **质量与性能验证** | 硬化 FP64/OOD/CUDA Graph 正确性、冷 L2 MBU / 双时钟 MFU 基准与 KDA 回归 | 子进程隔离 `0.3.0` 对照 + 计时后原地篡改 replay 复验 |
 
 ---
 
@@ -129,7 +128,7 @@
 3. **配置驱动替代黑盒硬编码（`tuned/` + `spec/` + Gate 4）**：所有路由阈值外置为经 Schema 校验的 JSON 表；激活枚举单源于 `spec/quant_contract.py` 自动生成 C 头文件。
 4. **可复现纯 CPU 离线 AOT（`build/aot_build.py` + Gate 3）**：编译全程 `CUDA_VISIBLE_DEVICES=""`，每个核在隔离 `spawn` 进程内基于 SHA256 内容哈希增量构建；Gate 3 保证 `-W error::DeprecationWarning` 下纯净导入且零 `cutlass`/`tvm_ffi`/CUDA 初始化。
 5. **7 道自动化 CI 门禁（`build/gates.py`）**：契约快照（Gate 1）、冻结公共接口（Gate 2）、纯净导入（Gate 3）、调优表 Schema（Gate 4）、宿主路由 AST 检查（Gate 5）、`.o` ELF `cuobjdump` 审计（全部 269 核 `STACK=0, LOCAL=0, REG<=cap` + SHA256 唯一 + `sm_90a` SASS stage-release — Gate 6）以及 **Gate 7 零死核静态可达性门禁**，杜绝历史废弃核腐化。
-6. **独立 KDA 对抗式审计与硬化回归（`tests/` + `runs/audit/` + `docs/hack-audit*.md`）**：参照 [NVlabs/kda](https://github.com/NVlabs/kda) 验证反量化纯 FP64、逐行 `max_row_rel_l2`、`0x7F` KV 尾槽投毒、`softmax_scale==0.0`、`K==0`、非对齐残差与计时后 OOD 篡改 CUDA Graph replay，全部 7 项确认缺陷已修复并沉淀为永久回归用例。
+6. **独立 KDA 对抗式审计与硬化回归（`tests/` + `docs/hack-audit*.md`）**：参照 [NVlabs/kda](https://github.com/NVlabs/kda) 验证反量化纯 FP64、逐行 `max_row_rel_l2`、`0x7F` KV 尾槽投毒、`softmax_scale==0.0`、`K==0`、非对齐残差与计时后 OOD 篡改 CUDA Graph replay，全部 7 项确认缺陷已修复并沉淀为永久回归用例。
 
 ---
 

@@ -67,7 +67,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   └── fast_divmod.py                   #     Host-side magic-multiplier fast divmod helpers
 │   ├── _ops/                                #   [Layer 2] Pure-Python torch.library registration & modular Base+Arch dispatch
 │   │   ├── register.py                      #     59 torch.ops schemas + 5 FakeTensor registrations (torch.compile fullgraph=True)
-│   │   ├── _align.py, _*_ops.py             #     Schema entry shims & TMA/vector alignment guards
+│   │   ├── _align.py                        #     TMA & vector memory alignment guards
 │   │   ├── quant/{__init__,base,sm90,sm100,sm120}.py      # QuantBase template + per-arch quantization launchers
 │   │   ├── dense/{__init__,base,sm90,sm100,sm120}.py      # DenseBase contract + per-arch Pareto tile routers & launchers
 │   │   ├── moe/{__init__,base,sm90,sm100,sm120}.py        # MoEBase scaffolding + per-arch routing, grouped GEMM & combine
@@ -81,9 +81,8 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 ├── contracts/0.3.0/                         # Frozen 0.3.0 API snapshots (59 schemas, 85 sigs, arch matrices) & 31 contract tests
 ├── tests/                                   # Hardened modular pytest suite (conftest, utils/, cpu/, quant/, dense/, moe/, attention/, comm/)
 ├── bench/                                   # Cold-L2 MBU & Dual-Clock MFU benchmark scripts + README{,_zh}.md + BENCHMARK_SUMMARY.md
-├── runs/audit/                              # Independent KDA adversarial FP64/OOD/TMA-leak/graph-mutation probe scripts
-├── tools/                                   # Contract snapshotter, cold-start benchmark, & stage verification utilities
-└── docs/                                    # H200 Stage H0–H4 reports & independent KDA audit reports (hack-audit*.md)
+├── tools/                                   # Contract snapshotter (snapshot_contract.py), frozen pytest runner & cold-start bench
+└── docs/                                    # Final H200 sign-off (h4_sm90_report.md) & KDA audit reports (hack-audit*.md)
 ```
 
 ### How the Architecture Works Together
@@ -105,7 +104,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 | `python/fish_scales_ops/_ops/` | **Runtime** | Pure-Python `torch.library` schemas + `{base,sm90,sm100,sm120}` Pareto routing | 100% of manifest cubins must be reachable here (enforced by Gate 7) |
 | `python/fish_scales_ops/{dense,moe,attention,comm,compat}/` | **Runtime** | Stable user-facing APIs & `0.3.0` backward-compatibility layer | Frozen against `contracts/0.3.0/` (enforced by Gates 1–2) |
 | `tuned/` + `spec/` | **Build & Runtime** | Declarative routing thresholds & single-source activation/quantization contracts | Schema-validated by Gate 4; tuning decoupled from `.so` binaries |
-| `tests/` + `contracts/` + `runs/audit/` + `bench/` | **Verification** | Hardened FP64/OOD/CUDA-Graph correctness, Cold-L2 MBU / Dual-Clock MFU perf, KDA probes | Strict `0.3.0` subprocess isolation & post-timing mutated replay checks |
+| `tests/` + `contracts/` + `bench/` | **Verification** | Hardened FP64/OOD/CUDA-Graph correctness, Cold-L2 MBU / Dual-Clock MFU perf & KDA regressions | Strict `0.3.0` subprocess isolation & post-timing mutated replay checks |
 
 ---
 
@@ -130,7 +129,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 3. **Configuration-Driven Policies (`tuned/` + `spec/` + Gate 4)**: Routing cutoffs live in schema-validated JSON tables (`tuned/*.json`), and activation enums are single-sourced from `spec/quant_contract.py` into `include/fso/activation_contract.h`.
 4. **Reproducible CPU-Only Offline AOT (`build/aot_build.py` + Gate 3)**: Builds run with `CUDA_VISIBLE_DEVICES=""` in isolated `spawn` workers (`max_tasks_per_child=1`) with SHA256 content-hash caching; Gate 3 enforces clean import (`-W error::DeprecationWarning`, zero `cutlass`/`tvm_ffi`/CUDA init).
 5. **7-Gate Automated CI (`build/gates.py`)**: Contract snapshot (Gate 1), frozen public surface (Gate 2), clean import (Gate 3), tuning schema (Gate 4), host AST lint (Gate 5), `.o` ELF `cuobjdump` audit (`STACK=0, LOCAL=0, REG<=cap`, pairwise SHA256 uniqueness, `sm_90a` SASS stage-release — Gate 6), and **static zero-dead-cubin reachability (Gate 7)** preventing manifest rot.
-6. **Independent KDA Adversarial Audits & Hardened Pytest (`tests/` + `runs/audit/` + `docs/hack-audit*.md`)**: Modeled after [NVlabs/kda](https://github.com/NVlabs/kda), verifying dequantized FP64 exactness, per-row `max_row_rel_l2`, `0x7F` KV-tail poisoning, `softmax_scale==0.0`, `K==0`, misaligned residuals, and post-timing OOD CUDA Graph mutation replays, with all 7 confirmed findings permanently fixed and covered by regression tests.
+6. **Independent KDA Adversarial Audits & Hardened Pytest (`tests/` + `docs/hack-audit*.md`)**: Modeled after [NVlabs/kda](https://github.com/NVlabs/kda), verifying dequantized FP64 exactness, per-row `max_row_rel_l2`, `0x7F` KV-tail poisoning, `softmax_scale==0.0`, `K==0`, misaligned residuals, and post-timing OOD CUDA Graph mutation replays, with all 7 confirmed findings permanently fixed and covered by regression tests.
 
 ---
 

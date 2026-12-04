@@ -118,7 +118,7 @@ def select_dense_family(m: int, n: int, k: int, bf16x: bool, quantized: bool, ct
         return "sm120.mxfp8"
     if cfg.smallm_route == "on":
         return "sm120.smallm"
-    from .._ops._dense_ops import sm120_smallm_rules_impl
+    from .._ops.dense import sm120_smallm_rules_impl
 
     r = sm120_smallm_rules_impl(m, n, k, max(1, ctx.sm_count))
     return "sm120.smallm" if r[1 if bf16x else 0] else "sm120.mxfp8"

@@ -29,7 +29,7 @@ import torch
 from .._arch import sm_major
 from .._core.device_ctx import current_device_ctx, get_device_ctx
 from .._core.loader import has_aot_library
-from .._ops._comm_ops import (
+from .._ops.comm import (
     WorkspaceLayout,
     compute_workspace_layout,
     cuda_can_access_peer,

@@ -10,7 +10,7 @@ from ..._core.config import log_stderr
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.loader import get_kernel, get_tuning_table
 from .._align import require_bf16_vector_aligned
-from .._quant_ops import (
+from ..quant import (
     quantize_1x32_packed,
     quantize_1x128_packed,
     quantize_128x128,

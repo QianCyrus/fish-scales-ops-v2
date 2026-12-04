@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import torch
 
-from . import _attn_ops, _dense_ops, _moe_ops, _quant_ops
+from . import attention as _attn_ops, dense as _dense_ops, moe as _moe_ops, quant as _quant_ops
 
 # Kept alive at module level so torch.library registrations persist for the process lifetime.
 _LIB: torch.library.Library | None = None
