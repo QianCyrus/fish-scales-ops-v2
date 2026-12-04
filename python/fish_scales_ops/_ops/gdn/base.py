@@ -1,19 +1,9 @@
-"""Architecture-agnostic base validation & torch.library registration for GDN ops."""
+"""Architecture-agnostic base contract for GDN ops."""
 from __future__ import annotations
 
 from typing import Optional
 
 import torch
-
-_GDN_LIB: torch.library.Library | None = None
-
-
-def _as_flat_u8(t: torch.Tensor) -> torch.Tensor:
-    return t.contiguous().view(torch.uint8).reshape(-1)
-
-
-def _as_flat_u16(t: torch.Tensor) -> torch.Tensor:
-    return t.view(torch.uint16).reshape(-1)
 
 
 class GdnBase:
@@ -39,6 +29,7 @@ class GdnBase:
         a_col_off: int = 0,
         b_col_off: int = 0,
         z_col_off: int = 0,
+        pad_slot_id: int = -1,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         raise NotImplementedError("fish_scales_ops.gdn.decode requires SM100/SM103 (Blackwell datacenter).")

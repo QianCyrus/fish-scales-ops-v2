@@ -4,30 +4,28 @@ All kernels are AOT-compiled to .o/.cubin with --enable-tvm-ffi and
 use_tvm_ffi_env_stream=True (caller's active/captured CUDA stream, CUDA-Graph safe):
 
 1. `sm100_gdn_decode_{fp32,bf16}_{plain,rmsnorm,rmsnorm_c4}`:
-   - Unified 32-lane full-warp architecture (`4` elements/lane for BOTH FP32 and BF16),
-     keeping register pressure at `~32-44` regs/thread (`STACK=0, LOCAL=0`) for 100%
-     occupancy (64 warps/SM) on Blackwell B200/B300.
-   - Streaming 128-bit / 64-bit evict-first memory traffic (`ld.global.cs` + `st.global.cs`,
+   - Streaming 128-bit evict-first memory traffic (`ld.global.cs.v4.u32` + `st.global.cs.v4.u32`,
      `L2::evict_first`) on `ssm_states` so huge state slabs never thrash L2 or incur
-     Cold-L2 write-allocate RFO.
+     Cold-L2 write-allocate RFO (`STACK=0, LOCAL=0` on all 6 kernels).
    - Interleaved row pipelining:
-     * FP32 state (`ld.global.cs.v4.u32`, 512 B/row): 2x interleaved rows (`1 KiB/warp` in
-       flight) with lockstep interleaved `SHFL.BFLY` trees to hide 24-cycle shuffle latency.
-     * BF16 state (`ld.global.cs.v2.u32`, 256 B/row): 4x interleaved rows (`1 KiB/warp` in
-       flight, matching FP32 byte depth!) with lockstep interleaved `SHFL.BFLY` trees.
-   - Small-B 4-CTA Cluster DSMEM Fused Gated-RMSNorm (`*_rmsnorm_c4`, `cluster=(4, 1, 1)`):
-     splits `V=128` into `4 x 32` rows across 4 SMs (`128` CTAs at `B=1`, `1024` CTAs at
-     `B=8`) and exchanges partial `sum(o^2)` across CTAs in ~40 ns via SM100 DSMEM
-     (`mapa.shared::cluster` + `ld.shared::cluster.f32`) with zero extra kernel launch.
-   - Zero-copy `z`/`a`/`b` reads, native int32/int64 `ssm_state_indices`, 64-bit byte
-     addressing, and strict `slot < 0 || slot >= num_slots` padding isolation.
+     * FP32 state (1 warp = 1 row = 512 B via `LDG/STG.CS.128`): 2x interleaved rows
+       (`1 KiB/warp` in flight) with early write-back before output dot-product.
+     * BF16 state (half-warp 16 lanes x 8 bf16 = 256 B/row via `LDG/STG.CS.128`): 2x
+       interleaved rows (`512 B/half-warp = 1 KiB/warp` in flight) with SMEM Q/K and
+       4-step width-16 `SHFL.BFLY` trees.
+   - Small-B 4-CTA Cluster DSMEM Fused Gated-RMSNorm (`*_rmsnorm_c4`, `cluster=(1, 4, 1)`):
+     splits `V=128` into `4 x 32` rows across 4 SMs and exchanges partial `sum(o^2)` across
+     CTAs in ~40 ns via SM100 DSMEM (`mapa.shared::cluster` + `ld.shared::cluster.f32`) with
+     zero extra kernel launch.
+   - `grid=[B * HV, gx, 1]` (supports `B * HV` up to `2^31 - 1`), zero-copy `z`/`a`/`b` reads,
+     native int32/int64 `ssm_state_indices`, 64-bit byte addressing, log-space overflow-safe
+     decay, and strict `slot < 0 || slot >= num_slots || slot == pad_slot_id` padding isolation.
 
 2. `sm100_gdn_conv1d_update` (v2):
-   - Single-warp-per-CTA (`32` threads, `256` channels/CTA = `8` channels/lane), ZERO CTA
-     `bar.sync` barriers (warp-only `sync_warp()`), only `1.5 KiB` SMEM (`384 x uint32`),
-     direct `ld.global.v4.u32` for `x`, direct L1-cached `ld.global.nc.v4.u32` for
-     `conv_weight`, 32-bit `uint32` SMEM staging + 6-op bitwise state shift for `conv_state`
-     (zero `u16` scalar bank conflicts), direct `st.global.v4.u32` for `out_qkv`, and PDL.
+   - Single-warp-per-CTA (`32` threads, `256` channels/CTA = `8` channels/lane), `grid=[B, gy, 1]`
+     (supports `B` up to `2^31 - 1`), ZERO CTA `bar.sync` barriers (warp-only `sync_warp()`),
+     only `1.5 KiB` SMEM (`384 x uint32`), runtime `can_vec128`-gated 128-bit vector path with
+     2B-aligned scalar fallback (zero alignment faults on any legal BF16 slice), and PDL.
 """
 import cuda.bindings.driver as cuda
 import cutlass
@@ -122,54 +120,6 @@ def _stg_cs_v4_u32_addr(
 
 
 @dsl_user_op
-def _ldg_cs_v2_u32_addr(addr: cutlass.Uint64, *, loc=None, ip=None):
-    """Streaming 64-bit global load (ld.global.cs.v2.u32, L2::evict_first)."""
-    ret_ty = llvm.StructType.get_literal([T.i32(), T.i32()])
-    res = llvm.inline_asm(
-        ret_ty,
-        [cutlass.Uint64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
-        "=r,=r,l,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _stg_cs_v2_u32_addr(
-    addr: cutlass.Uint64,
-    w0: cutlass.Uint32,
-    w1: cutlass.Uint32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Streaming 64-bit global store (st.global.cs.v2.u32, zero L2 write-allocate)."""
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Uint64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(w0).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(w1).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.v2.u32 [$0], {$1, $2};",
-        "l,r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _ldg_v4_u32_addr(addr: cutlass.Uint64, *, loc=None, ip=None):
     """Cacheable 128-bit global load (ld.global.v4.u32)."""
     ret_ty = llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()])
@@ -234,22 +184,6 @@ def _ldg_v2_u32_addr(addr: cutlass.Uint64, *, loc=None, ip=None):
         cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
         cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
     )
-
-
-@dsl_user_op
-def _ldg_nc_u32_addr(addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint32:
-    res = llvm.inline_asm(
-        T.i32(),
-        [cutlass.Uint64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.u32 $0, [$1];",
-        "=r,l,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return cutlass.Uint32(res)
 
 
 @dsl_user_op
@@ -493,15 +427,38 @@ def _reduce_sum_w32_pair(a: cutlass.Float32, b: cutlass.Float32):
 
 @cute.jit
 def _softplus_f32(x: cutlass.Float32) -> cutlass.Float32:
-    """Overflow- and underflow-safe FP32 softplus(x) matching threshold=20.0."""
+    """Overflow- and cancellation-safe FP32 softplus(x) matching threshold=20.0."""
     sp = x
     if x <= cutlass.Float32(20.0):
         t = _exp_f32(x)
-        if x < cutlass.Float32(-10.0):
-            sp = fma_rn_f32(cutlass.Float32(-0.5), mul_rn_f32(t, t), t)
+        if x < cutlass.Float32(-4.0):
+            # 4th-order Horner log1p(t) = t * (1 - t*(1/2 - t*(1/3 - t/4))); err < 0.5 ULP for x < -4.
+            p = fma_rn_f32(t, cutlass.Float32(-0.25), cutlass.Float32(1.0 / 3.0))
+            p = fma_rn_f32(t, p, cutlass.Float32(-0.5))
+            p = fma_rn_f32(t, p, cutlass.Float32(1.0))
+            sp = mul_rn_f32(t, p)
         else:
             sp = mul_rn_f32(_lg2_approx_f32(cutlass.Float32(1.0) + t), cutlass.Float32(_LN2))
     return sp
+
+
+@cute.jit
+def _decay_f32(a_log_val: cutlass.Float32, x: cutlass.Float32) -> cutlass.Float32:
+    """Compute exp(-exp(a_log_val) * softplus(x)) with zero Inf*0 NaN across all finite inputs."""
+    g_val = cutlass.Float32(0.0)
+    if x < cutlass.Float32(-16.0):
+        # For x < -16, softplus(x) == exp(x) to <0.5 ULP; evaluate in log-space to avoid Inf*0.
+        log_g = a_log_val + x
+        if log_g > cutlass.Float32(5.0):
+            g_val = cutlass.Float32(-200.0)
+        else:
+            g_val = -_exp_f32(log_g)
+    else:
+        if a_log_val > cutlass.Float32(22.0):
+            g_val = cutlass.Float32(-200.0)
+        else:
+            g_val = -mul_rn_f32(_exp_f32(a_log_val), _softplus_f32(x))
+    return _exp_f32(g_val)
 
 
 @cute.jit
@@ -534,31 +491,6 @@ def _load_bf16_or_f32(base: cutlass.Uint64, elem_idx: cutlass.Int64, is_f32: cut
     return val
 
 
-@cute.jit
-def _process_pair_f32_regs(
-    a0: cutlass.Float32, a1: cutlass.Float32, a2: cutlass.Float32, a3: cutlass.Float32,
-    b0: cutlass.Float32, b1: cutlass.Float32, b2: cutlass.Float32, b3: cutlass.Float32,
-    v0_val: cutlass.Float32, v1_val: cutlass.Float32,
-    k0: cutlass.Float32, k1: cutlass.Float32, k2: cutlass.Float32, k3: cutlass.Float32,
-    q0: cutlass.Float32, q1: cutlass.Float32, q2: cutlass.Float32, q3: cutlass.Float32,
-    decay: cutlass.Float32, beta: cutlass.Float32,
-):
-    """Exact FP32 gated-delta recurrence on 2 rows with lockstep interleaved warp shuffles."""
-    a0 = mul_rn_f32(a0, decay); a1 = mul_rn_f32(a1, decay); a2 = mul_rn_f32(a2, decay); a3 = mul_rn_f32(a3, decay)
-    b0 = mul_rn_f32(b0, decay); b1 = mul_rn_f32(b1, decay); b2 = mul_rn_f32(b2, decay); b3 = mul_rn_f32(b3, decay)
-    dk0_p = fma_rn_f32(a0, k0, fma_rn_f32(a1, k1, fma_rn_f32(a2, k2, mul_rn_f32(a3, k3))))
-    dk1_p = fma_rn_f32(b0, k0, fma_rn_f32(b1, k1, fma_rn_f32(b2, k2, mul_rn_f32(b3, k3))))
-    dk0, dk1 = _reduce_sum_w32_pair(dk0_p, dk1_p)
-    vn0 = mul_rn_f32(v0_val - dk0, beta)
-    vn1 = mul_rn_f32(v1_val - dk1, beta)
-    a0 = fma_rn_f32(vn0, k0, a0); a1 = fma_rn_f32(vn0, k1, a1); a2 = fma_rn_f32(vn0, k2, a2); a3 = fma_rn_f32(vn0, k3, a3)
-    b0 = fma_rn_f32(vn1, k0, b0); b1 = fma_rn_f32(vn1, k1, b1); b2 = fma_rn_f32(vn1, k2, b2); b3 = fma_rn_f32(vn1, k3, b3)
-    dq0_p = fma_rn_f32(a0, q0, fma_rn_f32(a1, q1, fma_rn_f32(a2, q2, mul_rn_f32(a3, q3))))
-    dq1_p = fma_rn_f32(b0, q0, fma_rn_f32(b1, q1, fma_rn_f32(b2, q2, mul_rn_f32(b3, q3))))
-    dq0, dq1 = _reduce_sum_w32_pair(dq0_p, dq1_p)
-    return a0, a1, a2, a3, b0, b1, b2, b3, dq0, dq1
-
-
 # =============================================================================
 # Kernel Family A: Parameterized SM100 GDN Decode (+ Fused RMSNorm + 4-CTA DSMEM)
 # =============================================================================
@@ -568,7 +500,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
 
     - `cluster_v == 1, fused_rmsnorm == False`: 128 threads (4 warps), dynamic `split_v in {1,2,4}`.
     - `cluster_v == 1, fused_rmsnorm == True` : 256 threads (8 warps), 1 CTA per `(b, hv)` head.
-    - `cluster_v == 4, fused_rmsnorm == True` : 128 threads (4 warps), 4-CTA cluster `(4, 1, 1)`
+    - `cluster_v == 4, fused_rmsnorm == True` : 128 threads (4 warps), 4-CTA cluster `(1, 4, 1)`
       where each CTA owns 32 `v`-rows and exchanges 1 partial `sum(o^2)` float via SM100 DSMEM.
     """
     assert cluster_v in (1, 4)
@@ -609,6 +541,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
         dt_bias_is_f32: cutlass.Int32,
         norm_w_is_f32: cutlass.Int32,
         split_v: cutlass.Int32,
+        pad_slot_id: cutlass.Int32,
         pdl: cutlass.Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -636,8 +569,8 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
 
         pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
-        batch_i = bidy // HV
-        i_hv = bidy - batch_i * HV
+        batch_i = bidx // HV
+        i_hv = bidx - batch_i * HV
         if batch_i < B:
             if cutlass.const_expr(cluster_v == 4):
                 crank = _cluster_ctarank()
@@ -648,7 +581,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
                 v_base = cutlass.Int32(0)
             else:
                 v_per_cta = cutlass.Int32(_HEAD_DIM) // split_v
-                v_base = bidx * v_per_cta
+                v_base = bidy * v_per_cta
 
             out_base = _ptr_to_u64(out.iterator)
             out_head_off = (cutlass.Int64(batch_i) * cutlass.Int64(HV) + cutlass.Int64(i_hv)) * cutlass.Int64(_HEAD_DIM)
@@ -657,7 +590,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
             slot = _load_state_idx(idx_base, batch_i, idx_is_i64)
 
             # Strict padding / OOB sentinel guard (uniform across all 4 CTAs in cluster).
-            if slot < cutlass.Int64(0) or slot >= cutlass.Int64(num_slots):
+            if slot < cutlass.Int64(0) or slot >= cutlass.Int64(num_slots) or slot == cutlass.Int64(pad_slot_id):
                 if tidx < v_per_cta:
                     _stg_u16_addr(
                         out_base + cutlass.Uint64((out_head_off + cutlass.Int64(v_base + tidx)) << cutlass.Int64(1)),
@@ -686,9 +619,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
                 a_log_val = _load_bf16_or_f32(_ptr_to_u64(A_log.iterator), cutlass.Int64(i_hv), a_log_is_f32)
                 dt_bias_val = _load_bf16_or_f32(_ptr_to_u64(dt_bias.iterator), cutlass.Int64(i_hv), dt_bias_is_f32)
 
-                sp_x = _softplus_f32(a_val + dt_bias_val)
-                g_val = -mul_rn_f32(_exp_f32(a_log_val), sp_x)
-                decay = _exp_f32(g_val)
+                decay = _decay_f32(a_log_val, a_val + dt_bias_val)
                 beta = _sigmoid_f32(b_val)
 
                 # Unified 32-lane Q/K load + L2 norm (4 elems/lane -> 8 regs total!).
@@ -728,7 +659,6 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
 
                 row_step = cutlass.Int32(n_warps)
                 row_step2 = cutlass.Int32(n_warps * 2)
-                row_step4 = cutlass.Int32(n_warps * 4)
 
                 if cutlass.const_expr(not state_bf16):
                     # ---------------------------------------------------------
@@ -995,12 +925,13 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
         dt_bias_is_f32: cutlass.Int32,
         norm_w_is_f32: cutlass.Int32,
         split_v: cutlass.Int32,
+        pad_slot_id: cutlass.Int32,
         pdl: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        gx = cutlass.Int32(cluster_v) if cutlass.const_expr(fused_rmsnorm) else split_v
-        gy = B * HV
-        if gy > cutlass.Int32(0):
+        gy = cutlass.Int32(cluster_v) if cutlass.const_expr(fused_rmsnorm) else split_v
+        gx = B * HV
+        if gx > cutlass.Int32(0):
             if cutlass.const_expr(cluster_v > 1):
                 _gdn_decode_kernel(
                     mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
@@ -1010,11 +941,11 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
                     stride_state_slot, stride_z_row, z_col_off,
                     scale, norm_eps, use_qk_l2norm,
                     idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
-                    split_v, pdl,
+                    split_v, pad_slot_id, pdl,
                 ).launch(
                     grid=[gx, gy, 1],
                     block=[threads, 1, 1],
-                    cluster=[cluster_v, 1, 1],
+                    cluster=[1, cluster_v, 1],
                     stream=stream,
                     use_pdl=True,
                 )
@@ -1027,7 +958,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
                     stride_state_slot, stride_z_row, z_col_off,
                     scale, norm_eps, use_qk_l2norm,
                     idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
-                    split_v, pdl,
+                    split_v, pad_slot_id, pdl,
                 ).launch(
                     grid=[gx, gy, 1],
                     block=[threads, 1, 1],
@@ -1077,8 +1008,9 @@ def _conv_pair_step(
     acc_e = cutlass.Float32(0.0)
     acc_o = cutlass.Float32(0.0)
     if has_bias != cutlass.Int32(0):
-        bp = _ldg_nc_u32_addr(bias_base_addr)
-        acc_e, acc_o = unpack_bf16x2_to_f32_pair(bp)
+        # Load bias as 2x u16 so odd 2B-aligned BF16 slices (conv_bias[1:]) never fault.
+        acc_e = _bf16_u16_to_f32(_ldg_u16_addr(bias_base_addr))
+        acc_o = _bf16_u16_to_f32(_ldg_u16_addr(bias_base_addr + cutlass.Uint64(2)))
 
     acc_e = fma_rn_f32(s0_e, w0_e, acc_e)
     acc_e = fma_rn_f32(s1_e, w1_e, acc_e)
@@ -1119,15 +1051,16 @@ def _sm100_gdn_conv1d_update_kernel(
     silu_act: cutlass.Int32,
     pad_slot_id: cutlass.Int32,
     idx_is_i64: cutlass.Int32,
+    can_vec128: cutlass.Int32,
     pdl: cutlass.Int32,
 ):
     """Single-warp-per-CTA (32 threads, 256 channels = 8 ch/lane) W=4 causal Conv1D update.
 
     Zero CTA bar.sync barriers (warp-only sync_warp), 1.5 KiB SMEM (`384 x uint32`),
-    100% coalesced 128-bit LDG/STG on `x`, `out_qkv`, `conv_state`, and L1-cached `conv_weight`.
+    100% coalesced 128-bit LDG/STG when `can_vec128 != 0` with 2B-safe scalar fallback.
     """
     lane, _, _ = cute.arch.thread_idx()
-    tile_c, batch_i, _ = cute.arch.block_idx()
+    batch_i, tile_c, _ = cute.arch.block_idx()
 
     smem = cutlass.utils.SmemAllocator()
     # 256 channels x 3 bf16 = 768 bf16 = 384 uint32 (1,536 bytes)
@@ -1137,7 +1070,10 @@ def _sm100_gdn_conv1d_update_kernel(
 
     if batch_i < B:
         c0 = tile_c * cutlass.Int32(_CONV_TILE_C)
-        full_tile = (c0 + cutlass.Int32(_CONV_TILE_C)) <= qkv_dim
+        c_end = c0 + cutlass.Int32(_CONV_TILE_C)
+        if c_end > qkv_dim:
+            c_end = qkv_dim
+        full_tile = (can_vec128 != cutlass.Int32(0)) and ((c0 + cutlass.Int32(_CONV_TILE_C)) <= qkv_dim)
 
         qkvz_row_addr = _ptr_to_u64(mixed_qkvz.iterator) + cutlass.Uint64(
             (cutlass.Int64(batch_i) * cutlass.Int64(stride_qkvz_row)) << cutlass.Int64(1)
@@ -1161,7 +1097,7 @@ def _sm100_gdn_conv1d_update_kernel(
                 _stg_v4_u32_addr(out_row_addr + off16, v0, v1, v2, v3)
             else:
                 c = c0 + lane
-                while c < qkv_dim:
+                while c < c_end:
                     xv = _ldg_u16_addr(qkvz_row_addr + cutlass.Uint64(cutlass.Int64(c) << cutlass.Int64(1)))
                     _stg_u16_addr(out_row_addr + cutlass.Uint64(cutlass.Int64(c) << cutlass.Int64(1)), xv)
                     c = c + cutlass.Int32(32)
@@ -1235,18 +1171,19 @@ def _sm100_gdn_conv1d_update_kernel(
                         s_st[s_off + 0], s_st[s_off + 1], s_st[s_off + 2], s_st[s_off + 3],
                     )
             else:
-                # Clean scalar fallback for non-multiple-of-256 tail channels (zero OOB).
+                # 2B-aligned scalar fallback for tail channels or unaligned slices (zero OOB/misalign).
                 c = c0 + lane
-                while c < qkv_dim:
+                while c < c_end:
                     x_u = _ldg_u16_addr(qkvz_row_addr + cutlass.Uint64(cutlass.Int64(c) << cutlass.Int64(1)))
                     st_c_addr = state_slot_addr + cutlass.Uint64(cutlass.Int64(c) * cutlass.Int64(6))
                     s0_u = _ldg_u16_addr(st_c_addr)
                     s1_u = _ldg_u16_addr(st_c_addr + cutlass.Uint64(2))
                     s2_u = _ldg_u16_addr(st_c_addr + cutlass.Uint64(4))
                     w_c_addr = weight_base + cutlass.Uint64(cutlass.Int64(c) * cutlass.Int64(8))
-                    w01, w23 = _ldg_v2_u32_addr(w_c_addr)
-                    w0, w1 = unpack_bf16x2_to_f32_pair(w01)
-                    w2, w3 = unpack_bf16x2_to_f32_pair(w23)
+                    w0 = _bf16_u16_to_f32(_ldg_u16_addr(w_c_addr))
+                    w1 = _bf16_u16_to_f32(_ldg_u16_addr(w_c_addr + cutlass.Uint64(2)))
+                    w2 = _bf16_u16_to_f32(_ldg_u16_addr(w_c_addr + cutlass.Uint64(4)))
+                    w3 = _bf16_u16_to_f32(_ldg_u16_addr(w_c_addr + cutlass.Uint64(6)))
                     acc = cutlass.Float32(0.0)
                     if has_bias != cutlass.Int32(0):
                         acc = _bf16_u16_to_f32(_ldg_u16_addr(bias_base + cutlass.Uint64(cutlass.Int64(c) << cutlass.Int64(1))))
@@ -1280,17 +1217,18 @@ def sm100_gdn_conv1d_update(
     silu_act: cutlass.Int32,
     pad_slot_id: cutlass.Int32,
     idx_is_i64: cutlass.Int32,
+    can_vec128: cutlass.Int32,
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
     if B > cutlass.Int32(0) and qkv_dim > cutlass.Int32(0):
-        gx = (qkv_dim + cutlass.Int32(_CONV_TILE_C - 1)) // cutlass.Int32(_CONV_TILE_C)
+        gy = (qkv_dim + cutlass.Int32(_CONV_TILE_C - 1)) // cutlass.Int32(_CONV_TILE_C)
         _sm100_gdn_conv1d_update_kernel(
             mixed_qkvz, conv_state, conv_weight, conv_bias, conv_state_indices, out_qkv,
             B, qkv_dim, num_slots, stride_qkvz_row, stride_state_slot,
-            has_bias, silu_act, pad_slot_id, idx_is_i64, pdl,
+            has_bias, silu_act, pad_slot_id, idx_is_i64, can_vec128, pdl,
         ).launch(
-            grid=[gx, B, 1],
+            grid=[B, gy, 1],
             block=[32, 1, 1],
             stream=stream,
             use_pdl=True,

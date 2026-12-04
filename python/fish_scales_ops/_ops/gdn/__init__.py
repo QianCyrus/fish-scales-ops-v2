@@ -36,12 +36,14 @@ def _decode_cuda(
     a_col_off: int = 0,
     b_col_off: int = 0,
     z_col_off: int = 0,
+    pad_slot_id: int = -1,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return _impl(mixed_qkv.device).decode(
         mixed_qkv, a, b, A_log, dt_bias, ssm_states, ssm_state_indices, scale,
         z=z, norm_weight=norm_weight, norm_eps=norm_eps, use_qk_l2norm=use_qk_l2norm,
-        a_col_off=a_col_off, b_col_off=b_col_off, z_col_off=z_col_off, out=out,
+        a_col_off=a_col_off, b_col_off=b_col_off, z_col_off=z_col_off,
+        pad_slot_id=pad_slot_id, out=out,
     )
 
 
@@ -61,6 +63,7 @@ def _decode_fake(
     a_col_off: int = 0,
     b_col_off: int = 0,
     z_col_off: int = 0,
+    pad_slot_id: int = -1,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if out is not None:
@@ -118,7 +121,7 @@ def register_gdn_ops() -> None:
         "Tensor(s!) ssm_states, Tensor ssm_state_indices, float scale, "
         "Tensor? z=None, Tensor? norm_weight=None, float norm_eps=1e-6, "
         "bool use_qk_l2norm=True, int a_col_off=0, int b_col_off=0, int z_col_off=0, "
-        "Tensor(o!)? out=None) -> Tensor"
+        "int pad_slot_id=-1, Tensor(o!)? out=None) -> Tensor"
     )
     lib.impl("gdn_decode", _decode_cuda, "CUDA")
     lib.impl("gdn_decode", _decode_fake, "Meta")
