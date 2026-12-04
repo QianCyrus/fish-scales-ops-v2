@@ -694,39 +694,43 @@ def _mxfp8_layer_plan(
     m: int, topk: int, num_experts: int, n_w: int, hidden_size: int, inter: int,
     w13_interleaved: bool, fused_combine: bool,
     arch_major: int | None = None,
+    fp4_weights: bool = False,
 ) -> _Mxfp8LayerPlan:
     ops = torch.ops.fish_scales_ops
     major = arch_major if arch_major is not None else current_device_ctx().sm_major
-    m_cap = (m + 3) // 4 * 4
     rows = m * topk
+    # On sm_100, duplicate expert IDs within a token row can route up to M*topk pairs to one expert;
+    # sizing m_cap from rows ensures list_mode (and masked capacity) never silently truncate rows.
+    m_cap = ((rows + 3) // 4 * 4) if major == 10 else ((m + 3) // 4 * 4)
     expected_m = max(1, (rows + num_experts - 1) // num_experts)
+    slot_exp = (expected_m + 1) if (fp4_weights and expected_m == 64) else expected_m
     max_active_groups = min(rows, num_experts)
     cfg = get_config()
     compact = cfg.moe_compact
     fused_fc1 = bool(w13_interleaved) and bool(
-        ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, expected_m)
+        ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, slot_exp)
     )
     want_slots = want_ps_fc1 = want_ps_fc2 = scatter = fused_slot = False
     if major == 10:
         slot_fc1 = bool(
             ops.mxfp8_grouped_slot_possible(
-                m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, expected_m
+                m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, slot_exp
             )
         )
         slot_fc2 = bool(
             ops.mxfp8_grouped_slot_possible(
-                m_cap, hidden_size, inter, num_experts, max_active_groups, False, compact, expected_m
+                m_cap, hidden_size, inter, num_experts, max_active_groups, False, compact, slot_exp
             )
         )
         want_slots = slot_fc1 or slot_fc2
         want_ps_fc1 = bool(
             ops.mxfp8_grouped_problem_shapes_consumed(
-                m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, expected_m
+                m_cap, n_w, hidden_size, num_experts, max_active_groups, fused_fc1, compact, slot_exp
             )
         )
         want_ps_fc2 = bool(
             ops.mxfp8_grouped_problem_shapes_consumed(
-                m_cap, hidden_size, inter, num_experts, max_active_groups, False, compact, expected_m
+                m_cap, hidden_size, inter, num_experts, max_active_groups, False, compact, slot_exp
             )
         )
         fused_slot = bool(
@@ -792,7 +796,7 @@ def _mxfp8_plan_bytes(
     return total
 
 
-def moe_layer_transient_bytes_mxfp8(
+def _moe_layer_transient_bytes_mxfp8(
     tokens: int,
     num_experts: int,
     topk: int,
@@ -801,6 +805,7 @@ def moe_layer_transient_bytes_mxfp8(
     *,
     w13_interleaved: bool,
     fused_combine: bool = False,
+    fp4_weights: bool = False,
 ) -> int:
     major = _require_grouped_arch()
     for name, v in (("tokens", tokens), ("num_experts", num_experts), ("topk", topk), ("hidden", hidden), ("inter", inter)):
@@ -814,9 +819,26 @@ def moe_layer_transient_bytes_mxfp8(
             f"multiples of 128, got num_experts={num_experts}, topk={topk}, hidden={hidden}, inter={inter}"
         )
     plan = _mxfp8_layer_plan(
-        tokens, topk, num_experts, 2 * inter, hidden, inter, w13_interleaved, fused_combine, arch_major=major
+        tokens, topk, num_experts, 2 * inter, hidden, inter, w13_interleaved, fused_combine,
+        arch_major=major, fp4_weights=fp4_weights,
     )
     return _mxfp8_plan_bytes(plan, tokens, topk, num_experts, hidden, inter, arch_major=major)
+
+
+def moe_layer_transient_bytes_mxfp8(
+    tokens: int,
+    num_experts: int,
+    topk: int,
+    hidden: int,
+    inter: int,
+    *,
+    w13_interleaved: bool,
+    fused_combine: bool = False,
+) -> int:
+    return _moe_layer_transient_bytes_mxfp8(
+        tokens, num_experts, topk, hidden, inter,
+        w13_interleaved=w13_interleaved, fused_combine=fused_combine, fp4_weights=False,
+    )
 
 
 def _moe_layer_mxfp8_compact(
@@ -829,7 +851,7 @@ def _moe_layer_mxfp8_compact(
     topk = int(topk_ids.shape[1])
     n_w = int(w13_fp8.shape[1])
     hsz = int(hidden.shape[1])
-    inter = int(w2_fp8.shape[2])
+    inter = n_w // 2
     r = plan.rows
     dev = hidden.device
     sm100 = _tensor_sm_major(hidden) == 10
@@ -955,10 +977,11 @@ def _moe_layer_mxfp8(
     topk = int(topk_ids.shape[1])
     n_w = int(w13_fp8.shape[1])
     hidden_size = int(hidden.shape[1])
-    inter = int(w2_fp8.shape[2])
+    inter = n_w // 2
     major = _tensor_sm_major(hidden)
     plan = _mxfp8_layer_plan(
-        m, topk, num_experts, n_w, hidden_size, inter, w13_interleaved, fused_combine, arch_major=major
+        m, topk, num_experts, n_w, hidden_size, inter, w13_interleaved, fused_combine,
+        arch_major=major, fp4_weights=(w13_fp8.dtype == torch.uint8),
     )
     if plan.compact:
         return _moe_layer_mxfp8_compact(

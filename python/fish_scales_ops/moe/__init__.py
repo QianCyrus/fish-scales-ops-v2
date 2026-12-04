@@ -11,6 +11,7 @@ from .._env import env_flag
 from ..gemm.fp8 import moe_layer_fp8_sm90, moe_layer_transient_bytes_sm90
 from ..gemm.mxfp8 import (
     _moe_layer_mxfp8,
+    _moe_layer_transient_bytes_mxfp8,
     _ue8m0_scale_handle,
     _w13_interleave_perm,
     moe_layer_transient_bytes_mxfp8,
@@ -28,11 +29,11 @@ __all__ = [
     "describe",
 ]
 
-FORMATS = ("bsfp8", "mxfp8")
-_SERVED = {"bsfp8": (9, 10, 12), "mxfp8": (10, 12)}
+FORMATS = ("bsfp8", "mxfp8", "mxfp4")
+_SERVED = {"bsfp8": (9, 10, 12), "mxfp8": (10, 12), "mxfp4": (10,)}
 _UNSERVED = (
     "bf16", "bfloat16", "fp16", "float16", "fp32", "float32",
-    "fp8", "int8", "w8a8", "int4", "w4a16", "w4a8", "mxfp4", "nvfp4",
+    "fp8", "int8", "w8a8", "int4", "w4a16", "w4a8", "nvfp4",
 )
 _CONVERT_BUDGET_BYTES = 256 * 1024 * 1024
 
@@ -138,12 +139,22 @@ def describe() -> str:
                 "checkpoint keeps its bytes and has its scales repacked; the FC1 rows are "
                 "interleaved, run through the compact MXFP8 layer",
         },
+        "mxfp4": {
+            9: "not served: sm_90 has no native MXFP4A8 hardware; serve block-FP8 experts with "
+               "format 'bsfp8' instead",
+            10: "served: packed uint8 MXFP4 checkpoints (compressed-tensors mxfp4-pack-quantized) "
+                "keep their exact nibbles and UE8M0 scales (repacked to SM100 128x4 atoms, FC1 "
+                "rows interleaved) and run native tcgen05 MXFP8xMXFP4 grouped kernels",
+            12: "not served yet: sm_120 MXFP4A8 MoE is not implemented; serve MXFP8 with format 'mxfp8'",
+        },
     }
     heads = {
         "bsfp8": "format 'bsfp8': float8_e4m3fn experts with fp32 128x128 block scales (the bsgemm-moe dialect)",
         "mxfp8": "format 'mxfp8': bf16 experts quantized to MXFP8 1x32 at load time (the mxfp8 "
                  "dialect), or float8_e4m3fn experts with uint8 UE8M0 scales [E, N, K/32] as an "
                  "MXFP8 checkpoint stores them",
+        "mxfp4": "format 'mxfp4': packed uint8 E2M1 experts ([E, 2*I, H/2] and [E, H, I/2]) with "
+                 "uint8 UE8M0 scales [E, N, K/32] served as native MXFP4A8 (MXFP8 act x MXFP4 weight)",
     }
     lines = [
         f"fish_scales_ops.moe: one MoE layer for every architecture; this device is {_arch_label(arch)}{name}.",
@@ -209,9 +220,10 @@ def _format_error(format, where: str, arch: int | None = None) -> Exception:
         )
     return ValueError(
         f"fso.moe.prepare_experts: unknown format {format!r} on {where}; the formats are "
-        f"'bsfp8' (float8_e4m3fn experts with fp32 128x128 block scales) and 'mxfp8' "
+        f"'bsfp8' (float8_e4m3fn experts with fp32 128x128 block scales), 'mxfp8' "
         f"(bf16 experts quantized to MXFP8 1x32 at load time, or float8_e4m3fn experts with "
-        f"uint8 UE8M0 scales as an MXFP8 checkpoint stores them), and {here}."
+        f"uint8 UE8M0 scales as an MXFP8 checkpoint stores them), and 'mxfp4' "
+        f"(packed uint8 MXFP4 E2M1 experts with uint8 UE8M0 1x32 scales on sm_100/sm_103), and {here}."
     )
 
 
@@ -225,24 +237,36 @@ def _arch_error(fmt: str, arch: int) -> NotImplementedError:
             f"block-FP8 experts with format='bsfp8', or serve this checkpoint with another MoE "
             f"backend."
         )
+    if fmt == "mxfp4":
+        return NotImplementedError(
+            f"fso.moe.prepare_experts: format 'mxfp4' is served on sm_100/sm_103 (B200/B300) "
+            f"and this device is {where}. Serve this checkpoint with format='mxfp8' or another "
+            f"MoE backend here."
+        )
     return NotImplementedError(
         f"fso.moe.prepare_experts: fish_scales_ops has no MoE layer for {where}; format "
-        f"'bsfp8' is served on sm_90, sm_100/sm_103 and sm_120/sm_121 and format 'mxfp8' on "
-        f"sm_100/sm_103 and sm_120/sm_121. Serve this checkpoint with another MoE backend here."
+        f"'bsfp8' is served on sm_90, sm_100/sm_103 and sm_120/sm_121, format 'mxfp8' on "
+        f"sm_100/sm_103 and sm_120/sm_121, and format 'mxfp4' on sm_100/sm_103. Serve this "
+        f"checkpoint with another MoE backend here."
     )
 
 
 def _check_expert_tensors(w13, w2, fmt: str, where: str):
+    packed_div = 2 if fmt == "mxfp4" else 1
     for name, t in (("w13", w13), ("w2", w2)):
         if not isinstance(t, torch.Tensor):
             raise ValueError(
                 f"fso.moe.prepare_experts (format {fmt!r}, {where}): {name} must be a tensor, got {type(t).__name__}"
             )
         if t.dim() != 3:
+            shape_doc = (
+                ("[E_local, 2*I_local, H//2]" if name == "w13" else "[E_local, H, I_local//2]")
+                if packed_div == 2
+                else ("[E_local, 2*I_local, H]" if name == "w13" else "[E_local, H, I_local]")
+            )
             raise ValueError(
                 f"fso.moe.prepare_experts (format {fmt!r}, {where}): {name} must be 3-D "
-                f"({'[E_local, 2*I_local, H]' if name == 'w13' else '[E_local, H, I_local]'}), "
-                f"got shape {tuple(t.shape)}"
+                f"({shape_doc}), got shape {tuple(t.shape)}"
             )
         if not t.is_cuda:
             raise ValueError(
@@ -254,8 +278,10 @@ def _check_expert_tensors(w13, w2, fmt: str, where: str):
             f"fso.moe.prepare_experts (format {fmt!r}, {where}): w13 is on {w13.device} "
             f"and w2 on {w2.device}; both must be on the serving device"
         )
-    e, two_i, h = (int(v) for v in w13.shape)
-    e2, h2, i = (int(v) for v in w2.shape)
+    e, two_i, h_stored = (int(v) for v in w13.shape)
+    e2, h2, i_stored = (int(v) for v in w2.shape)
+    h = h_stored * packed_div
+    i = i_stored * packed_div
     if e2 != e:
         raise ValueError(
             f"fso.moe.prepare_experts (format {fmt!r}, {where}): w13 holds {e} experts "
@@ -268,13 +294,13 @@ def _check_expert_tensors(w13, w2, fmt: str, where: str):
         )
     if h2 != h:
         raise ValueError(
-            f"fso.moe.prepare_experts (format {fmt!r}, {where}): w13 is [E, 2*I, {h}] "
-            f"but w2 is [E, {h2}, I]; both must span the same hidden size"
+            f"fso.moe.prepare_experts (format {fmt!r}, {where}): w13 implies H = {h} "
+            f"but w2 has {h2} rows; both must span the same hidden size"
         )
     if two_i != 2 * i:
         raise ValueError(
             f"fso.moe.prepare_experts (format {fmt!r}, {where}): w13 has {two_i} rows per expert "
-            f"and w2 contracts over {i}; w13 must stack gate and up, [2 * I_local, H] per expert"
+            f"and w2 contracts over {i}; w13 must stack gate and up, [2 * I_local, H{'//2' if packed_div == 2 else ''}] per expert"
         )
     if h % 128 != 0:
         raise ValueError(
@@ -372,6 +398,43 @@ def _mxfp8_checkpoint_form(w13, w2, sw13, sw2, e: int, h: int, i: int, where: st
     return True
 
 
+def _prepare_mxfp4_checkpoint(w13, w2, sw13, sw2, arch: int, e: int, h: int, i: int, where: str) -> MoeExperts:
+    """Validate and repack a stored compressed-tensors MXFP4 checkpoint with zero requantization."""
+    ctx = f"fso.moe.prepare_experts (format 'mxfp4', {where})"
+    fp4_x2 = getattr(torch, "float4_e2m1fn_x2", None)
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    for name, t in (("w13", w13), ("w2", w2)):
+        if t.dtype != torch.uint8:
+            hint = f"; pass {name}.view(torch.uint8)" if (fp4_x2 is not None and t.dtype == fp4_x2) else ""
+            raise ValueError(
+                f"{ctx}: {name} must be packed uint8 (compressed-tensors mxfp4-pack-quantized), "
+                f"got {t.dtype}{hint}"
+            )
+    want = {"sw13": (e, 2 * i, h // 32), "sw2": (e, h, i // 32)}
+    for name, t in (("sw13", sw13), ("sw2", sw2)):
+        need = f"uint8 {list(want[name])}, one UE8M0 byte per 32 elements along K (b in [0, 254], 2^(b - 127))"
+        if t is None:
+            raise ValueError(f"{ctx}: {name} is required and must be {need}")
+        if not isinstance(t, torch.Tensor):
+            raise ValueError(f"{ctx}: {name} must be a tensor, {need}; got {type(t).__name__}")
+        if t.dtype != torch.uint8 or tuple(t.shape) != want[name]:
+            hint = f"; pass {name}.view(torch.uint8)" if (e8m0 is not None and t.dtype == e8m0) else ""
+            raise ValueError(f"{ctx}: {name} must be {need}; got {t.dtype} {list(t.shape)}{hint}")
+        if t.device != w13.device:
+            raise ValueError(f"{ctx}: {name} is on {t.device} and the weights on {w13.device}; both must be on the serving device")
+        if bool((t == 255).any().item()):
+            raise ValueError(f"{ctx}: {name} contains UE8M0 NaN byte 255; every scale byte must be in [0, 254]")
+
+    interleave = bool(mxfp8_grouped_swiglu_available(2 * i, h))
+    perm = _w13_interleave_perm(2 * i, w13.device) if interleave else None
+    w13_d = w13.detach()
+    w13_q = _aligned_storage(w13_d.index_select(1, perm).contiguous()) if interleave else _aligned_storage(w13_d.contiguous())
+    s13_q = _ue8m0_scale_handle(sw13.detach(), row_perm=perm)
+    w2_q = _aligned_storage(w2.detach().contiguous())
+    s2_q = _ue8m0_scale_handle(sw2.detach())
+    return MoeExperts("mxfp4", arch, e, h, i, w13_q, s13_q, w2_q, s2_q, interleave)
+
+
 def _prepare_mxfp8_checkpoint(w13, w2, sw13, sw2, arch: int, e: int, h: int, i: int) -> MoeExperts:
     interleave = bool(mxfp8_grouped_swiglu_available(2 * i, h))
     perm = _w13_interleave_perm(2 * i, w13.device) if interleave else None
@@ -384,6 +447,9 @@ def _prepare_mxfp8_checkpoint(w13, w2, sw13, sw2, arch: int, e: int, h: int, i: 
 
 
 def prepare_experts(w13, w2, *, format, sw13=None, sw2=None) -> MoeExperts:
+    """Prepare MoE expert weights for serving. Pre-quantized formats ('bsfp8', 'mxfp8', 'mxfp4')
+    may reuse 16B-aligned contiguous storage of w2 (and w13 when not interleaved) zero-copy;
+    callers must treat passed checkpoint tensors as immutable after preparation."""
     target_dev = (
         w13.device if isinstance(w13, torch.Tensor) and w13.is_cuda
         else (w2.device if isinstance(w2, torch.Tensor) and w2.is_cuda else None)
@@ -438,6 +504,8 @@ def prepare_experts(w13, w2, *, format, sw13=None, sw2=None) -> MoeExperts:
 
             def src2(e0, e1):
                 return _dequantize_block_fp8(w2_c, s2_c, e0, e1)
+        elif fmt == "mxfp4":
+            return _prepare_mxfp4_checkpoint(w13, w2, sw13, sw2, arch, e, h, i, where)
         else:
             if _mxfp8_checkpoint_form(w13, w2, sw13, sw2, e, h, i, where):
                 return _prepare_mxfp8_checkpoint(w13, w2, sw13, sw2, arch, e, h, i)
@@ -474,7 +542,7 @@ def _bf16_storage(t: torch.Tensor) -> torch.Tensor:
 
 
 def _require_experts_aligned(kind, w13, sw13, w2, sw2, where: str) -> None:
-    named = (("w13", w13), ("sw13", sw13), ("w2", w2), ("sw2", sw2)) if kind == "mxfp8" else (("w13", w13), ("w2", w2))
+    named = (("w13", w13), ("sw13", sw13), ("w2", w2), ("sw2", sw2)) if kind in ("mxfp8", "mxfp4") else (("w13", w13), ("w2", w2))
     for name, t in named:
         if t.numel() > 0 and t.data_ptr() % 16 != 0:
             raise ValueError(
@@ -497,7 +565,11 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
     ctx = current_device_ctx(dev)
     major = ctx.sm_major
     arch = ctx.arch
-    if int(hidden.shape[0]) > 0 and ((kind == "bsfp8" and major == 9) or (kind == "mxfp8" and major in (10, 12))):
+    if int(hidden.shape[0]) > 0 and (
+        (kind == "bsfp8" and major == 9)
+        or (kind == "mxfp8" and major in (10, 12))
+        or (kind == "mxfp4" and major == 10)
+    ):
         _require_experts_aligned(kind, w13, sw13, w2, sw2, _arch_label(arch))
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
         topk_ids = topk_ids.to(torch.int32).contiguous()
@@ -533,8 +605,13 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
                 else:
                     y.addcmul_(bias, bias_scale.unsqueeze(1))
         return y
-    if kind == "mxfp8":
-        if major not in (10, 12):
+    if kind in ("mxfp8", "mxfp4"):
+        if kind == "mxfp4" and major != 10:
+            raise NotImplementedError(
+                f"fish_scales_ops::moe_layer: kind 'mxfp4' needs Blackwell datacenter hardware "
+                f"(sm_100/sm_103) and this device is {_arch_label(arch)}"
+            )
+        if kind == "mxfp8" and major not in (10, 12):
             raise NotImplementedError(
                 f"fish_scales_ops::moe_layer: kind 'mxfp8' needs MXFP8 hardware (sm_100/sm_103 or "
                 f"sm_120/sm_121) and this device is {_arch_label(arch)}; on sm_90 prepare "
@@ -546,11 +623,11 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
             return _moe_layer_mxfp8(
                 hidden, w13, sw13, w2, sw2, topk_ids, topk_w,
                 bias=bias, bias_scale=bias_scale,
-                w13_interleaved=w13_interleaved, fused_combine=_fused_combine_allowed(dev),
+                w13_interleaved=w13_interleaved, fused_combine=(False if kind == "mxfp4" else _fused_combine_allowed(dev)),
             )
     raise ValueError(
         f"fish_scales_ops::moe_layer: unknown kind {kind!r} on {_arch_label(arch)}; "
-        f"the kinds are 'bsfp8' and 'mxfp8', produced by fso.moe.prepare_experts"
+        f"the kinds are 'bsfp8', 'mxfp8', and 'mxfp4', produced by fso.moe.prepare_experts"
     )
 
 
@@ -653,7 +730,10 @@ def transient_bytes(experts, tokens, topk) -> int:
     if experts.kind == "bsfp8":
         return moe_layer_transient_bytes_sm90(tokens, experts.num_experts, topk, experts.hidden, experts.inter)
     with device_guard(target_dev):
-        return moe_layer_transient_bytes_mxfp8(
+        is_fp4 = experts.kind == "mxfp4"
+        return _moe_layer_transient_bytes_mxfp8(
             tokens, experts.num_experts, topk, experts.hidden, experts.inter,
-            w13_interleaved=experts.w13_interleaved, fused_combine=_fused_combine_allowed(target_dev),
+            w13_interleaved=experts.w13_interleaved,
+            fused_combine=(False if is_fp4 else _fused_combine_allowed(target_dev)),
+            fp4_weights=is_fp4,
         )

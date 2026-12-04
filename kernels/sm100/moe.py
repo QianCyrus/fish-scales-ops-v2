@@ -269,6 +269,29 @@ def _st_global_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3:
 
 
 @dsl_user_op
+def _st_global_cs_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None) -> None:
+    """16B streaming store (L2 evict-first) to avoid Cold-L2 RFO write-allocate on large FC2 outputs."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [
+            addr,
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Uint32(w2).ir_value(loc=loc, ip=ip),
+            Uint32(w3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _fence_proxy_async_global(*, loc=None, ip=None) -> None:
     """PTX ISA §9.7.12: order prior generic-proxy global stores before TMA async-proxy loads."""
     llvm.inline_asm(
@@ -491,7 +514,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
     Q_STAGES = 4
     META_STRIDE = 5  # (w_m_tile, expert, tok_tile_q, live_rows, out_group)
 
-    def __init__(self, fused_swiglu: bool = False, enable_pdl: bool = True):
+    def __init__(self, fused_swiglu: bool = False, enable_pdl: bool = True, fp4_weights: bool = False):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = 32
         self.use_2cta_instrs = False
@@ -502,6 +525,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
 
         self.fused_swiglu = bool(fused_swiglu)
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
         self._fso_set_epilogue(None)
         self._fso_set_weights_first(False, None)
 
@@ -519,7 +543,9 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
-        self.mma_inst_shape_mnk = (128, 64, self.MMA_INST_BITS_K // self.a_dtype.width)
+        # Mixed kind::mxf8f6f4 (FP4xFP8) and MXFP8 both use Mma-K = 32; TMA U4_UNPACK_U8 expands FP4 into Uint8 SMEM.
+        self.a_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.a_dtype
+        self.mma_inst_shape_mnk = (128, 64, self.MMA_INST_BITS_K // 8)
         self.mma_inst_shape_mnk_sfb = (128, 128, self.mma_inst_shape_mnk[2])
 
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -557,7 +583,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         self.overlapping_accum = False
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage,
+            tiled_mma, self.mma_tiler, self.a_smem_dtype, self.num_ab_stage,
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage,
@@ -604,7 +630,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         grid_x: Int32,
         stream,
     ):
-        self.a_dtype = mW.element_type
+        self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW.element_type
         self.b_dtype = mAct.element_type
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
@@ -618,7 +644,8 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         g64 = Int64(G)
         bg64 = Int64(b_groups)
 
-        a_tensor = cute.make_tensor(mW.iterator, cute.make_ordered_layout((N_w, K, G), order=(1, 0, 2)))
+        w_iter = cute.recast_ptr(mW.iterator, dtype=cutlass.Float4E2M1FN) if cutlass.const_expr(self.fp4_weights) else mW.iterator
+        a_tensor = cute.make_tensor(w_iter, cute.make_ordered_layout((N_w, K, G), order=(1, 0, 2)))
         b_tensor = cute.make_tensor(mAct.iterator, cute.make_ordered_layout((b_rows, K, b_groups), order=(1, 0, 2)))
         c_dummy_layout = cute.make_ordered_layout((N_w, 64, 1), order=(1, 0, 2))
         c_tensor = cute.make_tensor(cute.recast_ptr(mOut0.iterator, dtype=cutlass.BFloat16), c_dummy_layout)
@@ -659,6 +686,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
             a_tensor, a_smem_one, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+            internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
         )
         b_smem_one = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
@@ -719,11 +747,11 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
             tq_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             tq_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             tmem_holding_buf: cutlass.Int32
-            sTileQ: cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE]
-            sEpiMeta: cute.struct.MemRange[cutlass.Int32, self.num_acc_stage * self.META_STRIDE]
+            sTileQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
+            sEpiMeta: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.num_acc_stage * self.META_STRIDE], 16]
             sAmax: cute.struct.Align[cute.struct.MemRange[Float32, 128], 16]
             sA: cute.struct.Align[
-                cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.a_smem_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
@@ -946,7 +974,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
-            w_pol = _tma_l2_evict_normal() if list_mode != Int32(0) else _tma_l2_evict_first()
+            w_pol = _tma_l2_evict_first()
             x_pol = _tma_l2_evict_last()
 
             num_items = Int32(0)
@@ -997,8 +1025,10 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                             expert = item_idx
                         if expert >= Int32(0) and expert < G:
                             cnt = cute.arch.make_warp_uniform(mMaskedM[expert])
-                            if cnt > m_cap:
+                            if is_compact == Int32(0) and cnt > m_cap:
                                 cnt = m_cap
+                            if cnt > Int32(64):
+                                cnt = Int32(64)
                             if cnt > Int32(0):
                                 live_rows = cnt
                                 if is_compact != Int32(0):
@@ -1303,7 +1333,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                                         sAmax[epi_warp * Int32(32) + lane],
                                         sAmax[partner_warp * Int32(32) + lane],
                                     )
-                                ax = fmax_f32(ax, Float32(1e-10))
+                                ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
                                 qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
                                 if stores_sf and lane < lim:
                                     row_local = tok_row_base + c0 + lane
@@ -1330,6 +1360,8 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
 
+            if cutlass.const_expr(self.overlapping_accum):
+                cute.arch.fence_view_async_tmem_load()
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
@@ -1350,7 +1382,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
     Q_STAGES = 4
     META_STRIDE = 8  # (w_m_tile, expert, tok_tile_q, live_rows, is_fc2, sched_word_idx, fc1_ready/rel_inc, need_fence)
 
-    def __init__(self, enable_pdl: bool = True):
+    def __init__(self, enable_pdl: bool = True, fp4_weights: bool = False):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = 32
         self.use_2cta_instrs = False
@@ -1360,6 +1392,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         self.occupancy = 1
 
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
         self._fso_set_epilogue(None)
         self._fso_set_weights_first(False, None)
 
@@ -1378,7 +1411,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
-        self.mma_inst_shape_mnk = (128, 64, self.MMA_INST_BITS_K // self.a_dtype.width)
+        self.a_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.a_dtype
+        self.mma_inst_shape_mnk = (128, 64, self.MMA_INST_BITS_K // 8)
         self.mma_inst_shape_mnk_sfb = (128, 128, self.mma_inst_shape_mnk[2])
 
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -1415,7 +1449,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         self.overlapping_accum = False
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage,
+            tiled_mma, self.mma_tiler, self.a_smem_dtype, self.num_ab_stage,
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage,
@@ -1457,7 +1491,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         grid_x: Int32,
         stream,
     ):
-        self.a_dtype = mW13.element_type
+        self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW13.element_type
         self.b_dtype = mA1.element_type
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
@@ -1473,7 +1507,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         sf_i = Int64(I >> Int32(7))
         g64 = Int64(G)
 
-        w13_t = cute.make_tensor(mW13.iterator, cute.make_ordered_layout((two_i, H, G), order=(1, 0, 2)))
+        w13_iter = cute.recast_ptr(mW13.iterator, dtype=cutlass.Float4E2M1FN) if cutlass.const_expr(self.fp4_weights) else mW13.iterator
+        w13_t = cute.make_tensor(w13_iter, cute.make_ordered_layout((two_i, H, G), order=(1, 0, 2)))
         a1_t = cute.make_tensor(mA1.iterator, cute.make_ordered_layout((R, H, 1), order=(1, 0, 2)))
         sw13_t = cute.make_tensor(
             cute.recast_ptr(mSW13_u8.iterator, dtype=cutlass.Float8E8M0FNU),
@@ -1484,7 +1519,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             blockscaled_utils.tile_atom_to_shape_SF((R, H, 1), 32),
         )
 
-        w2_t = cute.make_tensor(mW2.iterator, cute.make_ordered_layout((H, I, G), order=(1, 0, 2)))
+        w2_iter = cute.recast_ptr(mW2.iterator, dtype=cutlass.Float4E2M1FN) if cutlass.const_expr(self.fp4_weights) else mW2.iterator
+        w2_t = cute.make_tensor(w2_iter, cute.make_ordered_layout((H, I, G), order=(1, 0, 2)))
         dq_t = cute.make_tensor(mDQ.iterator, cute.make_ordered_layout((R, I, 1), order=(1, 0, 2)))
         sw2_t = cute.make_tensor(
             cute.recast_ptr(mSW2_u8.iterator, dtype=cutlass.Float8E8M0FNU),
@@ -1540,6 +1576,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tma_w13, tma_t_w13 = cute.nvgpu.make_tiled_tma_atom_A(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
             w13_t, a_smem_one, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+            internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
         )
         tma_a1, tma_t_a1 = cute.nvgpu.make_tiled_tma_atom_B(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
@@ -1571,6 +1608,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tma_w2, tma_t_w2 = cute.nvgpu.make_tiled_tma_atom_A(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
             w2_t, a_smem_one, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+            internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
         )
         tma_dq, tma_t_dq = cute.nvgpu.make_tiled_tma_atom_B(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
@@ -1623,13 +1661,14 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             sq_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             sq_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             tmem_holding_buf: cutlass.Int32
-            sSchedQ: cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE]
-            sTileQ: cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE]
-            sEpiMeta: cute.struct.MemRange[cutlass.Int32, self.num_acc_stage * self.META_STRIDE]
+            sIsLast: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
+            sSchedQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
+            sTileQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
+            sEpiMeta: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.num_acc_stage * self.META_STRIDE], 16]
             sAmax: cute.struct.Align[cute.struct.MemRange[Float32, 128], 16]
             sEpi: cute.struct.Align[cute.struct.MemRange[Uint32, 32 * 68], 16]
             sA: cute.struct.Align[
-                cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.a_smem_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
@@ -1742,6 +1781,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tq_empty_ptr = storage.tq_empty_mbar_ptr.data_ptr()
         sq_full_ptr = storage.sq_full_mbar_ptr.data_ptr()
         sq_empty_ptr = storage.sq_empty_mbar_ptr.data_ptr()
+        sIsLast = storage.sIsLast.get_tensor(cute.make_layout((4,)))
         sSchedQ = storage.sSchedQ.get_tensor(cute.make_layout((self.Q_STAGES * self.META_STRIDE,)))
         sTileQ = storage.sTileQ.get_tensor(cute.make_layout((self.Q_STAGES * self.META_STRIDE,)))
         sEpiMeta = storage.sEpiMeta.get_tensor(cute.make_layout((self.num_acc_stage * self.META_STRIDE,)))
@@ -2022,7 +2062,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
-            w_pol = _tma_l2_evict_normal() if list_mode != Int32(0) else _tma_l2_evict_first()
+            w_pol = _tma_l2_evict_first()
             x_pol = _tma_l2_evict_last()
 
             sq_idx = Int32(0)
@@ -2494,7 +2534,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                         sAmax[epi_warp * Int32(32) + lane],
                                         sAmax[partner_warp * Int32(32) + lane],
                                     )
-                                ax = fmax_f32(ax, Float32(1e-10))
+                                ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
                                 qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
                                 if stores_sf and lane < lim:
                                     word = _sm100_atom_word_index(tok_row_base + c0 + lane, kp, num_kp_i)
@@ -2544,6 +2584,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                             acc_pipeline.consumer_release(acc_consumer_state)
                         acc_consumer_state.advance()
 
+            if cutlass.const_expr(self.overlapping_accum):
+                cute.arch.fence_view_async_tmem_load()
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
@@ -2556,9 +2598,9 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
         if Int32(tidx) == Int32(0):
             done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
-            sSchedQ[Int32(0)] = Int32(1) if done_prev == Int32(gdimx) - Int32(1) else Int32(0)
+            sIsLast[Int32(0)] = Int32(1) if done_prev == Int32(gdimx) - Int32(1) else Int32(0)
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        is_last = cute.arch.make_warp_uniform(sSchedQ[Int32(0)])
+        is_last = cute.arch.make_warp_uniform(sIsLast[Int32(0)])
         if is_last != Int32(0):
             # All 224 threads perform coalesced plain stores (no per-word release stalls;
             # kernel completion / PDL griddepcontrol_wait guarantees GPU-scope visibility
@@ -2609,7 +2651,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
     MMA_INST_BITS_K = 256
     MMA_INST_TILE_K = 4
 
-    def __init__(self, tile_n: int = 128, fused_swiglu: bool = False, enable_pdl: bool = True):
+    def __init__(self, tile_n: int = 128, fused_swiglu: bool = False, enable_pdl: bool = True, fp4_weights: bool = False):
         assert tile_n in (128, 192, 256)
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = 32
@@ -2622,6 +2664,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
 
         self.fused_swiglu = bool(fused_swiglu)
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
         self._fso_set_epilogue(None)
         self._fso_set_weights_first(False, None)
 
@@ -2639,7 +2682,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
-        self.mma_inst_shape_mnk = (128, self.tile_n, self.MMA_INST_BITS_K // self.a_dtype.width)
+        self.b_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.b_dtype
+        self.mma_inst_shape_mnk = (128, self.tile_n, self.MMA_INST_BITS_K // 8)
         self.mma_inst_shape_mnk_sfb = (128, cute.round_up(self.tile_n, 128), self.mma_inst_shape_mnk[2])
 
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -2671,7 +2715,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         self.epi_tile = (128, 32)
         self.epi_tile_n = 32
         if self.tile_n == 128:
-            self.num_acc_stage = 2
+            self.num_acc_stage = 3  # 3 * 128 + 8 = 392 <= 512 TMEM cols
             self.num_ab_stage = 6
         elif self.tile_n == 192:
             self.num_acc_stage = 2
@@ -2680,13 +2724,13 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             self.num_acc_stage = 1
             self.num_ab_stage = 4
         self.num_c_stage = 0
-        self.overlapping_accum = False
+        self.overlapping_accum = self.num_acc_stage == 1
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage,
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage,
+            tiled_mma, self.mma_tiler, self.b_smem_dtype, self.num_ab_stage,
         )
         self.sfa_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
             tiled_mma, self.mma_tiler, self.sf_vec_size, self.num_ab_stage,
@@ -2698,7 +2742,11 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         self.num_sfa_tmem_cols = 4
         self.num_sfb_tmem_cols = cute.round_up(self.tile_n, 128) // 32
         self.num_sf_tmem_cols = self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
-        self.num_accumulator_tmem_cols = self.tile_n * self.num_acc_stage
+        self.num_accumulator_tmem_cols = (
+            self.tile_n * self.num_acc_stage
+            if not self.overlapping_accum
+            else self.tile_n * 2 - self.num_sf_tmem_cols
+        )
 
     @cute.jit
     def aot_entry(
@@ -2723,7 +2771,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         stream,
     ):
         self.a_dtype = mAct.element_type
-        self.b_dtype = mW.element_type
+        self.b_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW.element_type
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
         self.a_major_mode = tcgen05.OperandMajorMode.K
@@ -2737,7 +2785,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         ag64 = Int64(a_groups)
 
         a_tensor = cute.make_tensor(mAct.iterator, cute.make_ordered_layout((a_rows, K, a_groups), order=(1, 0, 2)))
-        b_tensor = cute.make_tensor(mW.iterator, cute.make_ordered_layout((N_w, K, G), order=(1, 0, 2)))
+        w_iter = cute.recast_ptr(mW.iterator, dtype=cutlass.Float4E2M1FN) if cutlass.const_expr(self.fp4_weights) else mW.iterator
+        b_tensor = cute.make_tensor(w_iter, cute.make_ordered_layout((N_w, K, G), order=(1, 0, 2)))
         c_tensor = cute.make_tensor(
             cute.recast_ptr(mOut0.iterator, dtype=cutlass.BFloat16),
             cute.make_ordered_layout((128, self.tile_n, 1), order=(1, 0, 2)),
@@ -2770,6 +2819,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
             b_tensor, b_smem_one, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+            internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
         )
         sfa_smem_one = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
         tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
@@ -2820,7 +2870,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
-                cute.struct.MemRange[self.b_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.b_smem_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sSFA: cute.struct.Align[
@@ -2980,7 +3030,22 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         tCrA = tiled_mma.make_fragment_A(sA)
         tCrB = tiled_mma.make_fragment_B(sB)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
-        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
+        if cutlass.const_expr(self.overlapping_accum):
+            tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 2))
+            tCtAcc_fake = cute.make_tensor(
+                tCtAcc_fake.iterator,
+                cute.make_layout(
+                    tCtAcc_fake.shape,
+                    stride=(
+                        tCtAcc_fake.stride[0],
+                        tCtAcc_fake.stride[1],
+                        tCtAcc_fake.stride[2],
+                        (self.tile_n - self.num_sf_tmem_cols) * tCtAcc_fake.stride[0][1],
+                    ),
+                ),
+            )
+        else:
+            tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
 
         total_live_blocks = cute.arch.make_warp_uniform(sBlk0[G])
         num_n_tiles = cute.arch.make_warp_uniform(N_w // Int32(self.tile_n))
@@ -3074,7 +3139,12 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
 
             tile_id = my_cta
             while tile_id < total_tiles:
-                tCtAcc = tCtAcc_base[(None, None, None, acc_producer_state.index)]
+                acc_stage_idx = (
+                    (acc_producer_state.phase ^ Int32(1))
+                    if cutlass.const_expr(self.overlapping_accum)
+                    else acc_producer_state.index
+                )
+                tCtAcc = tCtAcc_base[(None, None, None, acc_stage_idx)]
                 tCtSFB_mma = tCtSFB
                 if cutlass.const_expr(self.tile_n == 192):
                     blk_m = tile_id // num_n_tiles
@@ -3171,17 +3241,32 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 row_in_group = ((blk << Int32(7)) + epi_tidx) if is_compact != Int32(0) else row_in_expert
                 sf_group_off = Int64(0) if is_compact != Int32(0) else (Int64(expert) * sf_group_words)
 
+                reverse_subtile = Boolean(0)
+                if cutlass.const_expr(self.overlapping_accum):
+                    acc_stage_idx = acc_consumer_state.phase
+                    reverse_subtile = acc_stage_idx == Int32(0)
+                else:
+                    acc_stage_idx = acc_consumer_state.index
+
                 tTR_tAcc = cute.group_modes(
-                    tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)], 3, 5
+                    tTR_tAcc_base[(None, None, None, None, None, acc_stage_idx)], 3, 5
                 )
                 acc_pipeline.consumer_wait(acc_consumer_state)
 
                 if cutlass.const_expr(not self.fused_swiglu):
-                    # Plain BF16: 16B vectorized st.global.v4.u32 (4 stores per 32-col subtile)
+                    # Plain BF16: 16B vectorized store (streaming .cs on 128x256 avoids Cold-L2 RFO)
                     col_base_u32 = Int64((n_tile * Int32(self.tile_n)) >> Int32(1))
                     row_base_u32 = out_row_global * out_row_u32 + col_base_u32
-                    for sub in cutlass.range(0, num_subtiles, 1, unroll=1):
+                    for sub_i in cutlass.range(0, num_subtiles, 1, unroll=1):
+                        sub = (Int32(num_subtiles - 1) - sub_i) if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile) else sub_i
                         cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
+                        if cutlass.const_expr(self.overlapping_accum):
+                            if sub_i == Int32(0):
+                                cute.arch.fence_view_async_tmem_load()
+                                cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                                with cute.arch.elect_one():
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                acc_consumer_state.advance()
                         if is_live:
                             sub_u32 = row_base_u32 + Int64(sub * Int32(16))
                             for v4 in cutlass.range_constexpr(4):
@@ -3190,19 +3275,26 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                                 w1 = _bf16x2_pack_f32(tTR_rAcc[i0 + 2], tTR_rAcc[i0 + 3])
                                 w2 = _bf16x2_pack_f32(tTR_rAcc[i0 + 4], tTR_rAcc[i0 + 5])
                                 w3 = _bf16x2_pack_f32(tTR_rAcc[i0 + 6], tTR_rAcc[i0 + 7])
-                                _st_global_v4_u32(mOut0.iterator + sub_u32 + Int64(v4 * 4), w0, w1, w2, w3)
+                                if cutlass.const_expr(self.tile_n == 256):
+                                    _st_global_cs_v4_u32(mOut0.iterator + sub_u32 + Int64(v4 * 4), w0, w1, w2, w3)
+                                else:
+                                    _st_global_v4_u32(mOut0.iterator + sub_u32 + Int64(v4 * 4), w0, w1, w2, w3)
                 else:
-                    # Fused SwiGLU: 100% register-local (zero shuffle, zero SMEM!)
-                    # Each pair of 32-col subtiles = 64 interleaved [gate,up] cols = 32 SwiGLU outputs = 1 MXFP8 block
+                    # Fused SwiGLU: 100% register-local (zero shuffle, zero SMEM) + 16B STG.128!
                     sw_col_base = n_tile * Int32(self.tile_n >> 1)
                     b0 = Uint32(0)
                     b1 = Uint32(0)
                     b2 = Uint32(0)
                     b3 = Uint32(0)
-                    for blk32 in cutlass.range_constexpr(num_sw_blocks):
-                        amax = Float32(1e-10)
+                    for blk_i in cutlass.range_constexpr(num_sw_blocks):
+                        blk32_rt = (
+                            (Int32(num_sw_blocks - 1) - Int32(blk_i))
+                            if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile)
+                            else Int32(blk_i)
+                        )
+                        amax = Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10)
                         for sub2 in cutlass.range_constexpr(2):
-                            sub = blk32 * 2 + sub2
+                            sub = blk32_rt * Int32(2) + Int32(sub2)
                             cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                             for p in cutlass.range_constexpr(16):
                                 g_v = tTR_rAcc[2 * p]
@@ -3210,31 +3302,57 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                                 sw_v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
                                 tTR_rSw[sub2 * 16 + p] = sw_v
                                 amax = fmax_f32(amax, fabs_f32(sw_v))
+                        if cutlass.const_expr(self.overlapping_accum and blk_i == 0):
+                            cute.arch.fence_view_async_tmem_load()
+                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                            with cute.arch.elect_one():
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
                         qscale, b_u32, _ = e8m0_from_amax(amax, Int32(1))
                         if is_live:
-                            out_col_u32 = Int64((sw_col_base + Int32(blk32 * 32)) >> Int32(2))
+                            out_col_u32 = Int64((sw_col_base + blk32_rt * Int32(32)) >> Int32(2))
                             out_base = out_row_global * out_row_u32 + out_col_u32
-                            for g4 in cutlass.range_constexpr(8):
-                                i0 = g4 * 4
-                                mOut0[out_base + Int64(g4)] = fp8x4_from_floats(
-                                    mul_rn_f32(tTR_rSw[i0], qscale),
-                                    mul_rn_f32(tTR_rSw[i0 + 1], qscale),
-                                    mul_rn_f32(tTR_rSw[i0 + 2], qscale),
-                                    mul_rn_f32(tTR_rSw[i0 + 3], qscale),
+                            for v4 in cutlass.range_constexpr(2):
+                                b0i = v4 * 16
+                                w0 = fp8x4_from_floats(
+                                    mul_rn_f32(tTR_rSw[b0i], qscale), mul_rn_f32(tTR_rSw[b0i + 1], qscale),
+                                    mul_rn_f32(tTR_rSw[b0i + 2], qscale), mul_rn_f32(tTR_rSw[b0i + 3], qscale),
                                 )
+                                w1 = fp8x4_from_floats(
+                                    mul_rn_f32(tTR_rSw[b0i + 4], qscale), mul_rn_f32(tTR_rSw[b0i + 5], qscale),
+                                    mul_rn_f32(tTR_rSw[b0i + 6], qscale), mul_rn_f32(tTR_rSw[b0i + 7], qscale),
+                                )
+                                w2 = fp8x4_from_floats(
+                                    mul_rn_f32(tTR_rSw[b0i + 8], qscale), mul_rn_f32(tTR_rSw[b0i + 9], qscale),
+                                    mul_rn_f32(tTR_rSw[b0i + 10], qscale), mul_rn_f32(tTR_rSw[b0i + 11], qscale),
+                                )
+                                w3 = fp8x4_from_floats(
+                                    mul_rn_f32(tTR_rSw[b0i + 12], qscale), mul_rn_f32(tTR_rSw[b0i + 13], qscale),
+                                    mul_rn_f32(tTR_rSw[b0i + 14], qscale), mul_rn_f32(tTR_rSw[b0i + 15], qscale),
+                                )
+                                _st_global_v4_u32(mOut0.iterator + out_base + Int64(v4 * 4), w0, w1, w2, w3)
                         if cutlass.const_expr(self.tile_n == 192):
                             if is_live:
-                                g_blk32 = n_tile * Int32(3) + Int32(blk32)
+                                g_blk32 = n_tile * Int32(3) + Int32(blk_i)
                                 kp = g_blk32 >> Int32(2)
                                 sf_b = g_blk32 & Int32(3)
                                 word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
                                 mOut1[(word_idx << Int64(2)) + Int64(sf_b)] = Uint8(Int32(b_u32))
-                        else:
-                            if cutlass.const_expr(blk32 == 0):
+                        elif cutlass.const_expr(self.overlapping_accum):
+                            if blk32_rt == Int32(0):
                                 b0 = b_u32
-                            elif cutlass.const_expr(blk32 == 1):
+                            elif blk32_rt == Int32(1):
                                 b1 = b_u32
-                            elif cutlass.const_expr(blk32 == 2):
+                            elif blk32_rt == Int32(2):
+                                b2 = b_u32
+                            else:
+                                b3 = b_u32
+                        else:
+                            if cutlass.const_expr(blk_i == 0):
+                                b0 = b_u32
+                            elif cutlass.const_expr(blk_i == 1):
+                                b1 = b_u32
+                            elif cutlass.const_expr(blk_i == 2):
                                 b2 = b_u32
                             else:
                                 b3 = b_u32
@@ -3253,13 +3371,16 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                                 mOut1[(word_idx << Int64(1)) + Int64(0)] = Uint16(Int32(b0 | (b1 << Uint32(8))))
                                 mOut1[(word_idx << Int64(1)) + Int64(1)] = Uint16(Int32(b2 | (b3 << Uint32(8))))
 
-                cute.arch.fence_view_async_tmem_load()
-                cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                with cute.arch.elect_one():
-                    acc_pipeline.consumer_release(acc_consumer_state)
-                acc_consumer_state.advance()
+                if cutlass.const_expr(not self.overlapping_accum):
+                    cute.arch.fence_view_async_tmem_load()
+                    cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                    with cute.arch.elect_one():
+                        acc_pipeline.consumer_release(acc_consumer_state)
+                    acc_consumer_state.advance()
                 tile_id = tile_id + n_ctas
 
+            if cutlass.const_expr(self.overlapping_accum):
+                cute.arch.fence_view_async_tmem_load()
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
@@ -3270,8 +3391,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
 # =============================================================================
 # AOT Compilation Factories (unique closure names for Gate 6 integrity)
 # =============================================================================
-def make_sm100_moe_slot_aot(fused_swiglu: bool, unique_name: str):
-    k = Sm100MoESlotGemm(fused_swiglu=fused_swiglu, enable_pdl=True)
+def make_sm100_moe_slot_aot(fused_swiglu: bool, unique_name: str, fp4_weights: bool = False):
+    k = Sm100MoESlotGemm(fused_swiglu=fused_swiglu, enable_pdl=True, fp4_weights=fp4_weights)
 
     @cute.jit
     def _entry(
@@ -3314,8 +3435,8 @@ def make_sm100_moe_slot_aot(fused_swiglu: bool, unique_name: str):
     return _entry
 
 
-def make_sm100_moe_fused_fc1_fc2_aot(unique_name: str):
-    k = Sm100MoEFusedFc1Fc2Gemm(enable_pdl=True)
+def make_sm100_moe_fused_fc1_fc2_aot(unique_name: str, fp4_weights: bool = False):
+    k = Sm100MoEFusedFc1Fc2Gemm(enable_pdl=True, fp4_weights=fp4_weights)
 
     @cute.jit
     def _entry(
@@ -3351,8 +3472,8 @@ def make_sm100_moe_fused_fc1_fc2_aot(unique_name: str):
     return _entry
 
 
-def make_sm100_moe_prefill_aot(tile_n: int, fused_swiglu: bool, unique_name: str):
-    k = Sm100MoEPrefillGemm(tile_n=tile_n, fused_swiglu=fused_swiglu, enable_pdl=True)
+def make_sm100_moe_prefill_aot(tile_n: int, fused_swiglu: bool, unique_name: str, fp4_weights: bool = False):
+    k = Sm100MoEPrefillGemm(tile_n=tile_n, fused_swiglu=fused_swiglu, enable_pdl=True, fp4_weights=fp4_weights)
 
     @cute.jit
     def _entry(
@@ -3395,4 +3516,14 @@ sm100_moe_prefill_128x192_plain = make_sm100_moe_prefill_aot(192, False, "sm100_
 sm100_moe_prefill_128x192_swiglu = make_sm100_moe_prefill_aot(192, True, "sm100_moe_prefill_128x192_swiglu")
 sm100_moe_prefill_128x256_plain = make_sm100_moe_prefill_aot(256, False, "sm100_moe_prefill_128x256_plain")
 sm100_moe_prefill_128x256_swiglu = make_sm100_moe_prefill_aot(256, True, "sm100_moe_prefill_128x256_swiglu")
+
+sm100_moe_slot_plain_fp4 = make_sm100_moe_slot_aot(False, "sm100_moe_slot_plain_fp4", fp4_weights=True)
+sm100_moe_slot_swiglu_fp4 = make_sm100_moe_slot_aot(True, "sm100_moe_slot_swiglu_fp4", fp4_weights=True)
+sm100_moe_fused_fc1_fc2_fp4 = make_sm100_moe_fused_fc1_fc2_aot("sm100_moe_fused_fc1_fc2_fp4", fp4_weights=True)
+sm100_moe_prefill_128x128_plain_fp4 = make_sm100_moe_prefill_aot(128, False, "sm100_moe_prefill_128x128_plain_fp4", fp4_weights=True)
+sm100_moe_prefill_128x128_swiglu_fp4 = make_sm100_moe_prefill_aot(128, True, "sm100_moe_prefill_128x128_swiglu_fp4", fp4_weights=True)
+sm100_moe_prefill_128x192_plain_fp4 = make_sm100_moe_prefill_aot(192, False, "sm100_moe_prefill_128x192_plain_fp4", fp4_weights=True)
+sm100_moe_prefill_128x192_swiglu_fp4 = make_sm100_moe_prefill_aot(192, True, "sm100_moe_prefill_128x192_swiglu_fp4", fp4_weights=True)
+sm100_moe_prefill_128x256_plain_fp4 = make_sm100_moe_prefill_aot(256, False, "sm100_moe_prefill_128x256_plain_fp4", fp4_weights=True)
+sm100_moe_prefill_128x256_swiglu_fp4 = make_sm100_moe_prefill_aot(256, True, "sm100_moe_prefill_128x256_swiglu_fp4", fp4_weights=True)
 

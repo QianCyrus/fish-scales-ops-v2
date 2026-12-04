@@ -373,7 +373,10 @@ def _kernel_reachable_in_ops(kname: str, ops_src: str) -> bool:
     for suf in ("_id", "_epi"):
         if kname.endswith(suf) and (kname[: -len(suf)] + "{suf}") in ops_src:
             return True
-    if re.match(r"^sm100_moe_prefill_128x(128|192|256)_(plain|swiglu)$", kname):
+    base = kname[:-4] if kname.endswith("_fp4") else kname
+    if re.match(r"^sm100_moe_(slot_(plain|swiglu)|fused_fc1_fc2)$", base):
+        return (base + "{wsuf}") in ops_src or base in ops_src
+    if re.match(r"^sm100_moe_prefill_128x(128|192|256)_(plain|swiglu)$", base):
         return "sm100_moe_prefill_128x{" in ops_src
     m = re.match(r"^(.+)_(sm90|sm100|sm120)$", kname)
     if m:

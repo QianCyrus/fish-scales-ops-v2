@@ -548,7 +548,17 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
     ),
 )
 
-SM100_MOE_GEMM_SPECS: tuple[KernelSpec, ...] = (
+def _fp4_weight_args(base_fn, weight_indices: tuple[int, ...]):
+    def _make(cute, cutlass):
+        args = list(base_fn(cute, cutlass))
+        for idx in weight_indices:
+            args[idx] = _f1d(cute, cutlass.Uint8, 16)
+        return tuple(args)
+
+    return _make
+
+
+_SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
     KernelSpec(
         name="sm100_moe_slot_plain",
         module="kernels.sm100.moe",
@@ -639,6 +649,22 @@ SM100_MOE_GEMM_SPECS: tuple[KernelSpec, ...] = (
         reg_cap=192,
         make_fake_args=_sm100_moe_prefill_swiglu_args,
     ),
+)
+
+SM100_MOE_GEMM_SPECS: tuple[KernelSpec, ...] = _SM100_MOE_MXFP8_SPECS + tuple(
+    KernelSpec(
+        name=f"{s.name}_fp4",
+        module=s.module,
+        fn=f"{s.fn}_fp4",
+        family=s.family,
+        tuning_family=s.tuning_family,
+        route_fields=s.route_fields,
+        reg_cap=s.reg_cap,
+        make_fake_args=_fp4_weight_args(
+            s.make_fake_args, (1, 4) if s.name == "sm100_moe_fused_fc1_fc2" else (1,)
+        ),
+    )
+    for s in _SM100_MOE_MXFP8_SPECS
 )
 
 

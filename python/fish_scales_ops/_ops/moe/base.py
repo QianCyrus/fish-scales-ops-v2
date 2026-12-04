@@ -106,8 +106,9 @@ def _validate_masked_common(
         raise NotImplementedError(f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {ctx.arch_label}")
     if not (a_fp8.is_cuda and w_fp8.is_cuda):
         raise RuntimeError(f"{op}: a/w must be on CUDA")
-    if a_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
-        raise RuntimeError(f"{op}: a_fp8 / {w_name} must be float8_e4m3fn")
+    w_is_fp4 = (ctx.sm_major == 10) and (w_fp8.dtype == torch.uint8)
+    if a_fp8.dtype != torch.float8_e4m3fn or (w_fp8.dtype != torch.float8_e4m3fn and not w_is_fp4):
+        raise RuntimeError(f"{op}: a_fp8 must be float8_e4m3fn and {w_name} float8_e4m3fn (or packed uint8 MXFP4 on sm_100)")
     if sa_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
         raise RuntimeError(f"{op}: sa / {sw_name} must be int32 (packed UE8M0)")
     if not (masked_m.is_cuda and masked_m.dtype == torch.int32):
@@ -126,8 +127,9 @@ def _validate_masked_common(
     m_cap = int(a_fp8.shape[1])
     K = int(a_fp8.shape[2])
     N = int(w_fp8.shape[1])
-    if int(w_fp8.shape[0]) != G or int(w_fp8.shape[2]) != K:
-        raise RuntimeError(f"{op}: {w_name} must match a_fp8 G={G}, K={K}")
+    want_wk = (K // 2) if w_is_fp4 else K
+    if int(w_fp8.shape[0]) != G or int(w_fp8.shape[2]) != want_wk:
+        raise RuntimeError(f"{op}: {w_name} must match a_fp8 G={G}, K_stored={want_wk}")
     if G < 1 or G > _MAX_GROUPS:
         raise RuntimeError(f"{op}: the grouped MXFP8 path supports 1 to {_MAX_GROUPS} experts, got {G}")
     if masked_m.numel() != G:
@@ -182,8 +184,9 @@ def _validate_compact_common(
         raise NotImplementedError(f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {ctx.arch_label}")
     if not (a.is_cuda and b.is_cuda):
         raise RuntimeError(f"{op}: a and {b_name} must be CUDA tensors")
-    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
-        raise RuntimeError(f"{op}: a and {b_name} must be float8_e4m3fn")
+    b_is_fp4 = (ctx.sm_major == 10) and (b.dtype == torch.uint8)
+    if a.dtype != torch.float8_e4m3fn or (b.dtype != torch.float8_e4m3fn and not b_is_fp4):
+        raise RuntimeError(f"{op}: a must be float8_e4m3fn and {b_name} float8_e4m3fn (or packed uint8 MXFP4 on sm_100)")
     if not (a.is_contiguous() and b.is_contiguous()):
         raise RuntimeError(f"{op}: a and {b_name} must be contiguous")
     if not (a.dim() == 2 or (a.dim() == 3 and int(a.shape[0]) == 1)):
@@ -195,8 +198,9 @@ def _validate_compact_common(
     K = int(a.shape[-1])
     G = int(b.shape[0])
     N = int(b.shape[1])
-    if int(b.shape[2]) != K:
-        raise RuntimeError(f"{op}: {b_name} [G, N, K] must have a's K = {K}, got {tuple(b.shape)}")
+    want_bk = (K // 2) if b_is_fp4 else K
+    if int(b.shape[2]) != want_bk:
+        raise RuntimeError(f"{op}: {b_name} [G, N, K_stored] must have K_stored = {want_bk}, got {tuple(b.shape)}")
     if G < 1 or G > _MAX_GROUPS:
         raise RuntimeError(f"{op}: the grouped MXFP8 path supports 1 to {_MAX_GROUPS} experts, got G = {G}")
     if K % 128 != 0:

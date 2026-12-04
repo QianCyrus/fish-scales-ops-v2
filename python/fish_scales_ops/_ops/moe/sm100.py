@@ -31,6 +31,7 @@ _SM100_SLOT_TILE_N = 64
 _SM100_SLOT_SWIGLU_CHUNK = 32
 _SM100_SLOT_COMPACT_MAX_ROWS = 512
 _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS = 64
+_SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS_FP4 = 63
 
 
 def _parse_grouped_slot_knob() -> tuple[int, int]:
@@ -68,6 +69,7 @@ def _sm100_slot_route_decision(
     compact: bool,
     expected_m: int,
     sm_count: int,
+    fp4_weights: bool = False,
 ) -> str:
     """Exact 0.3.0 sm_100/sm_103 slot_route / slot_route_compact decision.
 
@@ -91,7 +93,8 @@ def _sm100_slot_route_decision(
     if forced:
         return "slot"
     if compact:
-        if (expected_m > _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS) if expected_m > 0 else (m_cap > _SM100_SLOT_COMPACT_MAX_ROWS):
+        max_exp = _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS_FP4 if fp4_weights else _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS
+        if (expected_m > max_exp) if expected_m > 0 else (m_cap > _SM100_SLOT_COMPACT_MAX_ROWS):
             return "cascade"
         live_tiles = max_active_groups * _ceil_div(n_w, 128)
         if live_tiles > 28 * max(1, sm_count):
@@ -135,6 +138,8 @@ def _sm100_prefill_tile_n(n_w: int, k: int, m_cap: int, expected_m: int) -> int:
                     return 128
             except ValueError:
                 pass
+    if n_w % 256 == 0 and (expected_m >= 64 or m_cap >= 128):
+        return 256
     if n_w % 192 == 0 and (expected_m >= 64 or m_cap >= 128):
         return 192
     return 128
@@ -394,12 +399,13 @@ class MoESM100(MoEBase):
             return y
         mm = masked_m.reshape(-1)
         sf_m = _ceil_div(m_cap, 128)
+        wsuf = "_fp4" if w_fp8.dtype == torch.uint8 else ""
         with device_guard(a_fp8.device):
             if dec == "slot":
                 use_slots = 1 if _given(slot_to_expert) else 0
                 num_slots = (min(int(max_active_groups), G) if int(max_active_groups) > 0 else G) if use_slots else G
                 grid_x = min(max(1, sm_count), max(1, num_slots * (N // 128)))
-                self._kernel("sm100_moe_slot_plain")(
+                self._kernel(f"sm100_moe_slot_plain{wsuf}")(
                     a_fp8.view(-1),
                     w_fp8.view(-1),
                     sa_int32.view(-1).view(torch.uint8),
@@ -418,7 +424,7 @@ class MoESM100(MoEBase):
                 tn = _sm100_prefill_tile_n(N, K, m_cap, int(expected_m))
                 active_bound = int(max_active_groups) if int(max_active_groups) > 0 else G
                 grid_x = min(max(1, sm_count), max(1, active_bound * sf_m * (N // tn)))
-                self._kernel(f"sm100_moe_prefill_128x{tn}_plain")(
+                self._kernel(f"sm100_moe_prefill_128x{tn}_plain{wsuf}")(
                     a_fp8.view(-1),
                     w_fp8.view(-1),
                     sa_int32.view(-1).view(torch.uint8),
@@ -468,12 +474,13 @@ class MoESM100(MoEBase):
         if m_cap == 0:
             return h, sh
         mm = masked_m.reshape(-1)
+        wsuf = "_fp4" if w13_fp8.dtype == torch.uint8 else ""
         with device_guard(a_fp8.device):
             if dec == "slot":
                 use_slots = 1 if _given(slot_to_expert) else 0
                 num_slots = (min(int(max_active_groups), G) if int(max_active_groups) > 0 else G) if use_slots else G
                 grid_x = min(max(1, sm_count), max(1, num_slots * (N // 128)))
-                self._kernel("sm100_moe_slot_swiglu")(
+                self._kernel(f"sm100_moe_slot_swiglu{wsuf}")(
                     a_fp8.view(-1),
                     w13_fp8.view(-1),
                     sa_int32.view(-1).view(torch.uint8),
@@ -493,7 +500,7 @@ class MoESM100(MoEBase):
                 active_bound = int(max_active_groups) if int(max_active_groups) > 0 else G
                 grid_x = min(max(1, sm_count), max(1, active_bound * sf_m * (N // tn)))
                 sh_view = sh.view(-1).view(torch.uint8) if tn == 192 else sh.view(-1).view(torch.uint16)
-                self._kernel(f"sm100_moe_prefill_128x{tn}_swiglu")(
+                self._kernel(f"sm100_moe_prefill_128x{tn}_swiglu{wsuf}")(
                     a_fp8.view(-1),
                     w13_fp8.view(-1),
                     sa_int32.view(-1).view(torch.uint8),
@@ -533,14 +540,17 @@ class MoESM100(MoEBase):
         _sm100_validate_compact_extras(
             op, a.device, G, b_alloc, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles
         )
+        b_is_fp4 = b.dtype == torch.uint8
         dec = _sm100_slot_route_decision(
-            int(m_cap), N, K, G, int(max_active_groups), False, True, int(expected_m), sm_count
+            int(m_cap), N, K, G, int(max_active_groups), False, True, int(expected_m), sm_count,
+            fp4_weights=b_is_fp4,
         )
         _raise_if_slot_refused(op, dec, int(m_cap), N, K, int(max_active_groups))
         if dec != "slot":
             require_tma_store_aligned(d, op, "d")
         mm = masked_m.reshape(-1)
         b0 = blk0.reshape(-1)
+        wsuf = "_fp4" if b_is_fp4 else ""
         with device_guard(a.device):
             if dec == "slot":
                 list_mode, tiles_t, tiles_cap, use_slots, use_sched, num_slots, grid_x = (
@@ -549,7 +559,7 @@ class MoESM100(MoEBase):
                         slot_to_expert, slot_sched, slot_tiles,
                     )
                 )
-                self._kernel("sm100_moe_slot_plain")(
+                self._kernel(f"sm100_moe_slot_plain{wsuf}")(
                     a.view(-1),
                     b.view(-1),
                     sa.view(-1).view(torch.uint8),
@@ -567,7 +577,7 @@ class MoESM100(MoEBase):
             else:
                 tn = _sm100_prefill_tile_n(N, K, int(m_cap), int(expected_m))
                 grid_x = min(max(1, sm_count), max(1, b_alloc * (N // tn)))
-                self._kernel(f"sm100_moe_prefill_128x{tn}_plain")(
+                self._kernel(f"sm100_moe_prefill_128x{tn}_plain{wsuf}")(
                     a.view(-1),
                     b.view(-1),
                     sa.view(-1).view(torch.uint8),
@@ -607,14 +617,17 @@ class MoESM100(MoEBase):
         _sm100_validate_compact_extras(
             op, a.device, G, b_alloc, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles
         )
+        b_is_fp4 = b.dtype == torch.uint8
         dec = _sm100_slot_route_decision(
-            int(m_cap), N, K, G, int(max_active_groups), True, True, int(expected_m), sm_count
+            int(m_cap), N, K, G, int(max_active_groups), True, True, int(expected_m), sm_count,
+            fp4_weights=b_is_fp4,
         )
         _raise_if_slot_refused(op, dec, int(m_cap), N, K, int(max_active_groups))
         if dec != "slot":
             require_tma_store_aligned(dq, op, "dq")
         mm = masked_m.reshape(-1)
         b0 = blk0.reshape(-1)
+        wsuf = "_fp4" if b_is_fp4 else ""
         with device_guard(a.device):
             if dec == "slot":
                 list_mode, tiles_t, tiles_cap, use_slots, use_sched, num_slots, grid_x = (
@@ -623,7 +636,7 @@ class MoESM100(MoEBase):
                         slot_to_expert, slot_sched, slot_tiles,
                     )
                 )
-                self._kernel("sm100_moe_slot_swiglu")(
+                self._kernel(f"sm100_moe_slot_swiglu{wsuf}")(
                     a.view(-1),
                     b.view(-1),
                     sa.view(-1).view(torch.uint8),
@@ -642,7 +655,7 @@ class MoESM100(MoEBase):
                 tn = _sm100_prefill_tile_n(N, K, int(m_cap), int(expected_m))
                 grid_x = min(max(1, sm_count), max(1, b_alloc * (N // tn)))
                 sd_view = sd.view(-1).view(torch.uint8) if tn == 192 else sd.view(-1).view(torch.uint16)
-                self._kernel(f"sm100_moe_prefill_128x{tn}_swiglu")(
+                self._kernel(f"sm100_moe_prefill_128x{tn}_swiglu{wsuf}")(
                     a.view(-1),
                     b.view(-1),
                     sa.view(-1).view(torch.uint8),
@@ -683,12 +696,14 @@ class MoESM100(MoEBase):
         if N1 % 2 != 0 or inter % 128 != 0:
             raise RuntimeError(f"{op}: w13.size(1) must be 2*I with I a multiple of 128, got N={N1}")
         dev = a.device
+        w_is_fp4 = w13.dtype == torch.uint8
+        want_w2_k = (inter // 2) if w_is_fp4 else inter
         if not (
-            w2.is_cuda and w2.dtype == torch.float8_e4m3fn and w2.is_contiguous()
-            and w2.dim() == 3 and int(w2.shape[0]) == G and int(w2.shape[2]) == inter
+            w2.is_cuda and w2.dtype == w13.dtype and w2.is_contiguous()
+            and w2.dim() == 3 and int(w2.shape[0]) == G and int(w2.shape[2]) == want_w2_k
             and w2.device == dev
         ):
-            raise RuntimeError(f"{op}: w2 must be contiguous CUDA fp8 [{G}, N2, {inter}], got {tuple(w2.shape)}")
+            raise RuntimeError(f"{op}: w2 must match w13 dtype {w13.dtype} with shape [{G}, N2, {want_w2_k}], got {w2.dtype} {tuple(w2.shape)}")
         n2 = int(w2.shape[1])
         if n2 <= 0 or n2 % 128 != 0:
             raise RuntimeError(f"{op}: w2.size(1) must be a positive multiple of 128, got {n2}")
@@ -786,8 +801,9 @@ class MoESM100(MoEBase):
         item_bound = tiles_cap if list_mode else num_slots
         grid_x = min(max(1, self.ctx.sm_count), max(1, item_bound * (t1 + t2)))
 
+        wsuf = "_fp4" if w_is_fp4 else ""
         with device_guard(dev):
-            self._kernel("sm100_moe_fused_fc1_fc2")(
+            self._kernel(f"sm100_moe_fused_fc1_fc2{wsuf}")(
                 a.view(-1),
                 w13.view(-1),
                 sa.view(-1).view(torch.uint8),
