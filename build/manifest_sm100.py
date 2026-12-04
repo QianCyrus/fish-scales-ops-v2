@@ -731,6 +731,122 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
     _dense_spec("sm100_qout_256x128_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1", _sm100_qout_args, "dense_mxfp8", 192),
 )
 
+def _sm100_gdn_decode_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    f32 = cutlass.Float32(0.0)
+    return (
+        _f1d(cute, cutlass.Uint16, 16),  # mixed_qkv (bf16)
+        _f1d(cute, cutlass.Uint16, 2),   # a_buf (bf16)
+        _f1d(cute, cutlass.Uint16, 2),   # b_buf (bf16)
+        _f1d(cute, cutlass.Uint8, 4),    # A_log (fp32 or bf16)
+        _f1d(cute, cutlass.Uint8, 4),    # dt_bias (fp32 or bf16)
+        _f1d(cute, cutlass.Uint8, 16),   # ssm_states (fp32 or bf16)
+        _f1d(cute, cutlass.Uint8, 4),    # ssm_state_indices (int32 or int64)
+        _f1d(cute, cutlass.Uint16, 2),   # z_buf (bf16)
+        _f1d(cute, cutlass.Uint8, 4),    # norm_w (bf16 or fp32)
+        _f1d(cute, cutlass.Uint16, 16),  # out (bf16)
+        i32, i32, i32, i32,              # B, H, HV, num_slots
+        i32, i32, i32, i32, i32,         # stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off
+        i64,                             # stride_state_slot
+        i32, i32,                        # stride_z_row, z_col_off
+        f32, f32,                        # scale, norm_eps
+        i32, i32, i32, i32, i32,         # use_qk_l2norm, idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32
+        i32, i32,                        # split_v, pdl
+        _env_stream(cute),
+    )
+
+
+def _sm100_gdn_conv1d_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _f1d(cute, cutlass.Uint16, 16),  # mixed_qkvz (bf16)
+        _f1d(cute, cutlass.Uint16, 16),  # conv_state (bf16)
+        _f1d(cute, cutlass.Uint16, 16),  # conv_weight (bf16)
+        _f1d(cute, cutlass.Uint16, 2),   # conv_bias (bf16)
+        _f1d(cute, cutlass.Uint8, 4),    # conv_state_indices (int32 or int64)
+        _f1d(cute, cutlass.Uint16, 16),  # out_qkv (bf16)
+        i32, i32, i32, i32,              # B, qkv_dim, num_slots, stride_qkvz_row
+        i64,                             # stride_state_slot
+        i32, i32, i32, i32, i32,         # has_bias, silu_act, pad_slot_id, idx_is_i64, pdl
+        _env_stream(cute),
+    )
+
+
+SM100_GDN_SPECS: tuple[KernelSpec, ...] = (
+    KernelSpec(
+        name="sm100_gdn_decode_fp32_plain",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_decode_fp32_plain",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_sm100_gdn_decode_args,
+    ),
+    KernelSpec(
+        name="sm100_gdn_decode_fp32_rmsnorm",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_decode_fp32_rmsnorm",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_sm100_gdn_decode_args,
+    ),
+    KernelSpec(
+        name="sm100_gdn_decode_fp32_rmsnorm_c4",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_decode_fp32_rmsnorm_c4",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_sm100_gdn_decode_args,
+    ),
+    KernelSpec(
+        name="sm100_gdn_decode_bf16_plain",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_decode_bf16_plain",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=80,
+        make_fake_args=_sm100_gdn_decode_args,
+    ),
+    KernelSpec(
+        name="sm100_gdn_decode_bf16_rmsnorm",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_decode_bf16_rmsnorm",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=80,
+        make_fake_args=_sm100_gdn_decode_args,
+    ),
+    KernelSpec(
+        name="sm100_gdn_decode_bf16_rmsnorm_c4",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_decode_bf16_rmsnorm_c4",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=80,
+        make_fake_args=_sm100_gdn_decode_args,
+    ),
+    KernelSpec(
+        name="sm100_gdn_conv1d_update",
+        module="kernels.sm100.gdn",
+        fn="sm100_gdn_conv1d_update",
+        family="gdn",
+        tuning_family="attention",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_sm100_gdn_conv1d_args,
+    ),
+)
+
 SM100_KERNELS: tuple[KernelSpec, ...] = (
-    SM100_QUANT_SPECS + SM100_MOE_GLUE_SPECS + SM100_MOE_GEMM_SPECS + SM100_DENSE_SPECS
+    SM100_QUANT_SPECS + SM100_MOE_GLUE_SPECS + SM100_MOE_GEMM_SPECS + SM100_DENSE_SPECS + SM100_GDN_SPECS
 )

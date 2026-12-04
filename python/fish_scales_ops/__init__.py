@@ -53,10 +53,10 @@ def build_info() -> dict:
 
 
 def __getattr__(name: str):
-    if name == "comm":
+    if name in ("comm", "gdn"):
         import importlib
 
-        mod = importlib.import_module(".comm", __name__)
-        globals()["comm"] = mod
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
