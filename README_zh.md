@@ -1,6 +1,6 @@
 # fish-scales-ops (V2)
 
-[English](README.md) | [简体中文](README_zh.md)
+[English](README.md) | [简体中文](README_zh.md) | [基准评测与全平台实测报告](bench/README_zh.md)
 
 基于 **纯 CuTe-DSL + 离线纯 CPU AOT + TVM-FFI + 纯 Python `torch.library`** 架构构建的新一代 GPU 算子库（`V2` 分支），完整覆盖 NVIDIA Hopper（**H200 `sm_90a`**）与 NVIDIA Blackwell（**B200 / B300 `sm_100f` / `sm_103a`**、**RTX 5090 `sm_120a`**）。
 
@@ -17,11 +17,13 @@
 
 ---
 
-## 项目架构深度解析
+## 项目架构设计
 
 ![fish-scales-ops 架构图](docs/architecture.png)
 
-### 四层解耦架构
+### 为什么这样设计？（核心架构理念）
+
+传统跨架构 GPU 算子库普遍面临三大工程瓶颈：(1) C++ 模板爆炸导致的漫长编译与工具链强耦合，(2) 线上推理节点首次调用 20–40 秒的 NVRTC/JIT 冷启动卡顿，以及 (3) 调度启发式规则与底层核代码搅在一起、难以维护。**fish-scales-ops V2** 通过严格的 **四层解耦设计**，把**离线构建编译**、**运行时 FFI 加载**、**数据驱动路由**与**冻结公共契约**彻底分离：
 
 ```mermaid
 flowchart TB
@@ -70,62 +72,102 @@ flowchart TB
    - `ArchDispatcher` 根据输入张量所在设备（`sm_90`、`sm_100`/`sm_103` 或 `sm_120`）解析按卡缓存的 `DeviceContext`（SM 数、L2 容量、调优 JSON 策略及图捕获安全的 scratch 缓冲池）。
    - `_core/loader.py` 首次调用时惰性 `dlopen` 随包发布的 `libcute_dsl_runtime.so`（`RTLD_GLOBAL`），并通过 `tvm_ffi.load_module` 一次加载对应架构的 `libfso_kernels_<arch>.so`（按架构全局缓存，全程零 NVRTC/JIT）。
    - `_core/buffers.py` 与 `_core/workspace.py` 复用预分配的设备工作区，确保首次 CUDA Graph capture 与后续 replay 期间不触发隐式 Host-Device 同步或指针失效。
-3. **帕累托多区间路由设计（为什么保留多个最优内核，但 0 死核？）**：
-   - 推理工作负载横跨截然不同的硬件瓶颈区间，单个通用内核往往会损失 2–4× 性能；因此每个架构仅保留**最小帕累托前沿集合**：
-     - **Decode 小 Batch（`M <= 64`，访存受限）**：采用 Swap-AB + 簇内 DSMEM Split-K（`sm_90a`/`sm_100f`）或 Warp-Specialized Small-M / 单次发射 `32×64`（`sm_120a`）。
+3. **帕累托多区间路由设计（为何是多核帕累托前沿，而非单核或冗余基线？）**：
+   - 推理工作负载横跨截然不同的硬件瓶颈区间，单个通用内核会损失 2–4× 性能；因此每个架构仅保留**最小帕累托前沿集合**：
+     - **Decode 小 Batch（`M <= 64`，访存受限）**：采用 Swap-AB + 簇内 DSMEM Split-K（`sm_90a`/`sm_100f`）或 Warp-Specialized Small-M / 单发射 `32×64`（`sm_120a`）。
      - **中 `M` 单波满载区间**：1-SM / 2-SM 单波 tile（`128×64`、`128×128`、`256×128`、`256×256_st`），配合双缓冲 `cp.async` + 零 Bank 冲突 `sRes` 残差预取与融合量化输出（`linear_quantized`）。
      - **Prefill 大 `M`（算力受限）**：Persistent CLC / `TWO_SETS` TMA+WGMMA / Hybrid Stream-K，直逼双时钟峰值 MFU。
-   - **零死核 / 零冗余基线核（Gate 7 强约束）**：所有被帕累托支配或仅用于历史基线的 cubin 均已彻底裁剪（如裁剪 20 个 SM100 冗余 Dense 变体与 3 个不可达 SM120 `mid32` MoE 变体），并由 **Gate 7（`gate_manifest_reachability`）** 在每次构建时静态校验 100% 路由可达性。
+   - **零死核 / 零冗余基线核（Gate 7 强约束）**：所有被帕累托支配或仅作历史基线的 cubin 均已彻底裁剪，并由 **Gate 7（`gate_manifest_reachability`）** 在每次构建时静态校验 100% 路由可达性。
 4. **构建期与运行期彻底解耦**：
    - `nvidia-cutlass-dsl`（`cutlass.cute`）仅在离线纯 CPU 构建期（`CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py`）使用。
    - 每个内核在完全隔离的 `spawn` 子进程中编译（`max_tasks_per_child=1`、独立 dump/cache 目录、基于源码与 manifest 的 SHA256 内容哈希缓存），杜绝跨核缓存污染。
 
-### 支持架构与帕累托最优 AOT 内核清点
+---
 
-| 目标 GPU | 编译目标 | 动态库 | AOT 内核数 | 覆盖算子族 | 关键架构特性 |
+## 算子全景清点（5 大算子族，共 269 个帕累托最优 AOT 内核）
+
+### 1. 五大算子族与公共 Python 接口
+
+| 算子族 | 公共 API 入口（`python/fish_scales_ops/`） | 支持格式与融合能力 | 各架构核数（`sm_90a` / `sm_100f` / `sm_120a`） | 底层内核特化谱系 |
+|---|---|---|---|---|
+| **1. 量化与格式重排**（`quant`） | `fso.dense.quantize_activation`、`fso.compat.{quantize_1x32_fp8, quantize_1x128_fp8[_packed], quantize_128x128_fp8, silu_chunk_mul_quantize_1x32[_grouped][_out]_fp8, quantize_1x32_grouped_gather[_out]_fp8, repack_fp8_{act,wgt}_scales}` | `1×32` MXFP8（UE8M0）、`1×128` 与 `128×128` Block-FP8、融合 SwiGLU 量化、MoE 分组/排序 gather 量化、`128×4` 原子与逐行 scale 重排 | `8` / `14` / `10`（**32 个核**） | 向量化 packed / narrow / wide / grouped / sorted 量化器（`q128×128` 在 5090 快 `4.63×`、B300 快 `9.10×`） |
+| **2. Dense 矩阵乘**（`dense`） | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`、`fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`（`e4m3×e4m3` UE8M0）、`Block-FP8`（`1×128 × 128×128`）、`BF16`；融合 `bias`、`residual`、`gelu_erf`、`silu` 及融合输出 MXFP8 量化（`linear_quantized`）；支持 `K==0` 与非对齐残差安全保护 | `78` / `44` / `20`（**142 个核**） | **sm_90a**：`TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K；**sm_100f**：`tcgen05` UMMA 单波/CLC Peak + 双缓冲 `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB Split-K（`s2/s4`）；**sm_120a**：`QMMA.SF` Hybrid Stream-K + 单发射 `32×64` + Small-M + Split-K + BSFP8/BF16 |
+| **3. 分组 MoE**（`moe`） | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`、`fso.compat.{moe_router_topk, moe_topk_from_logits, moe_build_routing[_compact], moe_build_sorted, moe_combine[_sorted], moe_layer_*, linear_{fp8,mxfp8}_grouped_{masked,contiguous,compact}[_swiglu|_combine]}` | Top-K 路由（`f32`/`bf16`）、compact/sorted/slot-tile 调度、`-1` 填充桶与 EP=2 远端专家跳过、融合 FC1+SwiGLU+Quant、7-Warp 融合 FC1+FC2（`sm_100f`）、融合 FC2+Combine、`FSO_BATCH_INVARIANT=1`（`sm_90a`） | `31`（`11` 胶水 + `20` WGMMA） / `19` / `28`（**78 个核**） | **sm_90a**：5 族 WGMMA（`Cluster 2×1×1` Split-Gate/Up、2-WG SwiGLU、masked）；**sm_100f**：8-CTA DSMEM 聚类路由、7-Warp Fused FC1+FC2（224 线程 `mSched` 清零）、Slot Decode、`128×{128,192,256}` Prefill；**sm_120a**：8-CTA 聚类路由、WS 3D-TMA decode/prefill/masked/compact |
+| **4. MXFP8 Flash Attention**（`attention`） | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_{q,k,v}, quantize_{q_ragged,q_grouped,kv_to_paged}, compute_{k,v}_chan_scale}` | 头维度 `D ∈ {32, 64, 128, 256}`、因果/非因果、大比例 GQA（支持 `Hq/Hkv > 16`）、变长分页 Prefill 与分页 KV-Cache Decode（Split-KV）、展开式 Softmax（免疫 `R2-C1`）、`0x7F` KV 尾槽 V 清理、支持 `softmax_scale==0.0`；非 `sm_120` 自动 SDPA 回退或明确拒绝 | `0` / `0` / `12`（**12 个核**） | 连续 Prefill（`D=32..256`）、变长分页 Prefill（`D=32..256`）、分页 Decode（`D=32..256`，含 Fat-CTA 与 Split-KV） |
+| **5. 双卡 PCIe Gen5 P2P 通信**（`comm`，惰性加载） | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 双卡 PCIe Gen5 P2P（同 PHB 桥接、兼容 `Exclusive_Process` 与 CUDA Graph）、零原子操作 push/pull、可选融合 `residual + RMSNorm`、融合 `moe_combine + P2P all_reduce`（双卡逐位一致） | `0` / `0` / `5`（**5 个核**） | `p2p_selftest`、`p2p_allreduce`、`p2p_allreduce_rmsnorm`、`moe_combine_p2p`、`moe_combine_p2p_rmsnorm` |
+
+### 2. 分架构离线 AOT 动态库清单
+
+| 目标 GPU | 编译目标 | 动态库 | AOT 内核数 | 覆盖算子族 | 二进制门禁验收 |
 |---|---|---|---:|---|---|
-| **H200**（`sm_90`） | `sm_90a` | `libfso_kernels_sm90a.so` | **117** | Quant (8)、MoE Glue (11)、Dense (78)、MoE Grouped WGMMA (20) | 严格隔离 `kernels/sm90/`（零 NVRTC/JIT）、`TWO_SETS` TMA+WGMMA、Swap-AB + 簇内 DSMEM Split-K、5 族 MoE WGMMA（`Cluster 2×1×1` Split-Gate/Up、2-WG SwiGLU、3D TMA masked）、`FSO_BATCH_INVARIANT=1` |
-| **B200 / B300**（`sm_100` / `sm_103`） | `sm_100f` / `sm_103a` | `libfso_kernels_sm100.so` | **77** | Quant (14)、Dense (44)、MoE (19) | `tcgen05` UMMA + TMEM 1-wave & CLC Dense Peak（`128x64`/`128x128`/`256x128_st`/`256x256_st`）、双缓冲 `cp.async` + 零 Bank 冲突 Swizzle `sRes` 残差 epilogue、无冲突 1-WG 融合 Quant-Out、Swap-AB Split-K（`s2`/`s4`）& Persistent、7-Warp 独立调度 Fused FC1+FC2 MoE（224 线程 `mSched` 重置）、8-CTA DSMEM 聚类路由、零 SMEM Combine、`128×{128,192,256}` MoE Prefill |
-| **RTX 5090**（`sm_120`） | `sm_120a` | `libfso_kernels_sm120a.so` | **75** | Quant (10)、Dense (20)、MoE (28)、Attention (12)、P2P Comm (5) | 全速 `QMMA.SF` MXFP8、单发射 `32×64` 小 M + Persistent Hybrid Stream-K Dense、WS 3D-TMA MoE + 8-CTA 聚类路由、`D=32..256` 展开式 Softmax + 尾部 V 清理 Attention（`D=256` Fat-CTA / Split-KV）、PCIe Gen5 P2P `all_reduce` / `reduce_scatter` / `moe_combine_reduce` |
-| **合计** | — | 3 份 `.so` 动态库 | **269** | 全部 5 大算子族 | 100% 纯 CuTe-DSL 离线纯 CPU AOT，269 个 cubin 全部 `STACK=0, LOCAL=0`，**0 不可达死核**（7/7 门禁全通过） |
+| **H200**（`sm_90`） | `sm_90a` | `libfso_kernels_sm90a.so` | **117** | Quant (8)、MoE Glue (11)、Dense (78)、MoE WGMMA (20) | `117/117` `STACK=0, LOCAL=0, UNWAITED=0`，`0` 不可达 |
+| **B200 / B300**（`sm_100` / `sm_103`） | `sm_100f` / `sm_103a` | `libfso_kernels_sm100.so` | **77** | Quant (14)、Dense (44)、MoE (19) | `77/77` `STACK=0, LOCAL=0`，`0` 不可达 |
+| **RTX 5090**（`sm_120`） | `sm_120a` | `libfso_kernels_sm120a.so` | **75** | Quant (10)、Dense (20)、MoE (28)、Attention (12)、P2P Comm (5) | `75/75` `STACK=0, LOCAL=0`，`0` 不可达 |
+| **合计** | — | 3 份 `.so` 动态库 | **269** | 全部 5 大算子族 | **269 / 269 个 cubin 全通 7 道 CI 门禁** |
 
 ---
 
 ## 实测性能亮点（诚实冷 L2 MBU & 双时钟 MFU）
 
-所有访存型基准均强制采用 **冷 L2 缓冲区轮换**（H200 60 MiB L2 → 轮换池 `>= 120 MiB`；RTX 5090 96 MiB L2 → 轮换池 `>= 192 MiB`；B300 126 MiB L2 → 轮换池 `> 384–411 MiB`），在 CUDA Graph 内记录实时 SM 频率并做计时后原地篡改 replay 正确性复验。
+> 完整评测背景、硬件理论上限、冷拷贝基线、Issue `#6` / `#12` / `#13` 逐表数据及运行命令详见 **[bench/README_zh.md](bench/README_zh.md)**（[English](bench/README.md)）。
 
-### NVIDIA H200 SXM5（`sm_90a`，132 SMs，4.80 TB/s HBM3e，1,979 TFLOP/s FP8 @ 1980 MHz）
-同机实测冷拷贝基线（Cold-Copy Floor）：`4.145 TB/s`（标称 4.80 TB/s 的 `86.4%`）。Stage H4 完整验收（`31/31` 冻结契约运行、`74/74` 架构矩阵精确对齐）与 KDA 审计见 [docs/h4_sm90_report.md](docs/h4_sm90_report.md) 与 [docs/hack-audit-sm90.md](docs/hack-audit-sm90.md)：
+所有访存型基准均强制在 CUDA Graph 内采用 **冷 L2 缓冲区轮换**（`>= 2×..5×` L2），实时采样 SM 频率并执行计时后原地 OOD 篡改 replay 复验。
+
+### NVIDIA H200 SXM5（`sm_90a`，4.80 TB/s HBM3e，冷拷贝基线 4.145 TB/s，1,979 TF FP8）
+Stage H4 完整验收（`31/31` 冻结契约、`74/74` 架构矩阵精确对齐）见 [docs/h4_sm90_report.md](docs/h4_sm90_report.md) 与 [docs/hack-audit-sm90.md](docs/hack-audit-sm90.md)：
 
 | 基准套件 / 算子域 | 相对 `0.3.0` 对比 | 代表性实测数据 |
 |---|---|---|
-| **MoE 端到端（全部 9 套官方套件，139 cells）** | **129 / 139 胜（`92.8%`）**，**几何均值 `-3.27%` / 中位数 `-2.18%`**（9/9 套件全胜） | `fso_30a3 M=64`：**`3,978.5 GB/s`（96.0% 拷贝基线 MBU，`148.25–149.34 µs`）**；`fso_30a3 M=8192`：**`662.4 TFLOPS`（`33.5%` MFU，`-11.4%`）**；`fso_35a3 M=8192`：**`542.3 TFLOPS`（`-11.6%`）** |
-| **Dense（`dense_A` / `dense_B` / `dense_C` / `mlp_fwd` + Issue #12）** | `dense_A`: **63/95 胜（中位 `-1.94%`）**；`dense_B`: **24/34（`-3.51%`）**；`dense_C`: **71/102（`-3.45%`）** | `dense_A`：**`1,337 TFLOPS`（67.6% MFU）**、**`3.17 TB/s`（76.4% CF-MBU）**；`dense_C`：**`1,279 TFLOPS`**、**`3.12 TB/s`**；独立 `cubic_4096`：**`1,397 TFLOPS`（70.6% MFU）** |
-| **Quant & MoE 胶水（60 个微形状）** | 相对 `0.3.0` 快 **1.04×** | 峰值达 **92%+ 拷贝基线 MBU**（`moe_topk` `1.224×–1.613×`，`silu_chunk_mul_quantize_1x128_sorted` `1.036×–1.212×`） |
-| **冷启动与推理 CUDA Graph 捕获** | **零运行时 JIT** | 12 档 Dense 预热 + 入图：**`0.75 s`** vs `0.3.0` **`26.61 s`（快 `35.5×`）**；12 档 MoE：**`0.90 s`** vs **`3.07 s`（快 `3.41×`）**；单形状 MoE 首次调用最高快 **`2.74×`** |
+| **MoE 端到端（全部 9 套官方套件，139 cells）** | **129 / 139 胜（`92.8%`）**，**几何均值 `-3.27%`**（9/9 套件全胜） | `fso_30a3 M=64`：**`3,978.5 GB/s`（96.0% 拷贝基线 MBU）**；`M=8192`：**`662.4 TF`**（`-11.4%`） |
+| **Dense（`dense_A` / `dense_B` / `dense_C`）** | `63/95`、`24/34`、`71/102` 胜（中位 `-1.94%..-3.51%`） | `cubic_4096`：**`1,397 TFLOPS`（`70.6%` MFU）**；`dense_A`：**`3.17 TB/s`**（`76.4%` CF-MBU） |
+| **Quant & MoE 胶水（60 个微形状）** | 几何均值 **`1.04×`** | `moe_topk` **`1.224×–1.613×`**，`silu_chunk_mul_quantize_1x128_sorted` **`1.036×–1.212×`** |
+| **冷启动与推理 CUDA Graph 捕获** | **零运行时 JIT** | 12 档 Dense 入图：**`0.75 s`** vs `26.61 s`（**`35.5×`**）；12 档 MoE：**`0.90 s`** vs `3.07 s`（**`3.41×`**） |
 
-### NVIDIA GeForce RTX 5090（`sm_120a`，170 SMs，1,792 GB/s GDDR7，838 TF MXFP8 @ 2407 MHz）
-同会话实测冷拷贝基线（Cold-Copy Floor）：`1,515.1 GB/s`。同机 CUDA Graph `0.3.0` vs `V2` 对比（覆盖上游 Issue `#6`、`#12` 及硬化 `pytest -m perf` 套件）：
+### NVIDIA GeForce RTX 5090（`sm_120a`，1,792 GB/s GDDR7，冷拷贝基线 1,515.1 GB/s，838 TF MXFP8）
 
 | 基准套件 / 负载 | 相对 `0.3.0` 对比 | 代表性实测数据 |
 |---|---|---|
-| **Issue #6：双卡 RTX 5090 PCIe Gen5 P2P（`fso.comm`，`M=1..64`）** | 相对 `0.3.0` NCCL 快 **2.45×–3.33×**（`fso.comm` 为 `V2` 新增） | 融合 `combine + all-reduce` 净增耗时：**`+1.79 µs`**（`M=1`，目标 `≤8`）、**`+2.25 µs`**（`M=8`，目标 `≤8`）、**`+4.04 µs`**（`M=32`，目标 `≤12`）、**`+6.50 µs`**（`M=64`，目标 `≤16`）；双卡逐位一致、零原子操作、BusBW 达 **`50.1 GB/s`**（PCIe Gen5 上限 `55.6 GB/s` 的 `90.2%`） |
-| **Issue #6：Qwen3.5-35B-A3B Family C EP=2（`E_local=128`，`M=1..8192`）** | **EP=2 10 / 10 全胜（`1.06×–1.11×`）** | `M=32`：**`144.91 µs`（`1,693 GB/s` = GDDR7 标称的 `94.5%`，`1.11×`）**；`M=64`：**`1,677 GB/s`（`1.09×`）**；`M=8192`：**`326.7 TFLOPS`（`1.06×`）** |
-| **Issue #12：TP2 LLM 投影与 48 层 Decode（`M=1, 32`）** | **`M=32` 全项全胜 `1.05×–1.21×`**；**`M=1` `bf16 x` `1.08×`** | `qkv_tp2 M=32`：**`6.16 µs`（`1.21×`，`bf16 x`）/ `5.12 µs`（`1.07×`，`2b`）**；`o_tp2 M=32`：**`6.18 µs`（`1.21×`）**；48L `M=32`：**`592.6 µs`（`1.21×`，相对 cuBLAS `-38.6%`）** / producer **`542.6 µs`（`1.15×`）** / 全 2b **`463.2 µs`（`1.06×`）**；`decode_bf16x_16x2560x4096`：**`9.94 µs`（`1.10×`）** |
-| **MXFP8 Attention（Prefill / Paged Prefill / Paged Decode）** | Prefill/Paged **1.02×–1.82×**，Decode **1.05×–2.80×** | `decode B=1 KV=4096 D=256`：**`16.82 µs`（`2.80×`）**；`decode B=16 D=256`：**`1,589 GB/s`（标称 `88.7%`）**；`paged_prefill D=128`：**`371.7 TFLOPS`（`1.82×`）**；`prefill D=256`：**`384.9 TFLOPS`（`1.38×`）** |
+| **Issue #6：双卡 RTX 5090 PCIe Gen5 P2P（`fso.comm`，`M=1..64`）** | 相对 `0.3.0` NCCL 快 **`2.45×–3.33×`** | 融合 `combine + all-reduce` 净增：**`+1.79 µs`**（`M=1`，目标 `≤8`）、**`+2.25 µs`**（`M=8`）、**`+4.04 µs`**（`M=32`）、**`+6.50 µs`**（`M=64`）；逐位一致、`0` 原子操作、BusBW **`50.1 GB/s`**（PCIe Gen5 上限 `90.2%`） |
+| **Issue #6：Qwen3.5-35B-A3B Family C EP=2（`E_local=128`）** | **EP=2 10 / 10 全胜（`1.06×–1.11×`）** | `M=32`：**`144.91 µs`（`1,693 GB/s` = GDDR7 标称 `94.5%`，`1.11×`）**；`M=8192`：**`326.7 TF`（`1.06×`）** |
+| **Issue #12：TP2 LLM 投影与 48 层 Decode（`M=1, 32`）** | **`M=32` 全项全胜 `1.05×–1.21×`**；**`M=1` `bf16 x` `1.08×`** | `qkv_tp2 M=32`：**`6.16 µs`（`1.21×`）**；`o_tp2 M=32`：**`6.18 µs`（`1.21×`）**；48L `M=32`：**`592.6 µs`（`1.21×`，`-38.6%` vs cuBLAS）**；`decode_bf16x_16x2560x4096`：**`9.94 µs`（`1.10×`）** |
+| **MXFP8 Attention（Prefill / Paged Prefill / Paged Decode）** | Prefill **1.02×–1.82×**，Decode **1.05×–2.80×** | `decode B=1 KV=4096 D=256`：**`16.82 µs`（`2.80×`）**；`paged_prefill D=128`：**`371.7 TF`（`1.82×`）**；`prefill D=256`：**`384.9 TF`（`1.38×`）** |
 | **量化（`q128×128`）** | 相对 `0.3.0` 快 **`4.63×`** | `q128x128 [16384×4096]`：**`177.5 µs`（`1,135 GB/s`）** vs `820.9 µs`（`245 GB/s`） |
 
-### NVIDIA B300 SXM6 AC（`sm_103`，148 SMs，8.0 TB/s HBM3e，4,927.3 TF FP8 @ 2032 MHz）
-同会话实测冷拷贝基线：`6.33 TB/s`（标称 8.0 TB/s 的 `79.1%`）。同机 CUDA Graph `0.3.0` vs `V2` 对比（覆盖上游 Issue `#12`、`#13` 全量 34 个 MoE 负载 + 195 层音频塔 + 48 层 LLM Decode 与硬化 `pytest -m perf`）：
+### NVIDIA B300 SXM6 AC（`sm_103`，8.0 TB/s HBM3e，冷拷贝基线 6.33 TB/s，4,927.3 TF FP8）
 
 | 算子族 / 负载 | 相对 `0.3.0` / `cuBLAS` 对比 | 代表性实测数据 |
 |---|---|---|
-| **Issue #13：Family B Uniform（`E=128, M=1..8192`）** | **10 / 13 胜（`1.02×–1.09×`）** | `M=64`：**`97.78 µs`（`6,032 GB/s` = 拷贝基线 `95.3%`，`1.04×`）**；`M=1280`（pointer-array）：**`144.57 µs`（`668.4 TF`，`1.09×`）**；`M=2048`：**`176.49 µs`（`876.1 TF`，`1.07×`）** |
-| **Issue #13：Zipf 偏斜（`s=0.451` / `s=1.2`）、Padded、EP=2 与 Family C** | **Zipf 6/7 胜（`1.02×–1.10×`）**、**`B_ep2 M=1024` `1.25×`**、**Fam C `1.02×–1.07×`** | `B_ep2 (E_local=64) M=1024`：**`77.07 µs`（`502.8 TF`，`1.25×`）**；`zipf:1.2 M=1024`：**`136.96 µs`（`1.10×`）**；`zipf:0.451 M=2048`：**`907.8 TF`（`1.08×`）**；`padded 512\|1`：**`21.54 µs`（pad 开销 `+22.7%` vs `0.3.0` `+35.0%`，`1.02×`）** |
-| **Issue #12：48 层 LLM Decode 与投影（`qkv`、`o`）** | **48L `bf16 x` `1.01×–1.05×`（`M=1,16,48,64`）**，`qkv M=2048` **`1.03×`**，`o M=48/64/8192` **`1.01×–1.03×`** | `o M=48`（`bf16 x`）：**`6.16 µs`（`1.06×`）**；`qkv M=64`（`bf16 x`）：**`5.99 µs`（`1.05×`）**；`o M=2048`（`2b`，单波 `256×256`）：**`15.85 µs`（相对 cuBLAS `-28.8%`）**；`48L M=1`：**`506.3 µs`（相对 cuBLAS `-28.3%`）** |
-| **Issue #12：完整 195 层音频塔（单张 CUDA Graph，`M=78..1079`）** | `M=1079` 推荐组合 **`1.02×`**，`fso_direct_bf16` **`1.01×–1.02×`**（`5/6` 档），`fso_old_chain` **`1.05×–1.06×`** | 双缓冲 `cp.async` 零冲突 `sRes` 在 `M=1079` 端到端再降 `-71..-73 µs`：推荐组合 **`1,521.2 µs`（`229k`，相对 cuBLAS `-21.7%`）**；`M=533` **`1,171.4 µs`**（`-15.7%`）；`M=117` **`804.5 µs`**（`-25.6%`） |
-| **量化（`q128×128`）与零冷启动 JIT** | **`9.10×`**（`q128×128 [16384×4096]`）、**零运行时 JIT** | `q128x128 [16384×4096]`：**`107.7 µs`（`1,869 GB/s`）** vs `979.9 µs`（`205 GB/s`）；首次 `dense.linear`：**`617.5 ms`**（仅一次 `dlopen`）vs `0.3.0` ~30–40 s 冷 JIT |
+| **Issue #13：Family B Uniform（`E=128, M=1..8192`）** | **10 / 13 胜（`1.02×–1.09×`）** | `M=64`：**`97.78 µs`（`6,032 GB/s` = 拷贝基线 `95.3%`，`1.04×`）**；`M=1280`：**`144.57 µs`（`1.09×`）**；`M=2048`：**`176.49 µs`（`876.1 TF`，`1.07×`）** |
+| **Issue #13：Zipf 偏斜、Padded、`B_ep2` 与 Family C** | **Zipf 6/7（`1.02×–1.10×`）**、**`B_ep2 M=1024` `1.25×`**、**Fam C `1.02×–1.07×`** | `B_ep2 M=1024`：**`77.07 µs`（`502.8 TF`，`1.25×`）**；`zipf:1.2 M=1024`：**`136.96 µs`（`1.10×`）**；`padded 512\|1`：**`21.54 µs`（`+22.7%` pad vs `+35.0%`，`1.02×`）** |
+| **Issue #12：48 层 LLM Decode 与投影（`qkv`、`o`）** | **48L `bf16 x` `1.01×–1.05×`（`M=1,16,48,64`）**，`qkv M=2048` **`1.03×`**，`o M=48/64/8192` **`1.01×–1.03×`** | `o M=48`（`bf16 x`）：**`6.16 µs`（`1.06×`）**；`o M=2048`（`2b`，单波 `256×256`）：**`15.85 µs`（`-28.8%` vs cuBLAS）**；`48L M=1`：**`506.3 µs`（`-28.3%`）** |
+| **Issue #12：完整 195 层音频塔（单张 CUDA Graph）** | `M=1079` 推荐组合 **`1.02×`**，`fso_direct_bf16` **`1.01×–1.02×`**（`5/6` 档），`fso_old_chain` **`1.05×–1.06×`** | 双缓冲 `cp.async` `sRes` 在 `M=1079` 端到端省 `-71..-73 µs`：推荐组合 **`1,521.2 µs`（`229k`，`-21.7%` vs cuBLAS）** |
+| **量化（`q128×128`）与零冷启动 JIT** | **`9.10×`**、**零运行时 JIT** | `q128x128 [16384×4096]`：**`107.7 µs`（`1,869 GB/s`）**；首次 `dense.linear`：**`617.5 ms`** vs `0.3.0` ~30–40 s 冷 JIT |
+
+---
+
+## 软件工程管理与可维护性保障体系
+
+要在三代 GPU 架构上长期演进 269 个底层核而不引入静默回归，必须用系统软件工程的方法治理算子库。本项目落地了 **6 大可维护性工程支柱**：
+
+1. **契约先行与公共接口冻结（`contracts/0.3.0/` + Gate 1–2）**：
+   - 将 `0.3.0` 全部公共契约（59 个 `torch.ops` schema、85 个函数签名、`__all__` 导出表、5 个 `FakeTensor` 注册、环境变量与架构支持矩阵）固化为可机检的 JSON/文本快照存放在 `contracts/0.3.0/`。
+   - 任何无意的接口破坏、参数变更或弃用告警回归都会在**纯 CPU 阶段的 Gate 1–2 立即阻断**，无需等到上卡测试才发现。
+2. **正交「算子族 × 架构」模块化与物理隔离**：
+   - 运行时分发严格按 `(family, arch)` 正交切分：`_ops/{quant,dense,moe,attention,comm}/{base,sm90,sm100,sm120}.py`；跨族共享能力（惰性 TVM-FFI 加载器、图安全 scratch 缓冲池、`DeviceContext`、魔数整除、JSON 策略读取）全部收敛至 `_core/` 单一事实源，消除复制粘贴。
+   - 内核源码严格对应 `kernels/{common,sm90,sm100,sm120}/`，其中 **`kernels/sm90/` 与 Blackwell 代码完全物理隔离**，确保针对 B300/5090 的迭代永远不会污染或破坏 H200 生产代码。
+3. **配置驱动替代黑盒硬编码（`tuned/` + `spec/` + Gate 4）**：
+   - tile 切换阈值、Split-K/Stream-K 边界、PDL 开关与 batch-invariance 策略全部外置到 `tuned/{sm90a,sm100,sm120a}.json`，并由 **Gate 4** 依据 `spec/tuning_schema.py` 做强 Schema 校验。
+   - 激活函数枚举码以 `spec/quant_contract.py` 为唯一真相源，自动生成 C 头文件 `python/fish_scales_ops/include/fso/activation_contract.h`，杜绝跨语言常量漂移。
+4. **可复现、完全隔离的纯 CPU 离线 AOT 构建（`build/aot_build.py` + Gate 3）**：
+   - 编译全流程零 GPU 依赖（`CUDA_VISIBLE_DEVICES=""`）；每个内核在独立 `spawn` 子进程（`max_tasks_per_child=1`）与私有 dump/cache 目录中编译，基于源码、manifest 与 spec 的 SHA256 内容哈希实现精确增量缓存。
+   - **Gate 3** 强制校验 `python3 -W error::DeprecationWarning -c 'import fish_scales_ops'` 零 `cutlass`、零 `tvm_ffi`、零 CUDA 初始化。
+5. **7 道自动化 CI 质量门禁与零死核治理（`build/gates.py`）**：
+   - **Gate 1（契约快照）** → **Gate 2（冻结 `test_public_surface.py`）** → **Gate 3（纯净导入）** → **Gate 4（调优表 Schema）** → **Gate 5（宿主路由 AST 检查）** → **Gate 6（`.o` 内嵌 CUDA ELF `cuobjdump -res-usage`：全部 269 核 `STACK=0, LOCAL=0, REG<=cap` + 全集 cubin SHA256 唯一 + `sm_90a` SASS `UNWAITED=0` 检查）** → **Gate 7（Manifest 静态可达性：0 死核 / 0 不可达 cubin）**。
+   - Gate 7 从制度上杜绝“优化迭代后遗留废弃核导致 `.so` 膨胀与腐化”：凡从路由中淘汰的核必须同步从 manifest 清除。
+6. **独立 KDA 对抗式审计、硬化回归测试与代码溯源**：
+   - 参照 [NVlabs/kda](https://github.com/NVlabs/kda) 建立独立对抗审计闭环（[docs/hack-audit.md](docs/hack-audit.md)、[docs/hack-audit-sm100.md](docs/hack-audit-sm100.md)、[docs/hack-audit-sm90.md](docs/hack-audit-sm90.md)），覆盖纯 FP64 校验、`0x7F` KV 尾槽投毒、`softmax_scale==0.0`、`K==0`、非对齐残差、千次 TMA 泄漏与计时后全槽位 OOD 篡改 CUDA Graph replay。
+   - 全部 7 项确认缺陷均已沉淀为永久回归用例写入 `tests/{cpu,quant,dense,moe,attention,comm}/`（含 `max_row_rel_l2`、`assert_dequant_fp64_close` 及 `tests/utils/subproc_030.py` 子进程 `0.3.0` 对照）。
+   - 上游引入模板保留完整 `LICENSE`、`MANIFEST.md5` 与精简 `TRIM.diff`；临时基准脚本与原始输出严格隔离在 gitignored 的 `temp/` 中，保持主仓库历史清晰可追溯。
 
 ---
 
@@ -137,8 +179,6 @@ flowchart TB
 - **仅构建期（AOT 编译）**：`nvidia-cutlass-dsl`（运行时完全不导入）+ CUDA Toolkit（Gate 6 需 `cuobjdump`）
 
 ### 2. 纯 CPU 离线 AOT 构建与 7 道门禁校验
-
-编译阶段完全不需要占用 GPU：
 
 ```bash
 # 编译 H200 (sm_90a — 117 个内核)
@@ -154,29 +194,15 @@ CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py --arch sm_120a --jobs 16
 CUDA_VISIBLE_DEVICES="" python3 build/gates.py
 ```
 
-### 3. 安装与使用
+### 3. 安装与测试
 
 ```bash
-# 完成目标架构 AOT 编译后可编辑安装
 pip install --no-build-isolation -e python
-
-# 或直接从源码树运行
 PYTHONPATH=python python3 -c "import fish_scales_ops as fso; print(fso.build_info())"
-```
 
-### 4. Pytest 测试运行
-
-项目通过 [pytest.ini](pytest.ini) 配置了 `cpu`、`sm90`、`sm100`、`sm120`、`multi_gpu`、`perf`、`ref_030` 标记：
-
-```bash
-# 仅运行纯 CPU 单元测试、契约与路由检查（无需 GPU）
-pytest tests/cpu/
-
-# 在目标 GPU 上运行全部正确性与精度对齐测试（默认排除性能基准）
-pytest tests/ -m "not perf"
-
-# 运行 Roofline / 冷 L2 性能基准
-pytest -m perf
+pytest tests/cpu/                  # 纯 CPU 单元测试、契约与路由检查（无需 GPU）
+pytest tests/ -m "not perf"        # 目标 GPU 全量正确性与 0.3.0 对齐测试
+pytest -m perf -v -s               # 冷 L2 MBU 与双时钟 MFU Roofline 基准
 ```
 
 ---
@@ -217,48 +243,25 @@ topk_ids, topk_w = fso.moe.router_topk(logits, topk=topk, renormalize=True)
 out = fso.moe.layer(x, experts, topk_ids, topk_w)
 ```
 
-### MXFP8 Flash Attention（`fso.attention`，`sm_120a`）
+### MXFP8 Flash Attention（`fso.attention`，`sm_120a`）与双卡 P2P 通信（`fso.comm`，`sm_120a`）
 
 ```python
-import torch
-import fish_scales_ops as fso
-
-B, S, Hq, Hkv, D = 4, 2048, 32, 8, 128
-q = torch.randn(B, S, Hq, D, dtype=torch.bfloat16, device="cuda")
-k = torch.randn(B, S, Hkv, D, dtype=torch.bfloat16, device="cuda")
-v = torch.randn(B, S, Hkv, D, dtype=torch.bfloat16, device="cuda")
-
+# Attention (sm_120a)
 out = fso.attention.mxfp8_fwd(q, k, v, causal=True)
-```
 
-### 双卡 PCIe Gen5 P2P 集合通信（`fso.comm`，`sm_120a`）
-
-```python
-import fish_scales_ops as fso
-
+# 双卡 PCIe Gen5 P2P 集合通信 (sm_120a)
 comm = fso.comm.prepare(world_size=2, rank=rank, max_tokens=4096, hidden=2048)
 y = fso.comm.all_reduce(x, comm, residual=res, norm_weight=gamma)
 ```
 
 ---
 
-## 测试、7 道 CI 门禁与安全审计
+## 合法输入与并发规范
 
-- **7 道自动化构建门禁（`CUDA_VISIBLE_DEVICES="" python3 build/gates.py`）**：
-  1. **Gate 1 — 契约快照**：精确对齐 59 个 `torch.ops` schema、85 个函数签名、`__all__` 导出表与 5 个 `FakeTensor` 注册（`contracts/0.3.0/`）。
-  2. **Gate 2 — 冻结 `0.3.0` 公共接口测试**：直接执行未修改的 `contracts/0.3.0/tests/test_public_surface.py`。
-  3. **Gate 3 — 纯净导入检查**：验证 `python3 -W error::DeprecationWarning -c 'import fish_scales_ops'` 零 `cutlass`、零 `tvm_ffi`、零 CUDA 初始化。
-  4. **Gate 4 — 调优策略表对齐**：用 `spec/tuning_schema.py` 严格校验 `tuned/{sm90a,sm100,sm120a}.json`。
-  5. **Gate 5 — 宿主路由 AST 静态检查**：检查 `_ops/` 路由代码卫生，杜绝隐藏运行时 JIT。
-  6. **Gate 6 — 内嵌 ELF 二进制与 SASS 审计**：对每个 `.o` 内嵌 CUDA ELF 执行 `cuobjdump -res-usage`（全部 **269** 个 cubin `STACK=0, LOCAL=0, REG<=cap`），核验全集 cubin SHA256 唯一性及 `sm_90a` SASS stage-release（`UNWAITED=0`）。
-  7. **Gate 7 — Manifest 可达性门禁（零死核）**：静态核验全部 manifest 内核（`sm_90a` 117、`sm_100f` 77、`sm_120a` 75 — **0 不可达**）均被实时 `_ops/` 分发路径引用，杜绝冗余死核入库。
-- **硬化模块化 Pytest 与契约测试**：`tests/`（`tests/utils/{check,bench}.py`、`tests/cpu/`、`tests/{quant,dense,moe,attention,comm}/`）强制执行逐行 `max_row_rel_l2` 约束、反量化纯 FP64 精确 GEMM 校验、计时后全轮换槽位原地 OOD 篡改 CUDA Graph replay（`rl2 <= 1e-3 & cos >= 0.99999`）及 `0.3.0` 对齐；`contracts/0.3.0/tests/` 保留完整冻结契约集。
-- **独立 KDA 对抗式审计与 10/10 闭环修复**：完整的 A–H 检查项、6 道 Verifier 防线、纯 FP64/OOD/千次 TMA 泄漏探针以及全部 7 项确认缺陷的硅片验证修复记录（SM120 `0x7F` KV 尾槽 V 清理、`softmax_scale==0.0`、`R2-C1` 展开式 softmax；SM100 `Sm100MoEFusedFc1Fc2Gemm` 224 线程 `mSched` 重置、`linear_fp8` 16B residual 对齐、`repack_mxfp8_scales` 128×4 原子布局与 `K==0` 一致处理）详见 [docs/hack-audit.md](docs/hack-audit.md)、[docs/hack-audit-sm100.md](docs/hack-audit-sm100.md) 与 [docs/hack-audit-sm90.md](docs/hack-audit-sm90.md)。
-- **合法输入与并发规范**：
-  - 全系列 Dense 入口对 `K == 0` 行为保持一致（在零矩阵乘结果上精确执行 epilogue）。
-  - `quantize_1x32*` 块内 amax 遵循 IEEE `maxNum` 语义：含有限值与 `NaN` 的块在 FP8 输出中保留 `NaN`（`0x7F`）；`±Inf` 饱和至最大有限 FP8（`±448 × 2^127`）。
-  - 按设备复用的 scratch 缓冲池（`_core/buffers.py`、`_core/workspace.py`）面向单流顺序执行及 CUDA Graph 场景；同卡多流并发调用同一工作区时需由调用方做流间同步。
-  - 在 `sm_120a` 上，Hybrid Stream-K `linear` 与纯 Data-Parallel `linear_quantized` 可能因 FP32 分块归约顺序存在极小差异（`rel_l2 <= 1.5e-4`）；设置 `FSO_DISABLE_STREAMK=1` 可获得逐位一致的 DP 归约结果。
+- 全系列 Dense 入口对 `K == 0` 行为保持一致（在零矩阵乘结果上精确执行 epilogue）。
+- `quantize_1x32*` 块内 amax 遵循 IEEE `maxNum` 语义：含有限值与 `NaN` 的块在 FP8 输出中保留 `NaN`（`0x7F`）；`±Inf` 饱和至最大有限 FP8（`±448 × 2^127`）。
+- 按设备复用的 scratch 缓冲池（`_core/buffers.py`、`_core/workspace.py`）面向单流顺序执行及 CUDA Graph 场景；同卡多流并发调用同一工作区时需由调用方做流间同步。
+- 在 `sm_120a` 上，Hybrid Stream-K `linear` 与纯 Data-Parallel `linear_quantized` 可能因 FP32 分块归约顺序存在极小差异（`rel_l2 <= 1.5e-4`）；设置 `FSO_DISABLE_STREAMK=1` 可获得逐位一致的 DP 归约结果。
 
 ---
 
@@ -326,7 +329,7 @@ y = fso.comm.all_reduce(x, comm, residual=res, norm_weight=gamma)
 │   ├── conftest.py, utils/{arch,bench,check,inputs,refs,subproc_030}.py
 │   ├── cpu/                                 #   零 GPU 单元测试、纯净导入、路由与 schema 校验
 │   └── {quant,dense,moe,attention,comm}/    #   分算子族 FP64/OOD/CUDA Graph 正确性与 Roofline 性能基准
-├── bench/                                   # 独立冷 L2 MBU 与双时钟 MFU 基准脚本
+├── bench/                                   # 冷 L2 MBU & 双时钟 MFU 基准套件与中英文评测文档 bench/README{,_zh}.md
 ├── runs/audit/                              # 独立 KDA 对抗式 FP64/OOD/TMA 泄漏/入图篡改探针脚本
 ├── tools/                                   # 契约快照工具、冷启动基准与分阶段验收脚本
 └── docs/                                    # 架构图（architecture.png）、H200 H0–H4 验收报告与 KDA 审计报告
