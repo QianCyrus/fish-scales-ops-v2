@@ -4,15 +4,15 @@
 
 **Pure CuTe-DSL + Offline CPU-Only AOT + TVM-FFI + Pure-Python `torch.library`** GPU kernel library covering NVIDIA Hopper (**H200 `sm_90a`**) and NVIDIA Blackwell (**B200 / B300 `sm_100f` / `sm_103a`** and **RTX 5090 `sm_120a`**).
 
-**fish-scales-ops V2** delivers **100% `0.3.0` public API & contract parity** (59 `torch.ops` schemas, 85 function signatures, `torch.compile(fullgraph=True)`, and first-call CUDA Graph capture safety) while eliminating C++ CUDA extensions, eliminating runtime NVRTC/JIT compilation, enforcing **zero dead or Pareto-dominated cubins** across all **278** shipped kernels, and keeping `import fish_scales_ops` completely free of `cutlass` and `tvm_ffi` imports.
+**fish-scales-ops V2** delivers **100% `0.3.0` public API & contract parity** (59 `torch.ops` schemas, 85 function signatures, `torch.compile(fullgraph=True)`, and first-call CUDA Graph capture safety) while eliminating C++ CUDA extensions, eliminating runtime NVRTC/JIT compilation, enforcing **zero dead or Pareto-dominated cubins** across all **285** shipped kernels, and keeping `import fish_scales_ops` completely free of `cutlass` and `tvm_ffi` imports.
 
 ---
 
 ## Key Features
 
-- **Zero Runtime JIT & Zero C++ Extensions**: All **278** Pareto-optimal GPU kernels are authored in pure Python **CuTe-DSL** and compiled offline on CPU (`CUDA_VISIBLE_DEVICES=""`) via isolated `spawn` workers into architecture-specific shared libraries (`libfso_kernels_sm90a.so`, `libfso_kernels_sm100.so`, `libfso_kernels_sm120a.so`) using **TVM-FFI**.
+- **Zero Runtime JIT & Zero C++ Extensions**: All **285** Pareto-optimal GPU kernels are authored in pure Python **CuTe-DSL** and compiled offline on CPU (`CUDA_VISIBLE_DEVICES=""`) via isolated `spawn` workers into architecture-specific shared libraries (`libfso_kernels_sm90a.so`, `libfso_kernels_sm100.so`, `libfso_kernels_sm120a.so`) using **TVM-FFI**.
 - **Clean, Instant Import & First-Call CUDA Graph Capture**: `import fish_scales_ops` loads neither `cutlass` nor `tvm_ffi` and emits zero `DeprecationWarning`s. Kernels are lazily loaded per device via `dlopen` + `tvm_ffi.load_module` on first call and are safe for direct first-call CUDA Graph capture (`35.5×` faster 12-bucket capture on H200; `~0.62 s` vs `30–40 s` cold JIT on B300).
-- **Modular Base+Arch Inheritance & Parameterized Routing**: Architecture-specific dispatch is cleanly organized under `_ops/{quant,dense,moe,attention,comm}/{base,sm90,sm100,sm120}.py` via lazy `ArchDispatcher`, with routing thresholds externalized into schema-validated JSON tables (`tuned/{sm90a,sm100,sm120a}.json`) packaged alongside `.so` binaries.
+- **Modular Base+Arch Inheritance & Parameterized Routing**: Architecture-specific dispatch is cleanly organized under `_ops/{quant,dense,moe,attention,comm,gdn}/{base,sm90,sm100,sm120}.py` via lazy `ArchDispatcher`, with routing thresholds externalized into schema-validated JSON tables (`tuned/{sm90a,sm100,sm120a}.json`) packaged alongside `.so` binaries.
 - **7-Gate Automated CI & Independent KDA Adversarial Audits**: Every compiled kernel is audited directly from its embedded `.o` CUDA ELF (`STACK=0, LOCAL=0, REG<=cap`, pairwise cubin SHA256 uniqueness, `sm_90a` SASS stage-release checks, and **Gate 7 static manifest reachability ensuring zero dead cubins**) and verified against pure FP64 references, OOD inputs, and post-timing in-place mutated CUDA Graph replays (modeled after [NVlabs/kda](https://github.com/NVlabs/kda)).
 
 ---
@@ -28,7 +28,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   ├── gates.py                             #   7 automated CPU CI gates (contract, surface, clean import, tuned schema, AST, ELF/SASS, zero-dead-cubin)
 │   ├── manifest.py                          #   Aggregates sm_120a kernel manifest (75 kernels)
 │   ├── manifest_{dense,moe,attn,comm}.py    #   Per-family sm_120a KernelSpec & fake-arg factories
-│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a kernel manifest (86 kernels)
+│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a kernel manifest (93 kernels)
 │   └── manifest_sm90.py                     #   H200 sm_90a kernel manifest (117 kernels)
 │
 ├── kernels/                                 # [Layer 4 - Build Only] Pure Python CuTe-DSL GPU kernel sources (never imported at runtime)
@@ -39,13 +39,14 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   ├── dense_gemm.py                    #     TWO_SETS TMA+WGMMA, Swap-AB, in-cluster DSMEM Split-K
 │   │   ├── moe_glue.py                      #     Router topk, compact/sorted routing, combine
 │   │   └── moe_gemm.py                      #     5 grouped WGMMA families (2×1×1 Split-Gate/Up, 2-WG SwiGLU, masked)
-│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a (86 kernels)
+│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a (93 kernels)
 │   │   ├── quant.py                         #     MXFP8/BSFP8 quantizers & 128×4 atom scale repacking
 │   │   ├── bs_gemm.py                       #     tcgen05 UMMA Peak GEMM (double-buffered cp.async sRes) & Fused Quant-Out
 │   │   ├── smallm_gemm.py                   #     Swap-AB DSMEM Split-K (s2/s4) & Persistent decode kernels
 │   │   ├── epi_math_f32x2.py                #     Vectorized f32x2 GELU / bias / BF16 unpack epilogue math
 │   │   ├── moe_glue_sm100.py                #     8-CTA DSMEM cluster routing, slot-tile builder, zero-SMEM combine
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2 (224-thread mSched reset), Slot Decode, 128×{128,192,256} Prefill (MXFP8 + MXFP4A8)
+│   │   ├── gdn.py                           #     Streaming GDN decode (FP32/BF16 state, 4-CTA DSMEM Gated-RMSNorm) & warp Conv1D
 │   │   └── _vendor/flashinfer_sm100_blockscaled/  # Apache-2.0 vendored SM100 base templates + TRIM.diff
 │   └── sm120/                               #   RTX 5090 sm_120a (75 kernels)
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 quantizers & UE8M0 repacking
@@ -55,8 +56,8 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │       └── comm_p2p.py                      #     PCIe Gen5 P2P all_reduce, reduce_scatter, fused moe_combine_p2p[_rmsnorm]
 │
 ├── python/fish_scales_ops/                  # [Layers 1-3 - Runtime Package] Zero cutlass, zero runtime JIT
-│   ├── __init__.py                          #   [Layer 1] Public package root (lazy fso.comm, clean zero-warning import)
-│   ├── dense/, moe/, attention/, comm/      #   [Layer 1] High-level user-facing Python API modules
+│   ├── __init__.py                          #   [Layer 1] Public package root (lazy fso.comm & fso.gdn, clean zero-warning import)
+│   ├── dense/, moe/, attention/, comm/, gdn/#   [Layer 1] High-level user-facing Python API modules
 │   ├── compat/, gemm/                       #   [Layer 1] Frozen 0.3.0 compatibility layer & deprecated alias surface
 │   ├── _arch.py, _env.py, _build_info.py    #   [Layer 3] SM capability probing, env knobs, package metadata
 │   ├── _core/                               #   [Layer 3] Shared runtime engine (single source of truth across all families)
@@ -72,7 +73,8 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   ├── dense/{__init__,base,sm90,sm100,sm120}.py      # DenseBase contract + per-arch Pareto tile routers & launchers
 │   │   ├── moe/{__init__,base,sm90,sm100,sm120}.py        # MoEBase scaffolding + per-arch routing, grouped GEMM & combine
 │   │   ├── attention/{__init__,base,sm90,sm100,sm120}.py  # Prefill/Paged/Decode bases + SM120 dispatch & non-SM120 fallback
-│   │   └── comm/{__init__,base,sm120}.py                  # CommBase CUDA IPC plumbing + SM120 P2P collective launchers
+│   │   ├── comm/{__init__,base,sm120}.py                  # CommBase CUDA IPC plumbing + SM120 P2P collective launchers
+│   │   └── gdn/{__init__,base,sm100}.py                   # GdnBase contract + SM100 streaming GDN decode & Conv1D launchers
 │   ├── _lib/                                #   (Build output, gitignored) Compiled libfso_kernels_*.so, kernels_meta*.json, tuned_*.json
 │   └── include/fso/activation_contract.h    #   Auto-generated C header of activation enum codes (from spec/quant_contract.py)
 │
@@ -102,13 +104,13 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 | `kernels/` + `build/` | **Offline Build Only** (CPU) | CuTe-DSL kernel authoring, isolated `spawn` AOT `.o`/`.so` build, 7-gate CI | Never imported at runtime; `kernels/sm90/` physically isolated from Blackwell |
 | `python/fish_scales_ops/_core/` | **Runtime** | `ArchDispatcher`, lazy `dlopen` + TVM-FFI loader, graph-safe scratch pools, thin router | Zero `cutlass` imports; `tvm_ffi` loaded lazily only on first GPU launch |
 | `python/fish_scales_ops/_ops/` | **Runtime** | Pure-Python `torch.library` schemas + `{base,sm90,sm100,sm120}` Pareto routing | 100% of manifest cubins must be reachable here (enforced by Gate 7) |
-| `python/fish_scales_ops/{dense,moe,attention,comm,compat}/` | **Runtime** | Stable user-facing APIs & `0.3.0` backward-compatibility layer | Frozen against `contracts/0.3.0/` (enforced by Gates 1–2) |
+| `python/fish_scales_ops/{dense,moe,attention,comm,gdn,compat}/` | **Runtime** | Stable user-facing APIs & `0.3.0` backward-compatibility layer | Frozen against `contracts/0.3.0/` (enforced by Gates 1–2) |
 | `tuned/` + `spec/` | **Build & Runtime** | Declarative routing thresholds & single-source activation/quantization contracts | Schema-validated by Gate 4; tuning decoupled from `.so` binaries |
 | `tests/` + `contracts/` + `bench/` | **Verification** | Hardened FP64/OOD/CUDA-Graph correctness, Cold-L2 MBU / Dual-Clock MFU perf & KDA regressions | Strict `0.3.0` subprocess isolation & post-timing mutated replay checks |
 
 ---
 
-## Operator Catalog (5 Families, 278 Pareto-Optimal AOT Kernels)
+## Operator Catalog (6 Families, 285 Pareto-Optimal AOT Kernels)
 
 | Family | Public API Surface | Supported Formats & Fusions | Arch Counts (`sm_90a` / `sm_100f` / `sm_120a`) | Pareto Kernel Specializations |
 |---|---|---|---|---|
@@ -117,8 +119,9 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 | **3. Grouped MoE** (`moe`) | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`, `fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K routing (`f32`/`bf16`), compact/sorted/slot-tile dispatch, `-1` padded bucket & EP=2 remote-expert skipping, fused FC1+SwiGLU+Quant, fused FC1+FC2 (`sm_100f`), fused FC2+Combine, `MXFP4A8` (`format="mxfp4"`, `sm_100f`), `FSO_BATCH_INVARIANT=1` (`sm_90a`) | `31` / `28` / `28` (**87**) | **sm_90a**: 5 WGMMA families (`Cluster 2×1×1` Split-Gate/Up, 2-WG SwiGLU, masked); **sm_100f**: 8-CTA DSMEM cluster routing, 7-Warp Fused FC1+FC2, Slot Decode, `128×{128,192,256}` Prefill (MXFP8 + MXFP4A8); **sm_120a**: 8-CTA cluster routing, WS 3D-TMA decode/prefill/masked/compact |
 | **4. MXFP8 Flash Attention** (`attention`) | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_*, quantize_*}` | `D ∈ {32, 64, 128, 256}`, causal/non-causal, GQA (`Hq/Hkv > 16`), ragged paged prefill & paged KV decode (Split-KV), unfolded softmax, `0x7F` KV-tail V sanitizer, `softmax_scale==0.0` safe; clean SDPA/refusal on non-`sm_120` | `0` / `0` / `12` (**12**) | Contiguous prefill (`D=32..256`), ragged paged prefill (`D=32..256`), paged decode (`D=32..256`, Fat-CTA & Split-KV) |
 | **5. PCIe Gen5 P2P Comm** (`comm`, lazy) | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 2-GPU PCIe Gen5 P2P (`PHB`, `Exclusive_Process` & CUDA Graph safe), zero-atomic push/pull, optional fused `residual + RMSNorm`, fused `moe_combine + P2P all_reduce` (bit-exact across ranks) | `0` / `0` / `5` (**5**) | `p2p_selftest`, `p2p_allreduce[_rmsnorm]`, `moe_combine_p2p[_rmsnorm]` |
+| **6. GDN Decode & Conv1D** (`gdn`, lazy) | `fso.gdn.{decode, conv1d_update, decode_step, supported}` | Streaming FP32/BF16 GDN decode (`K=V=128`), optional fused Gated-RMSNorm, 4-CTA DSMEM split-V, causal Conv1D (`W=4`), `pad_slot_id` & zero-copy `z`/`a`/`b` views | `0` / `7` / `0` (**7**) | `sm100_gdn_decode_{fp32,bf16}_{plain,rmsnorm,rmsnorm_c4}`, `sm100_gdn_conv1d_update` |
 
-**AOT Library Inventory**: `libfso_kernels_sm90a.so` (**117** kernels) + `libfso_kernels_sm100.so` (**86** kernels) + `libfso_kernels_sm120a.so` (**75** kernels) = **278 Pareto-optimal kernels** (all `STACK=0, LOCAL=0`, **0 unreachable cubins**).
+**AOT Library Inventory**: `libfso_kernels_sm90a.so` (**117** kernels) + `libfso_kernels_sm100.so` (**93** kernels) + `libfso_kernels_sm120a.so` (**75** kernels) = **285 Pareto-optimal kernels** (all `STACK=0, LOCAL=0`, **0 unreachable cubins**).
 
 ---
 
@@ -147,7 +150,7 @@ All memory-bound benchmarks enforce **Cold-L2 weight rotation** (`>= 2×..5×` L
   - **Issue #6 2× 5090 PCIe Gen5 P2P (`fso.comm`)**: Fused `combine + all-reduce` delta **`+1.79 µs`** (`M=1`)..**`+6.50 µs`** (`M=64`), **`2.45×–3.33×` faster** than `0.3.0` NCCL, bit-exact, `0` atomics, **`50.1 GB/s`** BusBW (`90.2%` of 55.6 GB/s ceiling).
   - **Issue #6 Qwen3.5-35B-A3B EP=2 MoE**: **10 / 10 wins (`1.06×–1.11×`)**, **`1,693 GB/s`** (`94.5%` GDDR7 spec).
   - **Issue #12 TP2 LLM, Attention & Quant**: All `M=32` TP2 rows win **`1.05×–1.21×`** (48L `bf16 x` **`592.6 µs`**, `-38.6%` vs cuBLAS); `decode_bf16x_16x2560x4096` **`1.10×`**; MXFP8 Attention **`1.02×–2.80×`** (`decode D=256` `16.82 µs`, `paged_prefill D=128` `371.7 TF`); `q128×128` **`4.63×`**.
-- **NVIDIA B300 SXM6 AC (`sm_103`)** — `86` kernels, `6.33 TB/s` Cold-Copy Floor:
+- **NVIDIA B300 SXM6 AC (`sm_103`)** — `93` kernels, `6.33 TB/s` Cold-Copy Floor:
   - **Cold-Start & Quant**: First `dense.linear` **`617.5 ms`** (`dlopen`) vs `0.3.0` `~30–40 s` cold JIT; `q128×128` **`9.10×`** (`107.7 µs` / `1,869 GB/s`).
   - **Issue #13 MoE (34 workloads)**: Family B Uniform **10 / 13 wins** (`M=64` **`6,032 GB/s` = `95.3%` Copy-Floor MBU**, `M=1280` **`1.09×`**); Zipf **6 / 7 wins** (up to **`1.10×`**, **`907.8 TF`**); `B_ep2 M=1024` **`1.25×`**; padded `512|1` overhead reduced `+35.0% → +22.7%`.
   - **Issue #12 Audio Tower & 48L LLM**: Double-buffered `cp.async` swizzled `sRes` cuts `M=1079` 195-layer Audio Tower by `-71 µs` to **`1,521.2 µs` (`1.02×` vs `0.3.0`, `-21.7%` vs cuBLAS)**; 48L LLM `bf16 x` wins **`1.01×–1.05×`** (`M=1,16,48,64`), `o M=2048` (`2b`) **`15.85 µs`** (`-28.8%` vs cuBLAS).
@@ -167,7 +170,7 @@ All memory-bound benchmarks enforce **Cold-L2 weight rotation** (`>= 2×..5×` L
 # Build for H200 (sm_90a — 117 kernels)
 CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py --arch sm_90a --jobs 16
 
-# Build for B200 / B300 (sm_100f — 86 kernels)
+# Build for B200 / B300 (sm_100f — 93 kernels)
 CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py --arch sm_100f --jobs 12
 
 # Build for RTX 5090 (sm_120a — 75 kernels)

@@ -22,6 +22,7 @@ packages = [
     "fish_scales_ops._ops.moe",
     "fish_scales_ops._ops.attention",
     "fish_scales_ops._ops.comm",
+    "fish_scales_ops._ops.gdn",
     "fish_scales_ops.dense",
     "fish_scales_ops.compat",
     "fish_scales_ops.gemm",
@@ -29,6 +30,7 @@ packages = [
     "fish_scales_ops.attention",
     "fish_scales_ops.attention.backends",
     "fish_scales_ops.comm",
+    "fish_scales_ops.gdn",
 ]
 
 [tool.setuptools.package-data]

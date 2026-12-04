@@ -4,15 +4,15 @@
 
 基于 **纯 CuTe-DSL + 离线纯 CPU AOT + TVM-FFI + 纯 Python `torch.library`** 架构构建的新一代 GPU 算子库，完整覆盖 NVIDIA Hopper（**H200 `sm_90a`**）与 NVIDIA Blackwell（**B200 / B300 `sm_100f` / `sm_103a`**、**RTX 5090 `sm_120a`**）。
 
-**fish-scales-ops V2** 实现了 **100% `0.3.0` 公共 API 与契约对齐**（59 个 `torch.ops` schema、85 个函数签名、`torch.compile(fullgraph=True)` 与首次调用即可安全进入 CUDA Graph capture），同时彻底移除了 C++ CUDA 扩展与运行时 NVRTC/JIT，通过 **Gate 7 静态可达性门禁** 保证全库 **278** 个交付内核**零死核、零冗余基线核**，且 `import fish_scales_ops` 时**零 `cutlass` / `tvm_ffi` 导入**。
+**fish-scales-ops V2** 实现了 **100% `0.3.0` 公共 API 与契约对齐**（59 个 `torch.ops` schema、85 个函数签名、`torch.compile(fullgraph=True)` 与首次调用即可安全进入 CUDA Graph capture），同时彻底移除了 C++ CUDA 扩展与运行时 NVRTC/JIT，通过 **Gate 7 静态可达性门禁** 保证全库 **285** 个交付内核**零死核、零冗余基线核**，且 `import fish_scales_ops` 时**零 `cutlass` / `tvm_ffi` 导入**。
 
 ---
 
 ## 核心特性
 
-- **纯 CuTe-DSL 离线 AOT，零运行时 JIT**：全部 **278** 个帕累托最优 GPU 内核均以纯 Python **CuTe-DSL** 编写，在纯 CPU 环境（`CUDA_VISIBLE_DEVICES=""`）下通过隔离 `spawn` 进程并行编译，经 **TVM-FFI** 链接为三份分架构动态库（`libfso_kernels_sm90a.so`、`libfso_kernels_sm100.so`、`libfso_kernels_sm120a.so`）。
+- **纯 CuTe-DSL 离线 AOT，零运行时 JIT**：全部 **285** 个帕累托最优 GPU 内核均以纯 Python **CuTe-DSL** 编写，在纯 CPU 环境（`CUDA_VISIBLE_DEVICES=""`）下通过隔离 `spawn` 进程并行编译，经 **TVM-FFI** 链接为三份分架构动态库（`libfso_kernels_sm90a.so`、`libfso_kernels_sm100.so`、`libfso_kernels_sm120a.so`）。
 - **纯净秒级导入 & 首次 CUDA Graph 安全**：`import fish_scales_ops` 不导入 `cutlass` 或 `tvm_ffi` 且零 `DeprecationWarning`；首次调用时按卡惰性 `dlopen` + `tvm_ffi.load_module`，无需预热即可直接入图（H200 12 档入图提速 **`35.5×`**，B300 首次调用仅 **`~0.62 s`** vs `0.3.0` 30–40 秒冷 JIT）。
-- **模块化 Base+Arch 继承 & 参数化路由**：分架构分发按 `_ops/{quant,dense,moe,attention,comm}/{base,sm90,sm100,sm120}.py` 组织并由惰性 `ArchDispatcher` 统一调度，调优阈值外置在经 Schema 校验的 JSON 表（`tuned/{sm90a,sm100,sm120a}.json`）中，与 `.so` 二进制彻底解耦。
+- **模块化 Base+Arch 继承 & 参数化路由**：分架构分发按 `_ops/{quant,dense,moe,attention,comm,gdn}/{base,sm90,sm100,sm120}.py` 组织并由惰性 `ArchDispatcher` 统一调度，调优阈值外置在经 Schema 校验的 JSON 表（`tuned/{sm90a,sm100,sm120a}.json`）中，与 `.so` 二进制彻底解耦。
 - **7 道自动化门禁 & 独立 KDA 对抗式审计**：所有编译产物均直接从 `.o` 内嵌 CUDA ELF 做 `cuobjdump` 审计（`STACK=0, LOCAL=0, REG<=cap`、cubin SHA256 唯一、`sm_90a` SASS stage-release，以及 **Gate 7 零死核静态可达性**），并参照 [NVlabs/kda](https://github.com/NVlabs/kda) 经纯 FP64 参考、OOD 投毒与计时后原地篡改 CUDA Graph replay 全量验证。
 
 ---
@@ -28,7 +28,7 @@
 │   ├── gates.py                             #   7 道纯 CPU 自动化 CI 门禁（契约/接口/纯净导入/调优表/AST/ELF与SASS/零死核可达性）
 │   ├── manifest.py                          #   汇总 sm_120a 全量 manifest（75 个内核）
 │   ├── manifest_{dense,moe,attn,comm}.py    #   按算子族拆分的 sm_120a KernelSpec 与占位张量工厂
-│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a manifest（86 个内核）
+│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a manifest（93 个内核）
 │   └── manifest_sm90.py                     #   H200 sm_90a manifest（117 个内核）
 │
 ├── kernels/                                 # [第 4 层 - 仅构建期] 纯 Python CuTe-DSL GPU 内核源码（运行时严禁导入）
@@ -39,13 +39,14 @@
 │   │   ├── dense_gemm.py                    #     TWO_SETS TMA+WGMMA、Swap-AB、簇内 DSMEM Split-K
 │   │   ├── moe_glue.py                      #     Router topk、compact/sorted 路由构建、combine
 │   │   └── moe_gemm.py                      #     5 族分组 WGMMA（2×1×1 Split-Gate/Up、2-WG SwiGLU、masked）
-│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a（86 个内核）
+│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a（93 个内核）
 │   │   ├── quant.py                         #     MXFP8/BSFP8 量化与 128×4 原子缩放因子重排
 │   │   ├── bs_gemm.py                       #     tcgen05 UMMA Peak GEMM（双缓冲 cp.async sRes）与融合 Quant-Out
 │   │   ├── smallm_gemm.py                   #     Swap-AB DSMEM Split-K（s2/s4）与 Persistent 小 M 内核
 │   │   ├── epi_math_f32x2.py                #     向量化 f32x2 GELU / bias / BF16 解包 epilogue 数学库
 │   │   ├── moe_glue_sm100.py                #     8-CTA DSMEM 聚类路由、slot-tile 构建器、零 SMEM Combine
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2（224 线程 mSched 重置）、Slot Decode、128×{128,192,256} Prefill（MXFP8 + MXFP4A8）
+│   │   ├── gdn.py                           #     流式 GDN Decode（FP32/BF16 状态、4-CTA DSMEM Gated-RMSNorm）与 Warp Conv1D
 │   │   └── _vendor/flashinfer_sm100_blockscaled/  # Apache-2.0 上游 SM100 基础模板及 TRIM.diff
 │   └── sm120/                               #   RTX 5090 sm_120a（75 个内核）
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 量化与 UE8M0 重排
@@ -55,8 +56,8 @@
 │       └── comm_p2p.py                      #     PCIe Gen5 P2P all_reduce、reduce_scatter、融合 moe_combine_p2p[_rmsnorm]
 │
 ├── python/fish_scales_ops/                  # [第 1-3 层 - 运行时 Python 包] 零 cutlass、零运行时 JIT
-│   ├── __init__.py                          #   [第 1 层] 包入口（fso.comm 惰性加载，零告警纯净导入）
-│   ├── dense/, moe/, attention/, comm/      #   [第 1 层] 面向用户的高层 Python API 模块
+│   ├── __init__.py                          #   [第 1 层] 包入口（fso.comm 与 fso.gdn 惰性加载，零告警纯净导入）
+│   ├── dense/, moe/, attention/, comm/, gdn/#   [第 1 层] 面向用户的高层 Python API 模块
 │   ├── compat/, gemm/                       #   [第 1 层] 冻结 0.3.0 兼容层与历史弃用别名
 │   ├── _arch.py, _env.py, _build_info.py    #   [第 3 层] SM 架构探测、环境变量开关、构建元信息
 │   ├── _core/                               #   [第 3 层] 共享运行时引擎（跨算子族单一事实源）
@@ -72,7 +73,8 @@
 │   │   ├── dense/{__init__,base,sm90,sm100,sm120}.py      # DenseBase 契约基类 + 分架构帕累托路由与发射器
 │   │   ├── moe/{__init__,base,sm90,sm100,sm120}.py        # MoEBase 脚手架基类 + 分架构路由/分组 GEMM/Combine
 │   │   ├── attention/{__init__,base,sm90,sm100,sm120}.py  # Prefill/Paged/Decode 基类 + SM120 分发与非 SM120 回退
-│   │   └── comm/{__init__,base,sm120}.py                  # CommBase CUDA IPC 封装 + SM120 P2P 集合通信发射器
+│   │   ├── comm/{__init__,base,sm120}.py                  # CommBase CUDA IPC 封装 + SM120 P2P 集合通信发射器
+│   │   └── gdn/{__init__,base,sm100}.py                   # GdnBase 契约基类 + SM100 流式 GDN Decode 与 Conv1D 发射器
 │   ├── _lib/                                #   （构建产物，gitignored）编译后的 libfso_kernels_*.so、kernels_meta*.json、tuned_*.json
 │   └── include/fso/activation_contract.h    #   自动生成的 C 激活枚举头文件（单源于 spec/quant_contract.py）
 │
@@ -101,13 +103,13 @@
 | `kernels/` + `build/` | **仅离线构建期**（CPU） | CuTe-DSL 内核编写、隔离 `spawn` 并行 AOT 编译与 7 道门禁 | 运行时严禁导入；`kernels/sm90/` 与 Blackwell 严格物理隔离 |
 | `python/fish_scales_ops/_core/` | **运行时** | `ArchDispatcher`、惰性 `dlopen` + TVM-FFI 加载器、图安全缓冲池、薄路由器 | 零 `cutlass` 导入；`tvm_ffi` 仅在首次 GPU 发射时惰性载入 |
 | `python/fish_scales_ops/_ops/` | **运行时** | 纯 Python `torch.library` schema + `{base,sm90,sm100,sm120}` 帕累托路由 | 全部 manifest cubin 必须在此可达（Gate 7 强制把关） |
-| `python/fish_scales_ops/{dense,moe,attention,comm,compat}/` | **运行时** | 面向用户的稳定公共接口与 `0.3.0` 向后兼容层 | 严格冻结对齐 `contracts/0.3.0/`（Gate 1–2 强制把关） |
+| `python/fish_scales_ops/{dense,moe,attention,comm,gdn,compat}/` | **运行时** | 面向用户的稳定公共接口与 `0.3.0` 向后兼容层 | 严格冻结对齐 `contracts/0.3.0/`（Gate 1–2 强制把关） |
 | `tuned/` + `spec/` | **构建 & 运行时** | 声明式路由阈值与单源量化/激活契约 | 由 Gate 4 自动做 Schema 校验，配置与二进制彻底解耦 |
 | `tests/` + `contracts/` + `bench/` | **质量与性能验证** | 硬化 FP64/OOD/CUDA Graph 正确性、冷 L2 MBU / 双时钟 MFU 基准与 KDA 回归 | 子进程隔离 `0.3.0` 对照 + 计时后原地篡改 replay 复验 |
 
 ---
 
-## 算子全景清点（5 大算子族，共 278 个帕累托最优 AOT 内核）
+## 算子全景清点（6 大算子族，共 285 个帕累托最优 AOT 内核）
 
 | 算子族 | 公共 API 入口 | 支持格式与融合能力 | 各架构核数（`sm_90a` / `sm_100f` / `sm_120a`） | 帕累托内核特化谱系 |
 |---|---|---|---|---|
@@ -116,8 +118,9 @@
 | **3. 分组 MoE**（`moe`） | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`、`fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K 路由（`f32`/`bf16`）、compact/sorted/slot-tile 调度、`-1` 填充桶与 EP=2 远端专家跳过、融合 FC1+SwiGLU+Quant、7-Warp 融合 FC1+FC2（`sm_100f`）、融合 FC2+Combine、`MXFP4A8`（`format="mxfp4"`, `sm_100f`）、`FSO_BATCH_INVARIANT=1`（`sm_90a`） | `31` / `28` / `28`（**87**） | **sm_90a**：5 族 WGMMA（`Cluster 2×1×1` Split-Gate/Up、2-WG SwiGLU、masked）；**sm_100f**：8-CTA DSMEM 聚类路由、7-Warp Fused FC1+FC2、Slot Decode、`128×{128,192,256}` Prefill（MXFP8 + MXFP4A8）；**sm_120a**：8-CTA 聚类路由、WS 3D-TMA decode/prefill/masked/compact |
 | **4. MXFP8 Flash Attention**（`attention`） | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_*, quantize_*}` | `D ∈ {32, 64, 128, 256}`、因果/非因果、大比例 GQA（`Hq/Hkv > 16`）、变长分页 Prefill 与分页 KV Decode（Split-KV）、展开式 Softmax、`0x7F` KV 尾槽 V 清理、`softmax_scale==0.0` 安全；非 `sm_120` 自动 SDPA 回退或明确拒绝 | `0` / `0` / `12`（**12**） | 连续 Prefill（`D=32..256`）、变长分页 Prefill（`D=32..256`）、分页 Decode（`D=32..256`，含 Fat-CTA 与 Split-KV） |
 | **5. PCIe Gen5 P2P 通信**（`comm`，惰性） | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 双卡 PCIe Gen5 P2P（同 PHB、兼容 `Exclusive_Process` 与 CUDA Graph）、零原子操作 push/pull、可选融合 `residual + RMSNorm`、融合 `moe_combine + P2P all_reduce`（双卡逐位一致） | `0` / `0` / `5`（**5**） | `p2p_selftest`、`p2p_allreduce[_rmsnorm]`、`moe_combine_p2p[_rmsnorm]` |
+| **6. GDN Decode 与 Conv1D**（`gdn`，惰性） | `fso.gdn.{decode, conv1d_update, decode_step, supported}` | 流式 FP32/BF16 GDN Decode（`K=V=128`）、可选融合 Gated-RMSNorm、4-CTA DSMEM Split-V、因果 Conv1D（`W=4`）、`pad_slot_id` 与零拷贝 `z`/`a`/`b` 视图 | `0` / `7` / `0`（**7**） | `sm100_gdn_decode_{fp32,bf16}_{plain,rmsnorm,rmsnorm_c4}`、`sm100_gdn_conv1d_update` |
 
-**AOT 动态库清点**：`libfso_kernels_sm90a.so`（**117** 核）+ `libfso_kernels_sm100.so`（**86** 核）+ `libfso_kernels_sm120a.so`（**75** 核）= **278 个帕累托最优核**（全部 `STACK=0, LOCAL=0`，**0 不可达死核**）。
+**AOT 动态库清点**：`libfso_kernels_sm90a.so`（**117** 核）+ `libfso_kernels_sm100.so`（**93** 核）+ `libfso_kernels_sm120a.so`（**75** 核）= **285 个帕累托最优核**（全部 `STACK=0, LOCAL=0`，**0 不可达死核**）。
 
 ---
 
@@ -127,7 +130,7 @@
 2. **正交模块化与物理隔离**：运行时按 `(family, arch)` 正交切分并把公共能力收拢到 `_core/`；`kernels/sm90/` 与 Blackwell 代码完全物理隔离，保障 Hopper 线上零回归。
 3. **配置驱动替代黑盒硬编码（`tuned/` + `spec/` + Gate 4）**：所有路由阈值外置为经 Schema 校验的 JSON 表；激活枚举单源于 `spec/quant_contract.py` 自动生成 C 头文件。
 4. **可复现纯 CPU 离线 AOT（`build/aot_build.py` + Gate 3）**：编译全程 `CUDA_VISIBLE_DEVICES=""`，每个核在隔离 `spawn` 进程内基于 SHA256 内容哈希增量构建；Gate 3 保证 `-W error::DeprecationWarning` 下纯净导入且零 `cutlass`/`tvm_ffi`/CUDA 初始化。
-5. **7 道自动化 CI 门禁（`build/gates.py`）**：契约快照（Gate 1）、冻结公共接口（Gate 2）、纯净导入（Gate 3）、调优表 Schema（Gate 4）、宿主路由 AST 检查（Gate 5）、`.o` ELF `cuobjdump` 审计（全部 278 核 `STACK=0, LOCAL=0, REG<=cap` + SHA256 唯一 + `sm_90a` SASS stage-release — Gate 6）以及 **Gate 7 零死核静态可达性门禁**，杜绝历史废弃核腐化。
+5. **7 道自动化 CI 门禁（`build/gates.py`）**：契约快照（Gate 1）、冻结公共接口（Gate 2）、纯净导入（Gate 3）、调优表 Schema（Gate 4）、宿主路由 AST 检查（Gate 5）、`.o` ELF `cuobjdump` 审计（全部 285 核 `STACK=0, LOCAL=0, REG<=cap` + SHA256 唯一 + `sm_90a` SASS stage-release — Gate 6）以及 **Gate 7 零死核静态可达性门禁**，杜绝历史废弃核腐化。
 6. **独立 KDA 对抗式审计与硬化回归（`tests/` + `docs/hack-audit*.md`）**：参照 [NVlabs/kda](https://github.com/NVlabs/kda) 验证反量化纯 FP64、逐行 `max_row_rel_l2`、`0x7F` KV 尾槽投毒、`softmax_scale==0.0`、`K==0`、非对齐残差与计时后 OOD 篡改 CUDA Graph replay，全部 7 项确认缺陷已修复并沉淀为永久回归用例。
 
 ---
@@ -146,7 +149,7 @@
   - **Issue #6 双卡 PCIe Gen5 P2P（`fso.comm`）**：融合 `combine + all-reduce` 净增 **`+1.79 µs`**（`M=1`）..**`+6.50 µs`**（`M=64`），相对 `0.3.0` NCCL 快 **`2.45×–3.33×`**，双卡逐位一致、`0` 原子操作，BusBW **`50.1 GB/s`**（硬件上限 `90.2%`）。
   - **Issue #6 Qwen3.5-35B-A3B EP=2 MoE**：**10 / 10 全胜（`1.06×–1.11×`）**，带宽 **`1,693 GB/s`**（GDDR7 标称 `94.5%`）。
   - **Issue #12 TP2 LLM、Attention 与量化**：`M=32` TP2 全项全胜 **`1.05×–1.21×`**（48L `bf16 x` **`592.6 µs`**，相对 cuBLAS `-38.6%`）；`decode_bf16x_16x2560x4096` **`1.10×`**；MXFP8 Attention **`1.02×–2.80×`**（`decode D=256` `16.82 µs`，`paged_prefill D=128` `371.7 TF`）；`q128×128` **`4.63×`**。
-- **NVIDIA B300 SXM6 AC（`sm_103`）** — `86` 核，冷拷贝基线 `6.33 TB/s`：
+- **NVIDIA B300 SXM6 AC（`sm_103`）** — `93` 核，冷拷贝基线 `6.33 TB/s`：
   - **冷启动与量化**：首次 `dense.linear` **`617.5 ms`**（仅 `dlopen`）vs `0.3.0` `~30–40 s` 冷 JIT；`q128×128` **`9.10×`**（`107.7 µs` / `1,869 GB/s`）。
   - **Issue #13 MoE（34 负载）**：Family B Uniform **10 / 13 胜**（`M=64` **`6,032 GB/s` = 拷贝基线 `95.3%`**，`M=1280` **`1.09×`**）；Zipf **6 / 7 胜**（最高 **`1.10×`**，**`907.8 TF`**）；`B_ep2 M=1024` **`1.25×`**；`512|1` pad 开销由 `+35.0%` 降至 **`+22.7%`**。
   - **Issue #12 音频塔与 48 层 LLM**：双缓冲 `cp.async` 零冲突 `sRes` 使 `M=1079` 195 层音频塔再降 `-71 µs` 至 **`1,521.2 µs`（反超 `0.3.0` 至 `1.02×`，相对 cuBLAS `-21.7%`）**；48L LLM `bf16 x` 胜 **`1.01×–1.05×`**（`M=1,16,48,64`），`o M=2048`（`2b`）**`15.85 µs`**（相对 cuBLAS `-28.8%`）。
@@ -166,7 +169,7 @@
 # 编译 H200 (sm_90a — 117 个内核)
 CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py --arch sm_90a --jobs 16
 
-# 编译 B200 / B300 (sm_100f — 86 个内核)
+# 编译 B200 / B300 (sm_100f — 93 个内核)
 CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py --arch sm_100f --jobs 12
 
 # 编译 RTX 5090 (sm_120a — 75 个内核)
