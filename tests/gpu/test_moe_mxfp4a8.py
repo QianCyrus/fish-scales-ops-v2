@@ -515,7 +515,7 @@ def test_dead_row_sentinels_all_fp4_cubins():
     sh = torch.empty((1, r * (H // 128)), dtype=torch.int32, device="cuda")
     ops.quantize_1x32_grouped_gather_out(x, sof, topk, 1, r, True, hq, sh)
 
-    # Compute exact live-row mask in compact buffer [0..r)
+    # Compute exact live-row mask & exact SM100 128x4 atom dead-word mask in compact buffer [0..r)
     live = torch.zeros((r,), dtype=torch.bool, device="cuda")
     mm_cpu = mm.cpu().tolist()
     b0_cpu = blk0.cpu().tolist()
@@ -526,6 +526,24 @@ def test_dead_row_sentinels_all_fp4_cubins():
     dead = ~live
     assert dead.any()
 
+    # Poison dead hq rows with FP8 NaN (0x7F) and dead sh words with 0xFFFFFFFF to prove sEpi never leaks dead rows!
+    num_kp_h = H // 128
+    num_kp_i = I // 128
+    hq.view(r, H).view(torch.uint8)[dead] = 0x7F
+    sh_words = sh.view(-1)
+    dead_sd_idx = []
+    for row in range(r):
+        if not bool(live[row].item()):
+            rb, rr = row >> 7, row & 127
+            base_w = (rb * num_kp_h) * 128 + ((rr & 31) * 4 + (rr >> 5))
+            for kp in range(num_kp_h):
+                sh_words[base_w + kp * 128] = -1
+            base_sd = (rb * num_kp_i) * 128 + ((rr & 31) * 4 + (rr >> 5))
+            for kp in range(num_kp_i):
+                dead_sd_idx.append(base_sd + kp * 128)
+    dead_sd_t = torch.tensor(dead_sd_idx, dtype=torch.long, device="cuda")
+
+    ref_dn_live = None
     for label, env in [
         ("fused_slot", dict(FSO_GROUPED_SLOT="force", FSO_FORCE_TILE=None)),
         ("slot_sep",   dict(FSO_GROUPED_SLOT="force", FSO_FORCE_TILE=None)),
@@ -553,7 +571,13 @@ def test_dead_row_sentinels_all_fp4_cubins():
                     plan.max_active_groups, slots, None, None, dn, sched.clone(), tiles if plan.want_tiles else None,
                 )
         assert bool((dq.view(torch.uint8)[dead] == 0x7F).all().item()), f"{label}: corrupted dead dq rows!"
+        assert bool((sd.view(-1)[dead_sd_t] == 0x5A5A5A5A).all().item()), f"{label}: corrupted dead sd scale words!"
         assert bool((dn.view(torch.int16)[dead] == 0x7FC1).all().item()), f"{label}: corrupted dead dn rows!"
+        assert bool(torch.isfinite(dn[live]).all().item()), f"{label}: dead-row NaN leaked into live rows!"
+        if ref_dn_live is None:
+            ref_dn_live = dn[live].clone()
+        else:
+            assert torch.equal(dn[live], ref_dn_live), f"{label}: live rows differ under dead-row NaN poison!"
 
 
 def test_determinism_cudagraph_5input_mutation_and_1000call_stress():
@@ -610,7 +634,7 @@ def test_determinism_cudagraph_5input_mutation_and_1000call_stress():
             torch.cuda.synchronize()
             assert torch.equal(y_cap, y_mut), f"{rname}: 5-input post-mutation replay drifted from eager!"
 
-    # 1000-call fresh-address TMA descriptor & memory leak stress
+    # 1000-call fresh-address TMA descriptor & memory leak stress (covers both slot & prefill routes!)
     torch.cuda.synchronize()
     mem0 = torch.cuda.memory_allocated()
     for step in range(1000):
@@ -618,10 +642,76 @@ def test_determinism_cudagraph_5input_mutation_and_1000call_stress():
         h_s = torch.randn((m_s, H), dtype=torch.bfloat16, device="cuda")
         id_s = torch.randint(0, E, (m_s, topk), dtype=torch.int32, device="cuda")
         w_s = torch.full((m_s, topk), 1.0 / topk, dtype=torch.float32, device="cuda")
-        y_s = fso.moe.layer(h_s, experts, id_s, w_s)
+        if step & 1:
+            with _env_override(FSO_GROUPED_SLOT="0"):
+                y_s = fso.moe.layer(h_s, experts, id_s, w_s)
+        else:
+            y_s = fso.moe.layer(h_s, experts, id_s, w_s)
         del h_s, id_s, w_s, y_s
     torch.cuda.synchronize()
     assert torch.cuda.memory_allocated() == mem0, "Memory leak in 1000-call TMA stress loop!"
+
+
+def test_prefill_dead_warp_k128_masked_and_sd_align():
+    """KDA R2 hardening: LIVE->DEAD->LIVE K=128 overlapping_accum, masked edge clamping, and 4B-aligned sd."""
+    ops = torch.ops.fish_scales_ops
+    E, H, I, m_cap = 20, 384, 384, 140  # non-128 m_cap; H=384 -> auto 128x192; 2*I=768 -> 128/192/256!
+    w13, sw13, w2, sw2 = _make_random_mxfp4_experts(E, H, I, seed=911)
+    ex = fso.moe.prepare_experts(w13, w2, format="mxfp4", sw13=sw13, sw2=sw2)
+    gen = torch.Generator(device="cuda").manual_seed(911 + _SEED_SALT)
+    x = torch.randn((E, m_cap, H), dtype=torch.bfloat16, device="cuda", generator=gen)
+    flat_slots = torch.arange(E * m_cap, dtype=torch.int32, device="cuda")
+    hq, sh = fso.compat.quantize_1x32_grouped_gather_fp8(x.reshape(-1, H), flat_slots, 1, E, m_cap)
+
+    # 1) Masked mode: warp boundaries (0,1,31,32,33,64,95,96,127,128,139), clamped (>m_cap), and negative (<0)
+    counts = [0, 1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 139, 140, 200, -5, 17, 129, 0]
+    mm = torch.tensor(counts, dtype=torch.int32, device="cuda")
+    ref_dq, ref_dn = None, None
+    for tile_str in ("128,128", "128,192", "128,256"):
+        with _env_override(FSO_GROUPED_SLOT="0", FSO_FORCE_TILE=tile_str):
+            dq, sd = ops.linear_mxfp8_grouped_masked_swiglu(hq, ex.w13, sh, ex.sw13, mm, 64, 0, None, None)
+            dn = ops.linear_mxfp8_grouped_masked(dq, ex.w2, sd, ex.sw2, mm, 64, 0, None, None)
+        if ref_dq is None:
+            ref_dq, ref_dn = dq.clone(), dn.clone()
+        else:
+            for g_i, c_raw in enumerate(counts):
+                c = max(0, min(c_raw, m_cap))
+                if c > 0:
+                    assert torch.equal(dq[g_i, :c], ref_dq[g_i, :c]), f"{tile_str}: masked dq mismatch at g={g_i}"
+                    assert torch.equal(dn[g_i, :c], ref_dn[g_i, :c]), f"{tile_str}: masked dn mismatch at g={g_i}"
+
+    # 2) Compact mode: 4B-aligned-only sd (ptr % 16 == 4) with guard words + K=128 LIVE->DEAD->LIVE waves
+    E2, H2, I2, M2, topk2 = 32, 128, 512, 257, 4
+    w13_2, sw13_2, w2_2, sw2_2 = _make_random_mxfp4_experts(E2, H2, I2, seed=912)
+    ex2 = fso.moe.prepare_experts(w13_2, w2_2, format="mxfp4", sw13=sw13_2, sw2=sw2_2)
+    plan2 = _mxfp8_layer_plan(M2, topk2, E2, 2 * I2, H2, I2, True, False, arch_major=10, fp4_weights=True)
+    r2 = plan2.rows
+    x2 = torch.randn((M2, H2), dtype=torch.bfloat16, device="cuda", generator=gen)
+    ids2 = torch.randint(0, E2, (M2, topk2), dtype=torch.int32, device="cuda", generator=gen)
+    mm2, blk0_2, sof2, slots2, _, _, _, _, _, _ = ops.moe_build_routing_compact(
+        ids2, E2, plan2.num_blocks, False, False, None, [], None, [], False
+    )
+    hq2 = torch.empty((1, r2, H2), dtype=torch.float8_e4m3fn, device="cuda")
+    sh2 = torch.empty((1, r2 * (H2 // 128)), dtype=torch.int32, device="cuda")
+    ops.quantize_1x32_grouped_gather_out(x2, sof2, topk2, 1, r2, True, hq2, sh2)
+    sd_raw = torch.full((r2 * (I2 // 128) + 4,), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+    sd_4b = sd_raw[1:-3].view(1, r2 * (I2 // 128))
+    assert (sd_4b.data_ptr() % 16) == 4
+    dq_256 = torch.empty((r2, I2), dtype=torch.float8_e4m3fn, device="cuda")
+    dq_128 = torch.empty_like(dq_256)
+    sd_128 = torch.full((1, r2 * (I2 // 128)), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+    with _env_override(FSO_GROUPED_SLOT="0", FSO_FORCE_TILE="128,256"):
+        ops.linear_mxfp8_grouped_compact_swiglu(
+            hq2.view(r2, H2), ex2.w13, sh2, ex2.sw13, mm2, blk0_2, plan2.m_cap, 128,
+            plan2.max_active_groups, slots2, None, None, dq_256, sd_4b, None, None,
+        )
+    with _env_override(FSO_GROUPED_SLOT="0", FSO_FORCE_TILE="128,128"):
+        ops.linear_mxfp8_grouped_compact_swiglu(
+            hq2.view(r2, H2), ex2.w13, sh2, ex2.sw13, mm2, blk0_2, plan2.m_cap, 128,
+            plan2.max_active_groups, slots2, None, None, dq_128, sd_128, None, None,
+        )
+    assert int(sd_raw[0].item()) == 0x5A5A5A5A and bool((sd_raw[-3:] == 0x5A5A5A5A).all().item())
+    assert torch.equal(sd_4b, sd_128), "4B-aligned mOut1_u32 sd diverged from 128x128!"
 
 
 @pytest.mark.parametrize("H,I,M", [(128, 512, 255), (1024, 128, 129), (1024, 512, 513)])

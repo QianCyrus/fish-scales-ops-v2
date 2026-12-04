@@ -269,29 +269,6 @@ def _st_global_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3:
 
 
 @dsl_user_op
-def _st_global_cs_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None) -> None:
-    """16B streaming store (L2 evict-first) to avoid Cold-L2 RFO write-allocate on large FC2 outputs."""
-    addr = ptr.toint(loc=loc, ip=ip).ir_value()
-    llvm.inline_asm(
-        None,
-        [
-            addr,
-            Uint32(w0).ir_value(loc=loc, ip=ip),
-            Uint32(w1).ir_value(loc=loc, ip=ip),
-            Uint32(w2).ir_value(loc=loc, ip=ip),
-            Uint32(w3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _fence_proxy_async_global(*, loc=None, ip=None) -> None:
     """PTX ISA §9.7.12: order prior generic-proxy global stores before TMA async-proxy loads."""
     llvm.inline_asm(
@@ -2864,7 +2841,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
             acc_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
             tmem_holding_buf: cutlass.Int32
-            sBlk0: cute.struct.MemRange[cutlass.Int32, 1025]
+            sBlk0: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1025], 16]
+            sEpi: cute.struct.Align[cute.struct.MemRange[Uint32, 4 * 32 * 16], 16]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
@@ -2955,6 +2933,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         storage = smem.allocate(self.shared_storage)
         tmem_holding_buf = storage.tmem_holding_buf.ptr
         sBlk0 = storage.sBlk0.get_tensor(cute.make_layout((1025,)))
+        sEpi = storage.sEpi.get_tensor(cute.make_layout((4 * 32 * 16,)))
 
         ab_pipeline = PipelineTmaUmma.create(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
@@ -3061,8 +3040,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
-            a_pol = _tma_l2_evict_last()
-            b_pol = _tma_l2_evict_normal()
+            a_pol = _tma_l2_evict_normal()
             tile_id = my_cta
             while tile_id < total_tiles:
                 blk = tile_id // num_n_tiles
@@ -3077,6 +3055,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                         hi = mid
                 expert = cute.arch.make_warp_uniform(lo)
                 local_m = blk - sBlk0[expert]
+                exp_blks = sBlk0[expert + Int32(1)] - sBlk0[expert]
+                b_pol = _tma_l2_evict_first() if (exp_blks <= Int32(1)) else _tma_l2_evict_normal()
                 a_m_coord = blk if is_compact != Int32(0) else local_m
                 a_l_coord = Int32(0) if is_compact != Int32(0) else expert
 
@@ -3185,7 +3165,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             acc_pipeline.producer_tail(acc_producer_state)
 
         # =====================================================================
-        # Epilogue Warps (4 warps = 128 threads, 100% register-local NoSmem!)
+        # Epilogue Warps (4 warps = 128 threads, warp-local 0-bank-conflict 64B coalesced STG.128)
         # =====================================================================
         if warp_idx < self.mma_warp_id:
             epilog_threads = 32 * len(self.epilog_warp_id)
@@ -3198,6 +3178,14 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
             epi_tidx = Int32(tidx)
+            lane = epi_tidx & Int32(31)
+            w_epi_base = warp_idx << Int32(9)      # 512 u32 = 32 rows x 16 u32 (2 KiB/warp, warp-private)
+            w_lane_xor = (lane >> Int32(1)) & Int32(3)
+            c_col = lane & Int32(3)                # 4 lanes -> 64B coalesced row store
+            c_row0 = lane >> Int32(2)              # 8 rows/pass x 4 passes = 32 rows
+            c_col2 = lane & Int32(1)               # 2 lanes -> 32B coalesced row store (tile_n=192 tail)
+            c_row2 = lane >> Int32(1)              # 16 rows/pass x 2 passes = 32 rows
+
             tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = self.epilog_tmem_copy_and_partition(
                 epi_tidx, tCtAcc_base, tCgC_dummy, epi_tile, False,
             )
@@ -3210,8 +3198,16 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             num_kp_i = inter >> Int32(7)
             sf_group_words = Int64(((a_rows + Int32(127)) >> Int32(7)) * Int32(128)) * Int64(num_kp_i)
             out_row_u32 = Int64(N_w >> Int32(1)) if cutlass.const_expr(not self.fused_swiglu) else Int64(inter >> Int32(2))
-            num_subtiles = self.tile_n // 32  # 4 for 128, 8 for 256
-            num_sw_blocks = self.tile_n // 64  # 2 for 128, 4 for 256
+            num_subtiles = self.tile_n // 32  # 4 for 128, 6 for 192, 8 for 256
+            num_sw_blocks = self.tile_n // 64  # 2 for 128, 3 for 192, 4 for 256
+            mOut1_u32 = (
+                cute.make_tensor(
+                    cute.recast_ptr(mOut1.iterator, dtype=Uint32),
+                    cute.make_layout((cute.size(mOut1) >> 1,)),
+                )
+                if cutlass.const_expr(self.fused_swiglu and self.tile_n == 256)
+                else mOut1
+            )
 
             tile_id = my_cta
             while tile_id < total_tiles:
@@ -3232,11 +3228,12 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 if is_compact == Int32(0) and cnt > m_cap:
                     cnt = m_cap
                 is_live = row_in_expert < cnt
-
-                out_row_global = (
-                    Int64((blk << Int32(7)) + epi_tidx)
+                warp_row_base_in_exp = (local_m << Int32(7)) + (warp_idx << Int32(5))
+                warp_is_live = warp_row_base_in_exp < cnt
+                warp_out_row_base = (
+                    Int64((blk << Int32(7)) + (warp_idx << Int32(5)))
                     if is_compact != Int32(0)
-                    else (Int64(expert) * Int64(a_rows) + Int64(row_in_expert))
+                    else (Int64(expert) * Int64(a_rows) + Int64(warp_row_base_in_exp))
                 )
                 row_in_group = ((blk << Int32(7)) + epi_tidx) if is_compact != Int32(0) else row_in_expert
                 sf_group_off = Int64(0) if is_compact != Int32(0) else (Int64(expert) * sf_group_words)
@@ -3254,126 +3251,171 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 acc_pipeline.consumer_wait(acc_consumer_state)
 
                 if cutlass.const_expr(not self.fused_swiglu):
-                    # Plain BF16: 16B vectorized store (streaming .cs on 128x256 avoids Cold-L2 RFO)
+                    # Plain BF16: 64B coalesced STG.128 (.wb keeps dn warm in L2 for moe_combine)
                     col_base_u32 = Int64((n_tile * Int32(self.tile_n)) >> Int32(1))
-                    row_base_u32 = out_row_global * out_row_u32 + col_base_u32
-                    for sub_i in cutlass.range(0, num_subtiles, 1, unroll=1):
-                        sub = (Int32(num_subtiles - 1) - sub_i) if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile) else sub_i
-                        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
-                        if cutlass.const_expr(self.overlapping_accum):
-                            if sub_i == Int32(0):
-                                cute.arch.fence_view_async_tmem_load()
-                                cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                                with cute.arch.elect_one():
-                                    acc_pipeline.consumer_release(acc_consumer_state)
-                                acc_consumer_state.advance()
-                        if is_live:
-                            sub_u32 = row_base_u32 + Int64(sub * Int32(16))
+                    if warp_is_live:
+                        for sub_i in cutlass.range(0, num_subtiles, 1, unroll=1):
+                            sub = (Int32(num_subtiles - 1) - sub_i) if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile) else sub_i
+                            cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
+                            if cutlass.const_expr(self.overlapping_accum):
+                                if sub_i == Int32(0):
+                                    cute.arch.fence_view_async_tmem_load()
+                                    with cute.arch.elect_one():
+                                        acc_pipeline.consumer_release(acc_consumer_state)
+                                    acc_consumer_state.advance()
+                            s_row_off = w_epi_base + (lane << Int32(4))
                             for v4 in cutlass.range_constexpr(4):
                                 i0 = v4 * 8
-                                w0 = _bf16x2_pack_f32(tTR_rAcc[i0], tTR_rAcc[i0 + 1])
-                                w1 = _bf16x2_pack_f32(tTR_rAcc[i0 + 2], tTR_rAcc[i0 + 3])
-                                w2 = _bf16x2_pack_f32(tTR_rAcc[i0 + 4], tTR_rAcc[i0 + 5])
-                                w3 = _bf16x2_pack_f32(tTR_rAcc[i0 + 6], tTR_rAcc[i0 + 7])
-                                if cutlass.const_expr(self.tile_n == 256):
-                                    _st_global_cs_v4_u32(mOut0.iterator + sub_u32 + Int64(v4 * 4), w0, w1, w2, w3)
-                                else:
-                                    _st_global_v4_u32(mOut0.iterator + sub_u32 + Int64(v4 * 4), w0, w1, w2, w3)
+                                sw_q = (Int32(v4) ^ w_lane_xor) << Int32(2)
+                                sEpi[s_row_off + sw_q + Int32(0)] = _bf16x2_pack_f32(tTR_rAcc[i0], tTR_rAcc[i0 + 1])
+                                sEpi[s_row_off + sw_q + Int32(1)] = _bf16x2_pack_f32(tTR_rAcc[i0 + 2], tTR_rAcc[i0 + 3])
+                                sEpi[s_row_off + sw_q + Int32(2)] = _bf16x2_pack_f32(tTR_rAcc[i0 + 4], tTR_rAcc[i0 + 5])
+                                sEpi[s_row_off + sw_q + Int32(3)] = _bf16x2_pack_f32(tTR_rAcc[i0 + 6], tTR_rAcc[i0 + 7])
+                            cute.arch.sync_warp()
+                            sub_col_u32 = col_base_u32 + Int64(sub * Int32(16)) + Int64(c_col << Int32(2))
+                            for r_it in cutlass.range_constexpr(4):
+                                r_in_w = Int32(r_it * 8) + c_row0
+                                if warp_row_base_in_exp + r_in_w < cnt:
+                                    r_xor = (r_in_w >> Int32(1)) & Int32(3)
+                                    sq = w_epi_base + (r_in_w << Int32(4)) + ((c_col ^ r_xor) << Int32(2))
+                                    dst_ptr = mOut0.iterator + (warp_out_row_base + Int64(r_in_w)) * out_row_u32 + sub_col_u32
+                                    _st_global_v4_u32(dst_ptr, sEpi[sq], sEpi[sq + Int32(1)], sEpi[sq + Int32(2)], sEpi[sq + Int32(3)])
+                            cute.arch.sync_warp()
+                    else:
+                        if cutlass.const_expr(self.overlapping_accum):
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
                 else:
-                    # Fused SwiGLU: 100% register-local (zero shuffle, zero SMEM) + 16B STG.128!
+                    # Fused SwiGLU: warp-local 0-bank-conflict 64B coalesced STG.128 (+ 32B tail for tile_n=192)
                     sw_col_base = n_tile * Int32(self.tile_n >> 1)
                     b0 = Uint32(0)
                     b1 = Uint32(0)
                     b2 = Uint32(0)
                     b3 = Uint32(0)
-                    for blk_i in cutlass.range_constexpr(num_sw_blocks):
-                        blk32_rt = (
-                            (Int32(num_sw_blocks - 1) - Int32(blk_i))
-                            if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile)
-                            else Int32(blk_i)
-                        )
-                        amax = Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10)
-                        for sub2 in cutlass.range_constexpr(2):
-                            sub = blk32_rt * Int32(2) + Int32(sub2)
-                            cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
-                            for p in cutlass.range_constexpr(16):
-                                g_v = tTR_rAcc[2 * p]
-                                u_v = tTR_rAcc[2 * p + 1]
-                                sw_v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
-                                tTR_rSw[sub2 * 16 + p] = sw_v
-                                amax = fmax_f32(amax, fabs_f32(sw_v))
-                        if cutlass.const_expr(self.overlapping_accum and blk_i == 0):
-                            cute.arch.fence_view_async_tmem_load()
-                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                            with cute.arch.elect_one():
-                                acc_pipeline.consumer_release(acc_consumer_state)
-                            acc_consumer_state.advance()
-                        qscale, b_u32, _ = e8m0_from_amax(amax, Int32(1))
-                        if is_live:
-                            out_col_u32 = Int64((sw_col_base + blk32_rt * Int32(32)) >> Int32(2))
-                            out_base = out_row_global * out_row_u32 + out_col_u32
+                    if warp_is_live:
+                        for blk_i in cutlass.range_constexpr(num_sw_blocks):
+                            blk32_rt = (
+                                (Int32(num_sw_blocks - 1) - Int32(blk_i))
+                                if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile)
+                                else Int32(blk_i)
+                            )
+                            amax = Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10)
+                            for sub2 in cutlass.range_constexpr(2):
+                                sub = blk32_rt * Int32(2) + Int32(sub2)
+                                cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
+                                for p in cutlass.range_constexpr(16):
+                                    g_v = tTR_rAcc[2 * p]
+                                    u_v = tTR_rAcc[2 * p + 1]
+                                    sw_v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
+                                    tTR_rSw[sub2 * 16 + p] = sw_v
+                                    amax = fmax_f32(amax, fabs_f32(sw_v))
+                            if cutlass.const_expr(self.overlapping_accum and blk_i == 0):
+                                cute.arch.fence_view_async_tmem_load()
+                                with cute.arch.elect_one():
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                acc_consumer_state.advance()
+                            qscale, b_u32, _ = e8m0_from_amax(amax, Int32(1))
+
+                            half_pair = Int32(blk_i & 1)
+                            s_row_off = w_epi_base + (lane << Int32(4))
                             for v4 in cutlass.range_constexpr(2):
                                 b0i = v4 * 16
-                                w0 = fp8x4_from_floats(
+                                q_idx = (half_pair << Int32(1)) + Int32(v4)
+                                sw_q = (q_idx ^ w_lane_xor) << Int32(2)
+                                sEpi[s_row_off + sw_q + Int32(0)] = fp8x4_from_floats(
                                     mul_rn_f32(tTR_rSw[b0i], qscale), mul_rn_f32(tTR_rSw[b0i + 1], qscale),
                                     mul_rn_f32(tTR_rSw[b0i + 2], qscale), mul_rn_f32(tTR_rSw[b0i + 3], qscale),
                                 )
-                                w1 = fp8x4_from_floats(
+                                sEpi[s_row_off + sw_q + Int32(1)] = fp8x4_from_floats(
                                     mul_rn_f32(tTR_rSw[b0i + 4], qscale), mul_rn_f32(tTR_rSw[b0i + 5], qscale),
                                     mul_rn_f32(tTR_rSw[b0i + 6], qscale), mul_rn_f32(tTR_rSw[b0i + 7], qscale),
                                 )
-                                w2 = fp8x4_from_floats(
+                                sEpi[s_row_off + sw_q + Int32(2)] = fp8x4_from_floats(
                                     mul_rn_f32(tTR_rSw[b0i + 8], qscale), mul_rn_f32(tTR_rSw[b0i + 9], qscale),
                                     mul_rn_f32(tTR_rSw[b0i + 10], qscale), mul_rn_f32(tTR_rSw[b0i + 11], qscale),
                                 )
-                                w3 = fp8x4_from_floats(
+                                sEpi[s_row_off + sw_q + Int32(3)] = fp8x4_from_floats(
                                     mul_rn_f32(tTR_rSw[b0i + 12], qscale), mul_rn_f32(tTR_rSw[b0i + 13], qscale),
                                     mul_rn_f32(tTR_rSw[b0i + 14], qscale), mul_rn_f32(tTR_rSw[b0i + 15], qscale),
                                 )
-                                _st_global_v4_u32(mOut0.iterator + out_base + Int64(v4 * 4), w0, w1, w2, w3)
-                        if cutlass.const_expr(self.tile_n == 192):
-                            if is_live:
-                                g_blk32 = n_tile * Int32(3) + Int32(blk_i)
-                                kp = g_blk32 >> Int32(2)
-                                sf_b = g_blk32 & Int32(3)
-                                word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
-                                mOut1[(word_idx << Int64(2)) + Int64(sf_b)] = Uint8(Int32(b_u32))
-                        elif cutlass.const_expr(self.overlapping_accum):
-                            if blk32_rt == Int32(0):
-                                b0 = b_u32
-                            elif blk32_rt == Int32(1):
-                                b1 = b_u32
-                            elif blk32_rt == Int32(2):
-                                b2 = b_u32
-                            else:
-                                b3 = b_u32
-                        else:
-                            if cutlass.const_expr(blk_i == 0):
-                                b0 = b_u32
-                            elif cutlass.const_expr(blk_i == 1):
-                                b1 = b_u32
-                            elif cutlass.const_expr(blk_i == 2):
-                                b2 = b_u32
-                            else:
-                                b3 = b_u32
+                            if cutlass.const_expr((blk_i & 1) == 1):
+                                cute.arch.sync_warp()
+                                pair_base_blk32 = (
+                                    blk32_rt
+                                    if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile)
+                                    else (blk32_rt - Int32(1))
+                                )
+                                pair_col_u32 = Int64((sw_col_base + pair_base_blk32 * Int32(32)) >> Int32(2)) + Int64(c_col << Int32(2))
+                                src_q = (c_col ^ Int32(2)) if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile) else c_col
+                                for r_it in cutlass.range_constexpr(4):
+                                    r_in_w = Int32(r_it * 8) + c_row0
+                                    if warp_row_base_in_exp + r_in_w < cnt:
+                                        r_xor = (r_in_w >> Int32(1)) & Int32(3)
+                                        sq = w_epi_base + (r_in_w << Int32(4)) + ((src_q ^ r_xor) << Int32(2))
+                                        dst_ptr = mOut0.iterator + (warp_out_row_base + Int64(r_in_w)) * out_row_u32 + pair_col_u32
+                                        _st_global_v4_u32(dst_ptr, sEpi[sq], sEpi[sq + Int32(1)], sEpi[sq + Int32(2)], sEpi[sq + Int32(3)])
+                                cute.arch.sync_warp()
+                            elif cutlass.const_expr(self.tile_n == 192 and blk_i == 2):
+                                cute.arch.sync_warp()
+                                tail_col_u32 = Int64((sw_col_base + Int32(64)) >> Int32(2)) + Int64(c_col2 << Int32(2))
+                                for r_it in cutlass.range_constexpr(2):
+                                    r_in_w = Int32(r_it * 16) + c_row2
+                                    if warp_row_base_in_exp + r_in_w < cnt:
+                                        r_xor = (r_in_w >> Int32(1)) & Int32(3)
+                                        sq = w_epi_base + (r_in_w << Int32(4)) + ((c_col2 ^ r_xor) << Int32(2))
+                                        dst_ptr = mOut0.iterator + (warp_out_row_base + Int64(r_in_w)) * out_row_u32 + tail_col_u32
+                                        _st_global_v4_u32(dst_ptr, sEpi[sq], sEpi[sq + Int32(1)], sEpi[sq + Int32(2)], sEpi[sq + Int32(3)])
+                                cute.arch.sync_warp()
 
-                    # Write disjoint Uint16 halfwords (tile_n=128) or full Int32 word (tile_n=256) ONLY for live rows!
-                    if cutlass.const_expr(self.tile_n != 192):
-                        if is_live:
-                            if cutlass.const_expr(self.tile_n == 128):
-                                kp = n_tile >> Int32(1)
-                                half_w = n_tile & Int32(1)
-                                word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
-                                mOut1[(word_idx << Int64(1)) + Int64(half_w)] = Uint16(Int32(b0 | (b1 << Uint32(8))))
+                            if cutlass.const_expr(self.tile_n == 192):
+                                if is_live:
+                                    g_blk32 = n_tile * Int32(3) + Int32(blk_i)
+                                    kp = g_blk32 >> Int32(2)
+                                    sf_b = g_blk32 & Int32(3)
+                                    word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
+                                    mOut1[(word_idx << Int64(2)) + Int64(sf_b)] = Uint8(Int32(b_u32))
+                            elif cutlass.const_expr(self.overlapping_accum):
+                                if blk32_rt == Int32(0):
+                                    b0 = b_u32
+                                elif blk32_rt == Int32(1):
+                                    b1 = b_u32
+                                elif blk32_rt == Int32(2):
+                                    b2 = b_u32
+                                else:
+                                    b3 = b_u32
                             else:
-                                kp = n_tile
-                                word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
-                                mOut1[(word_idx << Int64(1)) + Int64(0)] = Uint16(Int32(b0 | (b1 << Uint32(8))))
-                                mOut1[(word_idx << Int64(1)) + Int64(1)] = Uint16(Int32(b2 | (b3 << Uint32(8))))
+                                if cutlass.const_expr(blk_i == 0):
+                                    b0 = b_u32
+                                elif cutlass.const_expr(blk_i == 1):
+                                    b1 = b_u32
+                                elif cutlass.const_expr(blk_i == 2):
+                                    b2 = b_u32
+                                else:
+                                    b3 = b_u32
+
+                        # Write disjoint Uint16 halfwords (tile_n=128) or packed Uint32 word (tile_n=256) ONLY for live rows!
+                        if cutlass.const_expr(self.tile_n != 192):
+                            if is_live:
+                                if cutlass.const_expr(self.tile_n == 128):
+                                    kp = n_tile >> Int32(1)
+                                    half_w = n_tile & Int32(1)
+                                    word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
+                                    mOut1[(word_idx << Int64(1)) + Int64(half_w)] = Uint16(Int32(b0 | (b1 << Uint32(8))))
+                                else:
+                                    kp = n_tile
+                                    word_idx = sf_group_off + _sm100_atom_word_index(row_in_group, kp, num_kp_i)
+                                    mOut1_u32[word_idx] = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
+                    else:
+                        if cutlass.const_expr(self.overlapping_accum):
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
 
                 if cutlass.const_expr(not self.overlapping_accum):
                     cute.arch.fence_view_async_tmem_load()
-                    cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()
@@ -3381,10 +3423,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
 
             if cutlass.const_expr(self.overlapping_accum):
                 cute.arch.fence_view_async_tmem_load()
-            if warp_idx == self.epilog_warp_id[0]:
-                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
+                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
 
 
