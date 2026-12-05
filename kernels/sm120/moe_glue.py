@@ -114,7 +114,7 @@ def _shfl_bfly_i32(val: cutlass.Int32, offset: cutlass.Int32, *, loc=None, ip=No
         ],
         "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -133,7 +133,7 @@ def _shfl_up_i32(val: cutlass.Int32, offset: cutlass.Int32, *, loc=None, ip=None
         ],
         "shfl.sync.up.b32 $0, $1, $2, 0, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -152,13 +152,32 @@ def _shfl_idx_i32(val: cutlass.Int32, src_lane: cutlass.Int32, *, loc=None, ip=N
         ],
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
     return cutlass.Int32(res)
+
+
+@dsl_user_op
+def _shfl_idx_f32(val: cutlass.Float32, src_lane: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Float32:
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Float32(val).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(src_lane).ir_value(loc=loc, ip=ip),
+        ],
+        "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
+        "=f,f,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
 
 
 @dsl_user_op
@@ -171,13 +190,102 @@ def _shfl_idx_u32_local(val: cutlass.Uint32, src_lane: cutlass.Int32, *, loc=Non
         ],
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
     return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _f32_to_ord_i32(val: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Int32:
+    """Map IEEE-754 fp32 to a strictly order-preserving signed int32 key > INT32_MIN.
+
+    Total order: INT32_MIN (sentinel) < -inf < finite < -0.0 == +0.0 < +finite < +inf < canonical qNaN.
+    Guarantees every valid logit (including -inf and NaN) beats the INT32_MIN sentinel (never OOB 0x7FFFFFFF),
+    and any NaN sorts first so it is never silently dropped from top-k / softmax.
+    """
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 u, abs_u, sgn, mask;\n"
+        "  .reg .pred p_nan, p_nz;\n"
+        "  mov.b32 u, $1;\n"
+        "  and.b32 abs_u, u, 0x7fffffff;\n"
+        "  setp.gt.u32 p_nan, abs_u, 0x7f800000;\n"
+        "  setp.eq.u32 p_nz, u, 0x80000000;\n"
+        "  selp.b32 u, 0, u, p_nz;\n"
+        "  selp.b32 u, 0x7fc00000, u, p_nan;\n"
+        "  shr.s32 sgn, u, 31;\n"
+        "  and.b32 mask, sgn, 0x7fffffff;\n"
+        "  xor.b32 $0, u, mask;\n"
+        "}",
+        "=r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
+
+
+@dsl_user_op
+def _ord_i32_to_f32(key: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Float32:
+    """Exact inverse of _f32_to_ord_i32 (recovers bit-exact fp32, with -0.0 normalized to +0.0)."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Int32(key).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 sgn, mask, u;\n"
+        "  shr.s32 sgn, $1, 31;\n"
+        "  and.b32 mask, sgn, 0x7fffffff;\n"
+        "  xor.b32 u, $1, mask;\n"
+        "  mov.b32 $0, u;\n"
+        "}",
+        "=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _i32_bits_as_f32(val: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Float32:
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Int32(val).ir_value(loc=loc, ip=ip)],
+        "mov.b32 $0, $1;",
+        "=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _f32_bits_as_i32(val: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
+        "mov.b32 $0, $1;",
+        "=r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
 
 
 @dsl_user_op
@@ -432,35 +540,45 @@ def _router_token_select_and_write(
             e = e + cutlass.Int32(32)
         full_denom = _reduce_sum_32lanes(acc)
 
+    # Convert SMEM logits in-place to strictly ordered int32 keys (> INT32_MIN) so -inf and NaN
+    # never stall at sentinel 0x7FFFFFFF and NaN sorts first rather than being silently dropped.
+    e_k = lane
+    while e_k < E:
+        s_v[w_off + e_k] = _i32_bits_as_f32(_f32_to_ord_i32(s_v[w_off + e_k]))
+        e_k = e_k + cutlass.Int32(32)
+    cute.arch.sync_warp()
+
+    sent = cutlass.Int32(-2147483648)
+    sent_f32 = _i32_bits_as_f32(sent)
     j = cutlass.Int32(0)
     while j < topk:
-        bv = neg_inf
+        bk = sent
         be = cutlass.Int32(0x7FFFFFFF)
         e = lane
         while e < E:
-            val = s_v[w_off + e]
-            if val > bv:
-                bv = val
+            kv = _f32_bits_as_i32(s_v[w_off + e])
+            if kv > bk:
+                bk = kv
                 be = e
             e = e + cutlass.Int32(32)
 
         for s_off in cutlass.range_constexpr(5):
             d = 16 >> s_off
-            ov = shfl_bfly_f32(bv, cutlass.Int32(d))
+            ok = _shfl_bfly_i32(bk, cutlass.Int32(d))
             oe = _shfl_bfly_i32(be, cutlass.Int32(d))
-            if ov > bv:
-                bv = ov
+            if ok > bk:
+                bk = ok
                 be = oe
             else:
-                if ov == bv:
+                if ok == bk:
                     if oe < be:
                         be = oe
 
         if lane == cutlass.Int32(0):
-            s_best_v[b_off + j] = bv
+            s_best_v[b_off + j] = _ord_i32_to_f32(bk)
             s_best_e[b_off + j] = be
             if be < E:
-                s_v[w_off + be] = neg_inf
+                s_v[w_off + be] = sent_f32
         cute.arch.sync_warp()
         j = j + cutlass.Int32(1)
 
@@ -698,6 +816,449 @@ def moe_topk_from_logits_f32_sm120(
     stream: cuda.CUstream,
 ):
     _moe_topk_from_logits_f32_kernel(
+        logits_f32, n_valid, expert_map, topk_ids, topk_w, shared_gate,
+        M, E, topk, renormalize, has_n_valid, has_expert_map, has_shared_gate, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_ROUTER_THREADS, 1, 1],
+        stream=stream,
+        use_pdl=True,
+    )
+
+
+@cute.jit
+def _topk_reg256_body(
+    logits: cute.Tensor,
+    n_valid: cute.Tensor,
+    expert_map: cute.Tensor,
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    shared_gate: cute.Tensor,
+    M: cutlass.Int32,
+    E: cutlass.Int32,
+    topk: cutlass.Int32,
+    renormalize: cutlass.Int32,
+    is_fp16: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    has_expert_map: cutlass.Int32,
+    has_shared_gate: cutlass.Int32,
+    pdl: cutlass.Int32,
+    is_f32: bool,
+):
+    """Zero-SMEM, vectorized register-resident router top-k body for E <= 256 (sm_120a)."""
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    gdim, _, _ = cute.arch.grid_dim()
+    # Do not release dependents early: topk writes topk_ids/topk_w read by downstream prologues.
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+
+    warp = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+    token_stride = gdim * cutlass.Int32(_ROUTER_WARPS)
+    token = bidx * cutlass.Int32(_ROUTER_WARPS) + warp
+    neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
+
+    g_base = cutlass.Uint64(logits.iterator.toint())
+    ld_elems = cutlass.Int64(logits.stride[0])
+    vec_ok = cutlass.Int32(0)
+    if cutlass.const_expr(is_f32):
+        if (
+            E == cutlass.Int32(256)
+            and (g_base & cutlass.Uint64(15)) == cutlass.Uint64(0)
+            and (ld_elems & cutlass.Int64(3)) == cutlass.Int64(0)
+        ):
+            vec_ok = cutlass.Int32(1)
+    else:
+        if (
+            E == cutlass.Int32(256)
+            and (g_base & cutlass.Uint64(15)) == cutlass.Uint64(0)
+            and (ld_elems & cutlass.Int64(7)) == cutlass.Int64(0)
+        ):
+            vec_ok = cutlass.Int32(1)
+
+    base_e = lane
+    step_e = cutlass.Int32(32)
+    if vec_ok != cutlass.Int32(0):
+        base_e = lane << cutlass.Int32(3)
+        step_e = cutlass.Int32(1)
+
+    while token < M:
+        if has_shared_gate != cutlass.Int32(0):
+            if lane == cutlass.Int32(0):
+                lg = cutlass.Float32(0.0)
+                if cutlass.const_expr(is_f32):
+                    lg = logits[token, E]
+                else:
+                    raw_g = logits[token, E]
+                    if is_fp16 != cutlass.Int32(0):
+                        lg = _f16_u16_to_f32(raw_g)
+                    else:
+                        lg = u32_as_float(cutlass.Uint32(raw_g) << cutlass.Uint32(16))
+                shared_gate[token] = div_rn_f32(cutlass.Float32(1.0), cutlass.Float32(1.0) + _exp_f32(-lg))
+
+        masked = cutlass.Int32(0)
+        if has_n_valid != cutlass.Int32(0):
+            if token >= n_valid[0]:
+                masked = cutlass.Int32(1)
+
+        if masked != cutlass.Int32(0):
+            if lane < topk:
+                sid = E
+                if has_expert_map != cutlass.Int32(0):
+                    sid = expert_map[E]
+                out_base = cutlass.Int64(token) * cutlass.Int64(topk)
+                topk_ids[out_base + cutlass.Int64(lane)] = sid
+                topk_w[out_base + cutlass.Int64(lane)] = cutlass.Float32(0.0)
+        else:
+            v0 = neg_inf
+            v1 = neg_inf
+            v2 = neg_inf
+            v3 = neg_inf
+            v4 = neg_inf
+            v5 = neg_inf
+            v6 = neg_inf
+            v7 = neg_inf
+            if vec_ok != cutlass.Int32(0):
+                if cutlass.const_expr(is_f32):
+                    row_addr = g_base + cutlass.Uint64(
+                        (cutlass.Int64(token) * ld_elems) << cutlass.Int64(2)
+                    ) + cutlass.Uint64(lane << cutlass.Int32(5))
+                    u0, u1, u2, u3 = ldg128_nc(row_addr)
+                    u4, u5, u6, u7 = ldg128_nc(row_addr + cutlass.Uint64(16))
+                    v0 = u32_as_float(u0)
+                    v1 = u32_as_float(u1)
+                    v2 = u32_as_float(u2)
+                    v3 = u32_as_float(u3)
+                    v4 = u32_as_float(u4)
+                    v5 = u32_as_float(u5)
+                    v6 = u32_as_float(u6)
+                    v7 = u32_as_float(u7)
+                else:
+                    row_addr = g_base + cutlass.Uint64(
+                        (cutlass.Int64(token) * ld_elems) << cutlass.Int64(1)
+                    ) + cutlass.Uint64(lane << cutlass.Int32(4))
+                    w0, w1, w2, w3 = ldg128_nc(row_addr)
+                    if is_fp16 == cutlass.Int32(0):
+                        v0, v1 = unpack_bf16x2_to_f32_pair(w0)
+                        v2, v3 = unpack_bf16x2_to_f32_pair(w1)
+                        v4, v5 = unpack_bf16x2_to_f32_pair(w2)
+                        v6, v7 = unpack_bf16x2_to_f32_pair(w3)
+                    else:
+                        v0 = _f16_u16_to_f32(cutlass.Uint16(w0 & cutlass.Uint32(0xFFFF)))
+                        v1 = _f16_u16_to_f32(cutlass.Uint16(w0 >> cutlass.Uint32(16)))
+                        v2 = _f16_u16_to_f32(cutlass.Uint16(w1 & cutlass.Uint32(0xFFFF)))
+                        v3 = _f16_u16_to_f32(cutlass.Uint16(w1 >> cutlass.Uint32(16)))
+                        v4 = _f16_u16_to_f32(cutlass.Uint16(w2 & cutlass.Uint32(0xFFFF)))
+                        v5 = _f16_u16_to_f32(cutlass.Uint16(w2 >> cutlass.Uint32(16)))
+                        v6 = _f16_u16_to_f32(cutlass.Uint16(w3 & cutlass.Uint32(0xFFFF)))
+                        v7 = _f16_u16_to_f32(cutlass.Uint16(w3 >> cutlass.Uint32(16)))
+            else:
+                if cutlass.const_expr(is_f32):
+                    if lane < E:
+                        v0 = logits[token, lane]
+                    if lane + cutlass.Int32(32) < E:
+                        v1 = logits[token, lane + cutlass.Int32(32)]
+                    if lane + cutlass.Int32(64) < E:
+                        v2 = logits[token, lane + cutlass.Int32(64)]
+                    if lane + cutlass.Int32(96) < E:
+                        v3 = logits[token, lane + cutlass.Int32(96)]
+                    if E > cutlass.Int32(128):
+                        if lane + cutlass.Int32(128) < E:
+                            v4 = logits[token, lane + cutlass.Int32(128)]
+                        if lane + cutlass.Int32(160) < E:
+                            v5 = logits[token, lane + cutlass.Int32(160)]
+                        if lane + cutlass.Int32(192) < E:
+                            v6 = logits[token, lane + cutlass.Int32(192)]
+                        if lane + cutlass.Int32(224) < E:
+                            v7 = logits[token, lane + cutlass.Int32(224)]
+                else:
+                    if is_fp16 == cutlass.Int32(0):
+                        if lane < E:
+                            v0 = u32_as_float(cutlass.Uint32(logits[token, lane]) << cutlass.Uint32(16))
+                        if lane + cutlass.Int32(32) < E:
+                            v1 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(32)]) << cutlass.Uint32(16))
+                        if lane + cutlass.Int32(64) < E:
+                            v2 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(64)]) << cutlass.Uint32(16))
+                        if lane + cutlass.Int32(96) < E:
+                            v3 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(96)]) << cutlass.Uint32(16))
+                        if E > cutlass.Int32(128):
+                            if lane + cutlass.Int32(128) < E:
+                                v4 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(128)]) << cutlass.Uint32(16))
+                            if lane + cutlass.Int32(160) < E:
+                                v5 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(160)]) << cutlass.Uint32(16))
+                            if lane + cutlass.Int32(192) < E:
+                                v6 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(192)]) << cutlass.Uint32(16))
+                            if lane + cutlass.Int32(224) < E:
+                                v7 = u32_as_float(cutlass.Uint32(logits[token, lane + cutlass.Int32(224)]) << cutlass.Uint32(16))
+                    else:
+                        if lane < E:
+                            v0 = _f16_u16_to_f32(logits[token, lane])
+                        if lane + cutlass.Int32(32) < E:
+                            v1 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(32)])
+                        if lane + cutlass.Int32(64) < E:
+                            v2 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(64)])
+                        if lane + cutlass.Int32(96) < E:
+                            v3 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(96)])
+                        if E > cutlass.Int32(128):
+                            if lane + cutlass.Int32(128) < E:
+                                v4 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(128)])
+                            if lane + cutlass.Int32(160) < E:
+                                v5 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(160)])
+                            if lane + cutlass.Int32(192) < E:
+                                v6 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(192)])
+                            if lane + cutlass.Int32(224) < E:
+                                v7 = _f16_u16_to_f32(logits[token, lane + cutlass.Int32(224)])
+
+            e0 = base_e
+            e1 = base_e + step_e
+            e2 = base_e + (step_e << cutlass.Int32(1))
+            e3 = e2 + step_e
+            e4 = base_e + (step_e << cutlass.Int32(2))
+            e5 = e4 + step_e
+            e6 = e4 + (step_e << cutlass.Int32(1))
+            e7 = e6 + step_e
+
+            full_denom = cutlass.Float32(0.0)
+            if renormalize == cutlass.Int32(0):
+                rmax = fmax_f32(fmax_f32(fmax_f32(v0, v1), fmax_f32(v2, v3)), fmax_f32(fmax_f32(v4, v5), fmax_f32(v6, v7)))
+                rmax = reduce_max_32lanes(rmax)
+                acc = cutlass.Float32(0.0)
+                if e0 < E:
+                    acc = acc + _exp_f32(v0 - rmax)
+                if e1 < E:
+                    acc = acc + _exp_f32(v1 - rmax)
+                if e2 < E:
+                    acc = acc + _exp_f32(v2 - rmax)
+                if e3 < E:
+                    acc = acc + _exp_f32(v3 - rmax)
+                if e4 < E:
+                    acc = acc + _exp_f32(v4 - rmax)
+                if e5 < E:
+                    acc = acc + _exp_f32(v5 - rmax)
+                if e6 < E:
+                    acc = acc + _exp_f32(v6 - rmax)
+                if e7 < E:
+                    acc = acc + _exp_f32(v7 - rmax)
+                full_denom = _reduce_sum_32lanes(acc)
+
+            sent = cutlass.Int32(-2147483648)
+            k0 = sent
+            k1 = sent
+            k2 = sent
+            k3 = sent
+            k4 = sent
+            k5 = sent
+            k6 = sent
+            k7 = sent
+            if e0 < E:
+                k0 = _f32_to_ord_i32(v0)
+            if e1 < E:
+                k1 = _f32_to_ord_i32(v1)
+            if e2 < E:
+                k2 = _f32_to_ord_i32(v2)
+            if e3 < E:
+                k3 = _f32_to_ord_i32(v3)
+            if e4 < E:
+                k4 = _f32_to_ord_i32(v4)
+            if e5 < E:
+                k5 = _f32_to_ord_i32(v5)
+            if e6 < E:
+                k6 = _f32_to_ord_i32(v6)
+            if e7 < E:
+                k7 = _f32_to_ord_i32(v7)
+
+            my_bv = neg_inf
+            my_be = cutlass.Int32(0x7FFFFFFF)
+            j = cutlass.Int32(0)
+            while j < topk:
+                bk = sent
+                be = cutlass.Int32(0x7FFFFFFF)
+                if k0 > bk:
+                    bk = k0
+                    be = e0
+                if k1 > bk:
+                    bk = k1
+                    be = e1
+                if k2 > bk:
+                    bk = k2
+                    be = e2
+                if k3 > bk:
+                    bk = k3
+                    be = e3
+                if k4 > bk:
+                    bk = k4
+                    be = e4
+                if k5 > bk:
+                    bk = k5
+                    be = e5
+                if k6 > bk:
+                    bk = k6
+                    be = e6
+                if k7 > bk:
+                    bk = k7
+                    be = e7
+
+                for s_off in cutlass.range_constexpr(5):
+                    d = 16 >> s_off
+                    ok = _shfl_bfly_i32(bk, cutlass.Int32(d))
+                    oe = _shfl_bfly_i32(be, cutlass.Int32(d))
+                    if ok > bk:
+                        bk = ok
+                        be = oe
+                    else:
+                        if ok == bk:
+                            if oe < be:
+                                be = oe
+
+                if be == e0:
+                    k0 = sent
+                if be == e1:
+                    k1 = sent
+                if be == e2:
+                    k2 = sent
+                if be == e3:
+                    k3 = sent
+                if be == e4:
+                    k4 = sent
+                if be == e5:
+                    k5 = sent
+                if be == e6:
+                    k6 = sent
+                if be == e7:
+                    k7 = sent
+
+                if lane == j:
+                    my_bv = _ord_i32_to_f32(bk)
+                    my_be = be
+                j = j + cutlass.Int32(1)
+
+            shift = _shfl_idx_f32(my_bv, cutlass.Int32(0))
+            my_ex = cutlass.Float32(0.0)
+            if lane < topk:
+                my_ex = _exp_f32(my_bv - shift)
+
+            denom = full_denom
+            if renormalize != cutlass.Int32(0):
+                denom = cutlass.Float32(0.0)
+                j2 = cutlass.Int32(0)
+                while j2 < topk:
+                    denom = denom + _shfl_idx_f32(my_ex, j2)
+                    j2 = j2 + cutlass.Int32(1)
+            inv = div_rn_f32(cutlass.Float32(1.0), denom)
+
+            if lane < topk:
+                eid = my_be
+                if has_expert_map != cutlass.Int32(0):
+                    if eid >= cutlass.Int32(0) and eid < E:
+                        eid = expert_map[eid]
+                    else:
+                        eid = cutlass.Int32(-1)
+                out_base = cutlass.Int64(token) * cutlass.Int64(topk)
+                topk_ids[out_base + cutlass.Int64(lane)] = eid
+                topk_w[out_base + cutlass.Int64(lane)] = mul_rn_f32(my_ex, inv)
+        token = token + token_stride
+
+
+@cute.kernel
+def _moe_topk_from_logits_u16_reg256_kernel(
+    logits_u16: cute.Tensor,
+    n_valid: cute.Tensor,
+    expert_map: cute.Tensor,
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    shared_gate: cute.Tensor,
+    M: cutlass.Int32,
+    E: cutlass.Int32,
+    topk: cutlass.Int32,
+    renormalize: cutlass.Int32,
+    is_fp16: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    has_expert_map: cutlass.Int32,
+    has_shared_gate: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _topk_reg256_body(
+        logits_u16, n_valid, expert_map, topk_ids, topk_w, shared_gate,
+        M, E, topk, renormalize, is_fp16, has_n_valid, has_expert_map, has_shared_gate, pdl,
+        False,
+    )
+
+
+@cute.kernel
+def _moe_topk_from_logits_f32_reg256_kernel(
+    logits_f32: cute.Tensor,
+    n_valid: cute.Tensor,
+    expert_map: cute.Tensor,
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    shared_gate: cute.Tensor,
+    M: cutlass.Int32,
+    E: cutlass.Int32,
+    topk: cutlass.Int32,
+    renormalize: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    has_expert_map: cutlass.Int32,
+    has_shared_gate: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _topk_reg256_body(
+        logits_f32, n_valid, expert_map, topk_ids, topk_w, shared_gate,
+        M, E, topk, renormalize, cutlass.Int32(0), has_n_valid, has_expert_map, has_shared_gate, pdl,
+        True,
+    )
+
+
+@cute.jit
+def moe_topk_from_logits_u16_reg256_sm120(
+    logits_u16: cute.Tensor,
+    n_valid: cute.Tensor,
+    expert_map: cute.Tensor,
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    shared_gate: cute.Tensor,
+    M: cutlass.Int32,
+    E: cutlass.Int32,
+    topk: cutlass.Int32,
+    renormalize: cutlass.Int32,
+    is_fp16: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    has_expert_map: cutlass.Int32,
+    has_shared_gate: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    _moe_topk_from_logits_u16_reg256_kernel(
+        logits_u16, n_valid, expert_map, topk_ids, topk_w, shared_gate,
+        M, E, topk, renormalize, is_fp16, has_n_valid, has_expert_map, has_shared_gate, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_ROUTER_THREADS, 1, 1],
+        stream=stream,
+        use_pdl=True,
+    )
+
+
+@cute.jit
+def moe_topk_from_logits_f32_reg256_sm120(
+    logits_f32: cute.Tensor,
+    n_valid: cute.Tensor,
+    expert_map: cute.Tensor,
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    shared_gate: cute.Tensor,
+    M: cutlass.Int32,
+    E: cutlass.Int32,
+    topk: cutlass.Int32,
+    renormalize: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    has_expert_map: cutlass.Int32,
+    has_shared_gate: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    _moe_topk_from_logits_f32_reg256_kernel(
         logits_f32, n_valid, expert_map, topk_ids, topk_w, shared_gate,
         M, E, topk, renormalize, has_n_valid, has_expert_map, has_shared_gate, pdl,
     ).launch(

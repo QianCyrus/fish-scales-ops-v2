@@ -209,6 +209,9 @@ class MoESM120(MoEBase):
     # Glue paths (compact routing + combine)
     # ------------------------------------------------------------------
 
+    def _topk_reg_suffix(self, num_experts: int) -> str:
+        return "_reg256" if num_experts <= 256 else ""
+
     def _compact_sched_len(self, num_groups: int, num_blocks: int, with_tiles: bool) -> int:
         return 2
 
