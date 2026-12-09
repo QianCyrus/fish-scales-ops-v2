@@ -1504,16 +1504,25 @@ def run_worker(cell):
                     qc = None
                     cfgs = get_moe_configs(E, w2.shape[2], None, None)
                 else:
-                    import fish_scales_ops as fso   # only the block quantizer; the BF16 cell needs no fso
+                    try:
+                        import fish_scales_ops as _fso_q   # block quantizer when running in an fso environment
+                    except Exception:
+                        _fso_q = None
                     def _q(w):
                         Ecnt, N, K = w.shape
-                        wq = torch.empty_like(w, dtype=torch.float8_e4m3fn)
-                        ws = torch.empty(Ecnt, (N + 127) // 128, (K + 127) // 128,
-                                         device=w.device, dtype=torch.float32)
-                        for e in range(Ecnt):
-                            q, sc = fso.compat.quantize_128x128_fp8(w[e], use_ue8m0=False)
-                            wq[e].copy_(q); ws[e].copy_(sc)
-                        return wq, ws
+                        if _fso_q is not None:
+                            wq = torch.empty_like(w, dtype=torch.float8_e4m3fn)
+                            ws = torch.empty(Ecnt, (N + 127) // 128, (K + 127) // 128,
+                                             device=w.device, dtype=torch.float32)
+                            for e in range(Ecnt):
+                                q, sc = _fso_q.compat.quantize_128x128_fp8(w[e], use_ue8m0=False)
+                                wq[e].copy_(q); ws[e].copy_(sc)
+                            return wq, ws
+                        v = w.float().view(Ecnt, N // 128, 128, K // 128, 128)
+                        amax = v.abs().amax(dim=(2, 4), keepdim=True).clamp_min(1e-12)
+                        sc = amax / 448.0
+                        wq = (v / sc).clamp(-448.0, 448.0).view(Ecnt, N, K).to(torch.float8_e4m3fn).contiguous()
+                        return wq, sc.view(Ecnt, N // 128, K // 128).contiguous()
                     w13_fp8, w13_sf = _q(w13)
                     w2_fp8, w2_sf = _q(w2)
                     qc = fp8_w8a8_moe_quant_config(w1_scale=w13_sf, w2_scale=w2_sf,

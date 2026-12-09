@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "machine": "h200",
+  "host_pattern": "aniya-*",
+  "sm": 90,
+  "arch": "sm_90",
+  "device_name": "NVIDIA H200",
+  "driver": "595.58.03",
+  "gpu": {
+    "select": {
+      "by": "uuid",
+      "uuids": [
+        "GPU-5196f71e-adba-60e9-42b8-2b24cac33e76"
+      ]
+    },
+    "lock_file": "/home/aniya/fso-work/h200_gpu.lock",
+    "l2_bytes": 62914560,
+    "clock_policy": {
+      "mode": "natural",
+      "tolerance_mhz": 15,
+      "notes": "Datacenter card: natural clock, no lock (docs/perf/V2_POINTWISE_CONTRACT.md Section 2). Verified by observation via the 200 ms nvidia-smi sampler."
+    },
+    "compute_mode": null
+  },
+  "jit_compiler_sm90_prefix": null,
+  "bench_env": {},
+  "environments": {
+    "main": {
+      "python": "/home/aniya/venvs/fso-bench/bin/python",
+      "python_version": "3.12.16",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "triton": "3.7.1",
+        "sglang": "0.5.20",
+        "sglang-kernel": "0.4.7+cu130",
+        "sgl-deep-gemm": "0.2.0+cu130",
+        "flashinfer-python": "0.6.18",
+        "nvidia-cudnn-cu13": "9.20.0.48",
+        "nvidia-cudnn-frontend": "1.30.0",
+        "nvidia-cutlass-dsl": "4.6.2",
+        "numpy": "2.3.5",
+        "nvidia-cublas": "13.1.1.3",
+        "nvidia-cuda-nvrtc": "13.0.88",
+        "expecttest": "0.3.0",
+        "apache-tvm-ffi": "0.1.11"
+      },
+      "env": {
+        "CUDA_HOME": "/usr/local/cuda-13.2"
+      },
+      "path_prepend": [],
+      "pythonpath_overlays": [
+        "/home/aniya/fso-work/overlays/expecttest"
+      ],
+      "fso": true
+    }
+  },
+  "notes": [
+    "Adapted from bench/env/h200.030_orig.lock.json for live host aniya-dev (GPU 0, UUID GPU-5196f71e-adba-60e9-42b8-2b24cac33e76).",
+    "Uses /home/aniya/venvs/fso-bench/bin/python + /home/aniya/fso-work/overlays/expecttest so ALL H200 comparators (sglang 0.5.20 Triton BF16/FP8-block, DeepGEMM 0.2.0+cu130 masked pipeline, FlashInfer 0.6.18, and cuBLAS block-FP8 scaled_mm) are enabled.",
+    "jit_compiler_sm90_prefix is null so both 0.3.0 (bundled NVRTC) and V2 0.4.0 (pure CuTe-DSL AOT) pass preflight under the same lock."
+  ]
+}

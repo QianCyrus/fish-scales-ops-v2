@@ -19,13 +19,64 @@ import argparse
 import datetime
 import json
 import os
+import shlex
+import socket
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from _bench_common import (  # noqa: E402
+    detect_flock_context,
+    full_cmdline,
+    resolve_provenance,
+)
+
 GEMM = os.path.join(HERE, "gemm", "python")
 ATTN = os.path.join(HERE, "attention")
+
+
+def _probe_arm_metadata(fso_path: str, gpu_uuid: str) -> dict:
+    """Collect provenance + build_info for an FSO tree via isolated subprocess (zero CUDA in parent)."""
+    abs_path = os.path.abspath(fso_path)
+    prov = resolve_provenance(abs_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FSO_")}
+    env["PYTHONPATH"] = abs_path
+    env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    code = (
+        "import json, os, torch, fish_scales_ops as fso\n"
+        "fn = getattr(fso, 'build_info', None)\n"
+        "bi = fn() if callable(fn) else None\n"
+        "print(json.dumps({\n"
+        "  'fso_version': getattr(fso, '__version__', None),\n"
+        "  'fso_file': os.path.dirname(os.path.abspath(fso.__file__)),\n"
+        "  'build_info': bi if isinstance(bi, (dict, list, str, int, float, bool)) or bi is None else str(bi),\n"
+        "  'torch_version': str(torch.__version__),\n"
+        "}))\n"
+    )
+    meta: dict = {
+        "fso_version": None,
+        "fso_file": None,
+        "build_info": None,
+        "torch_version": None,
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        line = next((l for l in reversed((proc.stdout or "").splitlines()) if l.startswith("{")), None)
+        if line:
+            meta.update(json.loads(line))
+        elif proc.returncode != 0:
+            meta["probe_error"] = (proc.stderr or f"rc={proc.returncode}")[-300:]
+    except Exception as e:  # noqa: BLE001
+        meta["probe_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    return {**prov, **meta}
 
 
 def get_steps(machine: str) -> list[dict]:
@@ -178,6 +229,7 @@ def _run_step(step: dict, arm: str, fso_path: str, gpu_uuid: str, machine: str, 
         "arm": arm,
         "rc": proc.returncode,
         "elapsed_s": round(elapsed, 2),
+        "cmd": " ".join(shlex.quote(x) for x in cmd),
         "out": out_path,
         "log": log_path,
     }
@@ -203,6 +255,44 @@ def main():
     for d in (dir_030, dir_v2, log_dir):
         os.makedirs(d, exist_ok=True)
 
+    lock_info = detect_flock_context(args.machine)
+    prov_030 = _probe_arm_metadata(args.fso_030_path, args.gpu_uuid)
+    prov_v2 = _probe_arm_metadata(args.fso_v2_path, args.gpu_uuid)
+    ts_start = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    manifest_path = os.path.join(args.out, "ab_manifest.json")
+
+    def _write_manifest(runs_list: list[dict], parity_only: bool = False):
+        failed = [r for r in runs_list if r["rc"] != 0]
+        with open(manifest_path, "w") as f:
+            json.dump({
+                "machine": args.machine,
+                "hostname": socket.gethostname(),
+                "timestamp_utc": ts_start,
+                "gpu_uuid": args.gpu_uuid,
+                "cmdline": full_cmdline(),
+                "lock": lock_info,
+                "fso_030_path": os.path.abspath(args.fso_030_path),
+                "fso_v2_path": os.path.abspath(args.fso_v2_path),
+                "provenance": {
+                    "030": prov_030,
+                    "v2": prov_v2,
+                },
+                "parity_only": parity_only,
+                "failed_count": len(failed),
+                "runs": runs_list,
+            }, f, indent=2)
+        return failed
+
+    print(
+        f"[{args.machine}] Provenance 0.3.0: commit={prov_030.get('fso_commit')} "
+        f"so_count={len(prov_030.get('so_sha256') or {})} build_info={prov_030.get('build_info')}\n"
+        f"[{args.machine}] Provenance V2   : commit={prov_v2.get('fso_commit')} "
+        f"so_count={len(prov_v2.get('so_sha256') or {})} build_info={prov_v2.get('build_info')}\n"
+        f"[{args.machine}] Lock context    : flock_used={lock_info.get('flock_used')} "
+        f"wrapper={lock_info.get('lock_wrapper')}",
+        flush=True,
+    )
+
     # Step 0: Correctness parity FIRST
     if not args.skip_parity:
         parity_out = os.path.join(args.out, "parity.json")
@@ -223,9 +313,11 @@ def main():
         with open(os.path.join(log_dir, "parity.log")) as lf:
             print(lf.read(), flush=True)
         if proc.returncode != 0:
+            _write_manifest([], parity_only=args.parity_only)
             print(f"[{args.machine}] PARITY GATE FAILED (rc={proc.returncode})! Stopping.", file=sys.stderr)
             sys.exit(proc.returncode)
         if args.parity_only:
+            _write_manifest([], parity_only=True)
             return
 
     steps = get_steps(args.machine)
@@ -250,17 +342,7 @@ def main():
             rec = _run_step(step, arm, fso_path, args.gpu_uuid, args.machine, out_dir, log_dir)
             summary.append(rec)
 
-    failed_runs = [r for r in summary if r["rc"] != 0]
-    manifest_path = os.path.join(args.out, "ab_manifest.json")
-    with open(manifest_path, "w") as f:
-        json.dump({
-            "machine": args.machine,
-            "gpu_uuid": args.gpu_uuid,
-            "fso_030_path": os.path.abspath(args.fso_030_path),
-            "fso_v2_path": os.path.abspath(args.fso_v2_path),
-            "failed_count": len(failed_runs),
-            "runs": summary,
-        }, f, indent=2)
+    failed_runs = _write_manifest(summary, parity_only=False)
     print(f"[{args.machine}] All steps finished. Manifest: {manifest_path}", flush=True)
     if failed_runs:
         print(
