@@ -104,16 +104,47 @@ class QuantSM100(QuantBase):
         out_shape: tuple[int, ...],
         use_ue8m0: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x_q = torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=gu_c.device)
-        packed = self._launch_1x32_packed(
-            "silu_chunk_mul_quantize_1x32_wide_sm100",
-            "silu_chunk_mul_quantize_1x32_narrow_sm100",
-            gu_c,
-            x_q,
-            M,
-            inter,
-            use_ue8m0,
-        )
+        dev = gu_c.device
+        x_q = torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=dev)
+        k_blocks_out = inter >> 7
+        m_pad = (M + 127) & ~127
+        total_words = m_pad * k_blocks_out
+        packed = torch.empty((total_words,), dtype=torch.int32, device=dev)
+        if M > 0 and k_blocks_out > 0:
+            if (gu_c.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0 and total_words < (1 << 31):
+                grid_x = max(1, (total_words + 31) >> 5)
+                kp_mul, kp_slo, kp_shi = fast_divmod_u32_params(k_blocks_out)
+                with device_guard(dev):
+                    get_kernel("silu_chunk_mul_quantize_1x32_wide_sm100", 10)(
+                        gu_c.view(-1).view(torch.uint32),
+                        x_q.view(-1).view(torch.uint32),
+                        packed,
+                        M,
+                        inter,
+                        m_pad,
+                        1 if use_ue8m0 else 0,
+                        kp_mul,
+                        kp_slo,
+                        kp_shi,
+                        grid_x,
+                        self.pdl,
+                    )
+            else:
+                iters = 2 if ((k_blocks_out & 1) == 0) else 1
+                grid_x = fast_grid(m_pad * (k_blocks_out // iters), self.flat_cap, self.stride_cap)
+                with device_guard(dev):
+                    get_kernel("silu_chunk_mul_quantize_1x32_narrow_sm100", 10)(
+                        gu_c.view(-1).view(torch.int64),
+                        x_q.view(-1).view(torch.int32),
+                        packed,
+                        M,
+                        inter,
+                        m_pad,
+                        1 if use_ue8m0 else 0,
+                        iters,
+                        grid_x,
+                        self.pdl,
+                    )
         return x_q, packed
 
     def quantize_1x128(self, x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
