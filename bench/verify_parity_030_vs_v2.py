@@ -22,16 +22,27 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
+import gc
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "gemm", "python"))
 import serving_cases  # noqa: E402
+from _bench_common import (  # noqa: E402
+    collect_fso_build_info,
+    detect_flock_context,
+    full_cmdline,
+    resolve_provenance,
+)
 
 
 def _same_bits(a, b) -> bool:
@@ -97,12 +108,12 @@ def _fp32_linear_ref(x, w, bias=None, residual=None, activation=None):
         torch.backends.cuda.matmul.allow_tf32 = prev
 
 
-def _make_routing(M, E, topk, routing="uniform", skew_s=None, bucket=None, live=None, ep_size=1):
+def _make_routing(M, E, topk, routing="uniform", skew_s=None, bucket=None, live=None, ep_size=1, seed=None):
     import torch
 
     if routing == "padded":
         B, L = int(bucket), int(live)
-        ids_live, w_live = _make_routing(L, E, topk, routing="uniform")
+        ids_live, w_live = _make_routing(L, E, topk, routing="uniform", seed=seed)
         ids = torch.full((B, topk), -1, dtype=torch.int32, device="cuda")
         ws = torch.zeros((B, topk), dtype=torch.float32, device="cuda")
         ids[:L] = ids_live
@@ -110,12 +121,12 @@ def _make_routing(M, E, topk, routing="uniform", skew_s=None, bucket=None, live=
         return ids, ws
     if routing == "ep":
         E_global = E * ep_size
-        ids, ws = _make_routing(M, E_global, topk, routing="uniform")
+        ids, ws = _make_routing(M, E_global, topk, routing="uniform", seed=seed)
         mask = ids >= E
         ids = ids.masked_fill(mask, -1)
         ws = ws.masked_fill(mask, 0.0)
         return ids, ws
-    g = torch.Generator(device="cuda").manual_seed(M * 7919 + 3)
+    g = torch.Generator(device="cuda").manual_seed(int(seed) if seed is not None else (M * 7919 + 3))
     if routing == "skew":
         perm = torch.randperm(E, generator=g, device="cuda")
         ranks = torch.arange(E, dtype=torch.float64, device="cuda")
@@ -705,11 +716,288 @@ def _run_all_ops(dump_dir: str) -> list[dict]:
             record("attention", "mxfp8_paged_prefill", tag, out_pp, ref_pp,
                    tol_cos_030=0.998, tol_rel_l2_030=0.06)
 
+    # =========================================================================
+    # 7. Composite Chains (true end-to-end multi-layer parity for Row 7)
+    #    7a. Audio Tower 32L (fso_today, fso_epi, and sm100/120 fso_best_fsoquant at M=78, 533)
+    #    7b. Qwen3.5-35B-A3B 40L multi-layer operator chain (M=1, 256, padded_256_1)
+    # =========================================================================
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 7a. Audio Tower 32-layer composite chain
+    n_tower_layers = 32
+    torch.manual_seed(32 * 1280 + 77)
+
+    def _prep_tower_proj(n: int, k: int, has_bias: bool):
+        w = (torch.randn(n, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)).contiguous()
+        dw = fso.dense.prepare_weight(w, format=fmt)
+        b = (torch.randn(n, dtype=torch.bfloat16, device=device) * 0.1).contiguous() if has_bias else None
+        return w, dw, b
+
+    tower_layers = []
+    for _ in range(n_tower_layers):
+        tower_layers.append({
+            "q": _prep_tower_proj(1280, 1280, True),
+            "k": _prep_tower_proj(1280, 1280, True),
+            "v": _prep_tower_proj(1280, 1280, True),
+            "out_proj": _prep_tower_proj(1280, 1280, True),
+            "fc1": _prep_tower_proj(5120, 1280, True),
+            "fc2": _prep_tower_proj(1280, 5120, True),
+        })
+    tower_head = {
+        "conv_out": _prep_tower_proj(1280, 7680, False),
+        "proj1": _prep_tower_proj(1280, 1280, True),
+        "proj2": _prep_tower_proj(2048, 1280, True),
+    }
+
+    tower_modes = ["fso_today", "fso_epi"]
+    if sm_major in (10, 12):
+        tower_modes.append("fso_best_fsoquant")
+
+    for M_t in (78, 533):
+        torch.manual_seed(M_t * 1009 + 1280 * 17 + 32)
+        x_1280 = torch.randn(M_t, 1280, dtype=torch.bfloat16, device=device) * 0.5
+        x_conv = torch.randn(M_t, 7680, dtype=torch.bfloat16, device=device) * 0.5
+        res_1280 = torch.randn(M_t, 1280, dtype=torch.bfloat16, device=device) * 0.5
+
+        # Exact FP32 reference across all 32 layers + head
+        h_ref = x_1280.float()
+        qkv_ref = torch.zeros(M_t, 1280, dtype=torch.float32, device=device)
+        for ly in tower_layers:
+            yq = _fp32_linear_ref(h_ref, ly["q"][0], bias=ly["q"][2])
+            yk = _fp32_linear_ref(h_ref, ly["k"][0], bias=ly["k"][2])
+            yv = _fp32_linear_ref(h_ref, ly["v"][0], bias=ly["v"][2])
+            qkv_ref = qkv_ref + (yq + yk + yv) / (3.0 * n_tower_layers)
+            h_ref = _fp32_linear_ref(h_ref, ly["out_proj"][0], bias=ly["out_proj"][2], residual=res_1280)
+            fc1_r = _fp32_linear_ref(h_ref, ly["fc1"][0], bias=ly["fc1"][2], activation="gelu_erf")
+            h_ref = _fp32_linear_ref(fc1_r, ly["fc2"][0], bias=ly["fc2"][2], residual=res_1280)
+        c_r = _fp32_linear_ref(x_conv, tower_head["conv_out"][0])
+        p1_r = _fp32_linear_ref(c_r, tower_head["proj1"][0], bias=tower_head["proj1"][2], activation="gelu_erf")
+        head_r = _fp32_linear_ref(p1_r, tower_head["proj2"][0], bias=tower_head["proj2"][2])
+        tower_ref = torch.cat([h_ref, qkv_ref, head_r], dim=-1)
+
+        for mode_t in tower_modes:
+            h = x_1280
+            qkv_acc = torch.zeros(M_t, 1280, dtype=torch.float32, device=device)
+            if mode_t == "fso_today":
+                for ly in tower_layers:
+                    yq = fso.dense.linear(h, ly["q"][1]) + ly["q"][2]
+                    yk = fso.dense.linear(h, ly["k"][1]) + ly["k"][2]
+                    yv = fso.dense.linear(h, ly["v"][1]) + ly["v"][2]
+                    qkv_acc = qkv_acc + (yq.float() + yk.float() + yv.float()) / (3.0 * n_tower_layers)
+                    h = (fso.dense.linear(h, ly["out_proj"][1]) + ly["out_proj"][2]) + res_1280
+                    fc1_y = F.gelu(fso.dense.linear(h, ly["fc1"][1]) + ly["fc1"][2], approximate="none")
+                    h = (fso.dense.linear(fc1_y, ly["fc2"][1]) + ly["fc2"][2]) + res_1280
+                c_y = fso.dense.linear(x_conv, tower_head["conv_out"][1])
+                p1_y = F.gelu(fso.dense.linear(c_y, tower_head["proj1"][1]) + tower_head["proj1"][2], approximate="none")
+                head_y = fso.dense.linear(p1_y, tower_head["proj2"][1]) + tower_head["proj2"][2]
+            elif mode_t == "fso_epi":
+                for ly in tower_layers:
+                    yq = fso.dense.linear(h, ly["q"][1], bias=ly["q"][2])
+                    yk = fso.dense.linear(h, ly["k"][1], bias=ly["k"][2])
+                    yv = fso.dense.linear(h, ly["v"][1], bias=ly["v"][2])
+                    qkv_acc = qkv_acc + (yq.float() + yk.float() + yv.float()) / (3.0 * n_tower_layers)
+                    h = fso.dense.linear(h, ly["out_proj"][1], bias=ly["out_proj"][2], residual=res_1280)
+                    fc1_y = fso.dense.linear(h, ly["fc1"][1], bias=ly["fc1"][2], activation="gelu_erf")
+                    h = fso.dense.linear(fc1_y, ly["fc2"][1], bias=ly["fc2"][2], residual=res_1280)
+                c_y = fso.dense.linear(x_conv, tower_head["conv_out"][1])
+                p1_y = fso.dense.linear(c_y, tower_head["proj1"][1], bias=tower_head["proj1"][2], activation="gelu_erf")
+                head_y = fso.dense.linear(p1_y, tower_head["proj2"][1], bias=tower_head["proj2"][2])
+            else:  # fso_best_fsoquant (sm_100 / sm_120)
+                for ly in tower_layers:
+                    xq, sx = fso.dense.quantize_activation(h)
+                    yq = fso.dense.linear(xq, ly["q"][1], x_scale=sx, bias=ly["q"][2])
+                    yk = fso.dense.linear(xq, ly["k"][1], x_scale=sx, bias=ly["k"][2])
+                    yv = fso.dense.linear(xq, ly["v"][1], x_scale=sx, bias=ly["v"][2])
+                    qkv_acc = qkv_acc + (yq.float() + yk.float() + yv.float()) / (3.0 * n_tower_layers)
+                    h = fso.dense.linear(h, ly["out_proj"][1], bias=ly["out_proj"][2], residual=res_1280)
+                    xq_f, sx_f = fso.dense.quantize_activation(h)
+                    hq_f, sh_f = fso.dense.linear_quantized(
+                        xq_f, ly["fc1"][1], x_scale=sx_f, bias=ly["fc1"][2], activation="gelu_erf"
+                    )
+                    h = fso.dense.linear(hq_f, ly["fc2"][1], x_scale=sh_f, bias=ly["fc2"][2], residual=res_1280)
+                c_y = fso.dense.linear(x_conv, tower_head["conv_out"][1])
+                xq_p, sx_p = fso.dense.quantize_activation(c_y)
+                hq_p, sh_p = fso.dense.linear_quantized(
+                    xq_p, tower_head["proj1"][1], x_scale=sx_p, bias=tower_head["proj1"][2], activation="gelu_erf"
+                )
+                head_y = fso.dense.linear(hq_p, tower_head["proj2"][1], x_scale=sh_p, bias=tower_head["proj2"][2])
+
+            tower_out = torch.cat([h.float(), qkv_acc, head_y.float()], dim=-1)
+            record(
+                "composite_chains",
+                f"audio_tower_32l_{mode_t}",
+                f"M{M_t}",
+                tower_out,
+                tower_ref,
+                tol_cos_030=0.998,
+                tol_rel_l2_030=0.06,
+            )
+
+    del tower_layers, tower_head
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 7b. Qwen3.5-35B-A3B 40-layer operator chain (10 Full-Attn + 30 GDN + 40 Routed & Shared MoE)
+    n_q35_layers = 40
+    H_q35, I_q35, I_sh35, E_q35, topk_q35 = 2048, 512, 512, 256, 8
+    R_moe_q35 = 2
+    torch.manual_seed(40 * 2048 + 3535)
+
+    def _prep_q35_dense(n: int, k: int):
+        w = (torch.randn(n, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)).contiguous()
+        dw = fso.dense.prepare_weight(w, format=fmt)
+        return w, dw
+
+    q35_attn = [(_prep_q35_dense(9216, H_q35), _prep_q35_dense(H_q35, 4096)) for _ in range(10)]
+    q35_gdn = [(_prep_q35_dense(12288, H_q35), _prep_q35_dense(H_q35, 4096)) for _ in range(30)]
+
+    q35_shared = []
+    for _ in range(n_q35_layers):
+        w13s = (torch.randn(2 * I_sh35, H_q35, dtype=torch.bfloat16, device=device) / (H_q35 ** 0.5)).contiguous()
+        w2s = (torch.randn(H_q35, I_sh35, dtype=torch.bfloat16, device=device) / (I_sh35 ** 0.5)).contiguous()
+        if sm_major == 9:
+            w13sq, s13s = fso.compat.quantize_128x128_fp8(w13s)
+            w2sq, s2s = fso.compat.quantize_128x128_fp8(w2s)
+        else:
+            w13sq, s13s = fso.compat.quantize_1x32_fp8(w13s)
+            w2sq, s2s = fso.compat.quantize_1x32_fp8(w2s)
+        q35_shared.append((w13s, w2s, w13sq, s13s, w2sq, s2s))
+
+    q35_moe_ring = []
+    for r_i in range(R_moe_q35):
+        torch.manual_seed(42 + E_q35 + r_i * 101)
+        w13m = (torch.randn(E_q35, 2 * I_q35, H_q35, dtype=torch.bfloat16, device=device) / (H_q35 ** 0.5)).contiguous()
+        w2m = (torch.randn(E_q35, H_q35, I_q35, dtype=torch.bfloat16, device=device) / (I_q35 ** 0.5)).contiguous()
+        if sm_major == 9:
+            w13q, sw13q = fso.compat.quantize_moe_weights_1x128_fp8_sm90(w13m)
+            w2q, sw2q = fso.compat.quantize_moe_weights_1x128_fp8_sm90(w2m)
+            q35_moe_ring.append((w13m, w2m, (w13q, sw13q, w2q, sw2q)))
+        else:
+            q35_moe_ring.append((w13m, w2m, fso.moe.prepare_experts(w13m, w2m, format="mxfp8")))
+
+    def _run_q35_routed(h_in, exp_obj, ids_in, ws_in):
+        if sm_major == 9:
+            w13q, sw13q, w2q, sw2q = exp_obj
+            return fso.compat.moe_layer_fp8_sm90(h_in, w13q, sw13q, w2q, sw2q, ids_in, ws_in)
+        return fso.moe.layer(h_in, exp_obj, ids_in, ws_in)
+
+    def _run_q35_shared(h_in, sh):
+        _, _, w13sq, s13s, w2sq, s2s = sh
+        if sm_major == 9:
+            xq, sx = fso.compat.quantize_1x128_fp8(h_in, use_ue8m0=False)
+            gu = fso.compat.linear_fp8(xq, w13sq, sx, s13s)
+            g_, u_ = gu.chunk(2, dim=-1)
+            hq, sh_s = fso.compat.quantize_1x128_fp8(F.silu(g_) * u_, use_ue8m0=False)
+            return fso.compat.linear_fp8(hq, w2sq, sh_s, s2s)
+        xq, sx = fso.compat.quantize_1x32_fp8(h_in)
+        gu = fso.compat.linear_mxfp8(xq, w13sq, sx, s13s)
+        hq, sh_s = fso.compat.silu_chunk_mul_quantize_1x32_fp8(gu)
+        return fso.compat.linear_mxfp8(hq, w2sq, sh_s, s2s)
+
+    def _fold_qkv(y_qkv_f):
+        # [M, 9216] -> fold all 9216 cols into [M, 2048]
+        return y_qkv_f[:, :8192].reshape(-1, 4, H_q35).mean(dim=1) + F.pad(y_qkv_f[:, 8192:], (0, H_q35 - 1024))
+
+    for cid, M_q, routing_q, live_q in [
+        ("M1", 1, "uniform", None),
+        ("M256", 256, "uniform", None),
+        ("padded_256_1", 256, "padded", 1),
+    ]:
+        torch.manual_seed(M_q * 1009 + 3535)
+        x_h = torch.randn(M_q, H_q35, dtype=torch.bfloat16, device=device) * 0.1
+        x_wo = torch.randn(M_q, 4096, dtype=torch.bfloat16, device=device) * 0.1
+        x_gdn_out = torch.randn(M_q, 4096, dtype=torch.bfloat16, device=device) * 0.1
+        layer_routings = [
+            _make_routing(
+                M_q, E_q35, topk_q35,
+                routing=routing_q,
+                bucket=M_q if routing_q == "padded" else None,
+                live=live_q,
+                seed=M_q * 7919 + 3 + l_i * 997,
+            )
+            for l_i in range(n_q35_layers)
+        ]
+
+        h_fso = x_h
+        h_ref = x_h.float()
+        acc_fso = torch.zeros(M_q, H_q35, dtype=torch.float32, device=device)
+        acc_ref = torch.zeros(M_q, H_q35, dtype=torch.float32, device=device)
+        pad_abs_sum = (
+            torch.zeros(M_q - int(live_q), H_q35, dtype=torch.float32, device=device)
+            if routing_q == "padded"
+            else None
+        )
+
+        attn_i = 0
+        gdn_i = 0
+        for l_i in range(n_q35_layers):
+            if l_i % 4 == 3:
+                (w_qkv, dw_qkv), (w_o, dw_o) = q35_attn[attn_i]
+                attn_i += 1
+                y_qkv = fso.dense.linear(h_fso, dw_qkv)
+                y_o = fso.dense.linear(x_wo, dw_o)
+                dense_fso = _fold_qkv(y_qkv.float()) + y_o.float()
+
+                r_qkv = _fp32_linear_ref(h_ref, w_qkv)
+                r_o = _fp32_linear_ref(x_wo, w_o)
+                dense_ref = _fold_qkv(r_qkv) + r_o
+            else:
+                (w_in, dw_in), (w_out, dw_out) = q35_gdn[gdn_i]
+                gdn_i += 1
+                y_in = fso.dense.linear(h_fso, dw_in)
+                y_out = fso.dense.linear(x_gdn_out, dw_out)
+                dense_fso = y_in.float().reshape(M_q, 6, H_q35).mean(dim=1) + y_out.float()
+
+                r_in = _fp32_linear_ref(h_ref, w_in)
+                r_out = _fp32_linear_ref(x_gdn_out, w_out)
+                dense_ref = r_in.reshape(M_q, 6, H_q35).mean(dim=1) + r_out
+
+            ids_l, ws_l = layer_routings[l_i]
+            w13m, w2m, exp_obj = q35_moe_ring[l_i % R_moe_q35]
+            sh_l = q35_shared[l_i]
+
+            y_r = _run_q35_routed(h_fso, exp_obj, ids_l, ws_l)
+            y_s = _run_q35_shared(h_fso, sh_l)
+            if pad_abs_sum is not None:
+                pad_abs_sum = pad_abs_sum + y_r[int(live_q):].float().abs()
+
+            r_r = _moe_fp32_ref(h_ref, w13m, w2m, ids_l, ws_l)
+            gu_sr = _fp32_linear_ref(h_ref, sh_l[0])
+            r_s = _fp32_linear_ref(F.silu(gu_sr[:, :I_sh35]) * gu_sr[:, I_sh35:], sh_l[1])
+
+            layer_fso = 0.25 * dense_fso + y_r.float() + y_s.float()
+            layer_ref = 0.25 * dense_ref + r_r + r_s
+            acc_fso = acc_fso + layer_fso / n_q35_layers
+            acc_ref = acc_ref + layer_ref / n_q35_layers
+            h_fso = (x_h.float() + 0.1 * layer_fso).to(torch.bfloat16)
+            h_ref = x_h.float() + 0.1 * layer_ref
+
+        extras_q35 = {"routed_pad_rows": pad_abs_sum} if pad_abs_sum is not None else None
+        record(
+            "composite_chains",
+            "qwen35_35a3_40l",
+            cid,
+            acc_fso,
+            acc_ref,
+            extra_tensors=extras_q35,
+            tol_cos_030=0.998,
+            tol_rel_l2_030=0.06,
+        )
+
+    del q35_attn, q35_gdn, q35_shared, q35_moe_ring
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    fso_file = os.path.dirname(os.path.abspath(fso.__file__))
     meta = {
         "device": torch.cuda.get_device_name(0),
         "sm": sm,
+        "torch_version": str(torch.__version__),
         "fso_version": getattr(fso, "__version__", None),
-        "fso_file": os.path.dirname(os.path.abspath(fso.__file__)),
+        "fso_file": fso_file,
+        "build_info": collect_fso_build_info(fso),
+        "provenance": resolve_provenance(fso_file),
     }
     with open(os.path.join(dump_dir, "manifest.json"), "w") as f:
         json.dump({"meta": meta, "records": records}, f, indent=2, allow_nan=False)
@@ -950,6 +1238,19 @@ def main():
                 sys.exit(1)
 
         report = _compare_dumps(d030, dv2)
+
+    sm = int(report["meta_v2"].get("sm") or 0)
+    machine = "h200" if sm == 90 else ("b300" if sm >= 100 and sm < 120 else ("5090" if sm >= 120 else None))
+    report["timestamp_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    report["hostname"] = socket.gethostname()
+    report["cmdline"] = full_cmdline()
+    report["lock"] = detect_flock_context(machine)
+    report["fso_030_path"] = os.path.abspath(args.fso_030_path)
+    report["fso_v2_path"] = os.path.abspath(args.fso_v2_path)
+    report["provenance"] = {
+        "030": report["meta_030"].get("provenance") or resolve_provenance(args.fso_030_path),
+        "v2": report["meta_v2"].get("provenance") or resolve_provenance(args.fso_v2_path),
+    }
 
     print(f"\n=== Parity Summary on {report['meta_v2']['device']} (sm_{report['meta_v2']['sm']}) ===")
     print(f"0.3.0: {report['meta_030']['fso_version']} ({report['meta_030']['fso_file']})")

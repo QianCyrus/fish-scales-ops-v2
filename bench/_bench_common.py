@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import shlex
 import statistics
 import subprocess
 import sys
@@ -24,7 +25,7 @@ REPO_ROOT = os.path.dirname(BENCH_DIR)
 MIB = 1024 * 1024
 
 _SOURCE_EXTS = (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp", ".cc", ".c")
-_EXCLUDE_DIRS = {"__pycache__", "_nvrtc", "build", ".git", ".pytest_cache", "dist", "egg-info"}
+_EXCLUDE_DIRS = {"__pycache__", "_nvrtc", "build", "_lib", ".git", ".pytest_cache", "dist", "egg-info"}
 _EXCLUDE_EXTS = (".so", ".o", ".a", ".cubin", ".ptx", ".fatbin", ".pyc", ".pyo")
 
 
@@ -51,17 +52,18 @@ def _import_tests_bench():
 # ---------------------------------------------------------------------------
 # Pure-CPU provenance helpers (safe in parent process, zero torch/CUDA)
 # ---------------------------------------------------------------------------
-def _find_git_root(start_dir: str, max_up: int = 4) -> str | None:
-    cur = os.path.abspath(start_dir)
-    if os.path.isfile(cur):
-        cur = os.path.dirname(cur)
-    for _ in range(max_up + 1):
-        if os.path.exists(os.path.join(cur, ".git")):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
+def _find_git_root(start_dir: str, max_up: int = 16) -> str | None:
+    for base in (os.path.abspath(start_dir), os.path.realpath(start_dir)):
+        cur = base
+        if os.path.isfile(cur):
+            cur = os.path.dirname(cur)
+        for _ in range(max_up + 1):
+            if os.path.exists(os.path.join(cur, ".git")):
+                return cur
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
     return None
 
 
@@ -125,7 +127,7 @@ def compute_source_tree_sha256(fso_path: str) -> tuple[str | None, int, list[str
                 if d not in _EXCLUDE_DIRS and not d.endswith(".egg-info")
             )
             for fn in sorted(filenames):
-                if fn.endswith(_EXCLUDE_EXTS):
+                if fn.endswith(_EXCLUDE_EXTS) or ".so." in fn:
                     continue
                 if not fn.endswith(_SOURCE_EXTS):
                     continue
@@ -262,17 +264,20 @@ def detect_flock_context(machine: str | None = None) -> dict[str, Any]:
     """Detect GPU lock wrapper / flock context from env and ancestor /proc cmdlines."""
     lock_env = (
         os.environ.get("FSO_LOCK_WRAPPER")
+        or os.environ.get("GPULOCK_HELD")
         or os.environ.get("FSO_FLOCK_FILE")
         or os.environ.get("GPU_LOCK_FILE")
         or os.environ.get("FLOCK_LOCKFILE")
     )
     flock_used = bool(lock_env)
-    detected_wrapper = os.environ.get("FSO_LOCK_WRAPPER")
+    detected_wrapper = os.environ.get("FSO_LOCK_WRAPPER") or (
+        f"GPULOCK_HELD={os.environ['GPULOCK_HELD']}" if os.environ.get("GPULOCK_HELD") else None
+    )
     parent_cmd = None
     ancestors: list[str] = []
 
     pid = os.getppid()
-    for depth in range(6):
+    for depth in range(16):
         if pid is None or pid <= 1:
             break
         cmd, next_ppid = _read_proc_cmdline_and_ppid(pid)
@@ -300,6 +305,132 @@ def detect_flock_context(machine: str | None = None) -> dict[str, Any]:
         "expected_lock_wrapper": expected_wrappers.get(machine) if machine else None,
         "lock_file_env": lock_env,
         "parent_cmdline": parent_cmd,
+    }
+
+
+def full_cmdline() -> str:
+    """Return shell-quoted full command line of the current process."""
+    return " ".join(shlex.quote(a) for a in sys.argv)
+
+
+# ---------------------------------------------------------------------------
+# Static GPU specs, Student-t CI95, Roofline & Pointwise Verdict (pure Python)
+# ---------------------------------------------------------------------------
+GPU_SPECS_STATIC: dict[str, dict[str, Any]] = {
+    "h200": {
+        "arch": "sm_90a",
+        "name": "NVIDIA H200 SXM",
+        "sm_major": 9,
+        "sm_minor": 0,
+        "sm_count": 132,
+        "boost_clk_mhz": 1980.0,
+        "peak_fp8_tflops": 1979.0,
+        "peak_bf16_tflops": 989.0,
+        "peak_dram_gbps": 4800.0,
+        "l2_bytes": 50 * MIB,
+    },
+    "b300": {
+        "arch": "sm_103a",
+        "name": "NVIDIA B300 SXM6",
+        "sm_major": 10,
+        "sm_minor": 3,
+        "sm_count": 148,
+        "boost_clk_mhz": 2032.0,
+        "peak_fp8_tflops": 4927.3,
+        "peak_bf16_tflops": 2463.65,
+        "peak_dram_gbps": 8000.0,
+        "l2_bytes": int(126.5 * MIB),
+    },
+    "b200": {
+        "arch": "sm_100a",
+        "name": "NVIDIA B200 SXM",
+        "sm_major": 10,
+        "sm_minor": 0,
+        "sm_count": 148,
+        "boost_clk_mhz": 1837.0,
+        "peak_fp8_tflops": 4454.5,
+        "peak_bf16_tflops": 2227.2,
+        "peak_dram_gbps": 8000.0,
+        "l2_bytes": 126 * MIB,
+    },
+    "5090": {
+        "arch": "sm_120a",
+        "name": "NVIDIA GeForce RTX 5090",
+        "sm_major": 12,
+        "sm_minor": 0,
+        "sm_count": 170,
+        "boost_clk_mhz": 2407.0,
+        "peak_fp8_tflops": 838.0,
+        "peak_bf16_tflops": 209.5,
+        "peak_dram_gbps": 1792.0,
+        "l2_bytes": 96 * MIB,
+    },
+}
+
+_T_CRIT_95: dict[int, float] = {
+    1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+    6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+    11: 2.2010, 12: 2.1788, 13: 2.1604, 14: 2.1448, 15: 2.1314,
+    16: 2.1199, 17: 2.1098, 18: 2.1009, 19: 2.0930, 20: 2.0860,
+    25: 2.0595, 30: 2.0423,
+}
+
+
+def get_static_gpu_spec(key: str | int) -> dict[str, Any]:
+    """Return static datasheet GPU spec without importing torch."""
+    s = str(key).lower().strip()
+    if s in ("h200", "sm90", "sm_90", "sm_90a", "90"):
+        return dict(GPU_SPECS_STATIC["h200"])
+    if s in ("b300", "sm103", "sm_103", "sm_103a", "103", "sm100", "sm_100", "100"):
+        return dict(GPU_SPECS_STATIC["b300"])
+    if s in ("b200", "sm_100a"):
+        return dict(GPU_SPECS_STATIC["b200"])
+    if s in ("5090", "rtx5090", "sm120", "sm_120", "sm_120a", "120"):
+        return dict(GPU_SPECS_STATIC["5090"])
+    return dict(GPU_SPECS_STATIC["5090"])
+
+
+def compute_ci95(samples: list[float]) -> dict[str, Any]:
+    """Compute median, mean, sample std, and two-tailed 95% Student-t CI."""
+    vals = [float(x) for x in samples if isinstance(x, (int, float)) and math.isfinite(x)]
+    n = len(vals)
+    if n == 0:
+        return {"n": 0, "median": None, "mean": None, "std": None, "ci95_lo": None, "ci95_hi": None, "ci95_half": None, "min": None, "max": None}
+    med = float(statistics.median(vals))
+    mean = float(statistics.fmean(vals))
+    if n == 1:
+        return {
+            "n": 1,
+            "median": round(med, 4),
+            "mean": round(mean, 4),
+            "std": 0.0,
+            "ci95_lo": round(med, 4),
+            "ci95_hi": round(med, 4),
+            "ci95_half": 0.0,
+            "min": round(vals[0], 4),
+            "max": round(vals[0], 4),
+        }
+    std = float(statistics.stdev(vals))
+    df = n - 1
+    if df in _T_CRIT_95:
+        t_crit = _T_CRIT_95[df]
+    elif df < 25:
+        t_crit = _T_CRIT_95[20]
+    elif df < 30:
+        t_crit = _T_CRIT_95[25]
+    else:
+        t_crit = 1.96
+    half = t_crit * std / math.sqrt(n)
+    return {
+        "n": n,
+        "median": round(med, 4),
+        "mean": round(mean, 4),
+        "std": round(std, 4),
+        "ci95_lo": round(mean - half, 4),
+        "ci95_hi": round(mean + half, 4),
+        "ci95_half": round(half, 4),
+        "min": round(min(vals), 4),
+        "max": round(max(vals), 4),
     }
 
 
@@ -347,6 +478,282 @@ def check_cold_l2_metrics(
         "sanity_alarm": alarm,
         "sanity_reason": "; ".join(reasons) if reasons else None,
     }
+
+
+def evaluate_roofline(
+    us: float | None,
+    *,
+    flops: float = 0.0,
+    io_bytes: float = 0.0,
+    peak_tflops: float | None = None,
+    boost_clk_mhz: float | None = None,
+    live_sm_mhz: float | None = None,
+    copy_floor_gbps: float | None = None,
+    peak_dram_gbps: float | None = None,
+    empty_graph_floor_us: float | None = None,
+    cold_bytes: int = 0,
+    l2_bytes: int = 0,
+    ref_best_us: float | None = None,
+    regime_override: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate hardware roofline and acceptance metrics per V2_POINTWISE_CONTRACT.md.
+
+    CRITICAL INVARIANTS:
+      - NEVER uses ``mfu_live_pct`` or ``live_sm_mhz`` for acceptance.
+      - Compute-bound acceptance uses nominal datasheet ``mfu_boost_pct >= 75%``
+        OR same-session ``cuBLASLt`` / ``DeepGEMM`` ``ref_best_pct >= 95%``.
+      - ``mfu_live_pct`` and ``live_sm_mhz`` are emitted strictly as diagnostic telemetry.
+      - Memory-bound acceptance uses ``mbu_copy_floor_pct >= 85%`` AND strictly ``<= 100%``
+        (``mbu_copy_floor_pct = None`` if ``l2_hot``; ``sanity_alarm = True`` if ``> 100%``).
+      - Launch-bound small-M acceptance uses ``us <= empty_graph_floor_us + 1.0``.
+    """
+    valid_us = isinstance(us, (int, float)) and math.isfinite(us) and us > 0.0
+    gbps = (float(io_bytes) / (float(us) * 1e3)) if (valid_us and io_bytes > 0) else None
+    tflops = (float(flops) / (float(us) * 1e6)) if (valid_us and flops > 0) else None
+
+    sanity = check_cold_l2_metrics(gbps, int(cold_bytes), int(l2_bytes), copy_floor_gbps, peak_dram_gbps)
+
+    # Nominal datasheet peak MFU (used for compute-bound acceptance)
+    mfu_boost_pct = (
+        round(100.0 * tflops / float(peak_tflops), 2)
+        if (tflops is not None and peak_tflops and peak_tflops > 0)
+        else None
+    )
+    # Same-session cuBLASLt / DeepGEMM reference attainment (used for compute-bound acceptance)
+    ref_best_pct = (
+        round(100.0 * float(ref_best_us) / float(us), 2)
+        if (valid_us and ref_best_us is not None and ref_best_us > 0)
+        else None
+    )
+    # Diagnostic ONLY: live-clock MFU (NEVER used for acceptance!)
+    mfu_live_pct = None
+    if (
+        tflops is not None
+        and peak_tflops
+        and peak_tflops > 0
+        and live_sm_mhz
+        and live_sm_mhz > 0
+        and boost_clk_mhz
+        and boost_clk_mhz > 0
+    ):
+        live_peak_tf = float(peak_tflops) * (float(live_sm_mhz) / float(boost_clk_mhz))
+        if live_peak_tf > 0:
+            mfu_live_pct = round(100.0 * tflops / live_peak_tf, 2)
+
+    # Theoretical physical floors (strictly nominal peak & copy floor, never live clock)
+    eff_bw_floor = (
+        float(copy_floor_gbps)
+        if (copy_floor_gbps and copy_floor_gbps > 0)
+        else (float(peak_dram_gbps) if (peak_dram_gbps and peak_dram_gbps > 0) else 0.0)
+    )
+    mem_floor_us = (float(io_bytes) / (eff_bw_floor * 1e3)) if (io_bytes > 0 and eff_bw_floor > 0) else 0.0
+    cmp_floor_us = (float(flops) / (float(peak_tflops) * 1e6)) if (flops > 0 and peak_tflops and peak_tflops > 0) else 0.0
+    launch_floor_us = (
+        float(empty_graph_floor_us)
+        if (empty_graph_floor_us is not None and empty_graph_floor_us > 0)
+        else 0.0
+    )
+    launch_budget_us = (launch_floor_us + 1.0) if (empty_graph_floor_us is not None and empty_graph_floor_us > 0) else None
+
+    if regime_override in ("memory", "compute", "launch"):
+        regime = regime_override
+    else:
+        if launch_floor_us > 0.0 and max(mem_floor_us, cmp_floor_us) <= launch_floor_us:
+            regime = "launch"
+        elif cmp_floor_us > mem_floor_us and cmp_floor_us > 0.0:
+            regime = "compute"
+        elif mem_floor_us > 0.0:
+            regime = "memory"
+        elif launch_floor_us > 0.0:
+            regime = "launch"
+        else:
+            regime = "compute" if flops > 0 else "memory"
+
+    theoretical_floor_us = max(mem_floor_us, cmp_floor_us, launch_floor_us)
+
+    acceptance_roofline_pct: float | None = None
+    acceptance_roofline_metric: str = ""
+    roofline_pass: bool | None = None
+
+    if regime == "memory":
+        acceptance_roofline_metric = "mbu_copy_floor_pct"
+        if sanity["l2_hot"] or sanity["sanity_alarm"]:
+            acceptance_roofline_pct = None
+            roofline_pass = False
+        elif sanity["mbu_copy_floor_pct"] is not None:
+            acceptance_roofline_pct = sanity["mbu_copy_floor_pct"]
+            roofline_pass = 85.0 <= float(acceptance_roofline_pct) <= 100.0
+        elif sanity["mbu_spec_pct"] is not None:
+            # Offline fallback when same-session copy_floor_gbps was not recorded in legacy JSONL
+            acceptance_roofline_metric = "mbu_spec_pct_fallback"
+            acceptance_roofline_pct = sanity["mbu_spec_pct"]
+            roofline_pass = 85.0 <= float(acceptance_roofline_pct) <= 100.0
+    elif regime == "compute":
+        mfu_ok = mfu_boost_pct is not None and mfu_boost_pct >= 75.0
+        ref_ok = ref_best_pct is not None and ref_best_pct >= 95.0
+        if ref_best_pct is not None and (mfu_boost_pct is None or ref_best_pct >= mfu_boost_pct):
+            acceptance_roofline_pct = ref_best_pct
+            acceptance_roofline_metric = "ref_best_pct"
+        else:
+            acceptance_roofline_pct = mfu_boost_pct
+            acceptance_roofline_metric = "mfu_boost_pct"
+        if mfu_boost_pct is not None or ref_best_pct is not None:
+            roofline_pass = bool(mfu_ok or ref_ok)
+    else:  # launch
+        acceptance_roofline_metric = "launch_budget_pct"
+        if valid_us and launch_budget_us is not None:
+            acceptance_roofline_pct = round(100.0 * launch_budget_us / float(us), 2)
+            roofline_pass = float(us) <= launch_budget_us
+
+    return {
+        "regime": regime,
+        "gbps": round(gbps, 2) if gbps is not None else None,
+        "tflops": round(tflops, 2) if tflops is not None else None,
+        "mem_floor_us": round(mem_floor_us, 4),
+        "cmp_floor_us": round(cmp_floor_us, 4),
+        "empty_graph_floor_us": round(launch_floor_us, 4) if launch_floor_us > 0 else None,
+        "theoretical_floor_us": round(theoretical_floor_us, 4) if theoretical_floor_us > 0 else None,
+        "mfu_boost_pct": mfu_boost_pct,
+        "ref_best_us": round(float(ref_best_us), 4) if (ref_best_us is not None and ref_best_us > 0) else None,
+        "ref_best_pct": ref_best_pct,
+        "mfu_live_pct": mfu_live_pct,
+        "live_sm_mhz": live_sm_mhz,
+        "acceptance_roofline_pct": acceptance_roofline_pct,
+        "acceptance_roofline_metric": acceptance_roofline_metric,
+        "roofline_pass": roofline_pass,
+        **sanity,
+    }
+
+
+def evaluate_pointwise_verdict(
+    t030_us: float | None,
+    tv2_us: float | None,
+    *,
+    t030_ci95: tuple[float, float] | None = None,
+    tv2_ci95: tuple[float, float] | None = None,
+    acceptance_roofline_pct: float | None = None,
+    regime: str = "memory",
+    l2_hot: bool = False,
+    physical_sanity_ok: bool = True,
+    sanity_alarm: bool = False,
+) -> dict[str, Any]:
+    """Strict pointwise verdict per V2_POINTWISE_CONTRACT.md.
+
+    Rules:
+      1. Any memory-bound row with ``l2_hot`` or ``sanity_alarm`` (>100% copy floor)
+         is physically invalid -> ``FAIL`` (``invalid_measurement=True``).
+      2. ``T(V2) <= T(0.3.0)`` -> ``PASS``.
+      3. ``T(V2) > T(0.3.0)`` within ``+2%`` WITH overlapping 95% CIs counts as ``TIE``
+         ONLY IF ``acceptance_roofline_pct >= 90%``; otherwise ``FAIL``.
+    """
+    if (
+        not isinstance(t030_us, (int, float))
+        or not isinstance(tv2_us, (int, float))
+        or not math.isfinite(t030_us)
+        or not math.isfinite(tv2_us)
+        or t030_us <= 0.0
+        or tv2_us <= 0.0
+    ):
+        return {
+            "speedup": None,
+            "delta_pct": None,
+            "ci_overlap": False,
+            "invalid_measurement": False,
+            "verdict": "ERROR",
+            "verdict_reason": "missing_or_invalid_timing",
+        }
+
+    speedup = float(t030_us) / float(tv2_us)
+    delta_pct = 100.0 * (float(tv2_us) - float(t030_us)) / float(t030_us)
+    ci_overlap = False
+    if (
+        t030_ci95 is not None
+        and tv2_ci95 is not None
+        and t030_ci95[0] is not None
+        and t030_ci95[1] is not None
+        and tv2_ci95[0] is not None
+        and tv2_ci95[1] is not None
+    ):
+        ci_overlap = (float(tv2_ci95[0]) <= float(t030_ci95[1])) and (float(t030_ci95[0]) <= float(tv2_ci95[1]))
+
+    if sanity_alarm or (regime == "memory" and (l2_hot or not physical_sanity_ok)):
+        return {
+            "speedup": round(speedup, 4),
+            "delta_pct": round(delta_pct, 2),
+            "ci_overlap": ci_overlap,
+            "invalid_measurement": True,
+            "verdict": "FAIL",
+            "verdict_reason": "sanity_alarm_gt_100pct_copy_floor" if sanity_alarm else "invalid_l2_hot_memory_bound",
+        }
+
+    if float(tv2_us) <= float(t030_us):
+        return {
+            "speedup": round(speedup, 4),
+            "delta_pct": round(delta_pct, 2),
+            "ci_overlap": ci_overlap,
+            "invalid_measurement": False,
+            "verdict": "PASS",
+            "verdict_reason": "v2_le_030",
+        }
+
+    # V2 > 0.3.0: TIE allowed ONLY IF within +2%, overlapping CI, AND acceptance_roofline_pct >= 90%
+    if delta_pct <= 2.0:
+        if not ci_overlap:
+            reason = "within_2pct_no_ci_overlap"
+        elif acceptance_roofline_pct is None or float(acceptance_roofline_pct) < 90.0:
+            reason = "within_2pct_roofline_lt_90pct"
+        else:
+            return {
+                "speedup": round(speedup, 4),
+                "delta_pct": round(delta_pct, 2),
+                "ci_overlap": True,
+                "invalid_measurement": False,
+                "verdict": "TIE",
+                "verdict_reason": "within_2pct_ci_overlap_roofline_ge_90pct",
+            }
+        return {
+            "speedup": round(speedup, 4),
+            "delta_pct": round(delta_pct, 2),
+            "ci_overlap": ci_overlap,
+            "invalid_measurement": False,
+            "verdict": "FAIL",
+            "verdict_reason": reason,
+        }
+
+    return {
+        "speedup": round(speedup, 4),
+        "delta_pct": round(delta_pct, 2),
+        "ci_overlap": ci_overlap,
+        "invalid_measurement": False,
+        "verdict": "FAIL",
+        "verdict_reason": "regression_gt_2pct",
+    }
+
+
+def verify_distinct_output_ptrs(fn_list) -> bool:
+    """Verify that retaining outputs of ``[f() for f in fn_list]`` yields distinct GPU addresses."""
+    import torch
+
+    def _first_tensor(obj):
+        if isinstance(obj, torch.Tensor):
+            return obj
+        if isinstance(obj, (tuple, list)):
+            for x in obj:
+                t = _first_tensor(x)
+                if t is not None:
+                    return t
+        return None
+
+    outs = [f() for f in fn_list]
+    try:
+        ptrs = set()
+        for o in outs:
+            t = _first_tensor(o)
+            if t is not None and t.numel() > 0:
+                ptrs.add(int(t.data_ptr()))
+        return len(ptrs) == len(fn_list)
+    finally:
+        del outs
 
 
 # ---------------------------------------------------------------------------
@@ -582,12 +989,24 @@ def time_cudagraph(
             e1.synchronize()
             rounds_us.append(round((float(e0.elapsed_time(e1)) * 1000.0) / (iters * rotations), 4))
         if mutate_verify_fn is not None:
-            pre = [o.clone() if isinstance(o, torch.Tensor) else o[0].clone() for o in outs_holder]
+            def _first_t(obj):
+                if isinstance(obj, torch.Tensor):
+                    return obj
+                if isinstance(obj, (tuple, list)):
+                    for x in obj:
+                        t = _first_t(x)
+                        if t is not None:
+                            return t
+                return None
+
+            pre = [_first_t(o).clone() for o in outs_holder]
             mutate_verify_fn()
             g.replay()
             s.synchronize()
-            post = [o.clone() if isinstance(o, torch.Tensor) else o[0].clone() for o in outs_holder]
-            if torch.equal(pre[0].view(torch.uint8), post[0].view(torch.uint8)):
+            post = [_first_t(o).clone() for o in outs_holder]
+            p0, q0 = pre[0].contiguous(), post[0].contiguous()
+            it = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[p0.element_size()]
+            if torch.equal(p0.view(it), q0.view(it)):
                 raise AssertionError("CUDA Graph replay verification failed: output unchanged after mutation")
             replay_ok = True
     torch.cuda.current_stream(dev).wait_stream(s)
