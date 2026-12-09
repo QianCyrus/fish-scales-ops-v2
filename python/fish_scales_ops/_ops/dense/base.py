@@ -217,9 +217,9 @@ def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
     if cj != 0 or nc > _K_R1_NC_MAX:
         return False
     ntg = n // (16 * rt)
-    # RT=1 runs balanced-wave up to 2.4x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M caps at 1 wave.
+    # RT=1 runs balanced-wave up to 2x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M caps at 1 wave.
     if rt == 1 and ((m <= 8 and k <= 4096) or (m <= 16 and k <= 2048)):
-        max_tgs = (sms * 12) // 5
+        max_tgs = sms * 2
     elif rt == 1:
         max_tgs = sms
     else:
