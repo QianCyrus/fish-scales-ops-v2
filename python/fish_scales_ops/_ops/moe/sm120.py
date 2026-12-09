@@ -31,6 +31,7 @@ _BF16_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_bf16_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_bf16_dec16x128_sm120", 16, 128, 2),
     "dec16x128s4": ("moe_grouped_bf16_dec16x128s4_sm120", 16, 128, 1),
+    "mid32": ("moe_grouped_bf16_mid32_sm120", 32, 128, 1),
     "pf64": ("moe_grouped_bf16_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_bf16_pf64x256_sm120", 64, 256, 1),
 }
@@ -39,6 +40,7 @@ _SWIGLU_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_swiglu_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
     "dec16x128s4": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
+    "mid32": ("moe_grouped_swiglu_mid32_sm120", 32, 128, 2),
     "pf64": ("moe_grouped_swiglu_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_swiglu_pf64x256_sm120", 64, 256, 1),
 }
@@ -47,6 +49,7 @@ _COMBINE_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
     "dec16x128s4": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
+    "mid32": ("moe_grouped_combine_mid32_sm120", 32, 128, 1),
     "pf64": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
 }
@@ -105,15 +108,17 @@ def _resolve_moe_grouped_route(
                 route = "dec16x128s4" if st >= 4 else "dec16x128"
             else:
                 route = "decode"
+        elif tm <= 32:
+            route = "mid32"
         elif tm <= 64:
             route = "pf64x256" if tn >= 256 else "pf64"
         else:
             route = "prefill"
     elif decode_m_gate > 0 and ((m_cap <= decode_m_gate) or (expected_m <= decode_m_gate)):
         route = "decode"
-    elif decode_m_gate > 0 and (expected_m <= decode_m_gate * 2):
+    elif decode_m_gate > 0 and (expected_m <= max(128, decode_m_gate * 2)):
         route = "pf64"
-    elif decode_m_gate > 0 and (expected_m <= decode_m_gate * 4):
+    elif decode_m_gate > 0 and (expected_m <= max(256, decode_m_gate * 4)):
         route = "pf64x256"
     else:
         route = "prefill"

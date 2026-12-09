@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "provenance": {
-    "git_commit": "initial-sm120a-phase1",
+    "git_commit": "35e8af4ce564-sm120-attn-and-moe",
     "arch": "sm_120a",
     "device": "NVIDIA GeForce RTX 5090 (170 SMs, 96 MiB L2)",
-    "measured_at": "2026-12-02T00:00:00Z",
-    "bench_cmd": "initial defaults seeded from 0.3.0 sm_120 rules; re-tuned per Phase 2-6"
+    "measured_at": "2026-12-09T19:00:00Z",
+    "bench_cmd": "P0-3 MoE decode_m_gate=32 routing em in (32,128] to pf64 (64x128 3-stage TMA)"
   },
   "host_family_select": {
     "smallm_m_max": 64,
@@ -50,7 +50,7 @@
       "pdl_enabled": 1
     },
     "moe_grouped": {
-      "decode_m_gate": 64,
+      "decode_m_gate": 32,
       "group_order": 0,
       "group_block": 1,
       "batch_invariant": 0,
