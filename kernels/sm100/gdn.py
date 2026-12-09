@@ -41,7 +41,7 @@ from kernels.common.quant_math import (
     u32_as_float,
     unpack_bf16x2_to_f32_pair,
 )
-from kernels.common.sync import pdl_prologue, sync_warp
+from kernels.common.sync import pdl_prologue_gated, sync_warp
 from kernels.sm120.moe_glue import (
     _cluster_arrive,
     _cluster_ctarank,
@@ -567,7 +567,7 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
             byte_alignment=16,
         )
 
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
+        pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
         batch_i = bidx // HV
         i_hv = bidx - batch_i * HV
@@ -933,38 +933,73 @@ def _make_gdn_decode_kernel(*, state_bf16: bool, fused_rmsnorm: bool, cluster_v:
         gx = B * HV
         if gx > cutlass.Int32(0):
             if cutlass.const_expr(cluster_v > 1):
-                _gdn_decode_kernel(
-                    mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
-                    z_buf, norm_w, out,
-                    B, H, HV, num_slots,
-                    stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off,
-                    stride_state_slot, stride_z_row, z_col_off,
-                    scale, norm_eps, use_qk_l2norm,
-                    idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
-                    split_v, pad_slot_id, pdl,
-                ).launch(
-                    grid=[gx, gy, 1],
-                    block=[threads, 1, 1],
-                    cluster=[1, cluster_v, 1],
-                    stream=stream,
-                    use_pdl=True,
-                )
+                if pdl != cutlass.Int32(0):
+                    _gdn_decode_kernel(
+                        mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
+                        z_buf, norm_w, out,
+                        B, H, HV, num_slots,
+                        stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off,
+                        stride_state_slot, stride_z_row, z_col_off,
+                        scale, norm_eps, use_qk_l2norm,
+                        idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
+                        split_v, pad_slot_id, pdl,
+                    ).launch(
+                        grid=[gx, gy, 1],
+                        block=[threads, 1, 1],
+                        cluster=[1, cluster_v, 1],
+                        stream=stream,
+                        use_pdl=True,
+                    )
+                else:
+                    _gdn_decode_kernel(
+                        mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
+                        z_buf, norm_w, out,
+                        B, H, HV, num_slots,
+                        stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off,
+                        stride_state_slot, stride_z_row, z_col_off,
+                        scale, norm_eps, use_qk_l2norm,
+                        idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
+                        split_v, pad_slot_id, pdl,
+                    ).launch(
+                        grid=[gx, gy, 1],
+                        block=[threads, 1, 1],
+                        cluster=[1, cluster_v, 1],
+                        stream=stream,
+                        use_pdl=False,
+                    )
             else:
-                _gdn_decode_kernel(
-                    mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
-                    z_buf, norm_w, out,
-                    B, H, HV, num_slots,
-                    stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off,
-                    stride_state_slot, stride_z_row, z_col_off,
-                    scale, norm_eps, use_qk_l2norm,
-                    idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
-                    split_v, pad_slot_id, pdl,
-                ).launch(
-                    grid=[gx, gy, 1],
-                    block=[threads, 1, 1],
-                    stream=stream,
-                    use_pdl=True,
-                )
+                if pdl != cutlass.Int32(0):
+                    _gdn_decode_kernel(
+                        mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
+                        z_buf, norm_w, out,
+                        B, H, HV, num_slots,
+                        stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off,
+                        stride_state_slot, stride_z_row, z_col_off,
+                        scale, norm_eps, use_qk_l2norm,
+                        idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
+                        split_v, pad_slot_id, pdl,
+                    ).launch(
+                        grid=[gx, gy, 1],
+                        block=[threads, 1, 1],
+                        stream=stream,
+                        use_pdl=True,
+                    )
+                else:
+                    _gdn_decode_kernel(
+                        mixed_qkv, a_buf, b_buf, A_log, dt_bias, ssm_states, ssm_state_indices,
+                        z_buf, norm_w, out,
+                        B, H, HV, num_slots,
+                        stride_qkv_row, stride_a_row, a_col_off, stride_b_row, b_col_off,
+                        stride_state_slot, stride_z_row, z_col_off,
+                        scale, norm_eps, use_qk_l2norm,
+                        idx_is_i64, a_log_is_f32, dt_bias_is_f32, norm_w_is_f32,
+                        split_v, pad_slot_id, pdl,
+                    ).launch(
+                        grid=[gx, gy, 1],
+                        block=[threads, 1, 1],
+                        stream=stream,
+                        use_pdl=False,
+                    )
 
     return _entry
 
@@ -1066,7 +1101,7 @@ def _sm100_gdn_conv1d_update_kernel(
     # 256 channels x 3 bf16 = 768 bf16 = 384 uint32 (1,536 bytes)
     s_st = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((384,)), byte_alignment=16)
 
-    pdl_prologue(pdl, lane, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, lane, cutlass.Int32(1))
 
     if batch_i < B:
         c0 = tile_c * cutlass.Int32(_CONV_TILE_C)
@@ -1223,13 +1258,25 @@ def sm100_gdn_conv1d_update(
 ):
     if B > cutlass.Int32(0) and qkv_dim > cutlass.Int32(0):
         gy = (qkv_dim + cutlass.Int32(_CONV_TILE_C - 1)) // cutlass.Int32(_CONV_TILE_C)
-        _sm100_gdn_conv1d_update_kernel(
-            mixed_qkvz, conv_state, conv_weight, conv_bias, conv_state_indices, out_qkv,
-            B, qkv_dim, num_slots, stride_qkvz_row, stride_state_slot,
-            has_bias, silu_act, pad_slot_id, idx_is_i64, can_vec128, pdl,
-        ).launch(
-            grid=[B, gy, 1],
-            block=[32, 1, 1],
-            stream=stream,
-            use_pdl=True,
-        )
+        if pdl != cutlass.Int32(0):
+            _sm100_gdn_conv1d_update_kernel(
+                mixed_qkvz, conv_state, conv_weight, conv_bias, conv_state_indices, out_qkv,
+                B, qkv_dim, num_slots, stride_qkvz_row, stride_state_slot,
+                has_bias, silu_act, pad_slot_id, idx_is_i64, can_vec128, pdl,
+            ).launch(
+                grid=[B, gy, 1],
+                block=[32, 1, 1],
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            _sm100_gdn_conv1d_update_kernel(
+                mixed_qkvz, conv_state, conv_weight, conv_bias, conv_state_indices, out_qkv,
+                B, qkv_dim, num_slots, stride_qkvz_row, stride_state_slot,
+                has_bias, silu_act, pad_slot_id, idx_is_i64, can_vec128, pdl,
+            ).launch(
+                grid=[B, gy, 1],
+                block=[32, 1, 1],
+                stream=stream,
+                use_pdl=False,
+            )

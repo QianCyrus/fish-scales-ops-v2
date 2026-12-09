@@ -4,8 +4,10 @@ from __future__ import annotations
 import torch
 
 from ..._core.device_ctx import device_guard
+from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel
 from ..._core.routing import quant_gather_scatter_mode
+from .._align import require_bf16_vector_aligned
 from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid
 
 
@@ -29,8 +31,11 @@ class QuantSM100(QuantBase):
         dev = inp.device
         packed = torch.empty((m_pad * k_blocks_out,), dtype=torch.int32, device=dev)
         if M > 0:
-            if use_ue8m0 and (inp.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0:
-                grid_x = ((m_pad * k_blocks_out * 8) + 255) >> 8
+            total_words = m_pad * k_blocks_out
+            if (inp.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0 and total_words < (1 << 31):
+                ctas = (total_words + 31) >> 5
+                grid_x = max(1, min(ctas, self.sm_count * 6))
+                kp_mul, kp_slo, kp_shi = fast_divmod_u32_params(k_blocks_out)
                 with device_guard(dev):
                     get_kernel(wide_kname, 10)(
                         inp.view(-1).view(torch.uint32),
@@ -40,6 +45,9 @@ class QuantSM100(QuantBase):
                         k_or_inter,
                         m_pad,
                         1 if use_ue8m0 else 0,
+                        kp_mul,
+                        kp_slo,
+                        kp_shi,
                         grid_x,
                         self.pdl,
                     )
@@ -101,12 +109,60 @@ class QuantSM100(QuantBase):
         )
         return x_q, packed
 
+    def quantize_1x128(self, x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        dev = x.device
+        K = x.size(-1)
+        M = x.size(0) if x.dim() == 2 else (x.numel() // K)
+        x2 = x.view(M, K)
+        k512 = (K & 511) == 0
+
+        if ((K & 127) != 0) or ((x2.data_ptr() & 15) != 0):
+            return super().quantize_1x128(x, use_ue8m0=use_ue8m0)
+
+        require_bf16_vector_aligned(x2, M, K, 16, "fish_scales_ops::quantize_1x128", "x")
+        m_pad = (M + 3) & ~3
+        k_blocks = K >> 7
+        scales = torch.empty((m_pad, k_blocks), dtype=torch.float32, device=dev)
+        if M == 0:
+            return torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev), scales
+
+        num_groups = m_pad * k_blocks
+        if num_groups >= (1 << 31):
+            return super().quantize_1x128(x, use_ue8m0=use_ue8m0)
+
+        x_q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+        if (x_q.data_ptr() & 15) != 0:
+            return super().quantize_1x128(x, use_ue8m0=use_ue8m0)
+
+        bf16_floor = 0 if k512 else 1
+        zero_pad_rows = 1
+        max_ctas = self.sm_count * 6
+        grid_x = max(1, min(ceil_div(num_groups, 32), max_ctas))
+        kg_mul, kg_slo, kg_shi = fast_divmod_u32_params(k_blocks)
+        with device_guard(dev):
+            get_kernel("quantize_1x128_lanes_sm100", 10)(
+                x2.view(-1).view(torch.uint32),
+                x_q.view(-1).view(torch.uint32),
+                scales.view(-1),
+                M,
+                K,
+                m_pad,
+                1 if use_ue8m0 else 0,
+                bf16_floor,
+                zero_pad_rows,
+                kg_mul,
+                kg_slo,
+                kg_shi,
+                grid_x,
+                self.pdl,
+            )
+        return x_q.view(x.shape), scales
+
     def quantize_1x128_packed(self, x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x.device
         K = x.size(-1)
         M = x.size(0) if x.dim() == 2 else (x.numel() // K)
         k_blocks_in = K >> 7
-        k_words = (k_blocks_in + 3) >> 2
         x_q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev)
 
         m_pad128 = (M + 127) & ~127
@@ -114,7 +170,12 @@ class QuantSM100(QuantBase):
         if M > 0:
             x_use = x if ((x.data_ptr() & 7) == 0) else x.clone()
             bf16_floor = 0 if ((K & 511) == 0) else 1
-            grid_x = fast_grid(m_pad128 * k_words, self.flat_cap, self.stride_cap)
+            num_groups = m_pad128 * k_blocks_in
+            kp_mul, kp_slo, kp_shi = fast_divmod_u32_params(k_blocks_in)
+            if ((x_use.data_ptr() & 15) == 0) and ((x_q.data_ptr() & 15) == 0):
+                grid_x = max(1, min(ceil_div(num_groups, 32), self.sm_count * 8))
+            else:
+                grid_x = fast_grid(num_groups, self.flat_cap, self.stride_cap)
             with device_guard(dev):
                 get_kernel("quantize_1x128_packed_sm100", 10)(
                     x_use.view(-1).view(torch.int64),
@@ -125,6 +186,9 @@ class QuantSM100(QuantBase):
                     m_pad128,
                     1 if use_ue8m0 else 0,
                     bf16_floor,
+                    kp_mul,
+                    kp_slo,
+                    kp_shi,
                     grid_x,
                     self.pdl,
                 )
@@ -244,7 +308,7 @@ class QuantSM100(QuantBase):
     ) -> bool:
         if not (use_ue8m0 and (x.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0):
             return False
-        scatter_mode = quant_gather_scatter_mode(M, topk, num_kp, self.ctx, warps_per_cta=32)
+        scatter_mode = quant_gather_scatter_mode(M, topk, num_kp, self.ctx, warps_per_cta=16)
         work_groups = (M * num_kp) if scatter_mode else (n_pairs * num_kp)
         ctas = max(1, (work_groups + 15) >> 4)
         grid_x = min(ctas, self.sm_count * 32)
