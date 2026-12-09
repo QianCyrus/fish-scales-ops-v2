@@ -1625,26 +1625,10 @@ def _mxfp8_attn_fwd_d256_kernel(
     q_ldm_row = (warp << cutlass.Int32(4)) + (lane & cutlass.Int32(15))
     q_ldm_base0 = cutlass.Uint32(_swizzle_off(q_ldm_row, lane & cutlass.Int32(16), 256))
 
-    # Cooperative 256-thread Q load coordinates (16 rows/iter x 4 iters = 16 KiB)
-    qr0 = tidx >> cutlass.Int32(4)
-    qc0 = (tidx & cutlass.Int32(15)) << cutlass.Int32(4)
-    q_dst0 = s_Q_base + cutlass.Uint32(_swizzle_off(qr0, qc0, 256))
-
-    q_tiles_per_head = seq_q >> cutlass.Int32(6)
-    wu_per_batch = num_q_heads * q_tiles_per_head
-    bh_count = batch * num_q_heads
-    gqa_group = num_q_heads // num_kv_heads
-    wu_per_kv = q_tiles_per_head * gqa_group
-    n_kv32_full = seq_k >> cutlass.Int32(5)
-
     ks_tile32_stride = cutlass.Uint64(cutlass.Int64(num_kv_heads) << cutlass.Int64(3))
     ks_wg_step = ks_tile32_stride << cutlass.Uint64(2)
     vs_tile32_stride = cutlass.Uint64(num_kv_heads)
     vs_wg_step = vs_tile32_stride << cutlass.Uint64(2)
-
-    Ks_gmem_base = cutlass.Uint64(Ks_u8.iterator.toint())
-    Vs_gmem_base = cutlass.Uint64(Vs_u8.iterator.toint())
-    Q_gmem_base = cutlass.Uint64(Q_u32.iterator.toint())
 
     neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
     eff_scale_log2 = softmax_scale_log2
@@ -1666,6 +1650,11 @@ def _mxfp8_attn_fwd_d256_kernel(
         cute.arch.barrier()
         fence_proxy_async_cta()
 
+        q_tiles_per_head = seq_q >> cutlass.Int32(6)
+        wu_per_batch = num_q_heads * q_tiles_per_head
+        gqa_group = num_q_heads // num_kv_heads
+        n_kv32_full = seq_k >> cutlass.Int32(5)
+
         b = cutlass.Int32(0)
         h = cutlass.Int32(0)
         q_tile = cutlass.Int32(0)
@@ -1680,12 +1669,14 @@ def _mxfp8_attn_fwd_d256_kernel(
                 q_tile = qt_raw
         else:
             if causal != cutlass.Int32(0):
+                bh_count = batch * num_q_heads
                 qt_rev = wu // bh_count
                 bh = wu - qt_rev * bh_count
                 b = bh // num_q_heads
                 h = bh - b * num_q_heads
                 q_tile = (q_tiles_per_head - cutlass.Int32(1)) - qt_rev
             else:
+                wu_per_kv = q_tiles_per_head * gqa_group
                 b = wu // wu_per_batch
                 rem = wu - b * wu_per_batch
                 h_kv_ord = rem // wu_per_kv
@@ -1699,13 +1690,15 @@ def _mxfp8_attn_fwd_d256_kernel(
         q_row_base = q_cta_min + (warp << cutlass.Int32(4))
 
         # Cooperative 256-thread s_Q load (4 cp.async/thread!)
+        qr0 = tidx >> cutlass.Int32(4)
+        qc0 = (tidx & cutlass.Int32(15)) << cutlass.Int32(4)
+        q_dst_p = s_Q_base + cutlass.Uint32(_swizzle_off(qr0, qc0, 256))
         q_byte_stride = cutlass.Int64(num_q_heads) * cutlass.Int64(256)
-        q_src_p = Q_gmem_base + cutlass.Uint64(
+        q_src_p = cutlass.Uint64(Q_u32.iterator.toint()) + cutlass.Uint64(
             (cutlass.Int64(b) * cutlass.Int64(seq_q) + cutlass.Int64(q_cta_min) + cutlass.Int64(qr0)) * q_byte_stride
             + cutlass.Int64((h << cutlass.Int32(8)) + qc0)
         )
         q_src_step = cutlass.Uint64(cutlass.Int64(16) * q_byte_stride)
-        q_dst_p = q_dst0
         for _ in cutlass.range_constexpr(4):
             _cp_async_cg_16_u32(q_dst_p, q_src_p)
             q_dst_p = q_dst_p + cutlass.Uint32(4096)
@@ -1733,11 +1726,11 @@ def _mxfp8_attn_fwd_d256_kernel(
             wg_tiles = (n_kv64 + cutlass.Int32(1) - wg) >> cutlass.Int32(1)
 
         wg_t32_start = cutlass.Uint64(wg << cutlass.Int32(1))
-        ks_ptr = Ks_gmem_base + cutlass.Uint64(
+        ks_ptr = cutlass.Uint64(Ks_u8.iterator.toint()) + cutlass.Uint64(
             cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(num_kv_heads << cutlass.Int32(3))
             + cutlass.Int64(h_kv << cutlass.Int32(3))
         ) + wg_t32_start * ks_tile32_stride
-        vs_ptr = Vs_gmem_base + cutlass.Uint64(
+        vs_ptr = cutlass.Uint64(Vs_u8.iterator.toint()) + cutlass.Uint64(
             cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(num_kv_heads)
             + cutlass.Int64(h_kv)
         ) + wg_t32_start * vs_tile32_stride
