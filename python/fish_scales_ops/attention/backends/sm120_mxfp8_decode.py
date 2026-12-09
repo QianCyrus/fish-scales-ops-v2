@@ -3,20 +3,28 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import torch
 
-from ..._core.device_ctx import current_device_ctx
-from ..._core.loader import get_tuning_table
+from ..._core.device_ctx import current_device_ctx, device_guard
+from ..._core.loader import get_kernel, get_tuning_table, has_aot_library
 from ..._core.routing import resolve_force_and_bi
 from ..._ops.attention import get_decode_op
+from ..._ops.attention.base import _LOG2E, _alloc_out_ptr, _contig, _finalize_out
+from ..._ops.attention.sm120 import _get_raw_stream
 from . import _require_sm120
 
 FP8_E4M3_MAX = 448.0
 _SUPPORTED_D = (32, 64, 128, 256)
 _KERNEL_BC = 32
 _MIN_PAGE_SIZE = 32
+
+_SPLIT_CACHE: dict[tuple[int, int, int, Optional[int], Optional[int], int, int, int], int] = {}
+_EAGER_DECODE_SCRATCH: dict[
+    tuple[int, int],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, int, int, int, int],
+] = {}
 
 
 def _sm_count(device=None) -> int:
@@ -38,8 +46,24 @@ def _auto_kv_split(
     ctx = current_device_ctx(device)
     arch_major = ctx.sm_major if ctx.sm_major in (9, 10, 12) else 12
     attn_cfg = get_tuning_table(arch_major)["families"]["attention"]
-    env_split = -1
     raw_split = os.environ.get("FSO_ATTN_DECODE_SPLIT")
+    cache_key = None
+    if not raw_split:
+        cache_key = (
+            ctx.device_index,
+            B,
+            H_kv,
+            max_blocks,
+            D,
+            int(attn_cfg["decode_split_target_waves"]),
+            int(attn_cfg.get("force_route", -1)),
+            int(attn_cfg.get("batch_invariant", 0)),
+        )
+        cached = _SPLIT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    env_split = -1
     if raw_split:
         try:
             v = int(raw_split)
@@ -49,33 +73,117 @@ def _auto_kv_split(
             pass
     bi, force = resolve_force_and_bi(attn_cfg, force_override=env_split, arch_major=ctx.sm_major)
     if bi != 0:
-        return 1
-    if force >= 1:
-        return int(force)
-    work_units = max(B * H_kv, 1)
-    sm_count = max(1, ctx.sm_count)
-    # When work_units already covers >= 75% of SMs (each CTA has 2 cooperative warps),
-    # skip split-K reduction overhead completely (e.g., D=128 B=16 H_kv=8 -> 128 WUs -> 1555+ GB/s).
-    if work_units * 4 >= sm_count * 3:
-        return 1
-    target_waves = max(1, int(attn_cfg["decode_split_target_waves"]))
-    target = max(target_waves * sm_count // work_units, 1)
-    # Balance KV scan work (~max_blocks / s) against single-SM L2 reduction (~s * D):
-    # optimal s* = sqrt(c * max_blocks), capped to avoid L2 reduction dominance or empty splits.
-    is_d256 = (D == 256)
-    s_cap = 32 if is_d256 else 64
-    if max_blocks is not None and max_blocks > 0:
-        mb = int(max_blocks)
-        k_factor = 4 if is_d256 else 8
-        s_red = max(1, math.isqrt(k_factor * mb))
-        s_cap = min(s_cap, mb, s_red)
-    elif is_d256:
-        s_cap = 16
-    target = min(target, s_cap)
-    s = 1
-    while s * 2 <= target:
-        s *= 2
-    return s
+        res = 1
+    elif force >= 1:
+        res = int(force)
+    else:
+        work_units = max(B * H_kv, 1)
+        sm_count = max(1, ctx.sm_count)
+        # When work_units already covers >= 75% of SMs (each CTA has 2 cooperative warps),
+        # skip split-K reduction overhead completely (e.g., D=128 B=16 H_kv=8 -> 128 WUs -> 1555+ GB/s).
+        if work_units * 4 >= sm_count * 3:
+            res = 1
+        else:
+            target_waves = max(1, int(attn_cfg["decode_split_target_waves"]))
+            target = max(target_waves * sm_count // work_units, 1)
+            # Balance KV scan work (~max_blocks / s) against single-SM L2 reduction (~s * D):
+            # optimal s* = sqrt(c * max_blocks), capped to avoid L2 reduction dominance or empty splits.
+            is_d256 = (D == 256)
+            s_cap = 32 if is_d256 else 64
+            if max_blocks is not None and max_blocks > 0:
+                mb = int(max_blocks)
+                k_factor = 4 if is_d256 else 8
+                s_red = max(1, math.isqrt(k_factor * mb))
+                s_cap = min(s_cap, mb, s_red)
+            elif is_d256:
+                s_cap = 16
+            target = min(target, s_cap)
+            s = 1
+            while s * 2 <= target:
+                s *= 2
+            res = s
+
+    if cache_key is not None:
+        if len(_SPLIT_CACHE) >= 256:
+            _SPLIT_CACHE.clear()
+        _SPLIT_CACHE[cache_key] = res
+    return res
+
+
+def _get_eager_or_capture_decode_scratch(
+    dev: torch.device,
+    dev_idx: int,
+    stream_handle: int,
+    B: int,
+    H_q: int,
+    ns: int,
+    D: int,
+) -> tuple[
+    Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    int,
+    int,
+    int,
+    int,
+]:
+    """Return `(keep_refs, mp_ptr, lp_ptr, op_ptr, sc_ptr)` with self-resetting `sync_counter`."""
+    need_m = B * H_q * ns
+    need_o = need_m * D
+    need_sc = B * H_q
+    if torch.cuda.current_device() != dev_idx:
+        with device_guard(dev):
+            capturing = torch.cuda.is_current_stream_capturing()
+    else:
+        capturing = torch.cuda.is_current_stream_capturing()
+
+    if capturing:
+        mp = torch.empty(need_m, dtype=torch.float32, device=dev)
+        lp = torch.empty(need_m, dtype=torch.float32, device=dev)
+        op = torch.empty(need_o, dtype=torch.float32, device=dev)
+        sc = torch.zeros(need_sc, dtype=torch.int32, device=dev)
+        return (mp, lp, op, sc), mp.data_ptr(), lp.data_ptr(), op.data_ptr(), sc.data_ptr()
+
+    key = (dev_idx, stream_handle)
+    entry = _EAGER_DECODE_SCRATCH.get(key)
+    if entry is not None and entry[4] >= need_m and entry[5] >= need_o and entry[6] >= need_sc:
+        return None, entry[7], entry[8], entry[9], entry[10]
+
+    m_cap = max(need_m, 1024)
+    o_cap = max(need_o, 1024 * 128)
+    sc_cap = max(need_sc, 256)
+    mp = torch.empty(m_cap, dtype=torch.float32, device=dev)
+    lp = torch.empty(m_cap, dtype=torch.float32, device=dev)
+    op = torch.empty(o_cap, dtype=torch.float32, device=dev)
+    sc = torch.zeros(sc_cap, dtype=torch.int32, device=dev)
+    mp_ptr = mp.data_ptr()
+    lp_ptr = lp.data_ptr()
+    op_ptr = op.data_ptr()
+    sc_ptr = sc.data_ptr()
+    if len(_EAGER_DECODE_SCRATCH) >= 16:
+        _EAGER_DECODE_SCRATCH.clear()
+    _EAGER_DECODE_SCRATCH[key] = (mp, lp, op, sc, m_cap, o_cap, sc_cap, mp_ptr, lp_ptr, op_ptr, sc_ptr)
+    return None, mp_ptr, lp_ptr, op_ptr, sc_ptr
+
+
+def _raise_decode_non_contiguous(
+    q_fp8: torch.Tensor,
+    q_scales: torch.Tensor,
+    k_cache_fp8: torch.Tensor,
+    k_chan_scale: torch.Tensor,
+    v_cache_fp8: torch.Tensor,
+    v_chan_scale: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> None:
+    for _name, _t in (
+        ("q_fp8", q_fp8), ("q_scales", q_scales),
+        ("k_cache_fp8", k_cache_fp8), ("k_chan_scale", k_chan_scale),
+        ("v_cache_fp8", v_cache_fp8), ("v_chan_scale", v_chan_scale),
+        ("block_table", block_table), ("seq_lens", seq_lens),
+    ):
+        assert _t.is_contiguous(), (
+            f"DecodePagedPlan.run: {_name} must be contiguous; "
+            f"call .contiguous() before run() or use mxfp8_decode_paged_fwd"
+        )
 
 
 def mxfp8_decode_paged_fwd(
@@ -103,53 +211,99 @@ def mxfp8_decode_paged_fwd(
     if D not in _SUPPORTED_D:
         raise NotImplementedError(f"head_dim must be in {_SUPPORTED_D}; got D={D}")
 
-    if softmax_scale is None:
-        softmax_scale = 1.0 / math.sqrt(D)
+    scale_log2 = ((1.0 / math.sqrt(D)) if softmax_scale is None else float(softmax_scale)) * _LOG2E
     if kv_split_k is None:
-        kv_split_k = _auto_kv_split(
-            B, H_kv, device=dev, max_blocks=max_blocks, D=D,
-        )
-    ns = int(kv_split_k)
-    if ns < 1:
-        raise RuntimeError("num_splits must be >= 1")
-
-    if ns > 1:
-        m_partial = torch.empty(B, H_q, ns, dtype=torch.float32, device=dev)
-        l_partial = torch.empty(B, H_q, ns, dtype=torch.float32, device=dev)
-        o_partial = torch.empty(B, H_q, ns, D, dtype=torch.float32, device=dev)
-        sync_counter = torch.zeros(B, H_q, dtype=torch.int32, device=dev)
-        target_counter = ns
+        ns = _auto_kv_split(B, H_kv, device=dev, max_blocks=max_blocks, D=D)
     else:
-        m_partial = l_partial = o_partial = sync_counter = None
-        target_counter = 1
+        ns = int(kv_split_k)
+        if ns < 1:
+            raise RuntimeError("num_splits must be >= 1")
 
-    return op.run_fast(
-        q_fp8,
-        q_scales,
-        k_cache_fp8,
-        k_chan_scale,
-        v_cache_fp8,
-        v_chan_scale,
-        block_table,
-        seq_lens,
-        m_partial,
-        l_partial,
-        o_partial,
-        sync_counter,
-        ns,
-        target_counter,
-        float(softmax_scale),
-        B=B,
-        H_q=H_q,
-        H_kv=H_kv,
-        D=D,
-        max_blocks=max_blocks,
-        page_size=page_size,
-        gqa_group=gqa_group,
-        dev=dev,
-        pre_contig=False,
-        out=out,
-    )
+    o, o_ptr, needs_copy = _alloc_out_ptr((B, H_q, D), dev, out)
+    if B == 0:
+        return _finalize_out(o, out, needs_copy)
+
+    q_c = _contig(q_fp8)
+    q_ptr = q_c.data_ptr()
+    if q_ptr & 15:
+        q_c = q_c.clone()
+        q_ptr = q_c.data_ptr()
+
+    qs_c = _contig(q_scales)
+    qs_ptr = qs_c.data_ptr()
+    if qs_ptr & 3:
+        qs_c = qs_c.clone()
+        qs_ptr = qs_c.data_ptr()
+
+    k_c = _contig(k_cache_fp8)
+    k_ptr = k_c.data_ptr()
+    if not k_ptr or int(k_c.size(0)) == 0:
+        k_ptr = q_ptr
+    elif (k_ptr & 15) and k_c.numel() > 0:
+        raise RuntimeError("mxfp8_decode_paged: k_pool data_ptr must be 16-byte aligned")
+
+    ks_c = _contig(k_chan_scale)
+    ks_ptr = ks_c.data_ptr()
+    if ks_ptr & 3:
+        ks_c = ks_c.clone()
+        ks_ptr = ks_c.data_ptr()
+
+    v_c = _contig(v_cache_fp8)
+    v_ptr = v_c.data_ptr()
+    if not v_ptr or int(v_c.size(0)) == 0:
+        v_ptr = q_ptr
+    elif (v_ptr & 15) and v_c.numel() > 0:
+        raise RuntimeError("mxfp8_decode_paged: v_pool data_ptr must be 16-byte aligned")
+
+    vs_c = _contig(v_chan_scale)
+    vs_ptr = vs_c.data_ptr()
+    if vs_ptr & 15:
+        vs_c = vs_c.clone()
+        vs_ptr = vs_c.data_ptr()
+
+    sl_c = _contig(seq_lens)
+    sl_ptr = sl_c.data_ptr()
+    bt_c = _contig(block_table)
+    bt_ptr = bt_c.data_ptr() or sl_ptr
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    stream_handle = _get_raw_stream(dev_idx)
+
+    keep_scratch = None
+    if ns > 1:
+        keep_scratch, mp_ptr, lp_ptr, op_ptr, sc_ptr = _get_eager_or_capture_decode_scratch(
+            dev, dev_idx, stream_handle, B, H_q, ns, D
+        )
+        has_sync = 2
+        tc = ns
+    else:
+        mp_ptr = vs_ptr
+        lp_ptr = vs_ptr
+        op_ptr = vs_ptr
+        sc_ptr = sl_ptr
+        has_sync = 0
+        tc = 1
+
+    grid_x = B * H_kv * ((gqa_group + 15) >> 4)
+    fn = op._get_fn(D)  # type: ignore[attr-defined]
+    pdl = op._pdl  # type: ignore[attr-defined]
+    if torch.cuda.current_device() != dev_idx:
+        with device_guard(dev):
+            fn(
+                q_ptr, qs_ptr, k_ptr, ks_ptr, v_ptr, vs_ptr, bt_ptr, sl_ptr,
+                o_ptr, mp_ptr, lp_ptr, op_ptr, sc_ptr,
+                B, H_q, H_kv, max_blocks, ns, tc, has_sync, page_size,
+                scale_log2, grid_x, pdl, stream_handle,
+            )
+    else:
+        fn(
+            q_ptr, qs_ptr, k_ptr, ks_ptr, v_ptr, vs_ptr, bt_ptr, sl_ptr,
+            o_ptr, mp_ptr, lp_ptr, op_ptr, sc_ptr,
+            B, H_q, H_kv, max_blocks, ns, tc, has_sync, page_size,
+            scale_log2, grid_x, pdl, stream_handle,
+        )
+    _ = keep_scratch
+    return _finalize_out(o, out, needs_copy)
 
 
 class DecodePagedPlan:
@@ -177,29 +331,57 @@ class DecodePagedPlan:
         if kv_split_k is None:
             kv_split_k = _auto_kv_split(B, H_kv, device=dev, max_blocks=max_blocks, D=D)
 
-        self.B = B
-        self.H_q = H_q
-        self.H_kv = H_kv
-        self.D = D
-        self.max_blocks = max_blocks
-        self.kv_split_k = kv_split_k
+        ns = int(kv_split_k)
+        self.B = int(B)
+        self.H_q = int(H_q)
+        self.H_kv = int(H_kv)
+        self.D = int(D)
+        self.max_blocks = int(max_blocks)
+        self.kv_split_k = ns
         self._captured = False
         self._device = dev
+        self._dev_idx = int(dev.index) if dev.index is not None else 0
         self._gqa_group = gqa_group
         self._op = get_decode_op(dev)
+        self._pdl = int(getattr(self._op, "_pdl", 1))
+        self._fn: Optional[Callable[..., Any]] = (
+            get_kernel(f"mxfp8_decode_paged_d{D}_sm120", 12) if has_aot_library(12) else None
+        )
+        self._grid_x = int(self.B * self.H_kv * ((gqa_group + 15) >> 4))
+        self._default_scale_log2 = float((1.0 / math.sqrt(D)) * _LOG2E)
+        self._out_shape = (self.B, self.H_q, self.D)
+        self._ns = ns
 
-        if kv_split_k > 1:
-            self._m_partial = torch.empty(B, H_q, kv_split_k, dtype=torch.float32, device=dev)
-            self._l_partial = torch.empty(B, H_q, kv_split_k, dtype=torch.float32, device=dev)
-            self._o_partial = torch.empty(B, H_q, kv_split_k, D, dtype=torch.float32, device=dev)
+        if ns > 1:
+            self._m_partial = torch.empty(B, H_q, ns, dtype=torch.float32, device=dev)
+            self._l_partial = torch.empty(B, H_q, ns, dtype=torch.float32, device=dev)
+            self._o_partial = torch.empty(B, H_q, ns, D, dtype=torch.float32, device=dev)
             self._sync_counter = torch.zeros(B, H_q, dtype=torch.int32, device=dev)
             self._expected_counter = 0
+            self._m_flat = self._m_partial.view(-1)
+            self._l_flat = self._l_partial.view(-1)
+            self._o_flat = self._o_partial.view(-1)
+            self._sc_flat = self._sync_counter.view(-1)
+            self._has_sync = 2
+            self._tc = ns
         else:
             self._m_partial = torch.empty(0, dtype=torch.float32, device=dev)
             self._l_partial = torch.empty(0, dtype=torch.float32, device=dev)
             self._o_partial = torch.empty(0, dtype=torch.float32, device=dev)
             self._sync_counter = torch.empty(0, dtype=torch.int32, device=dev)
             self._expected_counter = 0
+            dummy = torch.empty(4, dtype=torch.float32, device=dev)
+            self._m_flat = dummy
+            self._l_flat = dummy
+            self._o_flat = dummy
+            self._sc_flat = dummy.view(torch.int32)
+            self._has_sync = 0
+            self._tc = 1
+
+        self._mp_ptr = int(self._m_flat.data_ptr())
+        self._lp_ptr = int(self._l_flat.data_ptr())
+        self._op_ptr = int(self._o_flat.data_ptr())
+        self._sc_ptr = int(self._sc_flat.data_ptr())
 
     def run(
         self,
@@ -215,55 +397,124 @@ class DecodePagedPlan:
         softmax_scale: Optional[float] = None,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if softmax_scale is None:
-            softmax_scale = 1.0 / math.sqrt(self.D)
-        if q_fp8.device != self._device:
-            raise RuntimeError(f"DecodePagedPlan.run: q_fp8 must be on {self._device}, got {q_fp8.device}")
+        dev = self._device
+        if q_fp8.device != dev:
+            raise RuntimeError(f"DecodePagedPlan.run: q_fp8 must be on {dev}, got {q_fp8.device}")
 
-        for _name, _t in (
-            ("q_fp8", q_fp8), ("q_scales", q_scales),
-            ("k_cache_fp8", k_cache_fp8), ("k_chan_scale", k_chan_scale),
-            ("v_cache_fp8", v_cache_fp8), ("v_chan_scale", v_chan_scale),
-            ("block_table", block_table), ("seq_lens", seq_lens),
+        if not (
+            q_fp8.is_contiguous()
+            and q_scales.is_contiguous()
+            and k_cache_fp8.is_contiguous()
+            and k_chan_scale.is_contiguous()
+            and v_cache_fp8.is_contiguous()
+            and v_chan_scale.is_contiguous()
+            and block_table.is_contiguous()
+            and seq_lens.is_contiguous()
         ):
-            assert _t.is_contiguous(), (
-                f"DecodePagedPlan.run: {_name} must be contiguous; "
-                f"call .contiguous() before run() or use mxfp8_decode_paged_fwd"
+            _raise_decode_non_contiguous(
+                q_fp8, q_scales, k_cache_fp8, k_chan_scale,
+                v_cache_fp8, v_chan_scale, block_table, seq_lens,
             )
 
-        if self.kv_split_k > 1:
-            # Negative target_counter enables in-kernel self-reset of _sync_counter[bhq] = 0
-            # by the winning split CTA, eliminating per-call zero_() kernels in eager & CUDA graphs.
-            target_counter = -int(self.kv_split_k)
-        else:
-            target_counter = 1
+        scale_log2 = self._default_scale_log2 if softmax_scale is None else float(softmax_scale) * _LOG2E
+        k_shape = k_cache_fp8.shape
+        page_size = int(k_shape[1])
+        if page_size <= 0 or (page_size & (_MIN_PAGE_SIZE - 1)) != 0:
+            raise NotImplementedError(
+                f"page_size={page_size} must be a positive multiple of {_MIN_PAGE_SIZE} (MXFP8 sf_vec_size)."
+            )
 
-        return self._op.run_fast(
-            q_fp8,
-            q_scales,
-            k_cache_fp8,
-            k_chan_scale,
-            v_cache_fp8,
-            v_chan_scale,
-            block_table,
-            seq_lens,
-            self._m_partial,
-            self._l_partial,
-            self._o_partial,
-            self._sync_counter,
-            int(self.kv_split_k),
-            int(target_counter),
-            float(softmax_scale),
-            B=self.B,
-            H_q=self.H_q,
-            H_kv=self.H_kv,
-            D=self.D,
-            max_blocks=self.max_blocks,
-            gqa_group=self._gqa_group,
-            dev=self._device,
-            pre_contig=True,
-            out=out,
-        )
+        out_shape = self._out_shape
+        if out is None:
+            o = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
+            o_ptr = o.data_ptr()
+            needs_copy = False
+        else:
+            o_ptr = out.data_ptr()
+            if (
+                out.device == dev
+                and out.dtype == torch.bfloat16
+                and out.shape == out_shape
+                and out.is_contiguous()
+                and (o_ptr & 15) == 0
+            ):
+                o = out
+                needs_copy = False
+            else:
+                o = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
+                o_ptr = o.data_ptr()
+                needs_copy = True
+
+        if self.B == 0:
+            if needs_copy and out is not None:
+                out.copy_(o)
+                return out
+            return o
+
+        q_ptr = q_fp8.data_ptr()
+        if q_ptr & 15:
+            q_fp8 = q_fp8.clone()
+            q_ptr = q_fp8.data_ptr()
+
+        qs_ptr = q_scales.data_ptr()
+        if qs_ptr & 3:
+            q_scales = q_scales.clone()
+            qs_ptr = q_scales.data_ptr()
+
+        k_ptr = k_cache_fp8.data_ptr()
+        if not k_ptr or int(k_shape[0]) == 0:
+            k_ptr = q_ptr
+        elif (k_ptr & 15) and k_cache_fp8.numel() > 0:
+            raise RuntimeError("mxfp8_decode_paged: k_pool data_ptr must be 16-byte aligned")
+
+        ks_ptr = k_chan_scale.data_ptr()
+        if ks_ptr & 3:
+            k_chan_scale = k_chan_scale.clone()
+            ks_ptr = k_chan_scale.data_ptr()
+
+        v_ptr = v_cache_fp8.data_ptr()
+        if not v_ptr or int(v_cache_fp8.size(0)) == 0:
+            v_ptr = q_ptr
+        elif (v_ptr & 15) and v_cache_fp8.numel() > 0:
+            raise RuntimeError("mxfp8_decode_paged: v_pool data_ptr must be 16-byte aligned")
+
+        vs_ptr = v_chan_scale.data_ptr()
+        if vs_ptr & 15:
+            v_chan_scale = v_chan_scale.clone()
+            vs_ptr = v_chan_scale.data_ptr()
+
+        sl_ptr = seq_lens.data_ptr()
+        bt_ptr = block_table.data_ptr() or sl_ptr
+
+        fn = self._fn
+        if fn is None:
+            fn = get_kernel(f"mxfp8_decode_paged_d{self.D}_sm120", 12)
+            self._fn = fn
+
+        dev_idx = self._dev_idx
+        stream_handle = _get_raw_stream(dev_idx)
+        if torch.cuda.current_device() != dev_idx:
+            with device_guard(dev):
+                fn(
+                    q_ptr, qs_ptr, k_ptr, ks_ptr, v_ptr, vs_ptr, bt_ptr, sl_ptr,
+                    o_ptr, self._mp_ptr, self._lp_ptr, self._op_ptr, self._sc_ptr,
+                    self.B, self.H_q, self.H_kv, self.max_blocks,
+                    self._ns, self._tc, self._has_sync, page_size,
+                    scale_log2, self._grid_x, self._pdl, stream_handle,
+                )
+        else:
+            fn(
+                q_ptr, qs_ptr, k_ptr, ks_ptr, v_ptr, vs_ptr, bt_ptr, sl_ptr,
+                o_ptr, self._mp_ptr, self._lp_ptr, self._op_ptr, self._sc_ptr,
+                self.B, self.H_q, self.H_kv, self.max_blocks,
+                self._ns, self._tc, self._has_sync, page_size,
+                scale_log2, self._grid_x, self._pdl, stream_handle,
+            )
+
+        if needs_copy and out is not None:
+            out.copy_(o)
+            return out
+        return o
 
 
 def plan_decode_paged(
