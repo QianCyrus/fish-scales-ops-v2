@@ -33,8 +33,15 @@ class QuantSM100(QuantBase):
         if M > 0:
             total_words = m_pad * k_blocks_out
             if (inp.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0 and total_words < (1 << 31):
-                ctas = (total_words + 31) >> 5
-                grid_x = max(1, min(ctas, self.sm_count * 6))
+                ctas = max(1, (total_words + 31) >> 5)
+                sm = self.sm_count
+                full_wave = sm << 3
+                if ctas <= full_wave:
+                    grid_x = ctas
+                else:
+                    waves = (ctas + full_wave - 1) // full_wave
+                    per_sm = max(5, min(8, (ctas + waves * sm - 1) // (waves * sm)))
+                    grid_x = sm * per_sm
                 kp_mul, kp_slo, kp_shi = fast_divmod_u32_params(k_blocks_out)
                 with device_guard(dev):
                     get_kernel(wide_kname, 10)(

@@ -341,7 +341,7 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         family="quant",
         tuning_family="quant",
         route_fields=("pdl_enabled",),
-        reg_cap=64,
+        reg_cap=32,
         make_fake_args=_quant_1x32_wide_args,
     ),
     KernelSpec(
@@ -361,7 +361,7 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         family="quant",
         tuning_family="quant",
         route_fields=("pdl_enabled",),
-        reg_cap=64,
+        reg_cap=32,
         make_fake_args=_quant_1x32_wide_args,
     ),
     KernelSpec(

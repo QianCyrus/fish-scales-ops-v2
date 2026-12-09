@@ -35,6 +35,7 @@ from kernels.common.quant_math import (
     pack_4bytes_from_lanes,
     reduce_max_8lanes,
     reduce_max_32lanes,
+    shfl_bfly_f32,
     silu2_mul_bf16x2,
     u32_as_float,
     unpack_bf16x2_to_f32_pair,
@@ -464,6 +465,42 @@ def sm100_atom_word_index(m: cutlass.Int32, kp: cutlass.Int32, num_kp: cutlass.I
     return blk * cutlass.Int64(128) + cutlass.Int64(((r & cutlass.Int32(31)) << cutlass.Int32(2)) + (r >> cutlass.Int32(5)))
 
 
+@cute.jit
+def _sm100_atom_word_index_u32(m: cutlass.Int32, kp: cutlass.Int32, num_kp: cutlass.Int32) -> cutlass.Uint32:
+    """32-bit unsigned Sm1xxBlockScaledConfig<32> atom word index (valid for total_words < 2^31)."""
+    mu = cutlass.Uint32(m)
+    blk = (mu >> cutlass.Uint32(7)) * cutlass.Uint32(num_kp) + cutlass.Uint32(kp)
+    in_blk = ((mu & cutlass.Uint32(31)) << cutlass.Uint32(2)) | ((mu >> cutlass.Uint32(5)) & cutlass.Uint32(3))
+    return (blk << cutlass.Uint32(7)) | in_blk
+
+
+@dsl_user_op
+def _pack_4bytes_even_lanes_w8(sb0: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Int32:
+    """Pack UE8M0 bytes from sub-warp lanes (0, 2, 4, 6) into little-endian int32 at sub-lane 0.
+
+    Requires all 32 lanes of the warp to execute convergently (mask=0xffffffff).
+    Eliminates variable sub-warp membermask BRA.DIV + 12x WARPSYNC.COLLECTIVE serialization.
+    """
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(sb0).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .b32 s2, p01, p23;\n"
+        "  shfl.sync.bfly.b32 s2, $1, 2, 31, 0xffffffff;\n"
+        "  prmt.b32 p01, $1, s2, 0x1140;\n"
+        "  shfl.sync.bfly.b32 p23, p01, 4, 31, 0xffffffff;\n"
+        "  prmt.b32 $0, p01, p23, 0x5410;\n"
+        "}",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(res)
+
+
 @dsl_user_op
 def _fast_ue8m0_from_bf16_amax(amax: cutlass.Float32, *, loc=None, ip=None):
     """Provably bit-exact zero-division UE8M0 for BF16 amax >= 1e-10 (0/65280 diffs vs div.rn.f32).
@@ -535,41 +572,41 @@ def _quantize16_packed_bf16_fast_ue8m0(
 
 
 @cute.jit
-def _quantize16_packed_bf16_and_store(
+def _quantize16_packed_bf16_uniform_and_store(
     a0: cutlass.Uint32, a1: cutlass.Uint32, a2: cutlass.Uint32, a3: cutlass.Uint32,
     b0: cutlass.Uint32, b1: cutlass.Uint32, b2: cutlass.Uint32, b3: cutlass.Uint32,
     out_u32: cute.Tensor,
-    out_u32_off: cutlass.Int64,
+    word: cutlass.Int32,
+    real_words: cutlass.Int32,
+    total_words: cutlass.Int32,
     out_sf: cute.Tensor,
-    sf_idx: cutlass.Int64,
-    group_mask: cutlass.Uint32,
+    sf_idx_u32: cutlass.Uint32,
     j: cutlass.Int32,
     fast_ue8m0: cutlass.Constexpr[bool],
 ):
-    if cutlass.const_expr(fast_ue8m0):
-        o0, o1, o2, o3, packed_sf = _quantize16_packed_bf16_fast_ue8m0(
-            a0, a1, a2, a3, b0, b1, b2, b3, group_mask,
-        )
-        _stg_v4_u32(out_u32.iterator + out_u32_off, o0, o1, o2, o3)
-        if j == cutlass.Int32(0):
-            out_sf[sf_idx] = packed_sf
-    else:
-        ax = fmax_f32(_abs_max_bf16x8_f32(a0, a1, a2, a3), _abs_max_bf16x8_f32(b0, b1, b2, b3))
-        ax = fmax_f32(ax, _shfl_bfly_f32_w8(ax, cutlass.Int32(1), group_mask))
-        ax = fmax_f32(ax, u32_as_float(cutlass.Uint32(_FLOOR_F32_BITS)))
+    """Warp-convergent 16-BF16 MXFP8 quantize + 16B store (32 active lanes, 0xffffffff shuffles)."""
+    ax = fmax_f32(_abs_max_bf16x8_f32(a0, a1, a2, a3), _abs_max_bf16x8_f32(b0, b1, b2, b3))
+    ax = fmax_f32(ax, shfl_bfly_f32(ax, cutlass.Int32(1)))
+    ax = fmax_f32(ax, u32_as_float(cutlass.Uint32(_FLOOR_F32_BITS)))
 
+    qs = cutlass.Float32(0.0)
+    sb0 = cutlass.Uint32(0)
+    if cutlass.const_expr(fast_ue8m0):
+        qs, sb0 = _fast_ue8m0_from_bf16_amax(ax)
+    else:
         qs, sb0, _ = e8m0_from_amax(ax, cutlass.Int32(0))
+
+    packed_sf = _pack_4bytes_even_lanes_w8(sb0)
+    if word < real_words:
         o0, o1 = _fp8x8_from_bf16x8_scaled(a0, a1, a2, a3, qs)
         o2, o3 = _fp8x8_from_bf16x8_scaled(b0, b1, b2, b3, qs)
+        out_u32_off = (cutlass.Int64(word) << cutlass.Int64(5)) + cutlass.Int64(j << cutlass.Int32(2))
         _stg_v4_u32(out_u32.iterator + out_u32_off, o0, o1, o2, o3)
-
-        sb1 = _shfl_idx_u32_w8(sb0, cutlass.Int32(2), group_mask)
-        sb2 = _shfl_idx_u32_w8(sb0, cutlass.Int32(4), group_mask)
-        sb3 = _shfl_idx_u32_w8(sb0, cutlass.Int32(6), group_mask)
         if j == cutlass.Int32(0):
-            out_sf[sf_idx] = cutlass.Int32(
-                sb0 | (sb1 << cutlass.Uint32(8)) | (sb2 << cutlass.Uint32(16)) | (sb3 << cutlass.Uint32(24))
-            )
+            out_sf[cutlass.Int64(sf_idx_u32)] = packed_sf
+    else:
+        if j == cutlass.Int32(0) and word < total_words:
+            out_sf[cutlass.Int64(sf_idx_u32)] = cutlass.Int32(0)
 
 
 # =============================================================================
@@ -673,71 +710,72 @@ def _quantize_1x32_packed_wide_kernel(
     num_kp = K >> cutlass.Int32(7)
     if num_kp > cutlass.Int32(0):
         total_words = m_pad * num_kp
+        loop_words = (total_words + cutlass.Int32(3)) & ~cutlass.Int32(3)
         real_words = M * num_kp
         word_stride = gdim << cutlass.Int32(5)
         word = (bidx << cutlass.Int32(5)) + (tidx >> cutlass.Int32(3))
+        warp_word_base = word & ~cutlass.Int32(3)
         j = tidx & cutlass.Int32(7)
-        j_in = cutlass.Int64(j << cutlass.Int32(3))
-        j_out = cutlass.Int64(j << cutlass.Int32(2))
-        group_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
 
         if use_ue8m0 != cutlass.Int32(0):
-            while word < total_words:
-                w64 = cutlass.Int64(word)
-                a0 = cutlass.Uint32(0)
-                a1 = cutlass.Uint32(0)
-                a2 = cutlass.Uint32(0)
-                a3 = cutlass.Uint32(0)
-                b0 = cutlass.Uint32(0)
-                b1 = cutlass.Uint32(0)
-                b2 = cutlass.Uint32(0)
-                b3 = cutlass.Uint32(0)
-                if word < real_words:
-                    in_u32_off = (w64 << cutlass.Int64(6)) + j_in
-                    a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
-                    b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
-
-                # Overlap 32-bit fast-divmod + atom index with the two LDG.128 loads in flight!
-                m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
-                sf_idx = sm100_atom_word_index(m, kp, num_kp)
-                if word >= real_words:
-                    if j == cutlass.Int32(0):
-                        out_sf[sf_idx] = cutlass.Int32(0)
+            while warp_word_base < loop_words:
+                if warp_word_base >= real_words:
+                    if j == cutlass.Int32(0) and word < total_words:
+                        m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                        sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
+                        out_sf[cutlass.Int64(sf_u32)] = cutlass.Int32(0)
                 else:
-                    out_u32_off = (w64 << cutlass.Int64(5)) + j_out
-                    _quantize16_packed_bf16_and_store(
+                    a0 = cutlass.Uint32(0)
+                    a1 = cutlass.Uint32(0)
+                    a2 = cutlass.Uint32(0)
+                    a3 = cutlass.Uint32(0)
+                    b0 = cutlass.Uint32(0)
+                    b1 = cutlass.Uint32(0)
+                    b2 = cutlass.Uint32(0)
+                    b3 = cutlass.Uint32(0)
+                    if word < real_words:
+                        in_u32_off = (cutlass.Int64(word) << cutlass.Int64(6)) + cutlass.Int64(j << cutlass.Int32(3))
+                        a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
+                        b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
+
+                    # Overlap 32-bit fast-divmod + 32-bit atom index with the two LDG.128 loads in flight!
+                    m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                    sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
+                    _quantize16_packed_bf16_uniform_and_store(
                         a0, a1, a2, a3, b0, b1, b2, b3,
-                        out_u32, out_u32_off, out_sf, sf_idx, group_mask, j, True,
+                        out_u32, word, real_words, total_words, out_sf, sf_u32, j, True,
                     )
                 word = word + word_stride
+                warp_word_base = warp_word_base + word_stride
         else:
-            while word < total_words:
-                w64 = cutlass.Int64(word)
-                a0 = cutlass.Uint32(0)
-                a1 = cutlass.Uint32(0)
-                a2 = cutlass.Uint32(0)
-                a3 = cutlass.Uint32(0)
-                b0 = cutlass.Uint32(0)
-                b1 = cutlass.Uint32(0)
-                b2 = cutlass.Uint32(0)
-                b3 = cutlass.Uint32(0)
-                if word < real_words:
-                    in_u32_off = (w64 << cutlass.Int64(6)) + j_in
-                    a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
-                    b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
-
-                m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
-                sf_idx = sm100_atom_word_index(m, kp, num_kp)
-                if word >= real_words:
-                    if j == cutlass.Int32(0):
-                        out_sf[sf_idx] = cutlass.Int32(0)
+            while warp_word_base < loop_words:
+                if warp_word_base >= real_words:
+                    if j == cutlass.Int32(0) and word < total_words:
+                        m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                        sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
+                        out_sf[cutlass.Int64(sf_u32)] = cutlass.Int32(0)
                 else:
-                    out_u32_off = (w64 << cutlass.Int64(5)) + j_out
-                    _quantize16_packed_bf16_and_store(
+                    a0 = cutlass.Uint32(0)
+                    a1 = cutlass.Uint32(0)
+                    a2 = cutlass.Uint32(0)
+                    a3 = cutlass.Uint32(0)
+                    b0 = cutlass.Uint32(0)
+                    b1 = cutlass.Uint32(0)
+                    b2 = cutlass.Uint32(0)
+                    b3 = cutlass.Uint32(0)
+                    if word < real_words:
+                        in_u32_off = (cutlass.Int64(word) << cutlass.Int64(6)) + cutlass.Int64(j << cutlass.Int32(3))
+                        a0, a1, a2, a3 = _ldg_v4_u32(x_u32.iterator + in_u32_off)
+                        b0, b1, b2, b3 = _ldg_v4_u32(x_u32.iterator + in_u32_off + cutlass.Int64(4))
+
+                    m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                    sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
+                    _quantize16_packed_bf16_uniform_and_store(
                         a0, a1, a2, a3, b0, b1, b2, b3,
-                        out_u32, out_u32_off, out_sf, sf_idx, group_mask, j, False,
+                        out_u32, word, real_words, total_words, out_sf, sf_u32, j, False,
                     )
                 word = word + word_stride
+                warp_word_base = warp_word_base + word_stride
 
 
 @cute.jit
@@ -762,6 +800,8 @@ def quantize_1x32_packed_wide_sm100(
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS, 1, 1],
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=0,
             stream=stream,
             use_pdl=True,
         )
@@ -771,6 +811,8 @@ def quantize_1x32_packed_wide_sm100(
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS, 1, 1],
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=0,
             stream=stream,
             use_pdl=False,
         )
@@ -891,30 +933,53 @@ def _silu_chunk_mul_quantize_1x32_wide_kernel(
     num_kp = inter >> cutlass.Int32(7)
     if num_kp > cutlass.Int32(0):
         total_words = m_pad * num_kp
+        loop_words = (total_words + cutlass.Int32(3)) & ~cutlass.Int32(3)
         real_words = M * num_kp
         word_stride = gdim << cutlass.Int32(5)
         word = (bidx << cutlass.Int32(5)) + (tidx >> cutlass.Int32(3))
+        warp_word_base = word & ~cutlass.Int32(3)
         j = tidx & cutlass.Int32(7)
-        j_in = cutlass.Int64(j << cutlass.Int32(3))
-        j_out = cutlass.Int64(j << cutlass.Int32(2))
-        group_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
         inter_u32 = cutlass.Int64(inter >> cutlass.Int32(1))
         gu_row_u32 = inter_u32 << cutlass.Int64(1)
 
         if use_ue8m0 != cutlass.Int32(0):
-            while word < total_words:
-                m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
-                sf_idx = sm100_atom_word_index(m, kp, num_kp)
-                if word >= real_words:
-                    if j == cutlass.Int32(0):
-                        out_sf[sf_idx] = cutlass.Int32(0)
+            while warp_word_base < loop_words:
+                if warp_word_base >= real_words:
+                    if j == cutlass.Int32(0) and word < total_words:
+                        m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                        sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
+                        out_sf[cutlass.Int64(sf_u32)] = cutlass.Int32(0)
                 else:
-                    in_u32_off = cutlass.Int64(m) * gu_row_u32 + (cutlass.Int64(kp) << cutlass.Int64(6)) + j_in
-                    g0, g1, g2, g3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off)
-                    g4, g5, g6, g7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + cutlass.Int64(4))
-                    u0, u1, u2, u3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32)
-                    u4, u5, u6, u7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32 + cutlass.Int64(4))
+                    m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                    g0 = cutlass.Uint32(0)
+                    g1 = cutlass.Uint32(0)
+                    g2 = cutlass.Uint32(0)
+                    g3 = cutlass.Uint32(0)
+                    g4 = cutlass.Uint32(0)
+                    g5 = cutlass.Uint32(0)
+                    g6 = cutlass.Uint32(0)
+                    g7 = cutlass.Uint32(0)
+                    u0 = cutlass.Uint32(0)
+                    u1 = cutlass.Uint32(0)
+                    u2 = cutlass.Uint32(0)
+                    u3 = cutlass.Uint32(0)
+                    u4 = cutlass.Uint32(0)
+                    u5 = cutlass.Uint32(0)
+                    u6 = cutlass.Uint32(0)
+                    u7 = cutlass.Uint32(0)
+                    if word < real_words:
+                        in_u32_off = (
+                            cutlass.Int64(m) * gu_row_u32
+                            + (cutlass.Int64(kp) << cutlass.Int64(6))
+                            + cutlass.Int64(j << cutlass.Int32(3))
+                        )
+                        g0, g1, g2, g3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off)
+                        g4, g5, g6, g7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + cutlass.Int64(4))
+                        u0, u1, u2, u3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32)
+                        u4, u5, u6, u7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32 + cutlass.Int64(4))
 
+                    # Overlap 32-bit atom index computation with the 4 LDG.128 loads in flight!
+                    sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
                     h0 = silu2_mul_bf16x2(g0, u0)
                     h1 = silu2_mul_bf16x2(g1, u1)
                     h2 = silu2_mul_bf16x2(g2, u2)
@@ -924,26 +989,49 @@ def _silu_chunk_mul_quantize_1x32_wide_kernel(
                     h6 = silu2_mul_bf16x2(g6, u6)
                     h7 = silu2_mul_bf16x2(g7, u7)
 
-                    out_u32_off = (cutlass.Int64(word) << cutlass.Int64(5)) + j_out
-                    _quantize16_packed_bf16_and_store(
+                    _quantize16_packed_bf16_uniform_and_store(
                         h0, h1, h2, h3, h4, h5, h6, h7,
-                        out_u32, out_u32_off, out_sf, sf_idx, group_mask, j, True,
+                        out_u32, word, real_words, total_words, out_sf, sf_u32, j, True,
                     )
                 word = word + word_stride
+                warp_word_base = warp_word_base + word_stride
         else:
-            while word < total_words:
-                m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
-                sf_idx = sm100_atom_word_index(m, kp, num_kp)
-                if word >= real_words:
-                    if j == cutlass.Int32(0):
-                        out_sf[sf_idx] = cutlass.Int32(0)
+            while warp_word_base < loop_words:
+                if warp_word_base >= real_words:
+                    if j == cutlass.Int32(0) and word < total_words:
+                        m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                        sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
+                        out_sf[cutlass.Int64(sf_u32)] = cutlass.Int32(0)
                 else:
-                    in_u32_off = cutlass.Int64(m) * gu_row_u32 + (cutlass.Int64(kp) << cutlass.Int64(6)) + j_in
-                    g0, g1, g2, g3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off)
-                    g4, g5, g6, g7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + cutlass.Int64(4))
-                    u0, u1, u2, u3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32)
-                    u4, u5, u6, u7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32 + cutlass.Int64(4))
+                    m, kp = _fast_divmod_u32(word, num_kp, kp_mul, kp_slo, kp_shi)
+                    g0 = cutlass.Uint32(0)
+                    g1 = cutlass.Uint32(0)
+                    g2 = cutlass.Uint32(0)
+                    g3 = cutlass.Uint32(0)
+                    g4 = cutlass.Uint32(0)
+                    g5 = cutlass.Uint32(0)
+                    g6 = cutlass.Uint32(0)
+                    g7 = cutlass.Uint32(0)
+                    u0 = cutlass.Uint32(0)
+                    u1 = cutlass.Uint32(0)
+                    u2 = cutlass.Uint32(0)
+                    u3 = cutlass.Uint32(0)
+                    u4 = cutlass.Uint32(0)
+                    u5 = cutlass.Uint32(0)
+                    u6 = cutlass.Uint32(0)
+                    u7 = cutlass.Uint32(0)
+                    if word < real_words:
+                        in_u32_off = (
+                            cutlass.Int64(m) * gu_row_u32
+                            + (cutlass.Int64(kp) << cutlass.Int64(6))
+                            + cutlass.Int64(j << cutlass.Int32(3))
+                        )
+                        g0, g1, g2, g3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off)
+                        g4, g5, g6, g7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + cutlass.Int64(4))
+                        u0, u1, u2, u3 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32)
+                        u4, u5, u6, u7 = _ldg_v4_u32(gu_u32.iterator + in_u32_off + inter_u32 + cutlass.Int64(4))
 
+                    sf_u32 = _sm100_atom_word_index_u32(m, kp, num_kp)
                     h0 = silu2_mul_bf16x2(g0, u0)
                     h1 = silu2_mul_bf16x2(g1, u1)
                     h2 = silu2_mul_bf16x2(g2, u2)
@@ -953,12 +1041,12 @@ def _silu_chunk_mul_quantize_1x32_wide_kernel(
                     h6 = silu2_mul_bf16x2(g6, u6)
                     h7 = silu2_mul_bf16x2(g7, u7)
 
-                    out_u32_off = (cutlass.Int64(word) << cutlass.Int64(5)) + j_out
-                    _quantize16_packed_bf16_and_store(
+                    _quantize16_packed_bf16_uniform_and_store(
                         h0, h1, h2, h3, h4, h5, h6, h7,
-                        out_u32, out_u32_off, out_sf, sf_idx, group_mask, j, False,
+                        out_u32, word, real_words, total_words, out_sf, sf_u32, j, False,
                     )
                 word = word + word_stride
+                warp_word_base = warp_word_base + word_stride
 
 
 @cute.jit
@@ -983,6 +1071,8 @@ def silu_chunk_mul_quantize_1x32_wide_sm100(
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS, 1, 1],
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=0,
             stream=stream,
             use_pdl=True,
         )
@@ -992,6 +1082,8 @@ def silu_chunk_mul_quantize_1x32_wide_sm100(
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS, 1, 1],
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=0,
             stream=stream,
             use_pdl=False,
         )
