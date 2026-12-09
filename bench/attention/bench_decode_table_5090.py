@@ -37,11 +37,12 @@ if BENCH_DIR not in sys.path:
     sys.path.insert(0, BENCH_DIR)
 
 from _bench_common import (  # noqa: E402
-    check_cold_l2_metrics,
     clone_preserve_layout,
     collect_fso_build_info,
     compute_cold_rotations,
     detect_flock_context,
+    evaluate_roofline,
+    full_cmdline,
     get_gpu_spec,
     measure_copy_floor_gbps,
     measure_empty_graph_launch_floor_us,
@@ -81,8 +82,8 @@ def _clock_warm_spin():
     torch.cuda.synchronize()
 
 
-def _time_fn_eager_us(fn, iters: int = 50, warmup: int = 15, repeats: int = 3) -> tuple[float, float, list[float]]:
-    """Measure eager GPU-event time and host wall-clock time per call (in µs)."""
+def _time_fn_eager_us(fn, iters: int = 50, warmup: int = 15, repeats: int = 3) -> tuple[float, float, float, list[float]]:
+    """Measure eager GPU-event time, host CPU-submit time, and full wall-clock time per call (µs)."""
     import torch
 
     for _ in range(warmup):
@@ -91,6 +92,7 @@ def _time_fn_eager_us(fn, iters: int = 50, warmup: int = 15, repeats: int = 3) -
 
     gpu_samples = []
     wall_samples = []
+    submit_samples = []
     for _ in range(repeats):
         e0 = torch.cuda.Event(enable_timing=True)
         e1 = torch.cuda.Event(enable_timing=True)
@@ -99,14 +101,17 @@ def _time_fn_eager_us(fn, iters: int = 50, warmup: int = 15, repeats: int = 3) -
         e0.record()
         for _ in range(iters):
             fn()
+        t_sub = time.perf_counter()
         e1.record()
         torch.cuda.synchronize()
         t1 = time.perf_counter()
         gpu_samples.append((e0.elapsed_time(e1) * 1000.0) / iters)
+        submit_samples.append(((t_sub - t0) * 1e6) / iters)
         wall_samples.append(((t1 - t0) * 1e6) / iters)
     return (
         round(float(statistics.median(gpu_samples)), 4),
         round(float(statistics.median(wall_samples)), 4),
+        round(float(statistics.median(submit_samples)), 4),
         [round(float(x), 4) for x in gpu_samples],
     )
 
@@ -254,12 +259,12 @@ def bench_worker(cell: dict) -> dict:
     cos = max(-1.0, min(1.0, cos))
     del mxfp8_out, sdpa_out
 
-    eager_us, eager_wall_us, eager_rounds_us = _time_fn_eager_us(
+    eager_us, eager_wall_us, eager_cpu_submit_us, eager_rounds_us = _time_fn_eager_us(
         mxfp8_eager_call, iters=iters, repeats=repeats
     )
     eager_host_overhead_us = round(max(0.0, eager_wall_us - eager_us), 4)
     eager_profile = _profile_eager_fn(mxfp8_eager_call, n_calls=10) if profile_eager else None
-    sdpa_eager_us, sdpa_eager_wall_us, _ = _time_fn_eager_us(
+    sdpa_eager_us, sdpa_eager_wall_us, _sdpa_sub, _ = _time_fn_eager_us(
         sdpa_eager_call, iters=iters, repeats=repeats
     )
     del plan_eager, out_buf_eager
@@ -272,7 +277,7 @@ def bench_worker(cell: dict) -> dict:
         l2_bytes,
         target_mult=3.0,
         max_r=1024,
-        full_copy_bytes=slot_bytes,
+        full_copy_bytes=slot_bytes + 2 * o_bytes,
         vram_budget_bytes=int(free_bytes * 0.45),
         min_graph_calls=8,
     )
@@ -310,8 +315,9 @@ def bench_worker(cell: dict) -> dict:
     graph_fns = [_make_fso_slot_fn(i) for i in range(R)]
 
     def _mutate_fso():
-        # Flip sign bit of slot 0's FP8 Q in-place (zero alloc, finite E4M3FN)
-        q_fp8_slots[0].view(torch.uint8).bitwise_xor_(0x80)
+        # Flip sign bit of FP8 Q across all slots in-place (zero alloc, finite E4M3FN)
+        for qf in q_fp8_slots:
+            qf.view(torch.uint8).bitwise_xor_(0x80)
 
     fso_iters = _effective_iters(iters, R)
     tr_fso = time_cudagraph(
@@ -364,13 +370,17 @@ def bench_worker(cell: dict) -> dict:
 
     sdpa_fns = [_make_sdpa_slot_fn(i) for i in range(R_sdpa)]
     sdpa_iters = _effective_iters(iters, R_sdpa)
+    def _mutate_sdpa():
+        for qi in qH_slots:
+            qi.mul_(-1.0)
+
     tr_sdpa = time_cudagraph(
         sdpa_fns,
         warmup_eager=3,
         warmup_graph=3,
         iters=sdpa_iters,
         rounds=repeats,
-        mutate_verify_fn=lambda: qH_slots[0].mul_(-1.0),
+        mutate_verify_fn=_mutate_sdpa,
         cold_bytes=sdpa_cold_bytes,
         l2_bytes=l2_bytes,
         sample_telemetry=False,
@@ -382,31 +392,26 @@ def bench_worker(cell: dict) -> dict:
     kv_gbps_eager = kv_bytes / (eager_us * 1e-6) / 1e9
     total_gbps_graph = total_io_bytes / (graph_us * 1e-6) / 1e9
 
-    sanity = check_cold_l2_metrics(
-        total_gbps_graph,
-        cold_bytes,
-        l2_bytes,
-        copy_floor_gbps,
-        peak_dram_gbps,
+    live_sm = tr_fso.telemetry.sm_mhz if tr_fso.telemetry else None
+    empty_multi_us = launch_floor.get("multi_call_per_node_us")
+    roof = evaluate_roofline(
+        graph_us,
+        flops=flops,
+        io_bytes=total_io_bytes,
+        peak_tflops=spec.peak_fp8_tflops,
+        boost_clk_mhz=spec.boost_clk_mhz,
+        live_sm_mhz=live_sm,
+        copy_floor_gbps=copy_floor_gbps,
+        peak_dram_gbps=peak_dram_gbps,
+        empty_graph_floor_us=empty_multi_us,
+        cold_bytes=cold_bytes,
+        l2_bytes=l2_bytes,
     )
     kv_mbu_cf = (
         None
-        if sanity["l2_hot"]
+        if roof["l2_hot"]
         else round(100.0 * kv_gbps_graph / copy_floor_gbps, 2)
     )
-
-    # Theoretical roofline lower bound (memory-bound 85% copy_floor vs compute 75% live peak vs launch floor)
-    live_sm = tr_fso.telemetry.sm_mhz if tr_fso.telemetry else None
-    live_peak_tf = (
-        spec.peak_fp8_tflops * (live_sm / spec.boost_clk_mhz)
-        if (live_sm and spec.boost_clk_mhz > 0)
-        else spec.peak_fp8_tflops
-    )
-    mem_floor_us = total_io_bytes / (0.85 * copy_floor_gbps * 1e3) if copy_floor_gbps > 0 else 0.0
-    cmp_floor_us = flops / (0.75 * live_peak_tf * 1e6) if live_peak_tf > 0 else 0.0
-    lch_floor_us = float(launch_floor.get("multi_call_per_node_us", 1.0)) + 1.0
-    roofline_us = max(mem_floor_us, cmp_floor_us, lch_floor_us)
-    roofline_pct = round(100.0 * roofline_us / graph_us, 2) if graph_us > 0 else None
 
     rec = {
         "mode": "decode_5090_table",
@@ -422,6 +427,7 @@ def bench_worker(cell: dict) -> dict:
         "graph_rounds_us": tr_fso.rounds_us,
         "eager_us": eager_us,
         "eager_wall_us": eager_wall_us,
+        "eager_cpu_submit_us": eager_cpu_submit_us,
         "eager_host_overhead_us": eager_host_overhead_us,
         "eager_rounds_us": eager_rounds_us,
         "sdpa_graph_us": round(sdpa_graph_us, 4),
@@ -440,19 +446,24 @@ def bench_worker(cell: dict) -> dict:
         "sdpa_rotations": int(R_sdpa),
         "cold_bytes": int(cold_bytes),
         "l2_bytes": int(l2_bytes),
-        "l2_hot": sanity["l2_hot"],
+        "l2_hot": roof["l2_hot"],
         "copy_floor_gbps": round(copy_floor_gbps, 2),
         "peak_dram_gbps": round(peak_dram_gbps, 2),
-        "mbu_copy_floor_pct": sanity["mbu_copy_floor_pct"],
+        "mbu_copy_floor_pct": roof["mbu_copy_floor_pct"],
         "kv_mbu_copy_floor_pct": kv_mbu_cf,
-        "mbu_spec_pct": sanity["mbu_spec_pct"],
-        "physical_sanity_ok": sanity["physical_sanity_ok"],
-        "sanity_alarm": sanity["sanity_alarm"],
-        "sanity_reason": sanity["sanity_reason"],
+        "mbu_spec_pct": roof["mbu_spec_pct"],
+        "mfu_boost_pct": roof["mfu_boost_pct"],
+        "mfu_live_pct": roof["mfu_live_pct"],
+        "physical_sanity_ok": roof["physical_sanity_ok"],
+        "sanity_alarm": roof["sanity_alarm"],
+        "sanity_reason": roof["sanity_reason"],
         "launch_floor_single_us": launch_floor.get("single_call_graph_us"),
-        "launch_floor_multi_us": launch_floor.get("multi_call_per_node_us"),
-        "roofline_us": round(roofline_us, 4),
-        "roofline_pct": roofline_pct,
+        "launch_floor_multi_us": empty_multi_us,
+        "regime": roof["regime"],
+        "theoretical_floor_us": roof["theoretical_floor_us"],
+        "acceptance_roofline_pct": roof["acceptance_roofline_pct"],
+        "acceptance_roofline_metric": roof["acceptance_roofline_metric"],
+        "roofline_pass": roof["roofline_pass"],
         "live_sm_mhz": live_sm,
         "power_w": tr_fso.telemetry.power_w if tr_fso.telemetry else None,
         "temp_c": tr_fso.telemetry.temp_c if tr_fso.telemetry else None,
@@ -599,6 +610,7 @@ def main():
             "_provenance": probe.get("provenance"),
             "_build_info": probe.get("build_info"),
             "_lock": probe.get("lock"),
+            "_cmdline": full_cmdline(),
             "_methodology": "cold_l2_multi_call_cudagraph_separate_eager_plan",
         }) + "\n")
         fout.flush()
