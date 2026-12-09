@@ -707,6 +707,7 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_sk_128x16_s2_epi", "sm100_sk_128x16_s4_epi",
             "sm100_sk_128x32_s2_epi", "sm100_sk_128x32_s4_epi",
             "sm100_sk_128x64_s2_epi", "sm100_sk_128x64_s4_epi",
+            "sm100_sk_128x64_s2_biasres", "sm100_sk_128x64_s4_biasres",
         )
     ),
     # Persistent Swap-AB (1-SM wide-N decode & 2-SM cluster(2,1) 64/128-tok)
@@ -728,13 +729,14 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             168 if (nm.endswith("_epi") or nm.endswith("_bias")) else 96,
         )
         for nm in (
-            "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi",
-            "sm100_peak_256x64_c2x1_id", "sm100_peak_256x64_c2x1_epi",
+            "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi", "sm100_peak_128x64_c1x1_bias",
+            "sm100_peak_256x64_c2x1_id", "sm100_peak_256x64_c2x1_sw4_id", "sm100_peak_256x64_c2x1_epi", "sm100_peak_256x64_c2x1_bias",
             "sm100_peak_128x128_c1x1_id", "sm100_peak_128x128_c1x1_epi", "sm100_peak_128x128_c1x1_bias",
             "sm100_peak_128x192_c1x1_id", "sm100_peak_128x192_c1x1_epi", "sm100_peak_128x192_c1x1_bias",
             "sm100_peak_128x256_c1x1_id",
-            "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_epi", "sm100_peak_256x128_c2x1_st_bias",
-            "sm100_peak_256x128_c2x2_clc_id",
+            "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_sw4_id",
+            "sm100_peak_256x128_k256_c2x1_sw4_id", "sm100_peak_256x128_c4x1_st_id",
+            "sm100_peak_256x128_c2x1_st_epi", "sm100_peak_256x128_c2x1_st_bias",
             "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi", "sm100_peak_256x192_c2x1_bias",
             "sm100_peak_256x192_k256_c2x1_id", "sm100_peak_256x192_k256_c2x1_epi",
             "sm100_peak_256x256_c2x1_st_sw1_id",

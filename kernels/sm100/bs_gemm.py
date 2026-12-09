@@ -751,8 +751,12 @@ class Sm100PeakGemm:
             tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
 
         pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
-        if pdl != Int32(0):
-            griddepcontrol_wait()
+        if cutlass.const_expr(self.use_clc):
+            if pdl != Int32(0):
+                griddepcontrol_wait()
+        else:
+            if warp_idx != self.tma_warp_id and pdl != Int32(0):
+                griddepcontrol_wait()
 
         if cutlass.const_expr(self.use_clc):
             tile_sched = utils.ClcDynamicPersistentTileScheduler.create(
@@ -788,12 +792,81 @@ class Sm100PeakGemm:
                 clc_pipeline.producer_tail(clc_producer_state)
 
         # =====================================================================
-        # Specialized TMA load warp
+        # Specialized TMA load warp (weights-first PDL overlap + early dependent launch!)
         # =====================================================================
         if warp_idx == self.tma_warp_id:
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
+            if cutlass.const_expr(not self.use_clc):
+                if pdl >= Int32(2) and work_tile.is_valid_tile:
+                    cur0 = work_tile.tile_idx
+                    cl_m0 = (Int32(cur0[0]) // cl_m_sz) * cl_m_sz // Int32(atom_thr_size)
+                    cl_n0 = (Int32(cur0[1]) // cl_n_sz) * cl_n_sz
+                    if cl_m0 < num_mma_m_tiles and cl_n0 < num_mma_n_tiles:
+                        mma0 = (cur0[0] // atom_thr_size, cur0[1], cur0[2])
+                        tAgA_0 = tAgA[(None, mma0[0], None, mma0[2])]
+                        tBgB_0 = tBgB[(None, mma0[1], None, mma0[2])]
+                        tAgSFA_0 = tAgSFA[(None, mma0[0], None, mma0[2])]
+                        slice_n0 = mma0[1] // 2 if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64) else mma0[1]
+                        tBgSFB_0 = tBgSFB[(None, slice_n0, None, mma0[2])]
+
+                        wf_max = 1 if cutlass.const_expr(self.use_2cta_instrs) else 2
+                        pre = Int32(min(wf_max, max(0, self.num_ab_stage - 1)))
+                        if pre > k_tile_cnt:
+                            pre = k_tile_cnt
+
+                        ab_producer_state.reset_count()
+                        act_state = ab_producer_state.clone()
+                        peek_wf = Boolean(1)
+                        if ab_producer_state.count < pre:
+                            peek_wf = ab_pipeline.producer_try_acquire(ab_producer_state)
+                        for _k in cutlass.range(0, pre, 1, unroll=1):
+                            ab_pipeline.producer_acquire(ab_producer_state, peek_wf)
+                            kb = ab_producer_state.count
+                            st = ab_producer_state.index
+                            bar = ab_pipeline.producer_get_barrier(ab_producer_state)
+                            cute.copy(tma_atom_b, tBgB_0[(None, kb)], tBsB[(None, st)], tma_bar_ptr=bar, mcast_mask=b_full_mcast_mask)
+                            cute.copy(tma_atom_sfb, tBgSFB_0[(None, kb)], tBsSFB[(None, st)], tma_bar_ptr=bar, mcast_mask=sfb_full_mcast_mask)
+                            ab_producer_state.advance()
+                            peek_wf = Boolean(1)
+                            if ab_producer_state.count < pre:
+                                peek_wf = ab_pipeline.producer_try_acquire(ab_producer_state)
+
+                        griddepcontrol_wait()
+
+                        for _k in cutlass.range(0, pre, 1, unroll=1):
+                            kb = act_state.count
+                            st = act_state.index
+                            bar = ab_pipeline.producer_get_barrier(act_state)
+                            cute.copy(tma_atom_a, tAgA_0[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, mcast_mask=a_full_mcast_mask)
+                            cute.copy(tma_atom_sfa, tAgSFA_0[(None, kb)], tAsSFA[(None, st)], tma_bar_ptr=bar, mcast_mask=sfa_full_mcast_mask)
+                            act_state.advance()
+
+                        peek_ab0 = Boolean(1)
+                        if ab_producer_state.count < k_tile_cnt:
+                            peek_ab0 = ab_pipeline.producer_try_acquire(ab_producer_state)
+                        for _k in cutlass.range(pre, k_tile_cnt, 1, unroll=1):
+                            ab_pipeline.producer_acquire(ab_producer_state, peek_ab0)
+                            kb = ab_producer_state.count
+                            st = ab_producer_state.index
+                            bar = ab_pipeline.producer_get_barrier(ab_producer_state)
+                            cute.copy(tma_atom_a, tAgA_0[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, mcast_mask=a_full_mcast_mask)
+                            cute.copy(tma_atom_b, tBgB_0[(None, kb)], tBsB[(None, st)], tma_bar_ptr=bar, mcast_mask=b_full_mcast_mask)
+                            cute.copy(tma_atom_sfa, tAgSFA_0[(None, kb)], tAsSFA[(None, st)], tma_bar_ptr=bar, mcast_mask=sfa_full_mcast_mask)
+                            cute.copy(tma_atom_sfb, tBgSFB_0[(None, kb)], tBsSFB[(None, st)], tma_bar_ptr=bar, mcast_mask=sfb_full_mcast_mask)
+                            ab_producer_state.advance()
+                            peek_ab0 = Boolean(1)
+                            if ab_producer_state.count < k_tile_cnt:
+                                peek_ab0 = ab_pipeline.producer_try_acquire(ab_producer_state)
+                    else:
+                        griddepcontrol_wait()
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
+                else:
+                    if pdl != Int32(0):
+                        griddepcontrol_wait()
+
             while work_tile.is_valid_tile:
                 cur_tile_coord = work_tile.tile_idx
                 cl_m_base = (Int32(cur_tile_coord[0]) // cl_m_sz) * cl_m_sz // Int32(atom_thr_size)
@@ -841,6 +914,8 @@ class Sm100PeakGemm:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
             ab_pipeline.producer_tail(ab_producer_state)
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         # =====================================================================
         # Specialized MMA warp
@@ -1288,8 +1363,6 @@ class Sm100PeakGemm:
                 c_pipeline.producer_tail()
             else:
                 tmem_dealloc_barrier.arrive_and_wait()
-            if warp_idx == self.epilogue_warp_id[0] and pdl != Int32(0):
-                griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
             tmem.free(acc_tmem_ptr)
 
@@ -1876,7 +1949,7 @@ class Sm100QuantizedOutGemm:
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
 
         pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
-        if pdl != Int32(0):
+        if warp_idx != self.tma_warp_id and pdl != Int32(0):
             griddepcontrol_wait()
 
         tile_sched = utils.StaticPersistentTileScheduler.create(
@@ -1888,6 +1961,64 @@ class Sm100QuantizedOutGemm:
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
+            if pdl >= Int32(2) and work_tile.is_valid_tile:
+                tc0 = work_tile.tile_idx
+                if Int32(tc0[1]) < num_n_tiles:
+                    mma_m0 = tc0[0] // cute.size(tiled_mma.thr_id.shape)
+                    tAgA_0 = tAgA[(None, mma_m0, None, tc0[2])]
+                    tBgB_0 = tBgB[(None, tc0[1], None, tc0[2])]
+                    tAgSFA_0 = tAgSFA[(None, mma_m0, None, tc0[2])]
+                    slice_n0 = tc0[1] // 2 if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64) else tc0[1]
+                    tBgSFB_0 = tBgSFB[(None, slice_n0, None, tc0[2])]
+
+                    wf_max = 1 if cutlass.const_expr(self.use_2cta_instrs) else 2
+                    pre = Int32(min(wf_max, max(0, self.num_ab_stage - 1)))
+                    if pre > k_tile_cnt:
+                        pre = k_tile_cnt
+
+                    ab_producer_state.reset_count()
+                    act_state = ab_producer_state.clone()
+                    peek_wf = ab_pipeline.producer_try_acquire(ab_producer_state) if ab_producer_state.count < pre else Boolean(1)
+                    for _kb in cutlass.range(0, pre, 1, unroll=1):
+                        ab_pipeline.producer_acquire(ab_producer_state, peek_wf)
+                        kb = ab_producer_state.count
+                        st = ab_producer_state.index
+                        bar = ab_pipeline.producer_get_barrier(ab_producer_state)
+                        cute.copy(tma_atom_b, tBgB_0[(None, kb)], tBsB[(None, st)], tma_bar_ptr=bar, mcast_mask=b_full_mcast_mask)
+                        cute.copy(tma_atom_sfb, tBgSFB_0[(None, kb)], tBsSFB[(None, st)], tma_bar_ptr=bar, mcast_mask=sfb_full_mcast_mask)
+                        ab_producer_state.advance()
+                        peek_wf = ab_pipeline.producer_try_acquire(ab_producer_state) if ab_producer_state.count < pre else Boolean(1)
+
+                    griddepcontrol_wait()
+
+                    for _kb in cutlass.range(0, pre, 1, unroll=1):
+                        kb = act_state.count
+                        st = act_state.index
+                        bar = ab_pipeline.producer_get_barrier(act_state)
+                        cute.copy(tma_atom_a, tAgA_0[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, mcast_mask=a_full_mcast_mask)
+                        cute.copy(tma_atom_sfa, tAgSFA_0[(None, kb)], tAsSFA[(None, st)], tma_bar_ptr=bar, mcast_mask=sfa_full_mcast_mask)
+                        act_state.advance()
+
+                    peek0 = ab_pipeline.producer_try_acquire(ab_producer_state) if ab_producer_state.count < k_tile_cnt else Boolean(1)
+                    for _kb in cutlass.range(pre, k_tile_cnt, 1, unroll=1):
+                        ab_pipeline.producer_acquire(ab_producer_state, peek0)
+                        kb = ab_producer_state.count
+                        st = ab_producer_state.index
+                        bar = ab_pipeline.producer_get_barrier(ab_producer_state)
+                        cute.copy(tma_atom_a, tAgA_0[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, mcast_mask=a_full_mcast_mask)
+                        cute.copy(tma_atom_b, tBgB_0[(None, kb)], tBsB[(None, st)], tma_bar_ptr=bar, mcast_mask=b_full_mcast_mask)
+                        cute.copy(tma_atom_sfa, tAgSFA_0[(None, kb)], tAsSFA[(None, st)], tma_bar_ptr=bar, mcast_mask=sfa_full_mcast_mask)
+                        cute.copy(tma_atom_sfb, tBgSFB_0[(None, kb)], tBsSFB[(None, st)], tma_bar_ptr=bar, mcast_mask=sfb_full_mcast_mask)
+                        ab_producer_state.advance()
+                        peek0 = ab_pipeline.producer_try_acquire(ab_producer_state) if ab_producer_state.count < k_tile_cnt else Boolean(1)
+                else:
+                    griddepcontrol_wait()
+                tile_sched.advance_to_next_work()
+                work_tile = tile_sched.get_current_work()
+            else:
+                if pdl != Int32(0):
+                    griddepcontrol_wait()
+
             while work_tile.is_valid_tile:
                 tc = work_tile.tile_idx
                 if Int32(tc[1]) < num_n_tiles:
@@ -1915,6 +2046,8 @@ class Sm100QuantizedOutGemm:
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
             ab_pipeline.producer_tail(ab_producer_state)
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         if warp_idx == self.mma_warp_id:
             tmem.wait_for_alloc()
@@ -2144,8 +2277,6 @@ class Sm100QuantizedOutGemm:
                 work_tile = tile_sched.get_current_work()
 
             tmem_dealloc_barrier.arrive_and_wait()
-            if warp_idx == self.epilogue_warp_id[0] and pdl != Int32(0):
-                griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
             tmem.free(acc_tmem_ptr)
 
@@ -2199,8 +2330,11 @@ def make_quant_out_entry(
 # =============================================================================
 sm100_peak_128x64_c1x1_id = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x64_c1x1_id")
 sm100_peak_128x64_c1x1_epi = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x64_c1x1_epi")
+sm100_peak_128x64_c1x1_bias = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_128x64_c1x1_bias")
 sm100_peak_256x64_c2x1_id = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x64_c2x1_id")
+sm100_peak_256x64_c2x1_sw4_id = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x64_c2x1_sw4_id")
 sm100_peak_256x64_c2x1_epi = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x64_c2x1_epi")
+sm100_peak_256x64_c2x1_bias = make_peak_gemm_entry((256, 64), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_256x64_c2x1_bias")
 sm100_peak_128x128_c1x1_id = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x128_c1x1_id")
 sm100_peak_128x128_c1x1_epi = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_128x128_c1x1_epi")
 sm100_peak_128x128_c1x1_bias = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_128x128_c1x1_bias")
@@ -2209,9 +2343,11 @@ sm100_peak_128x192_c1x1_epi = make_peak_gemm_entry((128, 192), (1, 1), use_clc=F
 sm100_peak_128x192_c1x1_bias = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_128x192_c1x1_bias")
 sm100_peak_128x256_c1x1_id = make_peak_gemm_entry((128, 256), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_128x256_c1x1_id")
 sm100_peak_256x128_c2x1_st_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_c2x1_st_id")
+sm100_peak_256x128_c2x1_st_sw4_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x128_c2x1_st_sw4_id")
+sm100_peak_256x128_k256_c2x1_sw4_id = make_peak_gemm_entry((256, 128), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x128_k256_c2x1_sw4_id")
+sm100_peak_256x128_c4x1_st_id = make_peak_gemm_entry((256, 128), (4, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_c4x1_st_id")
 sm100_peak_256x128_c2x1_st_epi = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x128_c2x1_st_epi")
 sm100_peak_256x128_c2x1_st_bias = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_256x128_c2x1_st_bias")
-sm100_peak_256x128_c2x2_clc_id = make_peak_gemm_entry((256, 128), (2, 2), use_clc=True, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_c2x2_clc_id")
 sm100_peak_256x192_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_c2x1_id")
 sm100_peak_256x192_c2x1_epi = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x192_c2x1_epi")
 sm100_peak_256x192_c2x1_bias = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_256x192_c2x1_bias")

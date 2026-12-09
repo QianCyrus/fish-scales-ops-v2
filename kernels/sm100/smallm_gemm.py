@@ -99,6 +99,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         split_k_slices: int = 4,
         mma_inst_tile_k: int = 4,
         with_epilogue: bool = False,
+        with_activation: bool = True,
         enable_pdl: bool = True,
         use_l2_policy: bool = True,
     ):
@@ -113,6 +114,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         self.occupancy = 1
 
         self.with_epilogue = bool(with_epilogue)
+        self.with_activation = bool(with_activation) and self.with_epilogue
         self.enable_pdl = bool(enable_pdl)
         self.use_l2_policy = bool(use_l2_policy)
         self._fso_set_epilogue((True, 1, True) if with_epilogue else None)
@@ -178,8 +180,8 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
             self.cta_tile_shape_mnk, False, self.c_layout, self.c_dtype
         )
-        # Keep Split-K epilogue <= 168 regs (zero spill) & compact DSMEM mailbox across Split-K ranks!
-        if self.cta_tile_shape_mnk[1] == 64 and (self.with_epilogue or self.split_k_slices >= 4):
+        # Keep GELU Split-K epilogue <= 168 regs (zero spill); non-GELU (_id / _biasres) uses full (128, 32)!
+        if self.cta_tile_shape_mnk[1] == 64 and self.with_activation:
             self.epi_tile = (self.epi_tile[0], 16)
         self.epi_tile_n = cute.size(self.epi_tile[1])
         epi_tile_elements = cute.size(self.epi_tile[0]) * cute.size(self.epi_tile[1])
@@ -500,9 +502,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                     cute.arch.mbarrier_init(reduce_full_mbar_ptr + i, 1)
         cute.arch.mbarrier_init_fence()
         cute.arch.cluster_arrive_relaxed(aligned=True)
-        # Local CTA sync only so TMA/MMA start immediately without waiting for peer CTAs to launch!
-        # Cluster-wide synchronization is deferred to right before DSMEM st.async push in the epilogue.
-        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
+        cute.arch.cluster_wait()
 
         sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
@@ -649,7 +649,8 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state)
 
             ab_pipeline.producer_tail(ab_producer_state)
-            cute.arch.cluster_wait()
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA warp
@@ -754,7 +755,6 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             acc_pipeline.producer_commit(acc_producer_state)
             acc_producer_state.advance()
             acc_pipeline.producer_tail(acc_producer_state)
-            cute.arch.cluster_wait()
 
         # =====================================================================
         # Epilogue warps (push-first DSMEM reduce + hoisted per-row bias!)
@@ -809,8 +809,6 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                 tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)], 3, 5
             )
             acc_pipeline.consumer_wait(acc_consumer_state)
-            # Ensure all peer CTAs have initialized their reduce_full_mbar_ptr before any DSMEM st.async push!
-            cute.arch.cluster_wait()
 
             subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
             peer_count = self.split_k_slices - 1
@@ -837,7 +835,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                     b3 = _fso_bias_term(fso_bias[(nb3, Int32(0), Int32(0))].to(Float32))
 
             for epi_phase in cutlass.range_constexpr(2):
-                for subtile_idx in cutlass.range(subtile_cnt, unroll=1):
+                for subtile_idx in cutlass.range(subtile_cnt, unroll_full=not self.with_activation):
                     owner_rank = Int32(subtile_idx % self.split_k_slices)
                     owned_ordinal = Int32(subtile_idx // self.split_k_slices)
                     subtile_mailbox_base = owned_ordinal * peer_count * values_per_peer
@@ -898,11 +896,12 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                                     for i in cutlass.range_constexpr(n_vals):
                                         bslot = ((i >> 1) & 1) + (2 if i >= (n_vals // 2) else 0)
                                         tTR_rAcc[i] = _fso_add_rn(tTR_rAcc[i], b_vals[bslot])
-                                if act_kind == Int32(1):
-                                    for i in cutlass.range_constexpr(0, n_vals, 2):
-                                        tTR_rAcc[i], tTR_rAcc[i + 1] = gelu_erf_pair_f32x2(
-                                            tTR_rAcc[i], tTR_rAcc[i + 1]
-                                        )
+                                if cutlass.const_expr(self.with_activation):
+                                    if act_kind == Int32(1):
+                                        for i in cutlass.range_constexpr(0, n_vals, 2):
+                                            tTR_rAcc[i], tTR_rAcc[i + 1] = gelu_erf_pair_f32x2(
+                                                tTR_rAcc[i], tTR_rAcc[i + 1]
+                                            )
                                 if has_res != Int32(0):
                                     for i in cutlass.range_constexpr(n_vals):
                                         c = tTR_cC_sub[i]
@@ -934,13 +933,11 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
             c_pipeline.producer_tail()
-            if warp_idx == self.epilog_warp_id[0] and pdl != Int32(0):
-                griddepcontrol_launch_dependents()
 
-        # Cluster-wide exit barrier so peer CTAs (subtile_cnt < split_k) never tear down
-        # while remote st.async.shared::cluster transactions are still in flight.
-        cute.arch.cluster_arrive_relaxed(aligned=True)
-        cute.arch.cluster_wait()
+        # Cluster-wide exit barrier ONLY needed when subtile_cnt < split_k (non-owner CTAs exit early).
+        if cutlass.const_expr(self.num_epilogue_subtiles < self.split_k_slices):
+            cute.arch.cluster_arrive_relaxed(aligned=True)
+            cute.arch.cluster_wait()
 
 
 # =============================================================================
@@ -1586,6 +1583,8 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
             ab_pipeline.producer_tail(ab_producer_state)
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA warp
@@ -1815,8 +1814,6 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                 work_tile = tile_sched.get_current_work()
 
             c_pipeline.producer_tail()
-            if warp_idx == self.epilog_warp_id[0] and pdl != Int32(0):
-                griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
             tmem.free(acc_tmem_ptr)
 
@@ -1829,6 +1826,7 @@ def make_splitk_entry(
     split_k_slices: int,
     mma_inst_tile_k: int = 4,
     with_epilogue: bool = False,
+    with_activation: bool = True,
     name: Optional[str] = None,
 ):
     gemm = Sm100SwapABSplitKGemm(
@@ -1836,6 +1834,7 @@ def make_splitk_entry(
         split_k_slices=split_k_slices,
         mma_inst_tile_k=mma_inst_tile_k,
         with_epilogue=with_epilogue,
+        with_activation=with_activation,
     )
 
     @cute.jit
@@ -1934,6 +1933,8 @@ sm100_sk_128x32_s2_epi = make_splitk_entry((128, 32), 2, with_epilogue=True, nam
 sm100_sk_128x32_s4_epi = make_splitk_entry((128, 32), 4, with_epilogue=True, name="sm100_sk_128x32_s4_epi")
 sm100_sk_128x64_s2_epi = make_splitk_entry((128, 64), 2, with_epilogue=True, name="sm100_sk_128x64_s2_epi")
 sm100_sk_128x64_s4_epi = make_splitk_entry((128, 64), 4, with_epilogue=True, name="sm100_sk_128x64_s4_epi")
+sm100_sk_128x64_s2_biasres = make_splitk_entry((128, 64), 2, with_epilogue=True, with_activation=False, name="sm100_sk_128x64_s2_biasres")
+sm100_sk_128x64_s4_biasres = make_splitk_entry((128, 64), 4, with_epilogue=True, with_activation=False, name="sm100_sk_128x64_s4_biasres")
 
 # Persistent Swap-AB (1-SM wide-N decode & short-K)
 sm100_sp_128x8_id = make_persistent_entry((128, 8), (1, 1), with_epilogue=False, name="sm100_sp_128x8_id")

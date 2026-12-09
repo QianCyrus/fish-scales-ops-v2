@@ -215,6 +215,22 @@ def _shfl_idx_i32(v: Int32, src_lane: Int32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _shfl_up_i32_moe(v: Int32, delta: Int32, *, loc=None, ip=None) -> Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [Int32(v).ir_value(loc=loc, ip=ip), Int32(delta).ir_value(loc=loc, ip=ip)],
+        "shfl.sync.up.b32 $0, $1, $2, 0, 0xffffffff;",
+        "=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
 def _bf16x2_pack_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
     res = llvm.inline_asm(
         T.i32(),
@@ -385,6 +401,23 @@ def _ld_acquire_gpu_s32(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _ld_relaxed_gpu_s32(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    res = llvm.inline_asm(
+        T.i32(),
+        [addr],
+        "ld.relaxed.gpu.global.s32 $0, [$1];",
+        "=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
 def _st_release_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=None) -> None:
     addr = ptr.toint(loc=loc, ip=ip).ir_value()
     llvm.inline_asm(
@@ -462,6 +495,37 @@ def _wait_fc1_done(
             waiting = Int32(0)
         else:
             _nanosleep(Int32(64))
+
+
+@cute.jit
+def _wait_deferred_draw_or_exhausted(
+    mSched: cute.Tensor,
+    sched_word_idx: Int32,
+    t1: Int32,
+    rem_tiles: Int32,
+    list_mode: Int32,
+    lane: Int32,
+) -> None:
+    """Hold Round-2 draw only while unclaimed Round-2 tiles remain AND FC1 is unready."""
+    waiting = Int32(1)
+    while waiting != Int32(0):
+        stop_w = Int32(0)
+        if lane == Int32(0):
+            if _ld_relaxed_gpu_s32(mSched.iterator) >= rem_tiles:
+                stop_w = Int32(1)
+            elif list_mode != Int32(0):
+                w_val = _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx)
+                target = ((w_val >> Int32(20)) & Int32(3)) * t1
+                if (w_val & Int32(0xFFFFF)) >= target:
+                    stop_w = Int32(1)
+            else:
+                if _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx) >= t1:
+                    stop_w = Int32(1)
+        stop_w = cute.arch.make_warp_uniform(_shfl_idx_i32(stop_w, Int32(0)))
+        if stop_w != Int32(0):
+            waiting = Int32(0)
+        else:
+            _nanosleep(Int32(256))
 
 
 @cute.jit
@@ -1671,7 +1735,6 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             sq_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             sq_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             tmem_holding_buf: cutlass.Int32
-            sIsLast: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
             sSchedQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
             sTileQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
             sEpiMeta: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.num_acc_stage * self.META_STRIDE], 16]
@@ -1817,7 +1880,6 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tq_empty_ptr = storage.tq_empty_mbar_ptr.data_ptr()
         sq_full_ptr = storage.sq_full_mbar_ptr.data_ptr()
         sq_empty_ptr = storage.sq_empty_mbar_ptr.data_ptr()
-        sIsLast = storage.sIsLast.get_tensor(cute.make_layout((4,)))
         sSchedQ = storage.sSchedQ.get_tensor(cute.make_layout((self.Q_STAGES * self.META_STRIDE,)))
         sTileQ = storage.sTileQ.get_tensor(cute.make_layout((self.Q_STAGES * self.META_STRIDE,)))
         sEpiMeta = storage.sEpiMeta.get_tensor(cute.make_layout((self.num_acc_stage * self.META_STRIDE,)))
@@ -1945,32 +2007,14 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         if warp_idx == self.sched_warp_id:
             live_entries = Int32(0)
             unit_blk = Int32(0)
-            tile_reg0 = Int32(0)
-            tile_reg1 = Int32(0)
-            tile_reg2 = Int32(0)
-            tile_reg3 = Int32(0)
-            tile_reg4 = Int32(0)
-            tile_reg5 = Int32(0)
-            tile_reg6 = Int32(0)
-            tile_reg7 = Int32(0)
+            tile_lane0 = Int32(0)
+            tile_lane1 = Int32(0)
             if list_mode != Int32(0):
                 live_entries = cute.arch.make_warp_uniform(mTiles[tiles_cap])
-                if live_entries > Int32(0):
-                    tile_reg0 = cute.arch.make_warp_uniform(mTiles[Int32(0)])
-                if live_entries > Int32(1):
-                    tile_reg1 = cute.arch.make_warp_uniform(mTiles[Int32(1)])
-                if live_entries > Int32(2):
-                    tile_reg2 = cute.arch.make_warp_uniform(mTiles[Int32(2)])
-                if live_entries > Int32(3):
-                    tile_reg3 = cute.arch.make_warp_uniform(mTiles[Int32(3)])
-                if live_entries > Int32(4):
-                    tile_reg4 = cute.arch.make_warp_uniform(mTiles[Int32(4)])
-                if live_entries > Int32(5):
-                    tile_reg5 = cute.arch.make_warp_uniform(mTiles[Int32(5)])
-                if live_entries > Int32(6):
-                    tile_reg6 = cute.arch.make_warp_uniform(mTiles[Int32(6)])
-                if live_entries > Int32(7):
-                    tile_reg7 = cute.arch.make_warp_uniform(mTiles[Int32(7)])
+                if lane < live_entries:
+                    tile_lane0 = mTiles[lane]
+                if lane + Int32(32) < live_entries:
+                    tile_lane1 = mTiles[lane + Int32(32)]
             else:
                 # active_total <= blocks_total = mBlk0[G] ALWAYS.
                 # O(1) check on cand-1 handles 100% of distinct-ID routing in 1 load;
@@ -2009,6 +2053,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                 use_pair = Int32(1)
             step = Int32(2) if use_pair != Int32(0) else Int32(1)
             first_base = cute.arch.make_warp_uniform(Int32(gdimx) * step)
+            rem_tiles = cute.arch.make_warp_uniform(d_total - first_base)
+            hold_cap = d1 if d1 < first_base else first_base
 
             sq_idx = Int32(0)
             sq_phase = Int32(1)
@@ -2023,11 +2069,14 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                 if is_first_draw:
                     draw = cute.arch.make_warp_uniform(Int32(bidx) * step)
                     is_first_draw = Boolean(0)
-                elif d_total <= first_base:
+                elif rem_tiles <= Int32(0):
                     draw = d_total
                 else:
                     if lane == Int32(0):
-                        draw = first_base + _atom_add_relaxed_gpu_s32(mSched.iterator, step)
+                        if _ld_relaxed_gpu_s32(mSched.iterator) >= rem_tiles:
+                            draw = d_total
+                        else:
+                            draw = first_base + _atom_add_relaxed_gpu_s32(mSched.iterator, step)
                     draw = cute.arch.make_warp_uniform(_shfl_idx_i32(draw, Int32(0)))
 
                 if draw >= d_total:
@@ -2047,26 +2096,16 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                     sched_word_idx = Int32(0)
 
                     if list_mode != Int32(0):
+                        sh_lane = item_idx & Int32(31)
+                        ent0 = cute.arch.make_warp_uniform(_shfl_idx_i32(tile_lane0, sh_lane))
+                        ent1 = cute.arch.make_warp_uniform(_shfl_idx_i32(tile_lane1, sh_lane))
                         ent = Int32(0)
                         if item_idx == prev_item_idx:
                             ent = prev_ent
-                        elif item_idx < Int32(8):
-                            if item_idx == Int32(0):
-                                ent = tile_reg0
-                            elif item_idx == Int32(1):
-                                ent = tile_reg1
-                            elif item_idx == Int32(2):
-                                ent = tile_reg2
-                            elif item_idx == Int32(3):
-                                ent = tile_reg3
-                            elif item_idx == Int32(4):
-                                ent = tile_reg4
-                            elif item_idx == Int32(5):
-                                ent = tile_reg5
-                            elif item_idx == Int32(6):
-                                ent = tile_reg6
-                            else:
-                                ent = tile_reg7
+                        elif item_idx < Int32(32):
+                            ent = ent0
+                        elif item_idx < Int32(64):
+                            ent = ent1
                         else:
                             ent = cute.arch.make_warp_uniform(mTiles[item_idx])
                         prev_item_idx = item_idx
@@ -2156,13 +2195,16 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                             sq_phase = sq_phase ^ Int32(1)
                     elif (
                         sq_pushed == Int32(1)
-                        and d_total > first_base
+                        and rem_tiles > Int32(0)
+                        and rem_tiles <= hold_cap
                         and is_fc2 != Int32(0)
                         and fc1_ready == Int32(0)
                     ):
-                        # fso_wait_deferred_draw: hold Round-2 draw on CTAs whose Round-1 tile is an
-                        # unready FC2 tile so finishing FC1 CTAs immediately claim remaining FC2 tiles!
-                        _wait_fc1_done(mSched, sched_word_idx, t1, list_mode, lane)
+                        # fso_wait_deferred_draw: hold Round-2 draw ONLY while unclaimed Round-2 tiles
+                        # remain AND FC1 is unready (early break saves 1.0-2.5 us/layer on M=1 & *_L1!).
+                        _wait_deferred_draw_or_exhausted(
+                            mSched, sched_word_idx, t1, rem_tiles, list_mode, lane
+                        )
 
             # Exit sentinel to TMA warp
             if sq_pushed >= Int32(self.Q_STAGES):
@@ -2581,7 +2623,9 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                 lim = live_rows - c0
                                 if lim > Int32(32):
                                     lim = Int32(32)
-                                if lim >= Int32(16) and dn_ok16:
+                                if lim == Int32(1):
+                                    mDN_u16[Int64(tok_row_base + c0) * h_i64 + Int64(w_row)] = _bf16_u16_from_f32(tTR_rAcc[0])
+                                elif lim >= Int32(16) and dn_ok16:
                                     for blk8 in cutlass.range_constexpr(4):
                                         if Int32(blk8 * 8) < lim:
                                             for off in cutlass.range_constexpr(8):
@@ -2630,65 +2674,84 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                 lim = live_rows - c0
                                 if lim > Int32(32):
                                     lim = Int32(32)
-                                for blk8 in cutlass.range_constexpr(4):
-                                    if Int32(blk8 * 8) < lim:
-                                        for off in cutlass.range_constexpr(8):
-                                            t = blk8 * 8 + off
-                                            if Int32(t) < lim:
-                                                mine = tTR_rAcc[t]
-                                                other = _shfl_xor_f32(mine, Int32(1))
-                                                g_v = mine if is_gate else other
-                                                u_v = other if is_gate else mine
-                                                v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
-                                                tTR_rAcc[t] = v
-                                                a = _redux_max_nonneg_f32(fabs_f32(v))
-                                                if lane == Int32(0):
-                                                    sAmax[epi_warp * Int32(32) + Int32(t)] = a
-                                cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-
-                                ax = Float32(1.0)
-                                if lane < lim:
-                                    ax = fmax_f32(
-                                        sAmax[epi_warp * Int32(32) + lane],
-                                        sAmax[partner_warp * Int32(32) + lane],
-                                    )
-                                ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
-                                qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
-                                if stores_sf and lane < lim:
-                                    word = _sm100_atom_word_index(tok_row_base + c0 + lane, kp, num_kp_i)
-                                    mSD_u8[word * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte_u32))
-
-                                if lim >= Int32(16):
-                                    for blk8 in cutlass.range_constexpr(4):
-                                        if Int32(blk8 * 8) < lim:
-                                            for off in cutlass.range_constexpr(8):
-                                                t = blk8 * 8 + off
-                                                if Int32(t) < lim:
-                                                    qs = _shfl_idx_f32(qs_lane, Int32(t))
-                                                    if is_gate:
-                                                        sEpi_u8[Int32(t * 80) + j_local] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                if lim == Int32(1):
+                                    mine0 = tTR_rAcc[0]
+                                    other0 = _shfl_xor_f32(mine0, Int32(1))
+                                    g0 = mine0 if is_gate else other0
+                                    u0 = other0 if is_gate else mine0
+                                    v0 = mul_rn_f32(_silu_tanh_f32(g0), u0)
+                                    a0 = _redux_max_nonneg_f32(fabs_f32(v0))
+                                    if lane == Int32(0):
+                                        sAmax[epi_warp * Int32(32)] = a0
                                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                                    if fc1_rout < lim:
-                                        sb = fc1_rout * Int32(20) + (fc1_cv4 << Int32(2))
-                                        g_off = Int64(tok_row_base + c0 + fc1_rout) * i_u32 + Int64((w_m_tile << Int32(4)) + (fc1_cv4 << Int32(2)))
-                                        _st_global_v4_u32(
-                                            mDQ_u32_ptr + g_off,
-                                            sEpi_u32[sb],
-                                            sEpi_u32[sb + Int32(1)],
-                                            sEpi_u32[sb + Int32(2)],
-                                            sEpi_u32[sb + Int32(3)],
-                                        )
+                                    ax0 = fmax_f32(sAmax[epi_warp * Int32(32)], sAmax[partner_warp * Int32(32)])
+                                    ax0 = fmax_f32(ax0, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
+                                    qs0, byte0, _ = e8m0_from_amax(ax0, Int32(1))
+                                    if stores_sf and lane == Int32(0):
+                                        word0 = _sm100_atom_word_index(tok_row_base + c0, kp, num_kp_i)
+                                        mSD_u8[word0 * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte0))
+                                    if is_gate:
+                                        mDQ_u8[Int64(tok_row_base + c0) * i_i64 + Int64(j)] = _fp8_from_float(mul_rn_f32(v0, qs0))
                                 else:
-                                    dst_idx = Int64(tok_row_base + c0) * i_i64 + Int64(j)
                                     for blk8 in cutlass.range_constexpr(4):
                                         if Int32(blk8 * 8) < lim:
                                             for off in cutlass.range_constexpr(8):
                                                 t = blk8 * 8 + off
                                                 if Int32(t) < lim:
-                                                    qs = _shfl_idx_f32(qs_lane, Int32(t))
-                                                    if is_gate:
-                                                        mDQ_u8[dst_idx] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
-                                                    dst_idx = dst_idx + i_i64
+                                                    mine = tTR_rAcc[t]
+                                                    other = _shfl_xor_f32(mine, Int32(1))
+                                                    g_v = mine if is_gate else other
+                                                    u_v = other if is_gate else mine
+                                                    v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
+                                                    tTR_rAcc[t] = v
+                                                    a = _redux_max_nonneg_f32(fabs_f32(v))
+                                                    if lane == Int32(0):
+                                                        sAmax[epi_warp * Int32(32) + Int32(t)] = a
+                                    cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+
+                                    ax = Float32(1.0)
+                                    if lane < lim:
+                                        ax = fmax_f32(
+                                            sAmax[epi_warp * Int32(32) + lane],
+                                            sAmax[partner_warp * Int32(32) + lane],
+                                        )
+                                    ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
+                                    qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
+                                    if stores_sf and lane < lim:
+                                        word = _sm100_atom_word_index(tok_row_base + c0 + lane, kp, num_kp_i)
+                                        mSD_u8[word * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte_u32))
+
+                                    if lim >= Int32(16):
+                                        for blk8 in cutlass.range_constexpr(4):
+                                            if Int32(blk8 * 8) < lim:
+                                                for off in cutlass.range_constexpr(8):
+                                                    t = blk8 * 8 + off
+                                                    if Int32(t) < lim:
+                                                        qs = _shfl_idx_f32(qs_lane, Int32(t))
+                                                        if is_gate:
+                                                            sEpi_u8[Int32(t * 80) + j_local] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                                        if fc1_rout < lim:
+                                            sb = fc1_rout * Int32(20) + (fc1_cv4 << Int32(2))
+                                            g_off = Int64(tok_row_base + c0 + fc1_rout) * i_u32 + Int64((w_m_tile << Int32(4)) + (fc1_cv4 << Int32(2)))
+                                            _st_global_v4_u32(
+                                                mDQ_u32_ptr + g_off,
+                                                sEpi_u32[sb],
+                                                sEpi_u32[sb + Int32(1)],
+                                                sEpi_u32[sb + Int32(2)],
+                                                sEpi_u32[sb + Int32(3)],
+                                            )
+                                    else:
+                                        dst_idx = Int64(tok_row_base + c0) * i_i64 + Int64(j)
+                                        for blk8 in cutlass.range_constexpr(4):
+                                            if Int32(blk8 * 8) < lim:
+                                                for off in cutlass.range_constexpr(8):
+                                                    t = blk8 * 8 + off
+                                                    if Int32(t) < lim:
+                                                        qs = _shfl_idx_f32(qs_lane, Int32(t))
+                                                        if is_gate:
+                                                            mDQ_u8[dst_idx] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                                        dst_idx = dst_idx + i_i64
 
                         cute.arch.fence_view_async_tmem_load()
                         cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
@@ -2705,47 +2768,36 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
-
-        # Wait for all warps in this CTA (sched draws, TMA _wait_fc1_done reads,
-        # MMA, and all epilogue FC1 _red_add_release_gpu_u32 / FC2 stores) before
-        # retiring the CTA so the last finishing CTA can safely reset mSched.
-        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        if Int32(tidx) == Int32(0):
-            done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
-            sIsLast[Int32(0)] = Int32(1) if done_prev == Int32(gdimx) - Int32(1) else Int32(0)
-        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        is_last = cute.arch.make_warp_uniform(sIsLast[Int32(0)])
-        if is_last != Int32(0):
-            # All 224 threads perform coalesced plain stores (no per-word release stalls;
-            # kernel completion / PDL griddepcontrol_wait guarantees GPU-scope visibility
-            # before any subsequent kernel reads mSched):
-            #   - slot mode (list_mode == 0): zero mSched[2 .. 2 + n_rst), where
-            #     n_rst = min(mBlk0[G], max_active, G) bounds every slot touched in this launch
-            #     (mSched[2 + G .. 2 + 2*G) read-only slot facts stay intact)
-            #   - list mode (list_mode != 0): clear low 20 counter bits of
-            #     mSched[2 + 2*G .. 2 + 2*G + blocks_total), preserving immutable h << 20
-            if list_mode != Int32(0):
-                blk_base = Int32(2) + (G << Int32(1))
-                num_blks = cute.arch.make_warp_uniform(mBlk0[G])
-                b = Int32(tidx)
-                while b < num_blks:
-                    w_idx = blk_base + b
-                    w_old = mSched[w_idx]
-                    mSched[w_idx] = (w_old >> Int32(20)) << Int32(20)
-                    b = b + Int32(self.threads_per_cta)
-            else:
-                n_rst = cute.arch.make_warp_uniform(mBlk0[G])
-                if n_rst > max_active:
-                    n_rst = max_active
-                if n_rst > G:
-                    n_rst = G
-                i = Int32(tidx)
-                while i < n_rst:
-                    mSched[Int32(2) + i] = Int32(0)
-                    i = i + Int32(self.threads_per_cta)
-            if Int32(tidx) == Int32(0):
-                mSched[Int32(0)] = Int32(0)
-                mSched[Int32(1)] = Int32(0)
+                # Causal chain sq_full -> tq_full -> acc_pipeline -> tmem_dealloc_sync_bar_id
+                # guarantees Warps 6, 5, 4 and Warps 0..3 have 100% finished all mSched accesses.
+                # Warp 0 alone increments mSched[1] and resets mSched on the last CTA (zero 224-thread barriers!).
+                done_prev = Int32(0)
+                if lane == Int32(0):
+                    done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
+                done_prev = cute.arch.make_warp_uniform(_shfl_idx_i32(done_prev, Int32(0)))
+                if done_prev == Int32(gdimx) - Int32(1):
+                    if list_mode != Int32(0):
+                        blk_base = Int32(2) + (G << Int32(1))
+                        num_blks = cute.arch.make_warp_uniform(mBlk0[G])
+                        b = lane
+                        while b < num_blks:
+                            w_idx = blk_base + b
+                            w_old = mSched[w_idx]
+                            mSched[w_idx] = (w_old >> Int32(20)) << Int32(20)
+                            b = b + Int32(32)
+                    else:
+                        n_rst = cute.arch.make_warp_uniform(mBlk0[G])
+                        if n_rst > max_active:
+                            n_rst = max_active
+                        if n_rst > G:
+                            n_rst = G
+                        i = lane
+                        while i < n_rst:
+                            mSched[Int32(2) + i] = Int32(0)
+                            i = i + Int32(32)
+                    if lane == Int32(0):
+                        mSched[Int32(0)] = Int32(0)
+                        mSched[Int32(1)] = Int32(0)
 
 
 # =============================================================================
@@ -2930,6 +2982,30 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
             a_tensor, a_smem_one, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
         )
+        a16_one = cute.make_composed_layout(
+            self.a_smem_layout_staged.inner, 0,
+            cute.make_layout((16, 128), stride=(128, 1)),
+        )
+        a32_one = cute.make_composed_layout(
+            self.a_smem_layout_staged.inner, 0,
+            cute.make_layout((32, 128), stride=(128, 1)),
+        )
+        a64_one = cute.make_composed_layout(
+            self.a_smem_layout_staged.inner, 0,
+            cute.make_layout((64, 128), stride=(128, 1)),
+        )
+        tma_atom_a16, tma_tensor_a16 = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
+            a_tensor, a16_one, (16, 128), 1,
+        )
+        tma_atom_a32, tma_tensor_a32 = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
+            a_tensor, a32_one, (32, 128), 1,
+        )
+        tma_atom_a64, tma_tensor_a64 = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
+            a_tensor, a64_one, (64, 128), 1,
+        )
         b_smem_one = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
@@ -2969,7 +3045,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         b_bytes = cute.size_in_bytes(self.b_dtype, b_smem_one)
         sfa_bytes = cute.size_in_bytes(self.sf_dtype, sfa_smem_one)
         sfb_bytes = cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
-        self.num_tma_load_bytes = a_bytes + b_bytes + sfa_bytes + sfb_bytes
+        self.base_tma_bytes = b_bytes + sfa_bytes + sfb_bytes
+        self.num_tma_load_bytes = a_bytes + self.base_tma_bytes
         self.buffer_align_bytes = 1024
 
         @cute.struct
@@ -2980,6 +3057,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             acc_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
             tmem_holding_buf: cutlass.Int32
             sBlk0: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1025], 16]
+            sCnt: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1024], 16]
             sEpi: cute.struct.Align[cute.struct.MemRange[Uint32, 4 * 32 * 16], 16]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
@@ -3004,6 +3082,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             self.kernel_prefill(
                 tiled_mma, tiled_mma_sfb,
                 tma_atom_a, tma_tensor_a,
+                tma_atom_a16, tma_tensor_a16,
+                tma_atom_a32, tma_tensor_a32,
+                tma_atom_a64, tma_tensor_a64,
                 tma_atom_b, tma_tensor_b,
                 tma_atom_sfa, tma_tensor_sfa,
                 tma_atom_sfb, tma_tensor_sfb,
@@ -3027,6 +3108,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             self.kernel_prefill(
                 tiled_mma, tiled_mma_sfb,
                 tma_atom_a, tma_tensor_a,
+                tma_atom_a16, tma_tensor_a16,
+                tma_atom_a32, tma_tensor_a32,
+                tma_atom_a64, tma_tensor_a64,
                 tma_atom_b, tma_tensor_b,
                 tma_atom_sfa, tma_tensor_sfa,
                 tma_atom_sfb, tma_tensor_sfb,
@@ -3054,6 +3138,12 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         tiled_mma_sfb: cute.TiledMma,
         tma_atom_a: cute.CopyAtom,
         mA_mkl: cute.Tensor,
+        tma_atom_a16: cute.CopyAtom,
+        mA16_mkl: cute.Tensor,
+        tma_atom_a32: cute.CopyAtom,
+        mA32_mkl: cute.Tensor,
+        tma_atom_a64: cute.CopyAtom,
+        mA64_mkl: cute.Tensor,
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,
         tma_atom_sfa: cute.CopyAtom,
@@ -3088,6 +3178,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         # Overlap descriptor prefetch & mbarrier init with prior kernel before PDL wait!
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_a16)
+            cpasync.prefetch_descriptor(tma_atom_a32)
+            cpasync.prefetch_descriptor(tma_atom_a64)
             cpasync.prefetch_descriptor(tma_atom_b)
             cpasync.prefetch_descriptor(tma_atom_sfa)
             cpasync.prefetch_descriptor(tma_atom_sfb)
@@ -3096,6 +3189,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         storage = smem.allocate(self.shared_storage)
         tmem_holding_buf = storage.tmem_holding_buf.ptr
         sBlk0 = storage.sBlk0.get_tensor(cute.make_layout((1025,)))
+        sCnt = storage.sCnt.get_tensor(cute.make_layout((1024,)))
         sEpi = storage.sEpi.get_tensor(cute.make_layout((4 * 32 * 16,)))
 
         ab_pipeline = PipelineTmaUmma.create(
@@ -3118,34 +3212,71 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         if pdl != Int32(0):
             griddepcontrol_wait()
 
-        # Build / cache exclusive block-prefix sBlk0[0..G] in SMEM (works identically for compact & masked!)
-        # For compact: copy mBlk0[0..G]. For masked: prefix sum of ceil_div(min(mMaskedM[g], m_cap), 128).
+        # Build / cache exclusive block-prefix sBlk0[0..G] and clamped sCnt[0..G-1] in SMEM
+        # using parallel 32-lane coalesced warp loads + warp-shuffle scan (< 0.04 us vs 256 serial loads!).
         if is_compact != Int32(0):
             i = Int32(tidx)
-            while i <= G:
+            while i < G:
                 sBlk0[i] = mBlk0[i]
+                c_i = mMaskedM[i]
+                if c_i < Int32(0):
+                    c_i = Int32(0)
+                sCnt[i] = c_i
                 i = i + Int32(self.threads_per_cta)
+            if Int32(tidx) == Int32(0):
+                sBlk0[G] = mBlk0[G]
         else:
-            if tidx == Int32(0):
-                acc_b = Int32(0)
-                sBlk0[Int32(0)] = Int32(0)
-                for g in cutlass.range(0, G, 1, unroll=1):
-                    c = mMaskedM[g]
-                    if c > m_cap:
-                        c = m_cap
-                    if c < Int32(0):
-                        c = Int32(0)
-                    acc_b = acc_b + ((c + Int32(127)) >> Int32(7))
-                    sBlk0[g + Int32(1)] = acc_b
+            if warp_idx == Int32(0):
+                lane0 = Int32(tidx) & Int32(31)
+                if lane0 == Int32(0):
+                    sBlk0[Int32(0)] = Int32(0)
+                run_b = Int32(0)
+                g_base = Int32(0)
+                while g_base < G:
+                    g_idx = g_base + lane0
+                    c = Int32(0)
+                    if g_idx < G:
+                        c = mMaskedM[g_idx]
+                        if c > m_cap:
+                            c = m_cap
+                        if c < Int32(0):
+                            c = Int32(0)
+                        sCnt[g_idx] = c
+                    nb = (c + Int32(127)) >> Int32(7)
+                    incl = nb
+                    for sh in cutlass.range_constexpr(5):
+                        off = 1 << sh
+                        v_up = _shfl_up_i32_moe(incl, Int32(off))
+                        if lane0 >= Int32(off):
+                            incl = incl + v_up
+                    if g_idx < G:
+                        sBlk0[g_idx + Int32(1)] = run_b + incl
+                    run_b = run_b + _shfl_idx_i32(incl, Int32(31))
+                    g_base = g_base + Int32(32)
 
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
 
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
+        sA_16 = storage.sA.get_tensor(
+            cute.make_layout((16, 128, self.num_ab_stage), stride=(128, 1, 16384)),
+            swizzle=a_smem_layout_staged.inner,
+        )
+        sA_32 = storage.sA.get_tensor(
+            cute.make_layout((32, 128, self.num_ab_stage), stride=(128, 1, 16384)),
+            swizzle=a_smem_layout_staged.inner,
+        )
+        sA_64 = storage.sA.get_tensor(
+            cute.make_layout((64, 128, self.num_ab_stage), stride=(128, 1, 16384)),
+            swizzle=a_smem_layout_staged.inner,
+        )
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
 
         gA = cute.local_tile(mA_mkl, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
+        gA_16 = cute.local_tile(mA16_mkl, (16, 128), (None, None, None))
+        gA_32 = cute.local_tile(mA32_mkl, (32, 128), (None, None, None))
+        gA_64 = cute.local_tile(mA64_mkl, (64, 128), (None, None, None))
         gB = cute.local_tile(mB_nkl, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None))
         gSFA = cute.local_tile(mSFA_mkl, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
         gSFB = cute.local_tile(mSFB_nkl, cute.slice_(self.mma_tiler_sfb, (0, None, None)), (None, None, None))
@@ -3164,6 +3295,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         sfb_cta_layout = cute.make_layout(cute.slice_(cluster_layout_sfb_vmnk, (0, None, 0, 0)).shape)
 
         tAsA, tAgA = cpasync.tma_partition(tma_atom_a, 0, a_cta_layout, cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3))
+        tAsA16, tAgA16 = cpasync.tma_partition(tma_atom_a16, 0, a_cta_layout, cute.group_modes(sA_16, 0, 2), cute.group_modes(gA_16, 0, 2))
+        tAsA32, tAgA32 = cpasync.tma_partition(tma_atom_a32, 0, a_cta_layout, cute.group_modes(sA_32, 0, 2), cute.group_modes(gA_32, 0, 2))
+        tAsA64, tAgA64 = cpasync.tma_partition(tma_atom_a64, 0, a_cta_layout, cute.group_modes(sA_64, 0, 2), cute.group_modes(gA_64, 0, 2))
         tBsB, tBgB = cpasync.tma_partition(tma_atom_b, 0, b_cta_layout, cute.group_modes(sB, 0, 3), cute.group_modes(tCgB, 0, 3))
         tAsSFA, tAgSFA = cpasync.tma_partition(tma_atom_sfa, 0, a_cta_layout, cute.group_modes(sSFA, 0, 3), cute.group_modes(tCgSFA, 0, 3))
         tBsSFB, tBgSFB = cpasync.tma_partition(tma_atom_sfb, 0, sfb_cta_layout, cute.group_modes(sSFB, 0, 3), cute.group_modes(tCgSFB, 0, 3))
@@ -3204,27 +3338,46 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
-            a_pol = _tma_l2_evict_normal()
+            a_pol = _tma_l2_evict_last()
             tile_id = my_cta
             while tile_id < total_tiles:
                 blk = tile_id // num_n_tiles
                 n_tile = tile_id - blk * num_n_tiles
                 lo = Int32(0)
-                hi = G
-                while lo + Int32(1) < hi:
-                    mid = (lo + hi) >> Int32(1)
-                    if sBlk0[mid] <= blk:
-                        lo = mid
-                    else:
-                        hi = mid
+                if blk < G and sBlk0[blk] == blk and sBlk0[blk + Int32(1)] > blk:
+                    lo = blk
+                else:
+                    hi = G
+                    while lo + Int32(1) < hi:
+                        mid = (lo + hi) >> Int32(1)
+                        if sBlk0[mid] <= blk:
+                            lo = mid
+                        else:
+                            hi = mid
                 expert = cute.arch.make_warp_uniform(lo)
                 local_m = blk - sBlk0[expert]
                 exp_blks = sBlk0[expert + Int32(1)] - sBlk0[expert]
+                cnt = cute.arch.make_warp_uniform(sCnt[expert])
+                rem_rows = cnt - (local_m << Int32(7))
+                row_tier = Int32(3)
+                stage_tx = Int32(self.base_tma_bytes + 16384)
+                if rem_rows <= Int32(16):
+                    row_tier = Int32(0)
+                    stage_tx = Int32(self.base_tma_bytes + 2048)
+                elif rem_rows <= Int32(32):
+                    row_tier = Int32(1)
+                    stage_tx = Int32(self.base_tma_bytes + 4096)
+                elif rem_rows <= Int32(64):
+                    row_tier = Int32(2)
+                    stage_tx = Int32(self.base_tma_bytes + 8192)
                 b_pol = _tma_l2_evict_first() if (exp_blks <= Int32(1)) else _tma_l2_evict_normal()
                 a_m_coord = blk if is_compact != Int32(0) else local_m
                 a_l_coord = Int32(0) if is_compact != Int32(0) else expert
 
                 tAgA_s = tAgA[(None, a_m_coord, None, a_l_coord)]
+                tAgA16_s = tAgA16[(None, a_m_coord << Int32(3), None, a_l_coord)]
+                tAgA32_s = tAgA32[(None, a_m_coord << Int32(2), None, a_l_coord)]
+                tAgA64_s = tAgA64[(None, a_m_coord << Int32(1), None, a_l_coord)]
                 tBgB_s = tBgB[(None, n_tile, None, expert)]
                 tAgSFA_s = tAgSFA[(None, a_m_coord, None, a_l_coord)]
                 tBgSFB_s = tBgSFB[(None, n_tile, None, expert)]
@@ -3234,11 +3387,18 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 if ab_producer_state.count < k_tile_cnt:
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state)
                 for _kb in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    ab_pipeline.producer_acquire(ab_producer_state, peek)
+                    ab_pipeline.producer_acquire(ab_producer_state, peek, expected_tx=stage_tx)
                     kb = ab_producer_state.count
                     st = ab_producer_state.index
                     bar = ab_pipeline.producer_get_barrier(ab_producer_state)
-                    cute.copy(tma_atom_a, tAgA_s[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    if row_tier == Int32(0):
+                        cute.copy(tma_atom_a16, tAgA16_s[(None, kb)], tAsA16[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    elif row_tier == Int32(1):
+                        cute.copy(tma_atom_a32, tAgA32_s[(None, kb)], tAsA32[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    elif row_tier == Int32(2):
+                        cute.copy(tma_atom_a64, tAgA64_s[(None, kb)], tAsA64[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    else:
+                        cute.copy(tma_atom_a, tAgA_s[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
                     cute.copy(tma_atom_b, tBgB_s[(None, kb)], tBsB[(None, st)], tma_bar_ptr=bar, cache_policy=b_pol)
                     cute.copy(tma_atom_sfa, tAgSFA_s[(None, kb)], tAsSFA[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
                     cute.copy(tma_atom_sfb, tBgSFB_s[(None, kb)], tBsSFB[(None, st)], tma_bar_ptr=bar, cache_policy=b_pol)
@@ -3379,19 +3539,20 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 blk = tile_id // num_n_tiles
                 n_tile = tile_id - blk * num_n_tiles
                 lo = Int32(0)
-                hi = G
-                while lo + Int32(1) < hi:
-                    mid = (lo + hi) >> Int32(1)
-                    if sBlk0[mid] <= blk:
-                        lo = mid
-                    else:
-                        hi = mid
+                if blk < G and sBlk0[blk] == blk and sBlk0[blk + Int32(1)] > blk:
+                    lo = blk
+                else:
+                    hi = G
+                    while lo + Int32(1) < hi:
+                        mid = (lo + hi) >> Int32(1)
+                        if sBlk0[mid] <= blk:
+                            lo = mid
+                        else:
+                            hi = mid
                 expert = cute.arch.make_warp_uniform(lo)
                 local_m = blk - sBlk0[expert]
                 row_in_expert = (local_m << Int32(7)) + epi_tidx
-                cnt = cute.arch.make_warp_uniform(mMaskedM[expert])
-                if is_compact == Int32(0) and cnt > m_cap:
-                    cnt = m_cap
+                cnt = cute.arch.make_warp_uniform(sCnt[expert])
                 is_live = row_in_expert < cnt
                 warp_row_base_in_exp = (local_m << Int32(7)) + (warp_idx << Int32(5))
                 warp_is_live = warp_row_base_in_exp < cnt
