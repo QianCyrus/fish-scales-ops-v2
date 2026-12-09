@@ -16,7 +16,6 @@ from build.manifest import (
     _quant_1x32_grouped_gather_args,
     _quant_1x32_packed_args,
     _quant_1x128_fp32_args,
-    _quant_1x128_packed_args,
     _quant_128x128_args,
     _repack_per_row_args,
     _silu_1x32_args,
@@ -43,7 +42,29 @@ def _quant_1x32_wide_args(cute, cutlass):
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Uint32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
-        i32, i32, i32, i32, i32, i32,
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _quant_1x128_lanes_sm100_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _quant_1x128_packed_sm100_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int64, 8),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -320,7 +341,7 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         family="quant",
         tuning_family="quant",
         route_fields=("pdl_enabled",),
-        reg_cap=96,
+        reg_cap=32,
         make_fake_args=_quant_1x32_wide_args,
     ),
     KernelSpec(
@@ -340,7 +361,7 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         family="quant",
         tuning_family="quant",
         route_fields=("pdl_enabled",),
-        reg_cap=112,
+        reg_cap=40,
         make_fake_args=_quant_1x32_wide_args,
     ),
     KernelSpec(
@@ -352,6 +373,16 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("flat_max_waves", "stride_waves", "pdl_enabled"),
         reg_cap=64,
         make_fake_args=_silu_1x32_args,
+    ),
+    KernelSpec(
+        name="quantize_1x128_lanes_sm100",
+        module="kernels.sm100.quant",
+        fn="quantize_1x128_lanes_sm100",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_quant_1x128_lanes_sm100_args,
     ),
     KernelSpec(
         name="quantize_1x128_fp32_sm100",
@@ -371,7 +402,7 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="quant",
         route_fields=("pdl_enabled",),
         reg_cap=64,
-        make_fake_args=_quant_1x128_packed_args,
+        make_fake_args=_quant_1x128_packed_sm100_args,
     ),
     KernelSpec(
         name="quantize_128x128_sm100",
@@ -420,7 +451,7 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         family="quant",
         tuning_family="quant",
         route_fields=("scatter_min_waves", "flat_max_waves", "stride_waves", "pdl_enabled", "force_route"),
-        reg_cap=96,
+        reg_cap=64,
         make_fake_args=_quant_1x32_grouped_gather_wide_args,
     ),
     KernelSpec(
@@ -464,6 +495,46 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled",),
         reg_cap=80,
+        make_fake_args=_topk_f32_args,
+    ),
+    KernelSpec(
+        name="moe_topk_from_logits_u16_reg128_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_from_logits_u16_reg128_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_u16_args,
+    ),
+    KernelSpec(
+        name="moe_topk_from_logits_f32_reg128_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_from_logits_f32_reg128_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_f32_args,
+    ),
+    KernelSpec(
+        name="moe_topk_from_logits_u16_reg256_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_from_logits_u16_reg256_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_u16_args,
+    ),
+    KernelSpec(
+        name="moe_topk_from_logits_f32_reg256_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_from_logits_f32_reg256_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
         make_fake_args=_topk_f32_args,
     ),
     KernelSpec(
