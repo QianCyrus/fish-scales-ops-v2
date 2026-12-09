@@ -235,6 +235,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         has_res: Int32,
         act_kind: Int32,
         wf_stages: Int32,
+        pdl: Int32,
         stream: cuda.CUstream,
     ):
         n_w = cute.size(mW, mode=[0])
@@ -353,41 +354,80 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             num_ctas_mnl = gc[(0, (None, None, None))].shape
             grid = (num_ctas_mnl[0], num_ctas_mnl[1], self.split_k_slices)
 
-            self.kernel_splitk(
-                tiled_mma,
-                tiled_mma_sfb,
-                tma_atom_a,
-                tma_tensor_a,
-                tma_atom_b,
-                tma_tensor_b,
-                tma_atom_sfa,
-                tma_tensor_sfa,
-                tma_atom_sfb,
-                tma_tensor_sfb,
-                tma_atom_c,
-                tma_tensor_c,
-                self.cluster_layout_vmnk,
-                self.cluster_layout_sfb_vmnk,
-                self.a_smem_layout_staged,
-                self.b_smem_layout_staged,
-                self.sfa_smem_layout_staged,
-                self.sfb_smem_layout_staged,
-                self.c_smem_layout_staged,
-                self.epi_tile,
-                bias_tensor,
-                res_tensor,
-                has_bias,
-                has_res,
-                act_kind,
-                wf_stages,
-            ).launch(
-                grid=grid,
-                block=[self.threads_per_cta, 1, 1],
-                cluster=self.cluster_shape_mnk,
-                min_blocks_per_mp=1,
-                stream=stream,
-                use_pdl=self.enable_pdl,
-            )
+            if pdl != Int32(0):
+                self.kernel_splitk(
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    tma_atom_sfa,
+                    tma_tensor_sfa,
+                    tma_atom_sfb,
+                    tma_tensor_sfb,
+                    tma_atom_c,
+                    tma_tensor_c,
+                    self.cluster_layout_vmnk,
+                    self.cluster_layout_sfb_vmnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.c_smem_layout_staged,
+                    self.epi_tile,
+                    bias_tensor,
+                    res_tensor,
+                    has_bias,
+                    has_res,
+                    act_kind,
+                    wf_stages,
+                    pdl,
+                ).launch(
+                    grid=grid,
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=self.cluster_shape_mnk,
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                    use_pdl=True,
+                )
+            else:
+                self.kernel_splitk(
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    tma_atom_sfa,
+                    tma_tensor_sfa,
+                    tma_atom_sfb,
+                    tma_tensor_sfb,
+                    tma_atom_c,
+                    tma_tensor_c,
+                    self.cluster_layout_vmnk,
+                    self.cluster_layout_sfb_vmnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.c_smem_layout_staged,
+                    self.epi_tile,
+                    bias_tensor,
+                    res_tensor,
+                    has_bias,
+                    has_res,
+                    act_kind,
+                    wf_stages,
+                    pdl,
+                ).launch(
+                    grid=grid,
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=self.cluster_shape_mnk,
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                    use_pdl=False,
+                )
 
     @cute.kernel
     def kernel_splitk(
@@ -418,6 +458,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         has_res: Int32,
         act_kind: Int32,
         wf_stages: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -518,7 +559,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
 
         # Non-TMA warps wait for upstream PDL launch right away; TMA warp overlaps weights first!
-        if warp_idx != self.tma_warp_id:
+        if warp_idx != self.tma_warp_id and pdl != Int32(0):
             griddepcontrol_wait()
 
         # =====================================================================
@@ -577,7 +618,8 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                 if ab_producer_state.count < pre:
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state)
 
-            griddepcontrol_wait()
+            if pdl != Int32(0):
+                griddepcontrol_wait()
 
             # Stage 2: activations for the pre-issued weight stages
             for _k in cutlass.range(0, pre, 1, unroll=1):
@@ -875,12 +917,12 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                             c_buffer = owned_ordinal % self.num_c_stage
                             cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
                             cute.arch.fence_proxy("async.shared", space="cta")
+                            if warp_idx == self.epilog_warp_id[0]:
+                                cute.arch.cp_async_bulk_wait_group(self.num_c_stage - 2, read=True)
                             cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
                             if warp_idx == self.epilog_warp_id[0]:
                                 cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_idx)])
                                 c_pipeline.producer_commit()
-                                c_pipeline.producer_acquire()
-                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
 
             with cute.arch.elect_one():
                 acc_pipeline.consumer_release(acc_consumer_state)
@@ -892,7 +934,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
             c_pipeline.producer_tail()
-            if warp_idx == self.epilog_warp_id[0]:
+            if warp_idx == self.epilog_warp_id[0] and pdl != Int32(0):
                 griddepcontrol_launch_dependents()
 
         # Cluster-wide exit barrier so peer CTAs (subtile_cnt < split_k) never tear down
@@ -1045,6 +1087,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         act_kind: Int32,
         wf_stages: Int32,
         max_active_clusters: Int32,
+        pdl: Int32,
         stream: cuda.CUstream,
     ):
         n_w = cute.size(mW, mode=[0])
@@ -1165,42 +1208,82 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
             )
             grid = utils.StaticPersistentTileScheduler.get_grid_shape(tile_sched_params, max_active_clusters)
 
-            self.kernel_persistent(
-                tiled_mma,
-                tiled_mma_sfb,
-                tma_atom_a,
-                tma_tensor_a,
-                tma_atom_b,
-                tma_tensor_b,
-                tma_atom_sfa,
-                tma_tensor_sfa,
-                tma_atom_sfb,
-                tma_tensor_sfb,
-                tma_atom_c,
-                tma_tensor_c,
-                self.cluster_layout_vmnk,
-                self.cluster_layout_sfb_vmnk,
-                self.a_smem_layout_staged,
-                self.b_smem_layout_staged,
-                self.sfa_smem_layout_staged,
-                self.sfb_smem_layout_staged,
-                self.c_smem_layout_staged,
-                self.epi_tile,
-                tile_sched_params,
-                bias_tensor,
-                res_tensor,
-                has_bias,
-                has_res,
-                act_kind,
-                wf_stages,
-            ).launch(
-                grid=grid,
-                block=[self.threads_per_cta, 1, 1],
-                cluster=(*self.cluster_shape_mn, 1),
-                min_blocks_per_mp=1,
-                stream=stream,
-                use_pdl=self.enable_pdl,
-            )
+            if pdl != Int32(0):
+                self.kernel_persistent(
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    tma_atom_sfa,
+                    tma_tensor_sfa,
+                    tma_atom_sfb,
+                    tma_tensor_sfb,
+                    tma_atom_c,
+                    tma_tensor_c,
+                    self.cluster_layout_vmnk,
+                    self.cluster_layout_sfb_vmnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.c_smem_layout_staged,
+                    self.epi_tile,
+                    tile_sched_params,
+                    bias_tensor,
+                    res_tensor,
+                    has_bias,
+                    has_res,
+                    act_kind,
+                    wf_stages,
+                    pdl,
+                ).launch(
+                    grid=grid,
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=(*self.cluster_shape_mn, 1),
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                    use_pdl=True,
+                )
+            else:
+                self.kernel_persistent(
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    tma_atom_sfa,
+                    tma_tensor_sfa,
+                    tma_atom_sfb,
+                    tma_tensor_sfb,
+                    tma_atom_c,
+                    tma_tensor_c,
+                    self.cluster_layout_vmnk,
+                    self.cluster_layout_sfb_vmnk,
+                    self.a_smem_layout_staged,
+                    self.b_smem_layout_staged,
+                    self.sfa_smem_layout_staged,
+                    self.sfb_smem_layout_staged,
+                    self.c_smem_layout_staged,
+                    self.epi_tile,
+                    tile_sched_params,
+                    bias_tensor,
+                    res_tensor,
+                    has_bias,
+                    has_res,
+                    act_kind,
+                    wf_stages,
+                    pdl,
+                ).launch(
+                    grid=grid,
+                    block=[self.threads_per_cta, 1, 1],
+                    cluster=(*self.cluster_shape_mn, 1),
+                    min_blocks_per_mp=1,
+                    stream=stream,
+                    use_pdl=False,
+                )
 
     @cute.kernel
     def kernel_persistent(
@@ -1232,6 +1315,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         has_res: Int32,
         act_kind: Int32,
         wf_stages: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -1367,7 +1451,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         )
         work_tile = tile_sched.initial_work_tile_info()
 
-        if warp_idx != self.tma_warp_id:
+        if warp_idx != self.tma_warp_id and pdl != Int32(0):
             griddepcontrol_wait()
 
         # =====================================================================
@@ -1426,7 +1510,8 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                     if ab_producer_state.count < pre:
                         peek = ab_pipeline.producer_try_acquire(ab_producer_state)
 
-                griddepcontrol_wait()
+                if pdl != Int32(0):
+                    griddepcontrol_wait()
 
                 for _k in cutlass.range(0, pre, 1, unroll=1):
                     kb = act_state.count
@@ -1456,7 +1541,8 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
             else:
-                griddepcontrol_wait()
+                if pdl != Int32(0):
+                    griddepcontrol_wait()
 
             while work_tile.is_valid_tile:
                 cur_tile_coord = work_tile.tile_idx
@@ -1717,19 +1803,19 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                     c_buffer = (num_prev_subtiles + Int32(subtile_idx)) % Int32(self.num_c_stage)
                     cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
+                    if warp_idx == self.epilog_warp_id[0]:
+                        cute.arch.cp_async_bulk_wait_group(self.num_c_stage - 2, read=True)
                     epilog_sync_barrier.arrive_and_wait()
                     if warp_idx == self.epilog_warp_id[0]:
                         cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_idx)])
                         c_pipeline.producer_commit()
-                        c_pipeline.producer_acquire()
-                    epilog_sync_barrier.arrive_and_wait()
 
                 epi_tiles_executed = epi_tiles_executed + Int32(1)
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
             c_pipeline.producer_tail()
-            if warp_idx == self.epilog_warp_id[0]:
+            if warp_idx == self.epilog_warp_id[0] and pdl != Int32(0):
                 griddepcontrol_launch_dependents()
             tmem.relinquish_alloc_permit()
             tmem.free(acc_tmem_ptr)
@@ -1765,11 +1851,12 @@ def make_splitk_entry(
         has_res: Int32,
         act_kind: Int32,
         wf_stages: Int32,
+        pdl: Int32,
         stream: cuda.CUstream,
     ):
         gemm.aot_entry(
             mW, mX, mY, mSFW_u8, mSFX_u8, mBias, mRes,
-            has_bias, has_res, act_kind, wf_stages, stream,
+            has_bias, has_res, act_kind, wf_stages, pdl, stream,
         )
 
     if name is not None:
@@ -1809,11 +1896,12 @@ def make_persistent_entry(
         act_kind: Int32,
         wf_stages: Int32,
         max_active_clusters: Int32,
+        pdl: Int32,
         stream: cuda.CUstream,
     ):
         gemm.aot_entry(
             mW, mX, mY, mSFW_u8, mSFX_u8, mBias, mRes,
-            has_bias, has_res, act_kind, wf_stages, max_active_clusters, stream,
+            has_bias, has_res, act_kind, wf_stages, max_active_clusters, pdl, stream,
         )
 
     if name is not None:
@@ -1857,3 +1945,9 @@ sm100_sp_128x8_epi = make_persistent_entry((128, 8), (1, 1), with_epilogue=True,
 sm100_sp_128x16_epi = make_persistent_entry((128, 16), (1, 1), with_epilogue=True, name="sm100_sp_128x16_epi")
 sm100_sp_128x32_epi = make_persistent_entry((128, 32), (1, 1), with_epilogue=True, name="sm100_sp_128x32_epi")
 sm100_sp_128x64_epi = make_persistent_entry((128, 64), (1, 1), with_epilogue=True, name="sm100_sp_128x64_epi")
+
+# Persistent Swap-AB (2-SM cluster(2,1) 64-tok & 128-tok — shares activations across 256 weight rows)
+sm100_sp_256x64_c2x1_id = make_persistent_entry((256, 64), (2, 1), with_epilogue=False, name="sm100_sp_256x64_c2x1_id")
+sm100_sp_256x64_c2x1_epi = make_persistent_entry((256, 64), (2, 1), with_epilogue=True, name="sm100_sp_256x64_c2x1_epi")
+sm100_sp_256x128_c2x1_id = make_persistent_entry((256, 128), (2, 1), with_epilogue=False, name="sm100_sp_256x128_c2x1_id")
+sm100_sp_256x128_c2x1_epi = make_persistent_entry((256, 128), (2, 1), with_epilogue=True, name="sm100_sp_256x128_c2x1_epi")

@@ -605,6 +605,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         use_slots: Int32,           # 1 read mSlots[s], 0 direct expert s
         use_sched: Int32,           # 1 dynamic work-stealing via mSched[0..1], 0 static grid-stride
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW.element_type
@@ -746,32 +747,60 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
 
         self.shared_storage = SharedStorage
 
-        self.kernel_slot(
-            tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
-            tma_atom_a, tma_tensor_a,
-            tma_atom_b, tma_tensor_b,
-            tma_atom_b8, tma_tensor_b8,
-            tma_atom_b16, tma_tensor_b16,
-            tma_atom_b32, tma_tensor_b32,
-            tma_atom_sfa, tma_tensor_sfa,
-            tma_atom_sfb, tma_tensor_sfb,
-            c_tensor,
-            self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            self.epi_tile,
-            mOut0, mOut1, mMaskedM, mBlk0, mSlots, mSched, mTiles,
-            N_w, K, G, b_rows, m_cap, max_active, tiles_cap,
-            is_compact, list_mode, use_slots, use_sched,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
-            min_blocks_per_mp=1,
-            stream=stream,
-            use_pdl=self.enable_pdl,
-        )
+        if pdl != Int32(0):
+            self.kernel_slot(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_b8, tma_tensor_b8,
+                tma_atom_b16, tma_tensor_b16,
+                tma_atom_b32, tma_tensor_b32,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0, mSlots, mSched, mTiles,
+                N_w, K, G, b_rows, m_cap, max_active, tiles_cap,
+                is_compact, list_mode, use_slots, use_sched, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            self.kernel_slot(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_b8, tma_tensor_b8,
+                tma_atom_b16, tma_tensor_b16,
+                tma_atom_b32, tma_tensor_b32,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0, mSlots, mSched, mTiles,
+                N_w, K, G, b_rows, m_cap, max_active, tiles_cap,
+                is_compact, list_mode, use_slots, use_sched, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def kernel_slot(
@@ -821,6 +850,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         list_mode: Int32,
         use_slots: Int32,
         use_sched: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
@@ -869,7 +899,8 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                     cute.arch.mbarrier_init(tq_empty_ptr + i, 1)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        griddepcontrol_wait()
+        if pdl != Int32(0):
+            griddepcontrol_wait()
 
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
@@ -1100,7 +1131,8 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                         _st_release_gpu_s32(mSched.iterator, Int32(0))
                         _st_release_gpu_s32(mSched.iterator + Int32(1), Int32(0))
 
-            griddepcontrol_launch_dependents()
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA Warp
@@ -1356,7 +1388,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
 
     MMA_INST_BITS_K = 256
     MMA_INST_TILE_K = 4
-    Q_STAGES = 4
+    Q_STAGES = 2
     META_STRIDE = 8  # (w_m_tile, expert, tok_tile_q, live_rows, is_fc2, sched_word_idx, fc1_ready/rel_inc, need_fence)
 
     def __init__(self, enable_pdl: bool = True, fp4_weights: bool = False):
@@ -1466,6 +1498,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tiles_cap: Int32,
         list_mode: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW13.element_type
@@ -1663,28 +1696,52 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
 
         self.shared_storage = SharedStorage
 
-        self.kernel_fused(
-            tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
-            tma_w13, tma_t_w13, tma_a1, tma_t_a1, tma_a1_8, tma_t_a1_8, tma_a1_16, tma_t_a1_16, tma_a1_32, tma_t_a1_32,
-            tma_sw13, tma_t_sw13, tma_sa1, tma_t_sa1,
-            tma_w2, tma_t_w2, tma_dq, tma_t_dq, tma_dq_8, tma_t_dq_8, tma_dq_16, tma_t_dq_16, tma_dq_32, tma_t_dq_32,
-            tma_sw2, tma_t_sw2, tma_sd, tma_t_sd,
-            c_tensor,
-            self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            self.epi_tile,
-            mDQ_u8, mSD_u8, mDN_u16, mBlk0, mSched, mTiles,
-            G, H, I, max_active, tiles_cap, list_mode,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
-            min_blocks_per_mp=1,
-            stream=stream,
-            use_pdl=self.enable_pdl,
-        )
+        if pdl != Int32(0):
+            self.kernel_fused(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_w13, tma_t_w13, tma_a1, tma_t_a1, tma_a1_8, tma_t_a1_8, tma_a1_16, tma_t_a1_16, tma_a1_32, tma_t_a1_32,
+                tma_sw13, tma_t_sw13, tma_sa1, tma_t_sa1,
+                tma_w2, tma_t_w2, tma_dq, tma_t_dq, tma_dq_8, tma_t_dq_8, tma_dq_16, tma_t_dq_16, tma_dq_32, tma_t_dq_32,
+                tma_sw2, tma_t_sw2, tma_sd, tma_t_sd,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mDQ_u8, mSD_u8, mDN_u16, mBlk0, mSched, mTiles,
+                G, H, I, max_active, tiles_cap, list_mode, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            self.kernel_fused(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_w13, tma_t_w13, tma_a1, tma_t_a1, tma_a1_8, tma_t_a1_8, tma_a1_16, tma_t_a1_16, tma_a1_32, tma_t_a1_32,
+                tma_sw13, tma_t_sw13, tma_sa1, tma_t_sa1,
+                tma_w2, tma_t_w2, tma_dq, tma_t_dq, tma_dq_8, tma_t_dq_8, tma_dq_16, tma_t_dq_16, tma_dq_32, tma_t_dq_32,
+                tma_sw2, tma_t_sw2, tma_sd, tma_t_sd,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mDQ_u8, mSD_u8, mDN_u16, mBlk0, mSched, mTiles,
+                G, H, I, max_active, tiles_cap, list_mode, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def kernel_fused(
@@ -1728,8 +1785,10 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         max_active: Int32,
         tiles_cap: Int32,
         list_mode: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        bidx, _, _ = cute.arch.block_idx()
         gdimx, _, _ = cute.arch.grid_dim()
         tidx, _, _ = cute.arch.thread_idx()
         lane = Int32(tidx) & Int32(31)
@@ -1798,7 +1857,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
         # All 7 warps wait for prior grid AFTER prefetch & mbarrier init!
-        griddepcontrol_wait()
+        if pdl != Int32(0):
+            griddepcontrol_wait()
 
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
@@ -1875,21 +1935,48 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         k2 = cute.arch.make_warp_uniform(I >> Int32(7))
 
         # =====================================================================
-        # Dedicated Scheduler Warp (Warp 6): 2-4 tiles lookahead behind TMA!
-        #   - O(1) live_entries = mBlk0[G] in slot_mode (zero binary search!)
-        #   - Zero-div fast_divmod_pos for t1 in {8, 12}, t2 == 16
-        #   - 2-tile paired draws when d_total >= 14*gdimx (halves atomics,
-        #     ld.acquire.gpu L1 invalidations, and red.release.gpu handoffs!)
+        # Dedicated Scheduler Warp (Warp 6): 2-stage lookahead behind TMA!
+        #   - fso_resolve_first: deterministic 0-atomic Round-1 draw = bidx * step
+        #   - fso_wait_deferred_draw: holds Round-2 draw on unready Round-1 FC2 CTAs
+        #     so finishing FC1 CTAs immediately claim remaining FC2 tiles
+        #   - Zero mBlk0[expert] load in slot mode when blocks_total == live_entries
+        #   - Register tile cache (mTiles[0..7] + prev_item) & L2 panel-0 prefetch
         # =====================================================================
         if warp_idx == self.sched_warp_id:
             live_entries = Int32(0)
+            unit_blk = Int32(0)
+            tile_reg0 = Int32(0)
+            tile_reg1 = Int32(0)
+            tile_reg2 = Int32(0)
+            tile_reg3 = Int32(0)
+            tile_reg4 = Int32(0)
+            tile_reg5 = Int32(0)
+            tile_reg6 = Int32(0)
+            tile_reg7 = Int32(0)
             if list_mode != Int32(0):
                 live_entries = cute.arch.make_warp_uniform(mTiles[tiles_cap])
+                if live_entries > Int32(0):
+                    tile_reg0 = cute.arch.make_warp_uniform(mTiles[Int32(0)])
+                if live_entries > Int32(1):
+                    tile_reg1 = cute.arch.make_warp_uniform(mTiles[Int32(1)])
+                if live_entries > Int32(2):
+                    tile_reg2 = cute.arch.make_warp_uniform(mTiles[Int32(2)])
+                if live_entries > Int32(3):
+                    tile_reg3 = cute.arch.make_warp_uniform(mTiles[Int32(3)])
+                if live_entries > Int32(4):
+                    tile_reg4 = cute.arch.make_warp_uniform(mTiles[Int32(4)])
+                if live_entries > Int32(5):
+                    tile_reg5 = cute.arch.make_warp_uniform(mTiles[Int32(5)])
+                if live_entries > Int32(6):
+                    tile_reg6 = cute.arch.make_warp_uniform(mTiles[Int32(6)])
+                if live_entries > Int32(7):
+                    tile_reg7 = cute.arch.make_warp_uniform(mTiles[Int32(7)])
             else:
                 # active_total <= blocks_total = mBlk0[G] ALWAYS.
                 # O(1) check on cand-1 handles 100% of distinct-ID routing in 1 load;
-                # if duplicate IDs pushed blocks_total > active_total, binary-search exact active_total.
-                cand = cute.arch.make_warp_uniform(mBlk0[G])
+                # when blocks_total == active_total, every active expert has nb == 1 -> blk == item_idx!
+                cand_raw = cute.arch.make_warp_uniform(mBlk0[G])
+                cand = cand_raw
                 if cand > max_active:
                     cand = max_active
                 if cand > G:
@@ -1898,6 +1985,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                     live_entries = Int32(0)
                 elif cute.arch.make_warp_uniform(mSched[Int32(2) + G + cand - Int32(1)]) != Int32(-1):
                     live_entries = cand
+                    if cand_raw == cand:
+                        unit_blk = Int32(1)
                 else:
                     lo = Int32(0)
                     hi = cand - Int32(1)
@@ -1919,17 +2008,27 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             ):
                 use_pair = Int32(1)
             step = Int32(2) if use_pair != Int32(0) else Int32(1)
+            first_base = cute.arch.make_warp_uniform(Int32(gdimx) * step)
 
             sq_idx = Int32(0)
             sq_phase = Int32(1)
             sq_pushed = Int32(0)
+            is_first_draw = Boolean(1)
+            prev_item_idx = Int32(-1)
+            prev_ent = Int32(0)
 
             keep_going = Boolean(1)
             while keep_going:
                 draw = Int32(0)
-                if lane == Int32(0):
-                    draw = _atom_add_relaxed_gpu_s32(mSched.iterator, step)
-                draw = cute.arch.make_warp_uniform(_shfl_idx_i32(draw, Int32(0)))
+                if is_first_draw:
+                    draw = cute.arch.make_warp_uniform(Int32(bidx) * step)
+                    is_first_draw = Boolean(0)
+                elif d_total <= first_base:
+                    draw = d_total
+                else:
+                    if lane == Int32(0):
+                        draw = first_base + _atom_add_relaxed_gpu_s32(mSched.iterator, step)
+                    draw = cute.arch.make_warp_uniform(_shfl_idx_i32(draw, Int32(0)))
 
                 if draw >= d_total:
                     keep_going = Boolean(0)
@@ -1948,7 +2047,30 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                     sched_word_idx = Int32(0)
 
                     if list_mode != Int32(0):
-                        ent = cute.arch.make_warp_uniform(mTiles[item_idx])
+                        ent = Int32(0)
+                        if item_idx == prev_item_idx:
+                            ent = prev_ent
+                        elif item_idx < Int32(8):
+                            if item_idx == Int32(0):
+                                ent = tile_reg0
+                            elif item_idx == Int32(1):
+                                ent = tile_reg1
+                            elif item_idx == Int32(2):
+                                ent = tile_reg2
+                            elif item_idx == Int32(3):
+                                ent = tile_reg3
+                            elif item_idx == Int32(4):
+                                ent = tile_reg4
+                            elif item_idx == Int32(5):
+                                ent = tile_reg5
+                            elif item_idx == Int32(6):
+                                ent = tile_reg6
+                            else:
+                                ent = tile_reg7
+                        else:
+                            ent = cute.arch.make_warp_uniform(mTiles[item_idx])
+                        prev_item_idx = item_idx
+                        prev_ent = ent
                         tok_tile_q = ent & Int32(0x3FFF)
                         expert = (ent >> Int32(14)) & Int32(0x3FF)
                         live_rows = ((ent >> Int32(24)) & Int32(0x3F)) + Int32(1)
@@ -1963,7 +2085,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                             live_rows = Int32(0)
                         elif live_rows > Int32(64):
                             live_rows = Int32(64)
-                        blk = cute.arch.make_warp_uniform(mBlk0[expert])
+                        blk = item_idx if unit_blk != Int32(0) else cute.arch.make_warp_uniform(mBlk0[expert])
                         tok_tile_q = blk << Int32(1)
                         sched_word_idx = Int32(2) + item_idx
 
@@ -2002,6 +2124,15 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                         sq_idx = Int32(0)
                         sq_phase = sq_phase ^ Int32(1)
 
+                    # L2 panel-0 weight prefetch for Round-2+ tiles while Warp 5 streams prior tile
+                    if sq_pushed >= Int32(2):
+                        if is_fc2 == Int32(0):
+                            cute.prefetch(tma_w13, tAgW13[(None, w_m_tile, Int32(0), expert)])
+                            cute.prefetch(tma_sw13, tAgSW13[(None, w_m_tile, Int32(0), expert)])
+                        else:
+                            cute.prefetch(tma_w2, tAgW2[(None, w_m_tile, Int32(0), expert)])
+                            cute.prefetch(tma_sw2, tAgSW2[(None, w_m_tile, Int32(0), expert)])
+
                     if use_pair != Int32(0):
                         # Tile 1 of pair: adjacent panel, FC2 already ready+fenced by tile 0, FC1 releases +2!
                         rel1 = Int32(2) if is_fc2 == Int32(0) else Int32(0)
@@ -2023,6 +2154,15 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                         if sq_idx == Int32(self.Q_STAGES):
                             sq_idx = Int32(0)
                             sq_phase = sq_phase ^ Int32(1)
+                    elif (
+                        sq_pushed == Int32(1)
+                        and d_total > first_base
+                        and is_fc2 != Int32(0)
+                        and fc1_ready == Int32(0)
+                    ):
+                        # fso_wait_deferred_draw: hold Round-2 draw on CTAs whose Round-1 tile is an
+                        # unready FC2 tile so finishing FC1 CTAs immediately claim remaining FC2 tiles!
+                        _wait_fc1_done(mSched, sched_word_idx, t1, list_mode, lane)
 
             # Exit sentinel to TMA warp
             if sq_pushed >= Int32(self.Q_STAGES):
@@ -2260,7 +2400,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                 cute.arch.mbarrier_arrive(tq_full_ptr + q_idx)
 
             ab_pipeline.producer_tail(ab_producer_state)
-            griddepcontrol_launch_dependents()
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA Warp (Warp 4)
@@ -2550,13 +2691,9 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                                     dst_idx = dst_idx + i_i64
 
                         cute.arch.fence_view_async_tmem_load()
-                        if rel_inc > Int32(0):
-                            _fence_proxy_async_global()
-                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                            if epi_tidx == Int32(0):
-                                _red_add_release_gpu_u32(mSched.iterator + sched_word_idx, rel_inc)
-                        else:
-                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                        if rel_inc > Int32(0) and epi_tidx == Int32(0):
+                            _red_add_release_gpu_u32(mSched.iterator + sched_word_idx, rel_inc)
                         with cute.arch.elect_one():
                             acc_pipeline.consumer_release(acc_consumer_state)
                         acc_consumer_state.advance()
@@ -2745,6 +2882,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         m_cap: Int32,               # row capacity (clamps masked_m in masked mode)
         is_compact: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         self.a_dtype = mAct.element_type
@@ -2862,28 +3000,52 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
 
         self.shared_storage = SharedStorage
 
-        self.kernel_prefill(
-            tiled_mma, tiled_mma_sfb,
-            tma_atom_a, tma_tensor_a,
-            tma_atom_b, tma_tensor_b,
-            tma_atom_sfa, tma_tensor_sfa,
-            tma_atom_sfb, tma_tensor_sfb,
-            c_tensor,
-            self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            self.epi_tile,
-            mOut0, mOut1, mMaskedM, mBlk0,
-            N_w, K, G, a_rows, m_cap, is_compact,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
-            min_blocks_per_mp=1,
-            stream=stream,
-            use_pdl=self.enable_pdl,
-        )
+        if pdl != Int32(0):
+            self.kernel_prefill(
+                tiled_mma, tiled_mma_sfb,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0,
+                N_w, K, G, a_rows, m_cap, is_compact, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            self.kernel_prefill(
+                tiled_mma, tiled_mma_sfb,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0,
+                N_w, K, G, a_rows, m_cap, is_compact, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def kernel_prefill(
@@ -2916,6 +3078,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         a_rows: Int32,
         m_cap: Int32,
         is_compact: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
@@ -2952,7 +3115,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         )
         cute.arch.mbarrier_init_fence()
 
-        griddepcontrol_wait()
+        if pdl != Int32(0):
+            griddepcontrol_wait()
 
         # Build / cache exclusive block-prefix sBlk0[0..G] in SMEM (works identically for compact & masked!)
         # For compact: copy mBlk0[0..G]. For masked: prefix sum of ceil_div(min(mMaskedM[g], m_cap), 128).
@@ -3085,7 +3249,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 tile_id = tile_id + n_ctas
 
             ab_pipeline.producer_tail(ab_producer_state)
-            griddepcontrol_launch_dependents()
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA Warp
@@ -3462,13 +3627,14 @@ def make_sm100_moe_slot_aot(fused_swiglu: bool, unique_name: str, fp4_weights: b
         use_slots: Int32,
         use_sched: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         k.aot_entry(
             mAct, mW, mSAct_u8, mSW_u8, mOut0, mOut1,
             mMaskedM, mBlk0, mSlots, mSched, mTiles,
             N_w, K, G, b_rows, b_groups, sf_b_m, m_cap, max_active, tiles_cap,
-            is_compact, list_mode, use_slots, use_sched, grid_x, stream,
+            is_compact, list_mode, use_slots, use_sched, grid_x, pdl, stream,
         )
 
     _entry.__name__ = unique_name
@@ -3501,11 +3667,12 @@ def make_sm100_moe_fused_fc1_fc2_aot(unique_name: str, fp4_weights: bool = False
         tiles_cap: Int32,
         list_mode: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         k.aot_entry(
             mA1, mW13, mSA1_u8, mSW13_u8, mW2, mSW2_u8, mDQ, mSD_u8, mDN_u16,
-            mBlk0, mSched, mTiles, R, G, H, I, max_active, tiles_cap, list_mode, grid_x, stream,
+            mBlk0, mSched, mTiles, R, G, H, I, max_active, tiles_cap, list_mode, grid_x, pdl, stream,
         )
 
     _entry.__name__ = unique_name
@@ -3535,11 +3702,12 @@ def make_sm100_moe_prefill_aot(tile_n: int, fused_swiglu: bool, unique_name: str
         m_cap: Int32,
         is_compact: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         k.aot_entry(
             mAct, mW, mSAct_u8, mSW_u8, mOut0, mOut1, mMaskedM, mBlk0,
-            N_w, K, G, a_rows, a_groups, sf_a_m, m_cap, is_compact, grid_x, stream,
+            N_w, K, G, a_rows, a_groups, sf_a_m, m_cap, is_compact, grid_x, pdl, stream,
         )
 
     _entry.__name__ = unique_name
