@@ -230,6 +230,23 @@ def _bfind_u32_g(val: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Uint32:
 
 
 @dsl_user_op
+def _l2_evict_normal_policy(*, loc=None, ip=None) -> cutlass.Int64:
+    """Create default L2::evict_normal TMA cache policy handle."""
+    res = llvm.inline_asm(
+        T.i64(),
+        [],
+        "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+        "=l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int64(res)
+
+
+@dsl_user_op
 def _l2_evict_last_policy(*, loc=None, ip=None) -> cutlass.Int64:
     """Create L2::evict_last TMA cache policy (pins reused activations A in 96 MiB L2)."""
     res = llvm.inline_asm(
@@ -328,6 +345,64 @@ def _transpose_2x4_bf16x2_u32(
     )
 
 
+@dsl_user_op
+def _stg64_cs_u32(
+    gmem_addr: cutlass.Uint64,
+    v0: cutlass.Uint32,
+    v1: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Streaming coalesced 64-bit (v2.u32) global store bypassing L2 cache pollution (.cs)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.u32 [$0], {$1, $2};",
+        "l,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _stg128_cs_u32(
+    gmem_addr: cutlass.Uint64,
+    v0: cutlass.Uint32,
+    v1: cutlass.Uint32,
+    v2: cutlass.Uint32,
+    v3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Streaming coalesced 128-bit (v4.u32) global store bypassing L2 cache pollution (.cs)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _store_bf16_row_stg64(
     p0: cutlass.Uint32,
@@ -339,6 +414,7 @@ def _store_bf16_row_stg64(
     N: cutlass.Int32,
     col_base: cutlass.Int32,
     tid: cutlass.Int32,
+    use_cs: cutlass.Int32,
 ):
     """Transpose 16 bf16 cols across 4 lanes (1 shuffle) and write via 8-byte coalesced STG.64 (32B sector)."""
     o0, o1 = _transpose_2x4_bf16x2_u32(p0, p1, tid)
@@ -346,7 +422,10 @@ def _store_bf16_row_stg64(
         elem_off = (row_base + cutlass.Int64(r_in)) * cutlass.Int64(N) + cutlass.Int64(col_base)
         lane_byte = ((tid & cutlass.Int32(1)) << cutlass.Int32(4)) | ((tid & cutlass.Int32(2)) << cutlass.Int32(2))
         addr = D_base + cutlass.Uint64(elem_off << cutlass.Int64(1)) + cutlass.Uint64(lane_byte)
-        stg64_u32(addr, o0, o1)
+        if use_cs != cutlass.Int32(0):
+            _stg64_cs_u32(addr, o0, o1)
+        else:
+            stg64_u32(addr, o0, o1)
 
 
 @cute.jit
@@ -362,18 +441,173 @@ def _store_bf16_row_stg128(
     N: cutlass.Int32,
     col_base: cutlass.Int32,
     tid: cutlass.Int32,
+    use_cs: cutlass.Int32,
 ):
     """Transpose 32 bf16 cols across 4 lanes and write via 16-byte coalesced STG.128."""
     o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(p0, p1, p2, p3, tid)
     if r_in < rows_valid:
         elem_off = (row_base + cutlass.Int64(r_in)) * cutlass.Int64(N) + cutlass.Int64(col_base)
         addr = D_base + cutlass.Uint64(elem_off << cutlass.Int64(1)) + cutlass.Uint64(tid << cutlass.Int32(4))
-        stg128_u32(addr, o0, o1, o2, o3)
+        if use_cs != cutlass.Int32(0):
+            _stg128_cs_u32(addr, o0, o1, o2, o3)
+        else:
+            stg128_u32(addr, o0, o1, o2, o3)
+
+
+@dsl_user_op
+def _sts128_u32(
+    smem_u32: cutlass.Uint32,
+    v0: cutlass.Uint32,
+    v1: cutlass.Uint32,
+    v2: cutlass.Uint32,
+    v3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """128-bit shared memory store (st.shared.v4.u32)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(smem_u32).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_bulk_s2g_256(
+    gmem_u64: cutlass.Uint64,
+    smem_u32: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Issue 256-byte (128 bf16) 1D TMA S2G bulk store from SMEM to global memory."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_u64).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(smem_u32).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], 256;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_bulk_commit_group(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.bulk.commit_group;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_bulk_wait_read0(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.bulk.wait_group.read 0;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _store_mid32_tma_s2g(
+    acc: cute.Tensor,
+    sD_base: cutlass.Uint32,
+    D_base: cutlass.Uint64,
+    row_base: cutlass.Int64,
+    m_tile_base: cutlass.Int32,
+    rows_valid: cutlass.Int32,
+    N: cutlass.Int32,
+    n_tile_base: cutlass.Int32,
+    wn: cutlass.Int32,
+    lane: cutlass.Int32,
+    group: cutlass.Int32,
+    tid: cutlass.Int32,
+):
+    _cp_async_bulk_wait_read0()
+    named_barrier_sync(1, 128)
+    col_byte_off = (wn << cutlass.Int32(6)) + (tid << cutlass.Int32(4))
+    for mi in cutlass.range_constexpr(2):
+        r_loc0 = cutlass.Int32(mi * 16) + group
+        o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
+            f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1]),
+            f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
+            f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
+            f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
+            tid,
+        )
+        sD_off0 = sD_base + cutlass.Uint32(r_loc0 * cutlass.Int32(320) + col_byte_off)
+        _sts128_u32(sD_off0, o0, o1, o2, o3)
+        o0_1, o1_1, o2_1, o3_1 = _transpose_4x4_bf16x2_u32(
+            f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
+            f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
+            f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
+            f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
+            tid,
+        )
+        _sts128_u32(sD_off0 + cutlass.Uint32(8 * 320), o0_1, o1_1, o2_1, o3_1)
+    fence_proxy_async_cta()
+    named_barrier_sync(1, 128)
+    if lane == cutlass.Int32(0):
+        r_start = wn << cutlass.Int32(3)
+        for ri in cutlass.range_constexpr(8):
+            r_loc = r_start + cutlass.Int32(ri)
+            r_in = m_tile_base + r_loc
+            if r_in < rows_valid:
+                elem_off = (row_base + cutlass.Int64(r_in)) * cutlass.Int64(N) + cutlass.Int64(n_tile_base)
+                g_addr = D_base + cutlass.Uint64(elem_off << cutlass.Int64(1))
+                s_addr = sD_base + cutlass.Uint32(r_loc * cutlass.Int32(320))
+                _cp_async_bulk_s2g_256(g_addr, s_addr)
+        _cp_async_bulk_commit_group()
 
 
 # =============================================================================
 # Persistent Grouped Tile Prefix-Scan Scheduler (Prefill, Mid-M, Decode)
 # =============================================================================
+
+@cute.jit
+def _fill_direct_group_slots(
+    s_tile_off: cute.Tensor,
+    base: cutlass.Int32,
+    mt: cutlass.Int32,
+    g: cutlass.Int32,
+):
+    t = cutlass.Int32(0)
+    while t < mt:
+        s_tile_off[cutlass.Int32(258) + base + t] = (t << cutlass.Int32(16)) | g
+        t = t + cutlass.Int32(1)
+
 
 @cute.jit
 def _build_tile_prefix(
@@ -389,11 +623,12 @@ def _build_tile_prefix(
 ):
     """Build exclusive prefix of ceil(masked_m[g_of_slot] / BM) in s_tile_off[0..G].
 
-    Fast path for G <= 128: single warp (tidx < 32), 4 contiguous groups/lane -> 5 shfl_up,
-    ONLY 1 CTA barrier total (which simultaneously publishes mbarrier_init + s_tile_off!).
+    Fast path for G <= 256: single warp (tidx < 32), up to 2 chunks of 4 contiguous groups/lane -> 5 shfl_up,
+    ONLY 1 CTA barrier total (which simultaneously publishes mbarrier_init + s_tile_off!),
+    plus O(1) direct SMEM table in s_tile_off[258..513] when max(mt) <= 1.
     General fallback covers G up to 1024.
     """
-    if num_groups <= cutlass.Int32(128):
+    if num_groups <= cutlass.Int32(256):
         if tidx < cutlass.Int32(32):
             lane = tidx
             idx0 = lane << cutlass.Int32(2)
@@ -454,23 +689,23 @@ def _build_tile_prefix(
                     c3 = m_cap
                 mt3 = (c3 + cutlass.Int32(bm_mask)) >> cutlass.Int32(bm_shift)
 
-            own = mt0 + mt1 + mt2 + mt3
-            incl = own
+            own0 = mt0 + mt1 + mt2 + mt3
+            incl0 = own0
             for sh in cutlass.range_constexpr(5):
                 d = 1 << sh
-                u = _shfl_up_i32_g(incl, cutlass.Int32(d))
+                u = _shfl_up_i32_g(incl0, cutlass.Int32(d))
                 if lane >= cutlass.Int32(d):
-                    incl = incl + u
+                    incl0 = incl0 + u
 
-            base = incl - own
+            base0 = incl0 - own0
             if idx0 < num_groups:
-                s_tile_off[idx0] = base
+                s_tile_off[idx0] = base0
             if idx1 < num_groups:
-                s_tile_off[idx1] = base + mt0
+                s_tile_off[idx1] = base0 + mt0
             if idx2 < num_groups:
-                s_tile_off[idx2] = base + mt0 + mt1
+                s_tile_off[idx2] = base0 + mt0 + mt1
             if idx3 < num_groups:
-                s_tile_off[idx3] = base + mt0 + mt1 + mt2
+                s_tile_off[idx3] = base0 + mt0 + mt1 + mt2
 
             gt1 = cutlass.Int32(0)
             if mt0 > cutlass.Int32(1):
@@ -481,20 +716,129 @@ def _build_tile_prefix(
                 gt1 = cutlass.Int32(1)
             if mt3 > cutlass.Int32(1):
                 gt1 = cutlass.Int32(1)
+
+            sum0 = _shfl_idx_i32_g(incl0, cutlass.Int32(31))
+            total_sum = sum0
+            mt4 = cutlass.Int32(0)
+            mt5 = cutlass.Int32(0)
+            mt6 = cutlass.Int32(0)
+            mt7 = cutlass.Int32(0)
+            g4 = cutlass.Int32(0)
+            g5 = cutlass.Int32(0)
+            g6 = cutlass.Int32(0)
+            g7 = cutlass.Int32(0)
+            base1 = sum0
+
+            if num_groups > cutlass.Int32(128):
+                j0 = cutlass.Int32(128) + idx0
+                if j0 < num_groups:
+                    g4 = j0
+                    if perm_stride != cutlass.Int32(1):
+                        g4 = (j0 * perm_stride) % num_groups
+                    c4 = masked_m[g4]
+                    if c4 < cutlass.Int32(0):
+                        c4 = cutlass.Int32(0)
+                    if c4 > m_cap:
+                        c4 = m_cap
+                    mt4 = (c4 + cutlass.Int32(bm_mask)) >> cutlass.Int32(bm_shift)
+
+                j1 = j0 + cutlass.Int32(1)
+                if j1 < num_groups:
+                    g5 = j1
+                    if perm_stride != cutlass.Int32(1):
+                        g5 = (j1 * perm_stride) % num_groups
+                    c5 = masked_m[g5]
+                    if c5 < cutlass.Int32(0):
+                        c5 = cutlass.Int32(0)
+                    if c5 > m_cap:
+                        c5 = m_cap
+                    mt5 = (c5 + cutlass.Int32(bm_mask)) >> cutlass.Int32(bm_shift)
+
+                j2 = j0 + cutlass.Int32(2)
+                if j2 < num_groups:
+                    g6 = j2
+                    if perm_stride != cutlass.Int32(1):
+                        g6 = (j2 * perm_stride) % num_groups
+                    c6 = masked_m[g6]
+                    if c6 < cutlass.Int32(0):
+                        c6 = cutlass.Int32(0)
+                    if c6 > m_cap:
+                        c6 = m_cap
+                    mt6 = (c6 + cutlass.Int32(bm_mask)) >> cutlass.Int32(bm_shift)
+
+                j3 = j0 + cutlass.Int32(3)
+                if j3 < num_groups:
+                    g7 = j3
+                    if perm_stride != cutlass.Int32(1):
+                        g7 = (j3 * perm_stride) % num_groups
+                    c7 = masked_m[g7]
+                    if c7 < cutlass.Int32(0):
+                        c7 = cutlass.Int32(0)
+                    if c7 > m_cap:
+                        c7 = m_cap
+                    mt7 = (c7 + cutlass.Int32(bm_mask)) >> cutlass.Int32(bm_shift)
+
+                own1 = mt4 + mt5 + mt6 + mt7
+                incl1 = own1
+                for sh in cutlass.range_constexpr(5):
+                    d = 1 << sh
+                    u = _shfl_up_i32_g(incl1, cutlass.Int32(d))
+                    if lane >= cutlass.Int32(d):
+                        incl1 = incl1 + u
+
+                base1 = sum0 + incl1 - own1
+                if j0 < num_groups:
+                    s_tile_off[j0] = base1
+                if j1 < num_groups:
+                    s_tile_off[j1] = base1 + mt4
+                if j2 < num_groups:
+                    s_tile_off[j2] = base1 + mt4 + mt5
+                if j3 < num_groups:
+                    s_tile_off[j3] = base1 + mt4 + mt5 + mt6
+
+                if mt4 > cutlass.Int32(1):
+                    gt1 = cutlass.Int32(1)
+                if mt5 > cutlass.Int32(1):
+                    gt1 = cutlass.Int32(1)
+                if mt6 > cutlass.Int32(1):
+                    gt1 = cutlass.Int32(1)
+                if mt7 > cutlass.Int32(1):
+                    gt1 = cutlass.Int32(1)
+                total_sum = sum0 + _shfl_idx_i32_g(incl1, cutlass.Int32(31))
+
             any_gt1 = _vote_any_nz_i32(gt1)
             if any_gt1 == cutlass.Int32(0):
                 if mt0 != cutlass.Int32(0):
-                    s_tile_off[cutlass.Int32(129) + base] = g0
+                    s_tile_off[cutlass.Int32(258) + base0] = g0
                 if mt1 != cutlass.Int32(0):
-                    s_tile_off[cutlass.Int32(129) + base + mt0] = g1
+                    s_tile_off[cutlass.Int32(258) + base0 + mt0] = g1
                 if mt2 != cutlass.Int32(0):
-                    s_tile_off[cutlass.Int32(129) + base + mt0 + mt1] = g2
+                    s_tile_off[cutlass.Int32(258) + base0 + mt0 + mt1] = g2
                 if mt3 != cutlass.Int32(0):
-                    s_tile_off[cutlass.Int32(129) + base + mt0 + mt1 + mt2] = g3
+                    s_tile_off[cutlass.Int32(258) + base0 + mt0 + mt1 + mt2] = g3
+                if num_groups > cutlass.Int32(128):
+                    if mt4 != cutlass.Int32(0):
+                        s_tile_off[cutlass.Int32(258) + base1] = g4
+                    if mt5 != cutlass.Int32(0):
+                        s_tile_off[cutlass.Int32(258) + base1 + mt4] = g5
+                    if mt6 != cutlass.Int32(0):
+                        s_tile_off[cutlass.Int32(258) + base1 + mt4 + mt5] = g6
+                    if mt7 != cutlass.Int32(0):
+                        s_tile_off[cutlass.Int32(258) + base1 + mt4 + mt5 + mt6] = g7
+            elif total_sum <= cutlass.Int32(767):
+                _fill_direct_group_slots(s_tile_off, base0, mt0, g0)
+                _fill_direct_group_slots(s_tile_off, base0 + mt0, mt1, g1)
+                _fill_direct_group_slots(s_tile_off, base0 + mt0 + mt1, mt2, g2)
+                _fill_direct_group_slots(s_tile_off, base0 + mt0 + mt1 + mt2, mt3, g3)
+                if num_groups > cutlass.Int32(128):
+                    _fill_direct_group_slots(s_tile_off, base1, mt4, g4)
+                    _fill_direct_group_slots(s_tile_off, base1 + mt4, mt5, g5)
+                    _fill_direct_group_slots(s_tile_off, base1 + mt4 + mt5, mt6, g6)
+                    _fill_direct_group_slots(s_tile_off, base1 + mt4 + mt5 + mt6, mt7, g7)
             if lane == cutlass.Int32(31):
-                s_tile_off[num_groups] = incl
+                s_tile_off[num_groups] = total_sum
                 is_dir = cutlass.Int32(0)
-                if any_gt1 == cutlass.Int32(0):
+                if total_sum <= cutlass.Int32(767):
                     is_dir = cutlass.Int32(1)
                 s_tile_off[cutlass.Int32(257)] = is_dir
         cute.arch.barrier()
@@ -586,11 +930,13 @@ def _lookup_group_from_m_tile(
     g = cutlass.Int32(0)
     m_tile_in_g = cutlass.Int32(0)
     use_direct = cutlass.Int32(0)
-    if num_groups <= cutlass.Int32(128):
+    if num_groups <= cutlass.Int32(256):
         if s_tile_off[cutlass.Int32(257)] != cutlass.Int32(0):
             use_direct = cutlass.Int32(1)
     if use_direct != cutlass.Int32(0):
-        g = s_tile_off[cutlass.Int32(129) + m_glob]
+        packed = s_tile_off[cutlass.Int32(258) + m_glob]
+        g = packed & cutlass.Int32(0xFFFF)
+        m_tile_in_g = packed >> cutlass.Int32(16)
     else:
         lo = cutlass.Int32(0)
         hi = num_groups - cutlass.Int32(1)
@@ -1210,7 +1556,6 @@ def _issue_prefill_full_stage(
     empty_parity: cutlass.Int32,
     cp_a: cutlass.Int64,
     cp_b: cutlass.Int64,
-    use_ef_b: cutlass.Int32,
 ):
     """Single-lane TMA producer stage issue (wait empty, expect_tx, SA/SB 1D TMA, A/B 2D/3D TMA)."""
     mbarrier_wait_u32(mbar_empty_u32, empty_parity)
@@ -1220,10 +1565,7 @@ def _issue_prefill_full_stage(
     cp_async_bulk_1d(sSF_st_u32, gSA_p, sa_bytes, mbar_full_u32)
     cp_async_bulk_1d(sSF_st_u32 + cutlass.Uint32(512), gSB_p, cutlass.Uint32(512), mbar_full_u32)
     cute.copy(tma_a, tAgA, tAsA, tma_bar_ptr=mbar_full_ptr, cache_policy=cp_a)
-    if use_ef_b != cutlass.Int32(0):
-        cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=mbar_full_ptr, cache_policy=cp_b)
-    else:
-        cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=mbar_full_ptr)
+    cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=mbar_full_ptr, cache_policy=cp_b)
 
 
 @cute.jit
@@ -1319,8 +1661,11 @@ def _moe_grouped_prefill_body(
                 gSA_base = cutlass.Uint64(SA_u32.iterator.toint())
                 gSW_base = cutlass.Uint64(SW_u32.iterator.toint())
                 gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+                cp_norm = _l2_evict_normal_policy()
                 cp_a = _l2_evict_last_policy()
-                cp_b = _l2_evict_first_policy()
+                if cutlass.Int64(total_m_tiles) * cutlass.Int64(128) * cutlass.Int64(K) > cutlass.Int64(16777216):
+                    cp_a = cp_norm
+                cp_b_ef = _l2_evict_first_policy()
 
                 g0 = cutlass.Int32(0)
                 n_tile0 = cutlass.Int32(0)
@@ -1330,13 +1675,13 @@ def _moe_grouped_prefill_body(
                 gSA_p0 = cutlass.Uint64(0)
                 gSA_step0 = cutlass.Uint64(0)
                 gSB_p0 = cutlass.Uint64(0)
-                ef_b0 = cutlass.Int32(0)
+                cp_b0 = cp_norm
 
                 if bidx < total_tiles:
                     m_glob0, n_tile0 = _decode_tile_id(bidx, num_n_tiles, total_m_tiles, group_block, nt_pow2, nt_shift, nt_mask)
                     g0, m_tile_in_g0 = _lookup_group_from_m_tile(s_tile_off, m_glob0, num_groups, perm_stride)
-                    if masked_m[g0] <= cutlass.Int32(192):
-                        ef_b0 = cutlass.Int32(1)
+                    if masked_m[g0] <= cutlass.Int32(128):
+                        cp_b0 = cp_b_ef
                     m_tile_base0 = m_tile_in_g0 << cutlass.Int32(7)
                     n_tile_base0 = n_tile0 << cutlass.Int32(7)
                     m_tma_tile0 = m_tile_in_g0
@@ -1367,10 +1712,7 @@ def _moe_grouped_prefill_body(
                         tBsB0, tBgB0 = cpasync.tma_partition(tma_b, 0, cute.make_layout(1), sB_0, gB_pre0)
                         mbarrier_arrive_expect_tx_u32(mbar_full0_u32, tx_bytes0)
                         cp_async_bulk_1d(sSF_base + cutlass.Uint32(512), gSB_p0, cutlass.Uint32(512), mbar_full0_u32)
-                        if ef_b0 != cutlass.Int32(0):
-                            cute.copy(tma_b, tBgB0, tBsB0, tma_bar_ptr=s_mbar.iterator, cache_policy=cp_b)
-                        else:
-                            cute.copy(tma_b, tBgB0, tBsB0, tma_bar_ptr=s_mbar.iterator)
+                        cute.copy(tma_b, tBgB0, tBsB0, tma_bar_ptr=s_mbar.iterator, cache_policy=cp_b0)
                         gSB_p0 = gSB_p0 + gSB_step
                     if cutlass.Int32(1) < num_kp:
                         gB_pre1 = cute.group_modes(
@@ -1380,10 +1722,7 @@ def _moe_grouped_prefill_body(
                         tBsB1, tBgB1 = cpasync.tma_partition(tma_b, 0, cute.make_layout(1), sB_1, gB_pre1)
                         mbarrier_arrive_expect_tx_u32(mbar_full1_u32, tx_bytes0)
                         cp_async_bulk_1d(sSF_base + cutlass.Uint32(1536), gSB_p0, cutlass.Uint32(512), mbar_full1_u32)
-                        if ef_b0 != cutlass.Int32(0):
-                            cute.copy(tma_b, tBgB1, tBsB1, tma_bar_ptr=s_mbar.iterator + 1, cache_policy=cp_b)
-                        else:
-                            cute.copy(tma_b, tBgB1, tBsB1, tma_bar_ptr=s_mbar.iterator + 1)
+                        cute.copy(tma_b, tBgB1, tBsB1, tma_bar_ptr=s_mbar.iterator + 1, cache_policy=cp_b0)
                         gSB_p0 = gSB_p0 + gSB_step
 
                 pdl_wait_fence()
@@ -1447,14 +1786,14 @@ def _moe_grouped_prefill_body(
                             _issue_prefill_full_stage(
                                 tma_a, tma_b, sA_0, sB_0, gA_e0, gB_e0,
                                 sSF_base, gSA_p0, gSB_p0, sa_bytes0, tx_bytes0,
-                                mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b, ef_b0,
+                                mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b0,
                             )
                             gSA_p0 = gSA_p0 + gSA_step0
                             gSB_p0 = gSB_p0 + gSB_step
                             _issue_prefill_full_stage(
                                 tma_a, tma_b, sA_1, sB_1, gA_e1, gB_e1,
                                 sSF_base + cutlass.Uint32(1024), gSA_p0, gSB_p0, sa_bytes0, tx_bytes0,
-                                mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b, ef_b0,
+                                mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b0,
                             )
                             gSA_p0 = gSA_p0 + gSA_step0
                             gSB_p0 = gSB_p0 + gSB_step
@@ -1477,13 +1816,13 @@ def _moe_grouped_prefill_body(
                                 _issue_prefill_full_stage(
                                     tma_a, tma_b, sA_0, sB_0, gA_t0, gB_t0,
                                     sSF_base, gSA_p0, gSB_p0, sa_bytes0, tx_bytes0,
-                                    mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b, ef_b0,
+                                    mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b0,
                                 )
                             else:
                                 _issue_prefill_full_stage(
                                     tma_a, tma_b, sA_1, sB_1, gA_t0, gB_t0,
                                     sSF_base + cutlass.Uint32(1024), gSA_p0, gSB_p0, sa_bytes0, tx_bytes0,
-                                    mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b, ef_b0,
+                                    mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b0,
                                 )
                             gSA_p0 = gSA_p0 + gSA_step0
                             gSB_p0 = gSB_p0 + gSB_step
@@ -1497,9 +1836,9 @@ def _moe_grouped_prefill_body(
                     while tile_id < total_tiles:
                         m_glob, n_tile = _decode_tile_id(tile_id, num_n_tiles, total_m_tiles, group_block, nt_pow2, nt_shift, nt_mask)
                         g, m_tile_in_g = _lookup_group_from_m_tile(s_tile_off, m_glob, num_groups, perm_stride)
-                        ef_b = cutlass.Int32(0)
-                        if masked_m[g] <= cutlass.Int32(192):
-                            ef_b = cutlass.Int32(1)
+                        cp_b = cp_norm
+                        if masked_m[g] <= cutlass.Int32(128):
+                            cp_b = cp_b_ef
                         m_tile_base = m_tile_in_g << cutlass.Int32(7)
                         n_tile_base = n_tile << cutlass.Int32(7)
 
@@ -1551,14 +1890,14 @@ def _moe_grouped_prefill_body(
                                 _issue_prefill_full_stage(
                                     tma_a, tma_b, sA_0, sB_0, gA_k0, gB_k0,
                                     sSF_base, gSA_p, gSB_p, sa_bytes, tx_bytes,
-                                    mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b, ef_b,
+                                    mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b,
                                 )
                                 gSA_p = gSA_p + gSA_step
                                 gSB_p = gSB_p + gSB_step
                                 _issue_prefill_full_stage(
                                     tma_a, tma_b, sA_1, sB_1, gA_k1, gB_k1,
                                     sSF_base + cutlass.Uint32(1024), gSA_p, gSB_p, sa_bytes, tx_bytes,
-                                    mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b, ef_b,
+                                    mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b,
                                 )
                                 gSA_p = gSA_p + gSA_step
                                 gSB_p = gSB_p + gSB_step
@@ -1581,13 +1920,13 @@ def _moe_grouped_prefill_body(
                                     _issue_prefill_full_stage(
                                         tma_a, tma_b, sA_0, sB_0, gA_tile, gB_tile,
                                         sSF_base, gSA_p, gSB_p, sa_bytes, tx_bytes,
-                                        mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b, ef_b,
+                                        mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity, cp_a, cp_b,
                                     )
                                 else:
                                     _issue_prefill_full_stage(
                                         tma_a, tma_b, sA_1, sB_1, gA_tile, gB_tile,
                                         sSF_base + cutlass.Uint32(1024), gSA_p, gSB_p, sa_bytes, tx_bytes,
-                                        mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b, ef_b,
+                                        mbar_full1_u32, mbar_empty1_u32, s_mbar.iterator + 1, empty_parity, cp_a, cp_b,
                                     )
                                 gSA_p = gSA_p + gSA_step
                                 gSB_p = gSB_p + gSB_step
@@ -1707,6 +2046,7 @@ def _moe_grouped_prefill_body(
 
                 # --- Epilogue (overlaps 100% with next tile's TMA loads in warp 8!) ---
                 if cutlass.const_expr(EPI == 0):
+                    use_cs = cutlass.Int32(0)
                     col_base = n_tile_base + n_w_base
                     for mi in cutlass.range_constexpr(4):
                         r_in0 = m_tile_base + m_w_base + cutlass.Int32(mi * 16) + group
@@ -1716,14 +2056,14 @@ def _moe_grouped_prefill_body(
                             f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
                             f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
                             f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
-                            D_base, row_base, r_in0, rows_valid, N, col_base, tid,
+                            D_base, row_base, r_in0, rows_valid, N, col_base, tid, use_cs,
                         )
                         _store_bf16_row_stg128(
                             f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
                             f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
                             f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
                             f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
-                            D_base, row_base, r_in1, rows_valid, N, col_base, tid,
+                            D_base, row_base, r_in1, rows_valid, N, col_base, tid, use_cs,
                         )
 
                 if cutlass.const_expr(EPI == 1):
@@ -1827,8 +2167,7 @@ def _issue_tma_stage_3d(
     mbar_full_ptr,
     empty_parity: cutlass.Int32,
     cp_a: cutlass.Int64,
-    cp_b_ef: cutlass.Int64,
-    use_ef_b: cutlass.Int32,
+    cp_b: cutlass.Int64,
     sa_sf_bytes: cutlass.Constexpr[int],
 ):
     """Single-lane 3D TMA A/B + 1D TMA SA/SB stage issue."""
@@ -1839,10 +2178,7 @@ def _issue_tma_stage_3d(
     cp_async_bulk_1d(sSF_st_u32, gSA_p, sa_bytes, mbar_full_u32)
     cp_async_bulk_1d(sSF_st_u32 + cutlass.Uint32(sa_sf_bytes), gSB_p, sb_bytes, mbar_full_u32)
     cute.copy(tma_a, tAgA, tAsA, tma_bar_ptr=mbar_full_ptr, cache_policy=cp_a)
-    if use_ef_b != cutlass.Int32(0):
-        cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=mbar_full_ptr, cache_policy=cp_b_ef)
-    else:
-        cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=mbar_full_ptr)
+    cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=mbar_full_ptr, cache_policy=cp_b)
 
 
 @cute.jit
@@ -1865,8 +2201,7 @@ def _dispatch_tma_stage_3d(
     s_mbar: cute.Tensor,
     empty_parity: cutlass.Int32,
     cp_a: cutlass.Int64,
-    cp_b_ef: cutlass.Int64,
-    use_ef_b: cutlass.Int32,
+    cp_b: cutlass.Int64,
     STAGES: cutlass.Constexpr[int],
     SA_SF_BYTES: cutlass.Constexpr[int],
     SF_STAGE_BYTES: cutlass.Constexpr[int],
@@ -1881,7 +2216,7 @@ def _dispatch_tma_stage_3d(
                 gSA_p, gSB_p, sa_bytes, sb_bytes, tx_bytes,
                 mbar_full0_u32 + cutlass.Uint32(st * 8),
                 mbar_empty0_u32 + cutlass.Uint32(st * 8),
-                s_mbar.iterator + st, empty_parity, cp_a, cp_b_ef, use_ef_b, SA_SF_BYTES,
+                s_mbar.iterator + st, empty_parity, cp_a, cp_b, SA_SF_BYTES,
             )
 
 
@@ -1969,6 +2304,68 @@ def _tma_dec_compute_bk128(
         acc[0, 1, 1] = r1
         acc[0, 1, 2] = r2
         acc[0, 1, 3] = r3
+
+    if cutlass.const_expr(MI == 2 and NI == 2):
+        # BM=32, BN=64 (32x16/warp -> 16 QMMAs/stage, 2 CTAs/SM at STAGES=3!)
+        sfa1 = lds32(sf_a + cutlass.Uint32(64))
+        a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(sA_stage + ldA_off0)
+        a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(sA_stage + ldA_off0 + cutlass.Uint32(2048))
+        b0_0, b0_1, b1_0, b1_1 = ldmatrix_x4(sB_stage + ldB_off0)
+
+        for k32 in cutlass.range_constexpr(3):
+            xor_nxt = (k32 + 1) * 32
+            ldA_nxt = ldA_off0 ^ cutlass.Uint32(xor_nxt)
+            ldB_nxt = ldB_off0 ^ cutlass.Uint32(xor_nxt)
+
+            r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                acc[0, 0, 0], acc[0, 0, 1], acc[0, 0, 2], acc[0, 0, 3],
+                a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, sfa0, sfb0, k32, k32,
+            )
+            acc[0, 0, 0] = r0; acc[0, 0, 1] = r1; acc[0, 0, 2] = r2; acc[0, 0, 3] = r3
+            r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                acc[0, 1, 0], acc[0, 1, 1], acc[0, 1, 2], acc[0, 1, 3],
+                a0_0, a0_1, a0_2, a0_3, b1_0, b1_1, sfa0, sfb1, k32, k32,
+            )
+            acc[0, 1, 0] = r0; acc[0, 1, 1] = r1; acc[0, 1, 2] = r2; acc[0, 1, 3] = r3
+            na0_0, na0_1, na0_2, na0_3 = ldmatrix_x4(sA_stage + ldA_nxt)
+
+            r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                acc[1, 0, 0], acc[1, 0, 1], acc[1, 0, 2], acc[1, 0, 3],
+                a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, sfa1, sfb0, k32, k32,
+            )
+            acc[1, 0, 0] = r0; acc[1, 0, 1] = r1; acc[1, 0, 2] = r2; acc[1, 0, 3] = r3
+            r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+                acc[1, 1, 0], acc[1, 1, 1], acc[1, 1, 2], acc[1, 1, 3],
+                a1_0, a1_1, a1_2, a1_3, b1_0, b1_1, sfa1, sfb1, k32, k32,
+            )
+            acc[1, 1, 0] = r0; acc[1, 1, 1] = r1; acc[1, 1, 2] = r2; acc[1, 1, 3] = r3
+            b0_0, b0_1, b1_0, b1_1 = ldmatrix_x4(sB_stage + ldB_nxt)
+            a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(sA_stage + ldA_nxt + cutlass.Uint32(2048))
+            a0_0 = na0_0; a0_1 = na0_1; a0_2 = na0_2; a0_3 = na0_3
+
+        fence_proxy_async_cta()
+        mbarrier_arrive_u32(mbar_empty_u32)
+
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[0, 0, 0], acc[0, 0, 1], acc[0, 0, 2], acc[0, 0, 3],
+            a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, sfa0, sfb0, 3, 3,
+        )
+        acc[0, 0, 0] = r0; acc[0, 0, 1] = r1; acc[0, 0, 2] = r2; acc[0, 0, 3] = r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[0, 1, 0], acc[0, 1, 1], acc[0, 1, 2], acc[0, 1, 3],
+            a0_0, a0_1, a0_2, a0_3, b1_0, b1_1, sfa0, sfb1, 3, 3,
+        )
+        acc[0, 1, 0] = r0; acc[0, 1, 1] = r1; acc[0, 1, 2] = r2; acc[0, 1, 3] = r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[1, 0, 0], acc[1, 0, 1], acc[1, 0, 2], acc[1, 0, 3],
+            a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, sfa1, sfb0, 3, 3,
+        )
+        acc[1, 0, 0] = r0; acc[1, 0, 1] = r1; acc[1, 0, 2] = r2; acc[1, 0, 3] = r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[1, 1, 0], acc[1, 1, 1], acc[1, 1, 2], acc[1, 1, 3],
+            a1_0, a1_1, a1_2, a1_3, b1_0, b1_1, sfa1, sfb1, 3, 3,
+        )
+        acc[1, 1, 0] = r0; acc[1, 1, 1] = r1; acc[1, 1, 2] = r2; acc[1, 1, 3] = r3
 
     if cutlass.const_expr(MI == 1 and NI == 4):
         # BM=16, BN=128 (16x32/warp -> 16 QMMAs/stage)
@@ -2312,6 +2709,10 @@ def _moe_grouped_tma_ws_body(
     if cutlass.const_expr(EPI == 1 and BN != 256):
         s_amax = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2 * 4 * BM,)), byte_alignment=16)
         s_amax_base = cutlass.Uint32(s_amax.iterator.toint())
+    sD_base = cutlass.Uint32(0)
+    if cutlass.const_expr(EPI == 0 and BM == 32 and BN == 128 and STAGES == 4):
+        sD = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((32 * 320,)), byte_alignment=128)
+        sD_base = cutlass.Uint32(sD.iterator.toint())
 
     sA_base = cutlass.Uint32(sA.iterator.toint())
     sB_base = cutlass.Uint32(sB.iterator.toint())
@@ -2355,9 +2756,10 @@ def _moe_grouped_tma_ws_body(
                 gSA_base = cutlass.Uint64(SA_u32.iterator.toint())
                 gSW_base = cutlass.Uint64(SW_u32.iterator.toint())
                 gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+                cp_norm = _l2_evict_normal_policy()
                 cp_a = _l2_evict_last_policy()
                 cp_b_ef = _l2_evict_first_policy()
-                EF_ROW_CAP = 192
+                EF_ROW_CAP = BM
 
                 g0 = cutlass.Int32(0)
                 g_a0 = cutlass.Int32(0)
@@ -2368,13 +2770,13 @@ def _moe_grouped_tma_ws_body(
                 gSA_p0 = cutlass.Uint64(0)
                 gSA_step0 = cutlass.Uint64(0)
                 gSB_p0 = cutlass.Uint64(0)
-                ef_b0 = cutlass.Int32(0)
+                cp_b0 = cp_norm
 
                 if bidx < total_tiles:
                     m_glob0, n_tile0 = _decode_tile_id(bidx, num_n_tiles, total_m_tiles, group_block, nt_pow2, nt_shift, nt_mask)
                     g0, m_tile_in_g0 = _lookup_group_from_m_tile(s_tile_off, m_glob0, num_groups, perm_stride)
                     if masked_m[g0] <= cutlass.Int32(EF_ROW_CAP):
-                        ef_b0 = cutlass.Int32(1)
+                        cp_b0 = cp_b_ef
                     m_tile_base0 = m_tile_in_g0 << cutlass.Int32(BM_SHIFT)
                     n_tile_base0 = n_tile0 << cutlass.Int32(BN_SHIFT)
 
@@ -2417,10 +2819,7 @@ def _moe_grouped_tma_ws_body(
                                 cutlass.Uint32(SB_SF_BYTES),
                                 mbar_f_st,
                             )
-                            if ef_b0 != cutlass.Int32(0):
-                                cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=s_mbar.iterator + st, cache_policy=cp_b_ef)
-                            else:
-                                cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=s_mbar.iterator + st)
+                            cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=s_mbar.iterator + st, cache_policy=cp_b0)
                             gSB_p0 = gSB_p0 + gSB_step
 
                 pdl_wait_fence()
@@ -2466,7 +2865,7 @@ def _moe_grouped_tma_ws_body(
                                     tma_a, tma_b, sA_0, sB_0, gA_e0, gB_e0,
                                     sSF_base, gSA_p0, gSB_p0, sa_bytes0, cutlass.Uint32(SB_SF_BYTES), tx_bytes0,
                                     mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity,
-                                    cp_a, cp_b_ef, ef_b0, SA_SF_BYTES,
+                                    cp_a, cp_b0, SA_SF_BYTES,
                                 )
                                 gSA_p0 = gSA_p0 + gSA_step0
                                 gSB_p0 = gSB_p0 + gSB_step
@@ -2477,7 +2876,7 @@ def _moe_grouped_tma_ws_body(
                                     tma_a, tma_b, sA_1, sB_1, gA_e1, gB_e1,
                                     sSF_base + cutlass.Uint32(SF_STAGE_BYTES), gSA_p0, gSB_p0, sa_bytes0, cutlass.Uint32(SB_SF_BYTES), tx_bytes0,
                                     mbar_full0_u32 + cutlass.Uint32(8), mbar_empty0_u32 + cutlass.Uint32(8), s_mbar.iterator + 1, empty_parity,
-                                    cp_a, cp_b_ef, ef_b0, SA_SF_BYTES,
+                                    cp_a, cp_b0, SA_SF_BYTES,
                                 )
                                 gSA_p0 = gSA_p0 + gSA_step0
                                 gSB_p0 = gSB_p0 + gSB_step
@@ -2491,13 +2890,61 @@ def _moe_grouped_tma_ws_body(
                                     stage, tma_a, tma_b, sA, sB, gA_t0, gB_t0,
                                     sSF_base, gSA_p0, gSB_p0, sa_bytes0, cutlass.Uint32(SB_SF_BYTES), tx_bytes0,
                                     mbar_full0_u32, mbar_empty0_u32, s_mbar, empty_parity,
-                                    cp_a, cp_b_ef, ef_b0,
+                                    cp_a, cp_b0,
                                     STAGES, SA_SF_BYTES, SF_STAGE_BYTES,
                                 )
                                 gSA_p0 = gSA_p0 + gSA_step0
                                 gSB_p0 = gSB_p0 + gSB_step
                                 stage = stage ^ cutlass.Int32(1)
                                 if stage == cutlass.Int32(0):
+                                    empty_parity = empty_parity ^ cutlass.Int32(1)
+                                kp0 = kp0 + cutlass.Int32(1)
+                    elif cutlass.const_expr(STAGES == 4):
+                        sA_0 = cute.group_modes(cute.slice_(sA, (None, None, 0)), 0, 2)
+                        sA_1 = cute.group_modes(cute.slice_(sA, (None, None, 1)), 0, 2)
+                        sA_2 = cute.group_modes(cute.slice_(sA, (None, None, 2)), 0, 2)
+                        sA_3 = cute.group_modes(cute.slice_(sA, (None, None, 3)), 0, 2)
+                        sB_0 = cute.group_modes(cute.slice_(sB, (None, None, 0)), 0, 2)
+                        sB_1 = cute.group_modes(cute.slice_(sB, (None, None, 1)), 0, 2)
+                        sB_2 = cute.group_modes(cute.slice_(sB, (None, None, 2)), 0, 2)
+                        sB_3 = cute.group_modes(cute.slice_(sB, (None, None, 3)), 0, 2)
+                        if (num_kp & cutlass.Int32(3)) == cutlass.Int32(0):
+                            while kp0 < num_kp:
+                                for st_u in cutlass.range_constexpr(4):
+                                    kp_st = kp0 + cutlass.Int32(st_u)
+                                    gA_e = cute.group_modes(cute.slice_(cute.local_tile(mA_tma, (BM, 128, 1), (m_tma_tile0, kp_st, g_a0)), (None, None, 0)), 0, 2)
+                                    gB_e = cute.group_modes(cute.slice_(cute.local_tile(mB_tma, (BN, 128, 1), (n_tile0, kp_st, g0)), (None, None, 0)), 0, 2)
+                                    sA_st = sA_0 if st_u == 0 else (sA_1 if st_u == 1 else (sA_2 if st_u == 2 else sA_3))
+                                    sB_st = sB_0 if st_u == 0 else (sB_1 if st_u == 1 else (sB_2 if st_u == 2 else sB_3))
+                                    _issue_tma_stage_3d(
+                                        tma_a, tma_b, sA_st, sB_st, gA_e, gB_e,
+                                        sSF_base + cutlass.Uint32(st_u * SF_STAGE_BYTES), gSA_p0, gSB_p0,
+                                        sa_bytes0, cutlass.Uint32(SB_SF_BYTES), tx_bytes0,
+                                        mbar_full0_u32 + cutlass.Uint32(st_u * 8),
+                                        mbar_empty0_u32 + cutlass.Uint32(st_u * 8),
+                                        s_mbar.iterator + st_u, empty_parity,
+                                        cp_a, cp_b0, SA_SF_BYTES,
+                                    )
+                                    gSA_p0 = gSA_p0 + gSA_step0
+                                    gSB_p0 = gSB_p0 + gSB_step
+                                empty_parity = empty_parity ^ cutlass.Int32(1)
+                                kp0 = kp0 + cutlass.Int32(4)
+                        else:
+                            while kp0 < num_kp:
+                                gA_t0 = cute.group_modes(cute.slice_(cute.local_tile(mA_tma, (BM, 128, 1), (m_tma_tile0, kp0, g_a0)), (None, None, 0)), 0, 2)
+                                gB_t0 = cute.group_modes(cute.slice_(cute.local_tile(mB_tma, (BN, 128, 1), (n_tile0, kp0, g0)), (None, None, 0)), 0, 2)
+                                _dispatch_tma_stage_3d(
+                                    stage, tma_a, tma_b, sA, sB, gA_t0, gB_t0,
+                                    sSF_base, gSA_p0, gSB_p0, sa_bytes0, cutlass.Uint32(SB_SF_BYTES), tx_bytes0,
+                                    mbar_full0_u32, mbar_empty0_u32, s_mbar, empty_parity,
+                                    cp_a, cp_b0,
+                                    STAGES, SA_SF_BYTES, SF_STAGE_BYTES,
+                                )
+                                gSA_p0 = gSA_p0 + gSA_step0
+                                gSB_p0 = gSB_p0 + gSB_step
+                                stage = stage + cutlass.Int32(1)
+                                if stage == cutlass.Int32(STAGES):
+                                    stage = cutlass.Int32(0)
                                     empty_parity = empty_parity ^ cutlass.Int32(1)
                                 kp0 = kp0 + cutlass.Int32(1)
                     else:
@@ -2514,7 +2961,7 @@ def _moe_grouped_tma_ws_body(
                                 stage, tma_a, tma_b, sA, sB, gA_t0, gB_t0,
                                 sSF_base, gSA_p0, gSB_p0, sa_bytes0, cutlass.Uint32(SB_SF_BYTES), tx_bytes0,
                                 mbar_full0_u32, mbar_empty0_u32, s_mbar, empty_parity,
-                                cp_a, cp_b_ef, ef_b0,
+                                cp_a, cp_b0,
                                 STAGES, SA_SF_BYTES, SF_STAGE_BYTES,
                             )
                             gSA_p0 = gSA_p0 + gSA_step0
@@ -2530,9 +2977,9 @@ def _moe_grouped_tma_ws_body(
                     while tile_id < total_tiles:
                         m_glob, n_tile = _decode_tile_id(tile_id, num_n_tiles, total_m_tiles, group_block, nt_pow2, nt_shift, nt_mask)
                         g, m_tile_in_g = _lookup_group_from_m_tile(s_tile_off, m_glob, num_groups, perm_stride)
-                        ef_b = cutlass.Int32(0)
+                        cp_b = cp_norm
                         if masked_m[g] <= cutlass.Int32(EF_ROW_CAP):
-                            ef_b = cutlass.Int32(1)
+                            cp_b = cp_b_ef
                         m_tile_base = m_tile_in_g << cutlass.Int32(BM_SHIFT)
                         n_tile_base = n_tile << cutlass.Int32(BN_SHIFT)
 
@@ -2574,7 +3021,7 @@ def _moe_grouped_tma_ws_body(
                                         tma_a, tma_b, sA_0, sB_0, gA_k0, gB_k0,
                                         sSF_base, gSA_p, gSB_p, sa_bytes, cutlass.Uint32(SB_SF_BYTES), tx_bytes,
                                         mbar_full0_u32, mbar_empty0_u32, s_mbar.iterator, empty_parity,
-                                        cp_a, cp_b_ef, ef_b, SA_SF_BYTES,
+                                        cp_a, cp_b, SA_SF_BYTES,
                                     )
                                     gSA_p = gSA_p + gSA_step
                                     gSB_p = gSB_p + gSB_step
@@ -2585,7 +3032,7 @@ def _moe_grouped_tma_ws_body(
                                         tma_a, tma_b, sA_1, sB_1, gA_k1, gB_k1,
                                         sSF_base + cutlass.Uint32(SF_STAGE_BYTES), gSA_p, gSB_p, sa_bytes, cutlass.Uint32(SB_SF_BYTES), tx_bytes,
                                         mbar_full0_u32 + cutlass.Uint32(8), mbar_empty0_u32 + cutlass.Uint32(8), s_mbar.iterator + 1, empty_parity,
-                                        cp_a, cp_b_ef, ef_b, SA_SF_BYTES,
+                                        cp_a, cp_b, SA_SF_BYTES,
                                     )
                                     gSA_p = gSA_p + gSA_step
                                     gSB_p = gSB_p + gSB_step
@@ -2599,13 +3046,61 @@ def _moe_grouped_tma_ws_body(
                                         stage, tma_a, tma_b, sA, sB, gA_tile, gB_tile,
                                         sSF_base, gSA_p, gSB_p, sa_bytes, cutlass.Uint32(SB_SF_BYTES), tx_bytes,
                                         mbar_full0_u32, mbar_empty0_u32, s_mbar, empty_parity,
-                                        cp_a, cp_b_ef, ef_b,
+                                        cp_a, cp_b,
                                         STAGES, SA_SF_BYTES, SF_STAGE_BYTES,
                                     )
                                     gSA_p = gSA_p + gSA_step
                                     gSB_p = gSB_p + gSB_step
                                     stage = stage ^ cutlass.Int32(1)
                                     if stage == cutlass.Int32(0):
+                                        empty_parity = empty_parity ^ cutlass.Int32(1)
+                                    kp = kp + cutlass.Int32(1)
+                        elif cutlass.const_expr(STAGES == 4):
+                            sA_0 = cute.group_modes(cute.slice_(sA, (None, None, 0)), 0, 2)
+                            sA_1 = cute.group_modes(cute.slice_(sA, (None, None, 1)), 0, 2)
+                            sA_2 = cute.group_modes(cute.slice_(sA, (None, None, 2)), 0, 2)
+                            sA_3 = cute.group_modes(cute.slice_(sA, (None, None, 3)), 0, 2)
+                            sB_0 = cute.group_modes(cute.slice_(sB, (None, None, 0)), 0, 2)
+                            sB_1 = cute.group_modes(cute.slice_(sB, (None, None, 1)), 0, 2)
+                            sB_2 = cute.group_modes(cute.slice_(sB, (None, None, 2)), 0, 2)
+                            sB_3 = cute.group_modes(cute.slice_(sB, (None, None, 3)), 0, 2)
+                            if (num_kp & cutlass.Int32(3)) == cutlass.Int32(0):
+                                while kp < num_kp:
+                                    for st_u in cutlass.range_constexpr(4):
+                                        kp_st = kp + cutlass.Int32(st_u)
+                                        gA_k = cute.group_modes(cute.slice_(cute.local_tile(mA_tma, (BM, 128, 1), (m_tma_tile, kp_st, g_a)), (None, None, 0)), 0, 2)
+                                        gB_k = cute.group_modes(cute.slice_(cute.local_tile(mB_tma, (BN, 128, 1), (n_tile, kp_st, g)), (None, None, 0)), 0, 2)
+                                        sA_st = sA_0 if st_u == 0 else (sA_1 if st_u == 1 else (sA_2 if st_u == 2 else sA_3))
+                                        sB_st = sB_0 if st_u == 0 else (sB_1 if st_u == 1 else (sB_2 if st_u == 2 else sB_3))
+                                        _issue_tma_stage_3d(
+                                            tma_a, tma_b, sA_st, sB_st, gA_k, gB_k,
+                                            sSF_base + cutlass.Uint32(st_u * SF_STAGE_BYTES), gSA_p, gSB_p,
+                                            sa_bytes, cutlass.Uint32(SB_SF_BYTES), tx_bytes,
+                                            mbar_full0_u32 + cutlass.Uint32(st_u * 8),
+                                            mbar_empty0_u32 + cutlass.Uint32(st_u * 8),
+                                            s_mbar.iterator + st_u, empty_parity,
+                                            cp_a, cp_b, SA_SF_BYTES,
+                                        )
+                                        gSA_p = gSA_p + gSA_step
+                                        gSB_p = gSB_p + gSB_step
+                                    empty_parity = empty_parity ^ cutlass.Int32(1)
+                                    kp = kp + cutlass.Int32(4)
+                            else:
+                                while kp < num_kp:
+                                    gA_tile = cute.group_modes(cute.slice_(cute.local_tile(mA_tma, (BM, 128, 1), (m_tma_tile, kp, g_a)), (None, None, 0)), 0, 2)
+                                    gB_tile = cute.group_modes(cute.slice_(cute.local_tile(mB_tma, (BN, 128, 1), (n_tile, kp, g)), (None, None, 0)), 0, 2)
+                                    _dispatch_tma_stage_3d(
+                                        stage, tma_a, tma_b, sA, sB, gA_tile, gB_tile,
+                                        sSF_base, gSA_p, gSB_p, sa_bytes, cutlass.Uint32(SB_SF_BYTES), tx_bytes,
+                                        mbar_full0_u32, mbar_empty0_u32, s_mbar, empty_parity,
+                                        cp_a, cp_b,
+                                        STAGES, SA_SF_BYTES, SF_STAGE_BYTES,
+                                    )
+                                    gSA_p = gSA_p + gSA_step
+                                    gSB_p = gSB_p + gSB_step
+                                    stage = stage + cutlass.Int32(1)
+                                    if stage == cutlass.Int32(STAGES):
+                                        stage = cutlass.Int32(0)
                                         empty_parity = empty_parity ^ cutlass.Int32(1)
                                     kp = kp + cutlass.Int32(1)
                         else:
@@ -2622,7 +3117,7 @@ def _moe_grouped_tma_ws_body(
                                     stage, tma_a, tma_b, sA, sB, gA_tile, gB_tile,
                                     sSF_base, gSA_p, gSB_p, sa_bytes, cutlass.Uint32(SB_SF_BYTES), tx_bytes,
                                     mbar_full0_u32, mbar_empty0_u32, s_mbar, empty_parity,
-                                    cp_a, cp_b_ef, ef_b,
+                                    cp_a, cp_b,
                                     STAGES, SA_SF_BYTES, SF_STAGE_BYTES,
                                 )
                                 gSA_p = gSA_p + gSA_step
@@ -2741,6 +3236,41 @@ def _moe_grouped_tma_ws_body(
                             if stage == cutlass.Int32(0):
                                 full_parity = full_parity ^ cutlass.Int32(1)
                             kp = kp + cutlass.Int32(1)
+                elif cutlass.const_expr(STAGES == 4):
+                    if (num_kp & cutlass.Int32(3)) == cutlass.Int32(0):
+                        while kp < num_kp:
+                            for st_u in cutlass.range_constexpr(4):
+                                mbarrier_wait_u32(mbar_full0_u32 + cutlass.Uint32(st_u * 8), full_parity)
+                                _tma_dec_compute_bk128(
+                                    sA_base + cutlass.Uint32(st_u * SA_STAGE_BYTES),
+                                    sB_base + cutlass.Uint32(st_u * SB_STAGE_BYTES),
+                                    sSF_base + cutlass.Uint32(st_u * SF_STAGE_BYTES),
+                                    ldA_off0, ldB_off0, sSA_rel, sSB_rel,
+                                    acc, mbar_empty0_u32 + cutlass.Uint32(st_u * 8), MI, NI,
+                                )
+                            full_parity = full_parity ^ cutlass.Int32(1)
+                            kp = kp + cutlass.Int32(4)
+                    else:
+                        while kp < num_kp:
+                            st_u = cutlass.Uint32(stage)
+                            mbar_f = mbar_full0_u32 + (st_u << cutlass.Uint32(3))
+                            mbar_e = mbar_empty0_u32 + (st_u << cutlass.Uint32(3))
+                            st_a = sA_base + st_u * cutlass.Uint32(SA_STAGE_BYTES)
+                            st_b = sB_base + st_u * cutlass.Uint32(SB_STAGE_BYTES)
+                            st_sf = sSF_base + st_u * cutlass.Uint32(SF_STAGE_BYTES)
+
+                            mbarrier_wait_u32(mbar_f, full_parity)
+                            _tma_dec_compute_bk128(
+                                st_a, st_b, st_sf,
+                                ldA_off0, ldB_off0, sSA_rel, sSB_rel,
+                                acc, mbar_e, MI, NI,
+                            )
+
+                            stage = stage + cutlass.Int32(1)
+                            if stage == cutlass.Int32(STAGES):
+                                stage = cutlass.Int32(0)
+                                full_parity = full_parity ^ cutlass.Int32(1)
+                            kp = kp + cutlass.Int32(1)
                 else:
                     while kp < num_kp:
                         st_u = cutlass.Uint32(stage)
@@ -2764,6 +3294,7 @@ def _moe_grouped_tma_ws_body(
                         kp = kp + cutlass.Int32(1)
 
                 # --- Epilogue (overlaps 100% with next tile's TMA loads in producer warp!) ---
+                use_cs = cutlass.Int32(0)
                 if cutlass.const_expr(EPI == 0 and BN == 64):
                     col_base = n_tile_base + n_w_base
                     for mi in cutlass.range_constexpr(MI):
@@ -2772,33 +3303,56 @@ def _moe_grouped_tma_ws_body(
                         _store_bf16_row_stg64(
                             f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1]),
                             f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
-                            D_base, row_base, r_in0, rows_valid, N, col_base, tid,
+                            D_base, row_base, r_in0, rows_valid, N, col_base, tid, use_cs,
                         )
                         _store_bf16_row_stg64(
                             f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
                             f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
-                            D_base, row_base, r_in1, rows_valid, N, col_base, tid,
+                            D_base, row_base, r_in1, rows_valid, N, col_base, tid, use_cs,
                         )
 
                 if cutlass.const_expr(EPI == 0 and BN == 128):
                     col_base = n_tile_base + n_w_base
-                    for mi in cutlass.range_constexpr(MI):
-                        r_in0 = m_tile_base + m_w_base + cutlass.Int32(mi * 16) + group
-                        r_in1 = r_in0 + cutlass.Int32(8)
-                        _store_bf16_row_stg128(
-                            f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1]),
-                            f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
-                            f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
-                            f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
-                            D_base, row_base, r_in0, rows_valid, N, col_base, tid,
-                        )
-                        _store_bf16_row_stg128(
-                            f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
-                            f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
-                            f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
-                            f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
-                            D_base, row_base, r_in1, rows_valid, N, col_base, tid,
-                        )
+                    if cutlass.const_expr(BM == 32 and STAGES == 4):
+                        if (D_base & cutlass.Uint64(15)) == cutlass.Uint64(0):
+                            _store_mid32_tma_s2g(
+                                acc, sD_base, D_base, row_base, m_tile_base, rows_valid,
+                                N, n_tile_base, wn, lane, group, tid,
+                            )
+                        else:
+                            for mi in cutlass.range_constexpr(MI):
+                                _store_bf16_row_stg128(
+                                    f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1]),
+                                    f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
+                                    f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
+                                    f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
+                                    D_base, row_base, m_tile_base + m_w_base + cutlass.Int32(mi * 16) + group, rows_valid, N, col_base, tid, use_cs,
+                                )
+                                _store_bf16_row_stg128(
+                                    f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
+                                    f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
+                                    f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
+                                    f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
+                                    D_base, row_base, m_tile_base + m_w_base + cutlass.Int32(mi * 16 + 8) + group, rows_valid, N, col_base, tid, use_cs,
+                                )
+                    else:
+                        for mi in cutlass.range_constexpr(MI):
+                            r_in0 = m_tile_base + m_w_base + cutlass.Int32(mi * 16) + group
+                            r_in1 = r_in0 + cutlass.Int32(8)
+                            _store_bf16_row_stg128(
+                                f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1]),
+                                f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
+                                f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
+                                f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
+                                D_base, row_base, r_in0, rows_valid, N, col_base, tid, use_cs,
+                            )
+                            _store_bf16_row_stg128(
+                                f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
+                                f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
+                                f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
+                                f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
+                                D_base, row_base, r_in1, rows_valid, N, col_base, tid, use_cs,
+                            )
 
                 if cutlass.const_expr(EPI == 0 and BN == 256):
                     col_base = n_tile_base + n_w_base
@@ -2811,28 +3365,28 @@ def _moe_grouped_tma_ws_body(
                             f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
                             f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
                             f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
-                            D_base, row_base, r_in0, rows_valid, N, col_base, tid,
+                            D_base, row_base, r_in0, rows_valid, N, col_base, tid, use_cs,
                         )
                         _store_bf16_row_stg128(
                             f32x2_to_bf16x2(acc[mi, 4, 0], acc[mi, 4, 1]),
                             f32x2_to_bf16x2(acc[mi, 5, 0], acc[mi, 5, 1]),
                             f32x2_to_bf16x2(acc[mi, 6, 0], acc[mi, 6, 1]),
                             f32x2_to_bf16x2(acc[mi, 7, 0], acc[mi, 7, 1]),
-                            D_base, row_base, r_in0, rows_valid, N, col_base_hi, tid,
+                            D_base, row_base, r_in0, rows_valid, N, col_base_hi, tid, use_cs,
                         )
                         _store_bf16_row_stg128(
                             f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
                             f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
                             f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
                             f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
-                            D_base, row_base, r_in1, rows_valid, N, col_base, tid,
+                            D_base, row_base, r_in1, rows_valid, N, col_base, tid, use_cs,
                         )
                         _store_bf16_row_stg128(
                             f32x2_to_bf16x2(acc[mi, 4, 2], acc[mi, 4, 3]),
                             f32x2_to_bf16x2(acc[mi, 5, 2], acc[mi, 5, 3]),
                             f32x2_to_bf16x2(acc[mi, 6, 2], acc[mi, 6, 3]),
                             f32x2_to_bf16x2(acc[mi, 7, 2], acc[mi, 7, 3]),
-                            D_base, row_base, r_in1, rows_valid, N, col_base_hi, tid,
+                            D_base, row_base, r_in1, rows_valid, N, col_base_hi, tid, use_cs,
                         )
 
                 if cutlass.const_expr(EPI == 1):
@@ -3836,6 +4390,68 @@ def moe_grouped_bf16_mid32_sm120(
         stream=stream,
         use_pdl=True,
         min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+@cute.kernel
+def moe_grouped_bf16_mid32x64s3_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    sA_layout: cute.ComposedLayout, sB_layout: cute.ComposedLayout,
+    SA_u32: cute.Tensor, SW_u32: cute.Tensor,
+    masked_m: cute.Tensor, blk0: cute.Tensor, D_u32: cute.Tensor,
+    num_groups: cutlass.Int32, m_cap: cutlass.Int32, act_rows: cutlass.Int32,
+    N: cutlass.Int32, K: cutlass.Int32, is_compact: cutlass.Int32,
+    perm_stride: cutlass.Int32, group_block: cutlass.Int32, pdl: cutlass.Int32,
+):
+    _moe_grouped_tma_ws_body(
+        tma_a, mA_tma, tma_b, mB_tma, sA_layout, sB_layout,
+        SA_u32, SW_u32, masked_m, blk0, D_u32,
+        SA_u32, masked_m, SA_u32, SA_u32,
+        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        0, 32, 64, 3, 1,
+    )
+
+
+@cute.jit
+def moe_grouped_bf16_mid32x64s3_sm120(
+    A_u8: cute.Tensor,
+    W_u8: cute.Tensor,
+    SA_u32: cute.Tensor,
+    SW_u32: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    D_u32: cute.Tensor,
+    num_groups: cutlass.Int32,
+    m_cap: cutlass.Int32,
+    act_rows: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    is_compact: cutlass.Int32,
+    perm_stride: cutlass.Int32,
+    group_block: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_atom, sA_staged = _make_tma_layouts_2d(32, 3)
+    sB_atom, sB_staged = _make_tma_layouts_2d(64, 3)
+    A_mkg = cute.make_tensor(A_u8.iterator, cute.select(A_u8.layout, mode=[1, 2, 0]))
+    W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (32, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (64, 128))
+    moe_grouped_bf16_mid32x64s3_kernel(
+        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+        SA_u32, SW_u32, masked_m, blk0, D_u32,
+        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[160, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=2,
         preferred_smem_carveout=100,
     )
 
