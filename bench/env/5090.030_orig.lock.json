@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "machine": "5090",
+  "host_pattern": "fish-dev-*",
+  "sm": 120,
+  "arch": "sm_120",
+  "device_name": "NVIDIA GeForce RTX 5090",
+  "driver": "595.58.03",
+  "gpu": {
+    "select": {
+      "by": "uuid",
+      "uuids": [
+        "GPU-0a650dbb-3964-10b0-58bf-fba5dd27aa95"
+      ]
+    },
+    "lock_file": "/mnt/shared/stone-bench-runs/.gpuc1.lock",
+    "l2_bytes": 100663296,
+    "clock_policy": {
+      "mode": "locked",
+      "mhz": 2407,
+      "tolerance_mhz": 30,
+      "sudo": true,
+      "notes": "Gaming card: locked at its no-boost frequency for the run with 'sudo -n nvidia-smi -i 00000000:C1:00.0 -lgc 2407' (the card then reads 2400 MHz, also at idle) and released with '-rgc' when the run ends."
+    },
+    "compute_mode": null
+  },
+  "jit_compiler_sm90_prefix": null,
+  "bench_env": {},
+  "environments": {
+    "main": {
+      "python": "/home/fish-dev/workspace/.venv-sgl/bin/python",
+      "python_version": "3.12.15",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "triton": "3.7.1",
+        "nvidia-cudnn-cu13": "9.20.0.48",
+        "nvidia-cutlass-dsl": "4.6.2",
+        "numpy": "2.3.5",
+        "nvidia-cublas": "13.1.1.3",
+        "nvidia-cuda-nvrtc": "13.0.88",
+        "expecttest": "0.3.0"
+      },
+      "env": {
+        "CUDA_HOME": "/home/fish-dev/workspace/cuda-13.0",
+        "LD_LIBRARY_PATH": "/home/fish-dev/workspace/cuda-13.0/lib64",
+        "FLASHINFER_CUDA_ARCH_LIST": "12.0a"
+      },
+      "path_prepend": [
+        "/home/fish-dev/workspace/cuda-13.0/bin"
+      ],
+      "pythonpath_overlays": [],
+      "fso": true
+    },
+    "sglang": {
+      "python": "/home/stone/workspace/standalone/.venv-sglang/bin/python",
+      "python_version": "3.12.3",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "triton": "3.7.1",
+        "sglang": "0.5.20",
+        "sglang-kernel": "0.4.7",
+        "sgl-deep-gemm": "0.2.0",
+        "flashinfer-python": "0.6.18",
+        "nvidia-cudnn-cu13": "9.20.0.48",
+        "nvidia-cudnn-frontend": "1.30.0",
+        "nvidia-cutlass-dsl": "4.6.2",
+        "numpy": "2.3.5",
+        "nvidia-cublas": "13.1.1.3",
+        "nvidia-cuda-nvrtc": "13.0.88"
+      },
+      "env": {
+        "CUDA_HOME": "/home/stone/workspace/cuda-13.0",
+        "LD_LIBRARY_PATH": "/home/stone/workspace/cuda-13.0/lib64",
+        "FLASHINFER_CUDA_ARCH_LIST": "12.0a"
+      },
+      "path_prepend": [
+        "/home/stone/workspace/cuda-13.0/bin"
+      ],
+      "pythonpath_overlays": [],
+      "fso": true
+    },
+    "fi": {
+      "python": "/home/stone/workspace/standalone/.venv-fi/bin/python",
+      "python_version": "3.12.3",
+      "packages": {
+        "torch": "2.13.0+cu130",
+        "triton": "3.7.1",
+        "flashinfer-python": "0.6.18",
+        "nvidia-cudnn-cu13": "9.26.0.51",
+        "nvidia-cudnn-frontend": "1.30.0",
+        "nvidia-cutlass-dsl": "4.8.0",
+        "numpy": "2.5.3",
+        "nvidia-cublas": "13.1.1.3",
+        "nvidia-cuda-nvrtc": "13.0.88"
+      },
+      "env": {
+        "CUDA_HOME": "/home/stone/workspace/cuda-13.0",
+        "LD_LIBRARY_PATH": "/home/stone/workspace/cuda-13.0/lib64",
+        "FLASHINFER_CUDA_ARCH_LIST": "12.0a"
+      },
+      "path_prepend": [
+        "/home/stone/workspace/cuda-13.0/bin"
+      ],
+      "pythonpath_overlays": [],
+      "fso": true
+    }
+  },
+  "notes": [
+    "2026-11-05: the RTX 5090 is card C1 (PCI 00000000:C1:00.0) of the fish-dev pod on the 5090 cluster (the host of the 0.2.2 tables, gpu5090-03 card 21, is no longer used). Filled from the pod itself (pip metadata of the interpreter, nvidia-smi). The card lock is /mnt/shared/stone-bench-runs/.gpuc1.lock; a caller takes its C1 turn first (fso_c1_turn/fifo_wait.sh and c1_turn.sh), and run_perf.py then takes the lock itself.",
+    "Only the fso environment exists on the pod: /home/fish-dev/workspace/.venv-sgl (no vLLM, no FlashInfer). The comparator environments 'sglang' and 'fi', and the vLLM / FlashInfer comparators of 'main', are not installed here: their entries below describe the interpreters of gpu5090-03, and the comparator tables keep the numbers measured there (0.2.2). The fso steps run in 'main'.",
+    "The cards of the pod run in Default compute mode; the harness leaves it as it finds it (compute_mode null).",
+    "Package keys are distribution names; nvidia-cublas, nvidia-cuda-nvrtc and expecttest (the dense bench's cuBLAS MXFP8 columns import torch.testing._internal) are pinned with the harness's list."
+  ],
+  "suite": {
+    "pythonpath_overlays": [
+      "/mnt/shared/stone-bench-runs/fso_issue12_20261028/runs/REL023/overlays/pytest"
+    ],
+    "layer_ref": "/mnt/shared/stone-bench-runs/fso_issue12_20261028/runs/REL023/suite/ref022_layer_outputs.pt"
+  }
+}
