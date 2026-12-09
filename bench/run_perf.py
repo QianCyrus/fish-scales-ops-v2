@@ -589,13 +589,120 @@ def run_probe(lock, env_name, fso_path, timeout):
     return json.loads(line[6:]), None
 
 
-def fso_identity(f):
+_FSO_SRC_EXTS = (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp", ".cc", ".c")
+_FSO_EXCLUDE_DIRS = {"__pycache__", "_nvrtc", "build", "_lib", ".git", ".pytest_cache", "dist", "egg-info"}
+_FSO_EXCLUDE_EXTS = (".so", ".o", ".a", ".cubin", ".ptx", ".fatbin", ".pyc", ".pyo")
+
+
+def _find_git_root(start):
+    if not start:
+        return None
+    roots = []
+    for base in (os.path.abspath(start), os.path.realpath(start)):
+        if base not in roots:
+            roots.append(base)
+    for cur in roots:
+        if os.path.isfile(cur):
+            cur = os.path.dirname(cur)
+        while True:
+            if os.path.exists(os.path.join(cur, ".git")):
+                return cur
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return None
+
+
+def _compute_fso_source_tree_sha256(fso_file, fso_path):
+    origin = fso_file or fso_path
+    if not origin:
+        return None
+    ap = os.path.abspath(origin)
+    if os.path.isfile(ap):
+        pkg_dir = os.path.dirname(ap)
+        parent = os.path.dirname(pkg_dir)
+        tree_root = os.path.dirname(parent) if os.path.basename(parent) == "python" else parent
+    elif os.path.basename(ap) == "python":
+        tree_root = os.path.dirname(ap)
+        pkg_dir = os.path.join(ap, "fish_scales_ops")
+    elif os.path.basename(ap) == "fish_scales_ops":
+        pkg_dir = ap
+        parent = os.path.dirname(ap)
+        tree_root = os.path.dirname(parent) if os.path.basename(parent) == "python" else parent
+    else:
+        tree_root = ap
+        pkg_dir = os.path.join(ap, "python", "fish_scales_ops")
+        if not os.path.isdir(pkg_dir):
+            pkg_dir = os.path.join(ap, "fish_scales_ops")
+    scan = []
+    for sub in ("csrc", "kernels"):
+        cand = os.path.join(tree_root, sub)
+        if os.path.isdir(cand):
+            scan.append((sub, cand))
+    if os.path.isdir(pkg_dir):
+        scan.append(("python/fish_scales_ops", pkg_dir))
+    files = []
+    for prefix, rdir in scan:
+        for dirpath, dirnames, filenames in os.walk(rdir):
+            dirnames[:] = sorted(d for d in dirnames if d not in _FSO_EXCLUDE_DIRS and not d.endswith(".egg-info"))
+            for fn in sorted(filenames):
+                if fn.endswith(_FSO_EXCLUDE_EXTS) or ".so." in fn:
+                    continue
+                if not fn.endswith(_FSO_SRC_EXTS):
+                    continue
+                full = os.path.join(dirpath, fn)
+                rel_p = os.path.join(prefix, os.path.relpath(full, rdir)).replace(os.sep, "/")
+                files.append((rel_p, full))
+    if not files:
+        return None
+    files.sort(key=lambda x: x[0])
+    h = hashlib.sha256()
+    for rel_p, full in files:
+        h.update(rel_p.encode("utf-8"))
+        h.update(b"\0")
+        try:
+            with open(full, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+        except OSError:
+            continue
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _resolve_fso_provenance(fso_file, fso_path):
+    git_root = _find_git_root(fso_file) or _find_git_root(fso_path)
+    git_commit, git_dirty = None, None
+    if git_root:
+        try:
+            p = subprocess.run(["git", "-C", git_root, "rev-parse", "HEAD"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               universal_newlines=True, timeout=15)
+            if p.returncode == 0 and p.stdout.strip():
+                git_commit = p.stdout.strip()
+            st = subprocess.run(["git", "-C", git_root, "status", "--porcelain"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                universal_newlines=True, timeout=30)
+            if st.returncode == 0:
+                git_dirty = bool(st.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    src_sha = _compute_fso_source_tree_sha256(fso_file, fso_path)
+    return {"git_root": git_root, "git_commit": git_commit, "git_dirty": git_dirty, "source_tree_sha256": src_sha}
+
+
+def fso_identity(f, fso_path=None):
     """The fish_scales_ops identity of one probe, as the manifest records it."""
     bi = f.get("build_info")
     source_build = not isinstance(bi, dict) or bool(bi.get("source_build"))
+    commit = bi.get("commit") if isinstance(bi, dict) else None
+    prov = _resolve_fso_provenance(f.get("file"), fso_path)
+    if commit is None:
+        commit = prov["git_commit"] or (f"src_sha256:{prov['source_tree_sha256']}" if prov["source_tree_sha256"] else None)
     return {"version": f.get("version"), "build_info": bi, "source_build": source_build,
-            "commit": bi.get("commit") if isinstance(bi, dict) else None, "file": f.get("file"),
-            "extension": f.get("extension"), "extension_sha256": f.get("extension_sha256"),
+            "commit": commit, "git_dirty": prov["git_dirty"], "source_tree_sha256": prov["source_tree_sha256"],
+            "file": f.get("file"), "extension": f.get("extension"), "extension_sha256": f.get("extension_sha256"),
             "aot_extensions_sha256": f.get("aot_extensions_sha256"),
             "jit_compiler_sm90": f.get("jit_compiler_sm90"), "torch": f.get("torch")}
 
@@ -661,7 +768,11 @@ def preflight(lock, plan, fso_path, want_uuid, probe_timeout):
                 found = got if got else "unavailable (" + str(f.get("jit_compiler_sm90_error")) + ")"
                 drift.append({"what": "jit_compiler_sm90", "env": name, "lock": prefix + "...", "found": found,
                               "text": f"{name}: jit_compiler_sm90() is {found!r} (lock: starts with {prefix!r})"})
-        identities[name] = fso_identity(f)
+        ident = fso_identity(f, fso_path)
+        f.setdefault("commit", ident["commit"])
+        f.setdefault("git_dirty", ident["git_dirty"])
+        f.setdefault("source_tree_sha256", ident["source_tree_sha256"])
+        identities[name] = ident
     if identities:
         first = "main" if "main" in identities else next(iter(identities))
         res["fso"] = identities[first]
@@ -795,7 +906,9 @@ def print_preflight(pre, allow_drift):
         if f and not f.get("import_error"):
             bi = f.get("build_info")
             log(f"    fish_scales_ops {f.get('version')} from {f.get('file')}; "
+                + f"commit {f.get('commit')}" + (" (dirty)" if f.get("git_dirty") else "") + "; "
                 + ("build_info() " + json.dumps(bi, default=str) if bi else "no build_info() (a source build)")
+                + f"; source_tree_sha256 {(f.get('source_tree_sha256') or '?')[:16]}"
                 + f"; extension sha256 {(f.get('extension_sha256') or '?')[:16]}"
                 + (f"; jit_compiler_sm90() {f['jit_compiler_sm90']!r}" if f.get("jit_compiler_sm90") else ""))
     c = pre.get("card")
@@ -1013,6 +1126,93 @@ def run_step(s, env, run_dir, timeout):
     return rec, t0, t1
 
 
+class InheritedLock:
+    """Sentinel returned by acquire_flock() when an ancestor flock/gpulock already holds the card lock."""
+    inherited_from_ancestor = True
+
+    def __init__(self, path, ancestor_pid=None, via="proc_fd"):
+        self.path = path
+        self.ancestor_pid = ancestor_pid
+        self.via = via
+
+    def close(self):
+        pass
+
+
+def _proc_ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            st = fh.read()
+        rp = st.rfind(")")
+        if rp != -1:
+            fields = st[rp + 2:].split()
+            if len(fields) >= 2:
+                return int(fields[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _pid_holds_lock_inode(pid, target_key, skip_fd=None):
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return False
+    for name in entries:
+        if skip_fd is not None and name == str(skip_fd):
+            continue
+        try:
+            st = os.stat(os.path.join(fd_dir, name))
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) != target_key:
+            continue
+        try:
+            with open(f"/proc/{pid}/fdinfo/{name}", "r", encoding="utf-8", errors="replace") as fh:
+                info = fh.read()
+            if "FLOCK" in info:
+                return True
+        except OSError:
+            if pid != os.getpid():
+                return True
+    return False
+
+
+def _detect_ancestor_lock(path, open_fd):
+    try:
+        tst = os.fstat(open_fd)
+        target_key = (tst.st_dev, tst.st_ino)
+    except OSError:
+        target_key = None
+    ancestors = []
+    pid = os.getppid()
+    seen = {os.getpid()}
+    while pid is not None and pid > 1 and pid not in seen:
+        seen.add(pid)
+        ancestors.append(pid)
+        pid = _proc_ppid(pid)
+    if target_key is not None:
+        for anc_pid in ancestors:
+            if _pid_holds_lock_inode(anc_pid, target_key):
+                return InheritedLock(path, ancestor_pid=anc_pid, via="proc_fd")
+        if _pid_holds_lock_inode(os.getpid(), target_key, skip_fd=open_fd):
+            return InheritedLock(path, ancestor_pid=os.getppid(), via="inherited_fd")
+    if os.environ.get("GPULOCK_HELD"):
+        holder = None
+        for anc_pid in ancestors:
+            try:
+                with open(f"/proc/{anc_pid}/cmdline", "rb") as fh:
+                    cmd = fh.read().decode("utf-8", errors="replace").lower()
+                if "gpulock" in cmd:
+                    holder = anc_pid
+                    break
+            except OSError:
+                continue
+        return InheritedLock(path, ancestor_pid=holder, via="GPULOCK_HELD")
+    return None
+
+
 def acquire_flock(path, wait_s):
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
@@ -1026,9 +1226,13 @@ def acquire_flock(path, wait_s):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
         except OSError as e:
-            if e.errno not in (errno.EAGAIN, errno.EACCES):
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                 os.close(fd)
                 raise
+            inh = _detect_ancestor_lock(path, fd)
+            if inh is not None:
+                os.close(fd)
+                return inh
         if time.time() >= deadline:
             os.close(fd)
             return None
@@ -1132,7 +1336,14 @@ def run(args, lock, lock_file, lock_sha, plan, envs, pre, tree, run_dir):
         man["gpu_lock"]["waited_s"] = round(time.time() - t_lock, 1)
         if fd is None:
             raise Refused(EXIT_LOCK, f"the GPU lock {lock['gpu']['lock_file']} stayed busy for {args.lock_wait} s")
-        log(f"GPU lock held after {man['gpu_lock']['waited_s']} s")
+        if isinstance(fd, InheritedLock):
+            man["gpu_lock"]["inherited_from_ancestor"] = True
+            man["gpu_lock"]["ancestor_pid"] = fd.ancestor_pid
+            man["gpu_lock"]["via"] = fd.via
+            log(f"GPU lock inherited from ancestor (pid {fd.ancestor_pid}, via {fd.via}) after {man['gpu_lock']['waited_s']} s")
+        else:
+            man["gpu_lock"]["inherited_from_ancestor"] = False
+            log(f"GPU lock held after {man['gpu_lock']['waited_s']} s")
         apps = compute_apps(card["uuid"])
         if apps:
             raise Refused(EXIT_BUSY, f"the card has compute process(es), not queueing behind them: {'; '.join(apps)}")
@@ -1208,9 +1419,13 @@ def run(args, lock, lock_file, lock_sha, plan, envs, pre, tree, run_dir):
                                                    "now": card_field(card["uuid"], "compute_mode")}
             log(f"compute mode restore: {man['compute_mode']['restored']}")
         if fd is not None:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
-            log("GPU lock released")
+            if isinstance(fd, InheritedLock):
+                fd.close()
+                log("GPU lock left with ancestor holder")
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                log("GPU lock released")
         man["end_utc"] = iso()
         write_json_atomic(mpath, man)
     if man["steps"]:

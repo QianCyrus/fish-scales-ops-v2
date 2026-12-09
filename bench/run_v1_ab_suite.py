@@ -206,7 +206,11 @@ def _run_step(step: dict, arm: str, fso_path: str, gpu_uuid: str, machine: str, 
     out_path = os.path.join(out_dir, step["out"])
     log_path = os.path.join(log_dir, f"{arm}_{step['name']}.log")
     env = {k: v for k, v in os.environ.items() if not k.startswith("FSO_")}
-    env["PYTHONPATH"] = os.path.abspath(fso_path)
+    py_paths = [os.path.abspath(fso_path)]
+    for ov in ("/home/aniya/fso-work/overlays/expecttest", os.path.abspath(os.path.expanduser("~/fso-work/overlays/expecttest"))):
+        if os.path.isdir(ov) and ov not in py_paths:
+            py_paths.append(ov)
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
     env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"

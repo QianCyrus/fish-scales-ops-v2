@@ -656,6 +656,17 @@ def _reaggregate_cupti_categories(rec: dict, workload: str) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 # Detailed Operator Sections (populate cd["audit"] while rendering)
 # ---------------------------------------------------------------------------
+def _bsfp8_weight_bytes(N: int, K: int) -> int:
+    """Exact 128x128 BSFP8 weight bytes: FP8 payload + FP32 128x128 block scales."""
+    return int(N * K + ((N + 127) // 128) * ((K + 127) // 128) * 4)
+
+
+def _bsfp8_act_bytes(M: int, K: int, *, packed_ue8m0: bool) -> int:
+    """Exact 1x128 BSFP8 activation bytes: FP8 payload + 1x128 scales (FP32 on sm90, 1B packed UE8M0 on sm100/sm120)."""
+    scale_elem = 1 if packed_ue8m0 else 4
+    return int(M * K + M * ((K + 127) // 128) * scale_elem)
+
+
 def _render_section_dense_gemm(all_data: dict[str, dict], active_cards: list[tuple[str, str, int]]) -> list[str]:
     L = ["## 1. Dense GEMM (Per-Projection BSFP8 & MXFP8 + Cubic MFU Sweep)", ""]
     for card, label, _ in active_cards:
@@ -697,9 +708,15 @@ def _render_section_dense_gemm(all_data: dict[str, dict], active_cards: list[tup
                         M, N, K = int(k[1]), int(k[2]), int(k[3])
                         flops = 2.0 * M * N * K
                         # FP8 weights + scales + FP8 activations + BF16 output
-                        io_b = int(N * K * (33 / 32) + M * K * (33 / 32) + M * N * 2)
+                        if prec == "bsfp8":
+                            w_b = _bsfp8_weight_bytes(N, K)
+                            a_b = _bsfp8_act_bytes(M, K, packed_ue8m0=(card != "h200"))
+                        else:
+                            w_b = int(N * K * (33 / 32))
+                            a_b = int(M * K * (33 / 32))
+                        io_b = int(w_b + a_b + M * N * 2)
                         wc = p2.get("weight_copies")
-                        cb = int(wc * (N * K * (33 / 32))) if isinstance(wc, (int, float)) else None
+                        cb = int(wc * w_b) if isinstance(wc, (int, float)) else None
                         ev = _eval_cell(
                             cd,
                             operator=op_bucket,
@@ -760,7 +777,10 @@ def _render_section_mlp_fwd(all_data: dict[str, dict], active_cards: list[tuple[
                 u0 = p0.get("graph_us")
                 u2 = p2.get("graph_us")
                 flops = 2.0 * int(m) * (2 * INTER * H + H * INTER)
-                w_bytes = int((2 * INTER * H + H * INTER) * (33 / 32))
+                if prec == "bsfp8":
+                    w_bytes = _bsfp8_weight_bytes(2 * INTER, H) + _bsfp8_weight_bytes(H, INTER)
+                else:
+                    w_bytes = int((2 * INTER * H + H * INTER) * (33 / 32))
                 io_b = int(int(m) * H * 4 + w_bytes)
                 ev = _eval_cell(
                     cd,
@@ -813,7 +833,8 @@ def _render_section_issue12(all_data: dict[str, dict], active_cards: list[tuple[
                     io_b = int(m * K * 3)
                 else:
                     flops = 2.0 * m * N * K
-                    io_b = int(N * K * (33 / 32) + m * K * 2 + m * N * (1 if arm == "fso_q_2b" else 2))
+                    w_b = _bsfp8_weight_bytes(N, K) if card == "h200" else int(N * K * (33 / 32))
+                    io_b = int(w_b + m * K * 2 + m * N * (1 if arm == "fso_q_2b" else 2))
                 arm_d2 = (row2.get("arms") or {}).get(arm, {})
                 ev = _eval_cell(
                     cd,
@@ -914,7 +935,11 @@ def _render_section_moe(all_data: dict[str, dict], active_cards: list[tuple[str,
                         io_b = int(x2["w_gbps"] * u2 * 1e3 + M * H * 4)
                     else:
                         act_e = min(E_loc, max(1, pairs))
-                        io_b = int(act_e * (2 * INTER * H + H * INTER) * (33 / 32) + M * H * 4)
+                        if "bsfp8" in str(impl) or card == "h200":
+                            e_wb = _bsfp8_weight_bytes(2 * INTER, H) + _bsfp8_weight_bytes(H, INTER)
+                            io_b = int(act_e * e_wb + M * H * 4)
+                        else:
+                            io_b = int(act_e * (2 * INTER * H + H * INTER) * (33 / 32) + M * H * 4)
                     lbl = f"{skey}/{impl}/{proj} M={M}" + (f"/L={live}" if live is not None else "")
                     ev = _eval_cell(
                         cd,
@@ -1218,7 +1243,13 @@ def _render_section_cupti(all_data: dict[str, dict], active_cards: list[tuple[st
                     continue
                 M = int(k[0])
                 flops = 2.0 * M * (32 * (4 * 1280 * 1280 + 2 * 5120 * 1280) + 1280 * 7680 + 1280 * 1280 + 2048 * 1280)
-                w_bytes = int((32 * (4 * 1280 * 1280 + 2 * 5120 * 1280) + 1280 * 7680 + 1280 * 1280 + 2048 * 1280) * (33 / 32))
+                if card == "h200":
+                    w_bytes = (
+                        32 * (4 * _bsfp8_weight_bytes(1280, 1280) + _bsfp8_weight_bytes(5120, 1280) + _bsfp8_weight_bytes(1280, 5120))
+                        + _bsfp8_weight_bytes(1280, 7680) + _bsfp8_weight_bytes(1280, 1280) + _bsfp8_weight_bytes(2048, 1280)
+                    )
+                else:
+                    w_bytes = int((32 * (4 * 1280 * 1280 + 2 * 5120 * 1280) + 1280 * 7680 + 1280 * 1280 + 2048 * 1280) * (33 / 32))
                 ev = _eval_cell(
                     cd,
                     operator="7. Composite Chains (CUPTI PDL-On Graph)",
@@ -1260,8 +1291,16 @@ def _render_section_cupti(all_data: dict[str, dict], active_cards: list[tuple[st
                 dense_f = 2.0 * M * (10 * (9216 * H + H * 4096) + 30 * (12288 * H + H * 4096) + n_l * (2 * I_sh * H + H * I_sh))
                 moe_f = n_l * 2.0 * (eff_live * topk) * (2 * I_moe * H + H * I_moe)
                 est_e = min(E, max(1, int(round(E * (1.0 - (1.0 - topk / E) ** eff_live)))))
-                dense_w = int((10 * (9216 * H + H * 4096) + 30 * (12288 * H + H * 4096) + n_l * (2 * I_sh * H + H * I_sh)) * (33 / 32))
-                moe_w = int(n_l * est_e * (2 * I_moe * H + H * I_moe) * (33 / 32))
+                if card == "h200":
+                    dense_w = (
+                        10 * (_bsfp8_weight_bytes(9216, H) + _bsfp8_weight_bytes(H, 4096))
+                        + 30 * (_bsfp8_weight_bytes(12288, H) + _bsfp8_weight_bytes(H, 4096))
+                        + n_l * (_bsfp8_weight_bytes(2 * I_sh, H) + _bsfp8_weight_bytes(H, I_sh))
+                    )
+                    moe_w = int(n_l * est_e * (_bsfp8_weight_bytes(2 * I_moe, H) + _bsfp8_weight_bytes(H, I_moe)))
+                else:
+                    dense_w = int((10 * (9216 * H + H * 4096) + 30 * (12288 * H + H * 4096) + n_l * (2 * I_sh * H + H * I_sh)) * (33 / 32))
+                    moe_w = int(n_l * est_e * (2 * I_moe * H + H * I_moe) * (33 / 32))
                 ev = _eval_cell(
                     cd,
                     operator="7. Composite Chains (CUPTI PDL-On Graph)",

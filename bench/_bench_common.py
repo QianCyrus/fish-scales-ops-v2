@@ -25,7 +25,7 @@ REPO_ROOT = os.path.dirname(BENCH_DIR)
 MIB = 1024 * 1024
 
 _SOURCE_EXTS = (".py", ".cu", ".cuh", ".h", ".hpp", ".cpp", ".cc", ".c")
-_EXCLUDE_DIRS = {"__pycache__", "_nvrtc", "build", ".git", ".pytest_cache", "dist", "egg-info"}
+_EXCLUDE_DIRS = {"__pycache__", "_nvrtc", "build", "_lib", ".git", ".pytest_cache", "dist", "egg-info"}
 _EXCLUDE_EXTS = (".so", ".o", ".a", ".cubin", ".ptx", ".fatbin", ".pyc", ".pyo")
 
 
@@ -52,17 +52,18 @@ def _import_tests_bench():
 # ---------------------------------------------------------------------------
 # Pure-CPU provenance helpers (safe in parent process, zero torch/CUDA)
 # ---------------------------------------------------------------------------
-def _find_git_root(start_dir: str, max_up: int = 4) -> str | None:
-    cur = os.path.abspath(start_dir)
-    if os.path.isfile(cur):
-        cur = os.path.dirname(cur)
-    for _ in range(max_up + 1):
-        if os.path.exists(os.path.join(cur, ".git")):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
+def _find_git_root(start_dir: str, max_up: int = 16) -> str | None:
+    for base in (os.path.abspath(start_dir), os.path.realpath(start_dir)):
+        cur = base
+        if os.path.isfile(cur):
+            cur = os.path.dirname(cur)
+        for _ in range(max_up + 1):
+            if os.path.exists(os.path.join(cur, ".git")):
+                return cur
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
     return None
 
 
@@ -126,7 +127,7 @@ def compute_source_tree_sha256(fso_path: str) -> tuple[str | None, int, list[str
                 if d not in _EXCLUDE_DIRS and not d.endswith(".egg-info")
             )
             for fn in sorted(filenames):
-                if fn.endswith(_EXCLUDE_EXTS):
+                if fn.endswith(_EXCLUDE_EXTS) or ".so." in fn:
                     continue
                 if not fn.endswith(_SOURCE_EXTS):
                     continue
@@ -263,17 +264,20 @@ def detect_flock_context(machine: str | None = None) -> dict[str, Any]:
     """Detect GPU lock wrapper / flock context from env and ancestor /proc cmdlines."""
     lock_env = (
         os.environ.get("FSO_LOCK_WRAPPER")
+        or os.environ.get("GPULOCK_HELD")
         or os.environ.get("FSO_FLOCK_FILE")
         or os.environ.get("GPU_LOCK_FILE")
         or os.environ.get("FLOCK_LOCKFILE")
     )
     flock_used = bool(lock_env)
-    detected_wrapper = os.environ.get("FSO_LOCK_WRAPPER")
+    detected_wrapper = os.environ.get("FSO_LOCK_WRAPPER") or (
+        f"GPULOCK_HELD={os.environ['GPULOCK_HELD']}" if os.environ.get("GPULOCK_HELD") else None
+    )
     parent_cmd = None
     ancestors: list[str] = []
 
     pid = os.getppid()
-    for depth in range(6):
+    for depth in range(16):
         if pid is None or pid <= 1:
             break
         cmd, next_ppid = _read_proc_cmdline_and_ppid(pid)

@@ -1614,8 +1614,10 @@ def _ref_gemm_worker(payload: dict) -> dict:
     w = torch.randn(N, K, dtype=torch.bfloat16, device="cuda") / (K ** 0.5)
 
     candidates: dict[str, float] = {}
+    candidates_errors: dict[str, str] = {}
 
     # 1. cuBLASLt FP8 via torch.nn.functional.scaled_mm
+    cublas_key = "cublaslt_mxfp8" if sm_major in (10, 12) else "cublaslt_fp8b"
     try:
         from torch._C import _ScalingType as ST, _SwizzleType as SW  # type: ignore[attr-defined]
         if sm_major in (10, 12) and M % 4 == 0 and K % 32 == 0 and N % 32 == 0:
@@ -1673,8 +1675,8 @@ def _ref_gemm_worker(payload: dict) -> dict:
                 cold_bytes=R * (w_unit + o_bytes), l2_bytes=l2_bytes, sample_telemetry=False,
             )
             candidates["cublaslt_fp8b"] = float(tr.us)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        candidates_errors[cublas_key] = f"{type(e).__name__}: {str(e)[:300]}"
 
     # 2. DeepGEMM (if installed in environment)
     try:
@@ -1705,29 +1707,66 @@ def _ref_gemm_worker(payload: dict) -> dict:
                 cold_bytes=R * (w_unit + o_bytes), l2_bytes=l2_bytes, sample_telemetry=False,
             )
             candidates["deep_gemm_fp8"] = float(tr.us)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        candidates_errors["deep_gemm_fp8"] = f"{type(e).__name__}: {str(e)[:300]}"
 
     if not candidates:
-        return {"ref_best_us": None, "ref_best_name": None, "candidates": {}}
+        return {"ref_best_us": None, "ref_best_name": None, "candidates": {}, "candidates_errors": candidates_errors}
     best_name = min(candidates, key=lambda k: candidates[k])
     return {
         "ref_best_us": round(candidates[best_name], 4),
         "ref_best_name": best_name,
         "candidates": {k: round(v, 4) for k, v in candidates.items()},
+        "candidates_errors": candidates_errors,
     }
 
 
 # ===========================================================================
 # Parent ABBA Orchestrator (zero torch / zero CUDA context in parent!)
 # ===========================================================================
-def _build_child_env(fso_path: str | None, arch: str, gpu_uuid: str | None) -> dict[str, str]:
+_DEFAULT_EXPECTTEST_OVERLAY = "/home/aniya/fso-work/overlays/expecttest"
+
+
+def _resolve_overlay_paths(overlay_arg: str | None = None) -> list[str]:
+    """Return existing PYTHONPATH overlay directories (e.g. expecttest==0.3.0)."""
+    candidates: list[str] = []
+    if overlay_arg:
+        for item in overlay_arg.split(os.pathsep):
+            item = item.strip()
+            if item:
+                candidates.append(os.path.abspath(os.path.expanduser(item)))
+    for default_p in (
+        _DEFAULT_EXPECTTEST_OVERLAY,
+        os.path.abspath(os.path.expanduser("~/fso-work/overlays/expecttest")),
+    ):
+        if default_p not in candidates:
+            candidates.append(default_p)
+    out: list[str] = []
+    for p in candidates:
+        if os.path.isdir(p) and p not in out:
+            out.append(p)
+    return out
+
+
+def _build_child_env(
+    fso_path: str | None,
+    arch: str,
+    gpu_uuid: str | None,
+    overlays: list[str] | None = None,
+) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("FSO_")}
+    py_paths: list[str] = []
     if fso_path is not None:
-        env["PYTHONPATH"] = os.path.abspath(fso_path)
+        py_paths.append(os.path.abspath(fso_path))
+    ov_list = overlays if overlays is not None else _resolve_overlay_paths(None)
+    for ov in ov_list:
+        if os.path.isdir(ov) and ov not in py_paths:
+            py_paths.append(ov)
+    if py_paths:
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
     else:
         env.pop("PYTHONPATH", None)
-    if gpu_uuid:
+    if gpu_uuid is not None:
         env["CUDA_VISIBLE_DEVICES"] = gpu_uuid
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1736,8 +1775,14 @@ def _build_child_env(fso_path: str | None, arch: str, gpu_uuid: str | None) -> d
     return env
 
 
-def _run_probe(fso_path: str, arch: str, gpu_uuid: str | None, calibrate: bool) -> dict:
-    env = _build_child_env(fso_path, arch, gpu_uuid)
+def _run_probe(
+    fso_path: str,
+    arch: str,
+    gpu_uuid: str | None,
+    calibrate: bool,
+    overlays: list[str] | None = None,
+) -> dict:
+    env = _build_child_env(fso_path, arch, gpu_uuid, overlays=overlays)
     cmd = [sys.executable, os.path.abspath(__file__), "--probe"]
     if calibrate:
         cmd.append("--calibrate")
@@ -1751,9 +1796,14 @@ def _run_probe(fso_path: str, arch: str, gpu_uuid: str | None, calibrate: bool) 
 
 
 def _run_worker_once(
-    fso_path: str, arch: str, gpu_uuid: str | None, payload: dict, timeout_s: int
+    fso_path: str,
+    arch: str,
+    gpu_uuid: str | None,
+    payload: dict,
+    timeout_s: int,
+    overlays: list[str] | None = None,
 ) -> dict:
-    env = _build_child_env(fso_path, arch, gpu_uuid)
+    env = _build_child_env(fso_path, arch, gpu_uuid, overlays=overlays)
     proc = subprocess.run(
         [sys.executable, os.path.abspath(__file__), "--worker"],
         input=json.dumps(payload) + "\n",
@@ -1765,8 +1815,15 @@ def _run_worker_once(
     return json.loads(line)
 
 
-def _run_ref_once(arch: str, gpu_uuid: str | None, payload: dict, timeout_s: int) -> dict:
-    env = _build_child_env(None, arch, gpu_uuid)
+def _run_ref_once(
+    arch: str,
+    gpu_uuid: str | None,
+    payload: dict,
+    timeout_s: int,
+    overlays: list[str] | None = None,
+) -> dict:
+    env = _build_child_env(None, arch, gpu_uuid, overlays=overlays)
+    err_detail = None
     try:
         proc = subprocess.run(
             [sys.executable, os.path.abspath(__file__), "--ref-worker"],
@@ -1776,9 +1833,15 @@ def _run_ref_once(arch: str, gpu_uuid: str | None, payload: dict, timeout_s: int
         line = next((l for l in reversed((proc.stdout or "").splitlines()) if l.startswith("{")), "")
         if line.startswith("{"):
             return json.loads(line)
-    except Exception:  # noqa: BLE001
-        pass
-    return {"ref_best_us": None, "ref_best_name": None, "candidates": {}}
+        err_detail = (proc.stderr or f"rc={proc.returncode}").strip()[-300:]
+    except Exception as e:  # noqa: BLE001
+        err_detail = f"{type(e).__name__}: {str(e)[:300]}"
+    return {
+        "ref_best_us": None,
+        "ref_best_name": None,
+        "candidates": {},
+        "candidates_errors": {"ref_worker": err_detail} if err_detail else {},
+    }
 
 
 def _render_markdown(report: dict) -> str:
@@ -1849,6 +1912,11 @@ def main():
     ap.add_argument("--inner-repeats", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--no-ref", action="store_true", help="Skip same-session cuBLASLt/DeepGEMM reference probe")
+    ap.add_argument(
+        "--overlay",
+        default="~/fso-work/overlays/expecttest",
+        help="PYTHONPATH overlay directory for comparator deps (default: ~/fso-work/overlays/expecttest)",
+    )
     ap.add_argument("--list-tasks", action="store_true", help="List available tasks and points for --arch and exit")
     ap.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--calibrate", action="store_true", help=argparse.SUPPRESS)
@@ -1900,7 +1968,13 @@ def main():
         try:
             res = _ref_gemm_worker(payload)
         except Exception as e:
-            res = {"ref_best_us": None, "ref_best_name": None, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            res = {
+                "ref_best_us": None,
+                "ref_best_name": None,
+                "candidates": {},
+                "candidates_errors": {"ref_worker": f"{type(e).__name__}: {str(e)[:200]}"},
+                "error": f"{type(e).__name__}: {str(e)[:200]}",
+            }
         sys.stdout.write(json.dumps(res) + "\n")
         sys.stdout.flush()
         return
@@ -1931,11 +2005,12 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
     machine = ARCH_TO_MACHINE[args.arch]
     lock_info = detect_flock_context(machine)
+    overlays = _resolve_overlay_paths(args.overlay)
 
     print(f"[abba:{args.arch}] Probing 0.3.0 & calibrating copy_floor + empty_graph_floor...", flush=True)
-    probe_030 = _run_probe(args.fso_030, args.arch, args.gpu_uuid, calibrate=True)
+    probe_030 = _run_probe(args.fso_030, args.arch, args.gpu_uuid, calibrate=True, overlays=overlays)
     print(f"[abba:{args.arch}] Probing V2...", flush=True)
-    probe_v2 = _run_probe(args.fso_v2, args.arch, args.gpu_uuid, calibrate=False)
+    probe_v2 = _run_probe(args.fso_v2, args.arch, args.gpu_uuid, calibrate=False, overlays=overlays)
 
     copy_floor_gbps = float(probe_030["copy_floor_gbps"])
     launch_floor = probe_030["launch_floor"]
@@ -2029,7 +2104,7 @@ def main():
                 ("b2", "v2", args.fso_v2),
                 ("a2", "030", args.fso_030),
             ):
-                res = _run_worker_once(fso_p, args.arch, args.gpu_uuid, worker_payload, args.timeout)
+                res = _run_worker_once(fso_p, args.arch, args.gpu_uuid, worker_payload, args.timeout, overlays=overlays)
                 if "us" not in res:
                     err_msg = f"round {r_idx+1} {arm_lbl}({slot_key}): {res.get('error', 'no timing')}"
                     break
@@ -2083,9 +2158,9 @@ def main():
         tv2_us = float(ci2["median"])
 
         # Optional same-session cuBLASLt / DeepGEMM reference for compute-bound dense GEMMs
-        ref_info = {"ref_best_us": None, "ref_best_name": None, "candidates": {}}
+        ref_info = {"ref_best_us": None, "ref_best_name": None, "candidates": {}, "candidates_errors": {}}
         if (not args.no_ref) and pt["kind"] == "dense_gemm" and int(pt["M"]) >= 256:
-            ref_info = _run_ref_once(args.arch, args.gpu_uuid, worker_payload, args.timeout)
+            ref_info = _run_ref_once(args.arch, args.gpu_uuid, worker_payload, args.timeout, overlays=overlays)
 
         live_sm_med = round(statistics.median(v2_live_sms), 1) if v2_live_sms else None
         power_med = round(statistics.median(v2_powers), 1) if v2_powers else None
@@ -2137,6 +2212,7 @@ def main():
             "replay_ok": last_v2.get("replay_ok"),
             "ref_best_name": ref_info.get("ref_best_name"),
             "ref_candidates": ref_info.get("candidates"),
+            "ref_candidates_errors": ref_info.get("candidates_errors") or {},
             "power_w": power_med,
             "temp_c": temp_med,
             **roof,
