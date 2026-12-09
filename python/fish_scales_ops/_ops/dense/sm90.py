@@ -114,6 +114,8 @@ _NORMAL_TILES: tuple[tuple[str, int, int, int, int, int, bool], ...] = (
     ("dense_bsfp8_gemm_64x192_c1x1_s6_sm90", 64, 192, 1, 1, 6, False),
     ("dense_bsfp8_gemm_128x32_c1x1_s8_sm90", 128, 32, 1, 1, 8, False),
     ("dense_bsfp8_gemm_128x64_c1x1_s8_sm90", 128, 64, 1, 1, 8, False),
+    ("dense_bsfp8_gemm_128x64_c2x1_s8_sm90", 128, 64, 2, 1, 8, False),
+    ("dense_bsfp8_gemm_128x64_c1x2_s8_sm90", 128, 64, 1, 2, 8, False),
     ("dense_bsfp8_gemm_128x80_c1x1_s7_sm90", 128, 80, 1, 1, 7, False),
     ("dense_bsfp8_gemm_128x96_c1x1_s7_sm90", 128, 96, 1, 1, 7, False),
     ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 128, 128, 1, 1, 5, False),
@@ -129,6 +131,17 @@ _NORMAL_TILES: tuple[tuple[str, int, int, int, int, int, bool], ...] = (
 )
 
 _NOEPI_MAP: dict[str, str] = {
+    "dense_bsfp8_gemm_64x64_c1x1_s13_2s_sm90": "dense_bsfp8_gemm_64x64_c1x1_s13_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x80_c1x1_s11_2s_sm90": "dense_bsfp8_gemm_64x80_c1x1_s11_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x96_c1x1_s10_2s_sm90": "dense_bsfp8_gemm_64x96_c1x1_s10_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x128_c1x1_s8_2s_sm90": "dense_bsfp8_gemm_64x128_c1x1_s8_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x128_c2x1_s8_2s_sm90": "dense_bsfp8_gemm_64x128_c2x1_s8_2s_noepi_sm90",
+    "dense_bsfp8_gemm_128x32_c1x1_s8_sm90": "dense_bsfp8_gemm_128x32_c1x1_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x64_c1x1_s8_sm90": "dense_bsfp8_gemm_128x64_c1x1_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x64_c2x1_s8_sm90": "dense_bsfp8_gemm_128x64_c2x1_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x64_c1x2_s8_sm90": "dense_bsfp8_gemm_128x64_c1x2_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x80_c1x1_s7_sm90": "dense_bsfp8_gemm_128x80_c1x1_s7_noepi_sm90",
+    "dense_bsfp8_gemm_128x96_c1x1_s7_sm90": "dense_bsfp8_gemm_128x96_c1x1_s7_noepi_sm90",
     "dense_bsfp8_gemm_128x128_c1x1_s5_sm90": "dense_bsfp8_gemm_128x128_c1x1_s5_noepi_sm90",
     "dense_bsfp8_gemm_128x128_c2x1_s5_sm90": "dense_bsfp8_gemm_128x128_c2x1_s5_noepi_sm90",
     "dense_bsfp8_gemm_128x128_c1x2_s5_sm90": "dense_bsfp8_gemm_128x128_c1x2_s5_noepi_sm90",
@@ -137,6 +150,10 @@ _NOEPI_MAP: dict[str, str] = {
     "dense_bsfp8_gemm_128x192_c1x1_s4_sm90": "dense_bsfp8_gemm_128x192_c1x1_s4_noepi_sm90",
     "dense_bsfp8_gemm_128x192_c2x1_s4_sm90": "dense_bsfp8_gemm_128x192_c2x1_s4_noepi_sm90",
     "dense_bsfp8_gemm_256x128_c1x2_s3_sm90": "dense_bsfp8_gemm_256x128_c1x2_s3_noepi_sm90",
+}
+
+_BGELU_MAP: dict[str, str] = {
+    "dense_bsfp8_gemm_128x128_c1x1_s5_sm90": "dense_bsfp8_gemm_128x128_c1x1_s5_bgelu_sm90",
 }
 
 _SPLITK1_MAP: dict[tuple[int, int, bool], str] = {
@@ -437,8 +454,8 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         # Narrow-M tiles (BM < 64) require M <= BM (single M tile, tm == 0)
         if bm < 64 and M > bm:
             continue
-        # 2-WG 128x32_c1x1_s8 targets M >= 256 narrow-N where 128x64 under-fills 1 full wave
-        if bm == 128 and bn == 32 and (M < 256 or blocks_128x64 >= sms):
+        # 2-WG 128x32 targets M >= 256 narrow-N where 128x64 under-fills >= 75% of 1 wave
+        if bm == 128 and bn == 32 and (M < 256 or 4 * blocks_128x64 >= 3 * sms):
             continue
         csize = cm * cn
         if csize > 1 and (sms % csize) != 0:
@@ -450,15 +467,30 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         num_blocks = tm * tn
         num_waves = (num_blocks + sms - 1) // sms
 
-        # Never cluster a 1-wave launch except the proven 64x128 c2x1 narrow-N mid-M rule
+        # Never cluster a 1-wave launch except:
+        # 1) proven 64x128 c2x1 narrow-N mid-M rule (256 < M <= 384, K >= 4096)
+        # 2) 0.3.0 jit_utils.cuh:427 128x64 c1x2 (multicast on A) at M >= 1024
         proven_c2x1_midm = (
             bm == 64 and bn == 128 and cm == 2 and 256 < M <= 384 and K >= 4096 and 4 * num_blocks >= 3 * sms
         )
-        if csize > 1 and num_waves <= 1 and not proven_c2x1_midm:
+        proven_1wave_128x64_c1x2 = (
+            bm == 128
+            and bn == 64
+            and cn == 2
+            and M >= 1024
+            and tm == tm_raw
+            and tn == tn_raw
+            and 4 * num_blocks >= 3 * sms
+        )
+        if csize > 1 and num_waves <= 1 and not (proven_c2x1_midm or proven_1wave_128x64_c1x2):
             continue
 
-        # On short K (<= 1280, <= 10 k-blocks), cluster launch/barrier overhead outweighs TMA multicast
-        if csize > 1 and K <= 1280:
+        # On ultra-short K (< 1024, <= 7 k-blocks), multi-wave cluster DSMEM barrier & non-uniform wide-BN
+        # epilogue overhead outweigh multicast/wide-N savings; unclustered UNIFORM_SB (128x128_c1x1_s5) wins.
+        if K < 1024 and (csize > 1 or (bm >= 128 and (128 % bn) != 0 and (N % 128) == 0)):
+            continue
+        # On short K (<= 1280, <= 10 k-blocks) below M=1024, cluster launch/barrier overhead outweighs TMA multicast
+        if csize > 1 and K <= 1280 and M < 1024:
             continue
         # At M > 512, 1-WG wide-N tiles (64x160/192) lose to 2-WG 128x* tiles (2x TC throughput/SM)
         if bm == 64 and bn >= 160 and M > 512:
@@ -501,7 +533,7 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         if bm < 64 and num_waves == 1:
             # Exact 0.3.0 dg2_one_wave_tile priority: 16x160_s10 / 32x160_s8 for wide-N M<=32
             cycles = int(cycles * 0.85)
-        elif two_sets and M <= 512 and not (M >= 512 and min_2wg_waves <= num_waves):
+        elif bm == 64 and two_sets and M < 512:
             cycles = int(cycles * 0.94)
 
         # Prefer 2-WG (bm >= 128) over 1-WG (bm == 64) on equal-cycle / equal-wave ties
@@ -606,6 +638,8 @@ def launch_sm90_dense_fp8(
     kname, bm, bn, cm, cn = _pick_normal_cached(M, N, K, sms)
     if (has_bias | has_res | act_code) == 0:
         kname = _NOEPI_MAP.get(kname, kname)
+    elif has_res == 0 and act_code != 0:
+        kname = _BGELU_MAP.get(kname, kname)
     csize = cm * cn
     tiles_m_raw = (M + bm - 1) // bm
     tiles_n_raw = (N + bn - 1) // bn
@@ -636,6 +670,8 @@ def launch_sm90_dense_fp8(
             c_div = cm
         cand_blocks = 8 if u8 <= u16 else 16
         swz_w = max(1, cand_blocks // c_div)
+        if primary < swz_w and (primary & (primary - 1)) == 0:
+            swz_w = primary
         swz_log2 = swz_w.bit_length() - 1
     grp_tiles = swz_w * secondary
     last_w = (primary % swz_w) or swz_w

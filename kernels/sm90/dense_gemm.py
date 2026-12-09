@@ -27,8 +27,10 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, warpgroup
 from cutlass.cute.nvgpu.common import OperandMajorMode
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum, SmemAllocator, hopper_helpers as hh
 
 from .common import (
@@ -82,6 +84,7 @@ def make_dense_bsfp8_gemm_sm90(
     CLUSTER_N: int = 1,
     TWO_SETS: bool = False,
     ENABLE_EPILOGUE: bool = True,
+    BIAS_GELU_ONLY: bool = False,
     USE_PDL: bool = True,
     USE_SMEM_SFB: bool = True,
 ):
@@ -91,6 +94,7 @@ def make_dense_bsfp8_gemm_sm90(
     assert BN in (32, 48, 64, 80, 96, 128, 160, 192)
     assert CLUSTER_M in (1, 2) and CLUSTER_N in (1, 2)
     assert not (CLUSTER_M > 1 and CLUSTER_N > 1)
+    assert not (BIAS_GELU_ONLY and not ENABLE_EPILOGUE)
 
     NUM_MATH_WGS = 1 if BM <= 64 else 2
     BM_WAVE = 64 if BM <= 64 else 128
@@ -122,11 +126,14 @@ def make_dense_bsfp8_gemm_sm90(
     SFA_STAGE_STRIDE = max(32, BM)
     SFA_TOTAL_FLOATS = (NUM_STAGES - 1) * SFA_STAGE_STRIDE + max(64, BM)
 
-    USE_SETREG = (NUM_MATH_WGS == 2 and (BN >= 128 or TWO_SETS))
+    USE_SETREG = (NUM_MATH_WGS == 2)
     HIGH_REGS = (NUM_MATH_WGS == 2 and TWO_SETS and BN >= 96)
     PRODUCER_REGS = 24 if HIGH_REGS else 40
     MATH_REGS = 240 if HIGH_REGS else (248 if NUM_MATH_WGS == 1 else 232)
     MIN_CTA = 1 if USE_SETREG else 0
+    ENABLE_RES = ENABLE_EPILOGUE and (not BIAS_GELU_ONLY)
+    STAGE_BIAS_REGS = ENABLE_EPILOGUE and (M_WAVES == 1) and (BN <= 128) and ((not TWO_SETS) or (BN <= 64))
+    DIRECT_REG_GELU = ENABLE_EPILOGUE and (M_WAVES == 1) and (BN <= 128)
 
     class DenseBsFp8GemmSm90:
         @cute.jit
@@ -567,9 +574,9 @@ def make_dense_bsfp8_gemm_sm90(
                 sb_rows_total = (N + cutlass.Int32(127)) >> cutlass.Int32(7)
                 use_sfb_smem_rt = kb_total <= cutlass.Int32(MAX_KB)
 
-                has_epi = has_bias | has_res | act_code
+                has_epi = (has_bias | act_code) if cutlass.const_expr(BIAS_GELU_ONLY) else (has_bias | has_res | act_code)
                 bias_base = cutlass.Int64(Bias.iterator.toint()) if cutlass.const_expr(ENABLE_EPILOGUE) else cutlass.Int64(0)
-                res_base = cutlass.Int64(Res.iterator.toint()) if cutlass.const_expr(ENABLE_EPILOGUE) else cutlass.Int64(0)
+                res_base = cutlass.Int64(Res.iterator.toint()) if cutlass.const_expr(ENABLE_RES) else cutlass.Int64(0)
                 bias_al4 = (
                     (cutlass.Int32(1) if ((bias_base & cutlass.Int64(3)) == cutlass.Int64(0)) else cutlass.Int32(0))
                     if cutlass.const_expr(ENABLE_EPILOGUE)
@@ -581,7 +588,7 @@ def make_dense_bsfp8_gemm_sm90(
                         if (((res_base & cutlass.Int64(3)) == cutlass.Int64(0)) and ((N & cutlass.Int32(1)) == cutlass.Int32(0)))
                         else cutlass.Int32(0)
                     )
-                    if cutlass.const_expr(ENABLE_EPILOGUE)
+                    if cutlass.const_expr(ENABLE_RES)
                     else cutlass.Int32(0)
                 )
 
@@ -593,6 +600,11 @@ def make_dense_bsfp8_gemm_sm90(
                 )
                 sSFB_base = keep_live_u32(smem_ptr_to_u32(storage.sSFB.data_ptr()))
                 SFB_LOAD_STRIDE = NUM_MATH_THREADS - 32
+                r_bias_staged = (
+                    cute.make_rmem_tensor((num_groups,), cutlass.Uint32)
+                    if cutlass.const_expr(STAGE_BIAS_REGS)
+                    else None
+                )
 
                 cid = cluster_id
                 while cid < total_clusters:
@@ -629,6 +641,28 @@ def make_dense_bsfp8_gemm_sm90(
                     sb_row0 = sb_idx0 * kb_total
                     sb_row1 = sb_idx1 * kb_total
 
+                    # Pre-stage bias into registers ahead of sSFB + K-loop (matching 0.3.0 DenseOperandPolicy)
+                    if cutlass.const_expr(STAGE_BIAS_REGS):
+                        if has_bias != cutlass.Int32(0) and tm < tiles_m_raw and tn < tiles_n_raw:
+                            if bias_al4 != cutlass.Int32(0):
+                                for ga in cutlass.range_constexpr(num_groups):
+                                    col_k = n0 + cutlass.Int32(ga * 8) + col_lane_off
+                                    r_bias_staged[ga] = (
+                                        ld_global_u32_coherent(bias_base + (cutlass.Int64(col_k) << cutlass.Int64(1)))
+                                        if col_k < N
+                                        else cutlass.Uint32(0)
+                                    )
+                            else:
+                                for ga in cutlass.range_constexpr(num_groups):
+                                    col_k = n0 + cutlass.Int32(ga * 8) + col_lane_off
+                                    b0_u16, b1_u16 = load_bf16_pair_coherent(
+                                        bias_base, cutlass.Int64(col_k), cutlass.Int32(0),
+                                        col_k < N, (col_k + cutlass.Int32(1)) < N,
+                                    )
+                                    r_bias_staged[ga] = cutlass.Uint32(b0_u16) | (
+                                        cutlass.Uint32(b1_u16) << cutlass.Uint32(16)
+                                    )
+
                     if cutlass.const_expr(USE_SMEM_SFB):
                         if use_sfb_smem_rt:
                             # Skip warp 0 so sSFB loads overlap with previous tile's TMA_D store
@@ -637,10 +671,16 @@ def make_dense_bsfp8_gemm_sm90(
                                 for off in cutlass.range_constexpr(0, MAX_KB, SFB_LOAD_STRIDE):
                                     idx_sfb = load_tid + cutlass.Int32(off)
                                     if idx_sfb < kb_total:
-                                        sSFB[idx_sfb] = SB[sb_row0 + idx_sfb] if sb_idx0 < sb_rows_total else cutlass.Float32(0.0)
+                                        sSFB[idx_sfb] = (
+                                            SB[sb_row0 + idx_sfb]
+                                            if sb_idx0 < sb_rows_total
+                                            else cutlass.Float32(0.0)
+                                        )
                                         if cutlass.const_expr(not UNIFORM_SB):
                                             sSFB[cutlass.Int32(MAX_KB) + idx_sfb] = (
-                                                SB[sb_row1 + idx_sfb] if sb_idx1 < sb_rows_total else cutlass.Float32(0.0)
+                                                SB[sb_row1 + idx_sfb]
+                                                if sb_idx1 < sb_rows_total
+                                                else cutlass.Float32(0.0)
                                             )
                             epi_bar.arrive_and_wait()
 
@@ -648,42 +688,44 @@ def make_dense_bsfp8_gemm_sm90(
                     if cutlass.const_expr(M_WAVES == 2):
                         final_acc1.fill(0.0)
 
-                    # Prefetch bias (L1) & residual (L2) ahead of the K-loop (strictly after PDL wait)
+                    # Prefetch bias (L1, when not register-staged) & residual (L2) ahead of the K-loop
                     if cutlass.const_expr(ENABLE_EPILOGUE):
                         if has_epi != cutlass.Int32(0) and tm < tiles_m_raw and tn < tiles_n_raw:
-                            if has_bias != cutlass.Int32(0):
-                                BIAS_LINES = (BN * 2 + 125) // 128 + 1
-                                if tidx < cutlass.Int32(BIAS_LINES):
-                                    b_first = bias_base + (cutlass.Int64(n0) << cutlass.Int64(1))
+                            if cutlass.const_expr(not STAGE_BIAS_REGS):
+                                if has_bias != cutlass.Int32(0):
+                                    BIAS_LINES = (BN * 2 + 125) // 128 + 1
+                                    if tidx < cutlass.Int32(BIAS_LINES):
+                                        b_first = bias_base + (cutlass.Int64(n0) << cutlass.Int64(1))
+                                        n_end = n0 + cutlass.Int32(BN)
+                                        if n_end > N:
+                                            n_end = N
+                                        b_last = bias_base + (cutlass.Int64(n_end) << cutlass.Int64(1)) - cutlass.Int64(1)
+                                        b_addr = b_first if tidx == cutlass.Int32(0) else (
+                                            (b_first & cutlass.Int64(-128)) + cutlass.Int64(tidx << cutlass.Int32(7))
+                                        )
+                                        if b_addr <= b_last:
+                                            prefetch_l1(b_addr)
+                            if cutlass.const_expr(ENABLE_RES):
+                                if has_res != cutlass.Int32(0):
+                                    RES_LINES_PER_ROW = (BN * 2 + 125) // 128 + 1
+                                    RES_TOTAL_LINES = BM * RES_LINES_PER_ROW
                                     n_end = n0 + cutlass.Int32(BN)
                                     if n_end > N:
                                         n_end = N
-                                    b_last = bias_base + (cutlass.Int64(n_end) << cutlass.Int64(1)) - cutlass.Int64(1)
-                                    b_addr = b_first if tidx == cutlass.Int32(0) else (
-                                        (b_first & cutlass.Int64(-128)) + cutlass.Int64(tidx << cutlass.Int32(7))
-                                    )
-                                    if b_addr <= b_last:
-                                        prefetch_l1(b_addr)
-                            if has_res != cutlass.Int32(0):
-                                RES_LINES_PER_ROW = (BN * 2 + 125) // 128 + 1
-                                RES_TOTAL_LINES = BM * RES_LINES_PER_ROW
-                                n_end = n0 + cutlass.Int32(BN)
-                                if n_end > N:
-                                    n_end = N
-                                for lp in cutlass.range_constexpr((RES_TOTAL_LINES + NUM_MATH_THREADS - 1) // NUM_MATH_THREADS):
-                                    lidx = tidx + cutlass.Int32(lp * NUM_MATH_THREADS)
-                                    if lidx < cutlass.Int32(RES_TOTAL_LINES):
-                                        rr = lidx // cutlass.Int32(RES_LINES_PER_ROW)
-                                        ll = lidx - rr * cutlass.Int32(RES_LINES_PER_ROW)
-                                        gr = m0_tile + rr
-                                        if gr < M:
-                                            r_first = res_base + ((cutlass.Int64(gr) * cutlass.Int64(N) + cutlass.Int64(n0)) << cutlass.Int64(1))
-                                            r_last = res_base + ((cutlass.Int64(gr) * cutlass.Int64(N) + cutlass.Int64(n_end)) << cutlass.Int64(1)) - cutlass.Int64(1)
-                                            r_addr = r_first if ll == cutlass.Int32(0) else (
-                                                (r_first & cutlass.Int64(-128)) + cutlass.Int64(ll << cutlass.Int32(7))
-                                            )
-                                            if r_addr <= r_last:
-                                                prefetch_l2(r_addr)
+                                    for lp in cutlass.range_constexpr((RES_TOTAL_LINES + NUM_MATH_THREADS - 1) // NUM_MATH_THREADS):
+                                        lidx = tidx + cutlass.Int32(lp * NUM_MATH_THREADS)
+                                        if lidx < cutlass.Int32(RES_TOTAL_LINES):
+                                            rr = lidx // cutlass.Int32(RES_LINES_PER_ROW)
+                                            ll = lidx - rr * cutlass.Int32(RES_LINES_PER_ROW)
+                                            gr = m0_tile + rr
+                                            if gr < M:
+                                                r_first = res_base + ((cutlass.Int64(gr) * cutlass.Int64(N) + cutlass.Int64(n0)) << cutlass.Int64(1))
+                                                r_last = res_base + ((cutlass.Int64(gr) * cutlass.Int64(N) + cutlass.Int64(n_end)) << cutlass.Int64(1)) - cutlass.Int64(1)
+                                                r_addr = r_first if ll == cutlass.Int32(0) else (
+                                                    (r_first & cutlass.Int64(-128)) + cutlass.Int64(ll << cutlass.Int32(7))
+                                                )
+                                                if r_addr <= r_last:
+                                                    prefetch_l2(r_addr)
 
                     if cutlass.const_expr(USE_SMEM_SFB) and use_sfb_smem_rt:
                         if cutlass.const_expr(TWO_SETS):
@@ -872,7 +914,7 @@ def make_dense_bsfp8_gemm_sm90(
                                             cons_state.advance()
                                             kb_base = kb_base + cutlass.Int32(1)
                         else:
-                            UNROLL_K = 2 if (M_WAVES == 2 or BN == 160) else (4 if (BN == 80) else 8)
+                            UNROLL_K = 2 if (M_WAVES == 2) else (4 if (BN in (80, 160)) else (5 if (NUM_STAGES == 5 and UNIFORM_SB) else 8))
                             FORMER_CASES = (
                                 (16, 12, 8, 4)
                                 if (BN == 160)
@@ -894,6 +936,9 @@ def make_dense_bsfp8_gemm_sm90(
                                         tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                     warpgroup.commit_group()
                                     if cutlass.const_expr(M_WAVES == 1):
+                                        sc00 = mul_rn_f32(sa0_0, sb0)
+                                        sc10 = mul_rn_f32(sa1_0, sb0)
+                                        pin_f32_2(sc00, sc10)
                                         fence_proxy_async_cta()
                                         sync_warp()
                                     warpgroup.wait_group(0)
@@ -902,8 +947,9 @@ def make_dense_bsfp8_gemm_sm90(
                                         cons_state.advance()
                                         if kb + cutlass.Int32(1) < kb_total:
                                             peek = pipe.consumer_try_wait(cons_state)
-                                    sc00 = mul_rn_f32(sa0_0, sb0)
-                                    sc10 = mul_rn_f32(sa1_0, sb0)
+                                    else:
+                                        sc00 = mul_rn_f32(sa0_0, sb0)
+                                        sc10 = mul_rn_f32(sa1_0, sb0)
                                     for g in cutlass.range_constexpr(num_groups):
                                         final_acc0[((0, 0, g), 0, 0)] = fma_rn_f32(sc00, acc0[((0, 0, g), 0, 0)], final_acc0[((0, 0, g), 0, 0)])
                                         final_acc0[((1, 0, g), 0, 0)] = fma_rn_f32(sc00, acc0[((1, 0, g), 0, 0)], final_acc0[((1, 0, g), 0, 0)])
@@ -1037,13 +1083,23 @@ def make_dense_bsfp8_gemm_sm90(
 
                     # ---------------- EPILOGUE + DEFERRED TMA STORE ----------------
                     if tm < tiles_m_raw and tn < tiles_n_raw:
+                        sd_scratch_used = cutlass.Int32(0)
                         if cutlass.const_expr(ENABLE_EPILOGUE):
                             if has_epi != cutlass.Int32(0):
-                                # Pass 1: Bias (separate compact pass, parallel burst LDG from L1;
-                                # sync_warp per 2-group batch on M_WAVES==2 caps LDG hoist -> STACK=0)
+                                # Pass 1: Bias (pre-staged in registers ahead of K-loop when STAGE_BIAS_REGS,
+                                # else parallel burst LDG from L1)
                                 EPI_STEP = 2 if M_WAVES == 2 else 4
                                 if has_bias != cutlass.Int32(0):
-                                    if bias_al4 != cutlass.Int32(0):
+                                    if cutlass.const_expr(STAGE_BIAS_REGS):
+                                        for ga in cutlass.range_constexpr(num_groups):
+                                            w_b = r_bias_staged[ga]
+                                            bf0 = dense_bias_term_u16(cutlass.Uint16(w_b & cutlass.Uint32(0xFFFF)))
+                                            bf1 = dense_bias_term_u16(cutlass.Uint16((w_b >> cutlass.Uint32(16)) & cutlass.Uint32(0xFFFF)))
+                                            final_acc0[((0, 0, ga), 0, 0)] = add_rn_f32(final_acc0[((0, 0, ga), 0, 0)], bf0)
+                                            final_acc0[((1, 0, ga), 0, 0)] = add_rn_f32(final_acc0[((1, 0, ga), 0, 0)], bf1)
+                                            final_acc0[((0, 1, ga), 0, 0)] = add_rn_f32(final_acc0[((0, 1, ga), 0, 0)], bf0)
+                                            final_acc0[((1, 1, ga), 0, 0)] = add_rn_f32(final_acc0[((1, 1, ga), 0, 0)], bf1)
+                                    elif bias_al4 != cutlass.Int32(0):
                                         for g0 in cutlass.range_constexpr(0, num_groups, EPI_STEP):
                                             g_cnt = min(EPI_STEP, num_groups - g0)
                                             r_bw = cute.make_rmem_tensor((g_cnt,), cutlass.Uint32)
@@ -1091,196 +1147,224 @@ def make_dense_bsfp8_gemm_sm90(
                                                 if cutlass.const_expr((ga & 1) == 1):
                                                     sync_warp()
 
-                                # Pass 2: GELU-erf via sD FP32 scratch (1 single loop in SASS -> fits 32KB L1 I-cache!)
+                                # Pass 2: GELU-erf (direct in-register x4 ILP for 1-wave M_WAVES==1 BN<=128,
+                                # sD FP32 scratch loop for wide/2-wave tiles)
                                 if act_code != cutlass.Int32(0):
-                                    if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
-                                        cute.arch.cp_async_bulk_wait_group(0, read=True)
-                                    epi_bar.arrive_and_wait()
-                                    sD_f32_base = smem_ptr_to_u32(storage.sD.data_ptr())
-                                    thr_off_b = cutlass.Uint32(tidx * cutlass.Int32(16))
-                                    stride_b = cutlass.Uint32(NUM_MATH_THREADS * 16)
-                                    for cid_g in cutlass.range(cutlass.Int32(TOTAL_GELU_CHUNKS), unroll=1):
-                                        n_valid_g = cutlass.Int32(GELU_CHUNK_G)
-                                        for c_idx in cutlass.range_constexpr(TOTAL_GELU_CHUNKS):
-                                            mw_c = c_idx // GELU_CHUNKS_PER_WAVE
-                                            ch_c = c_idx % GELU_CHUNKS_PER_WAVE
-                                            g_st = ch_c * GELU_CHUNK_G
-                                            g_ed = min(num_groups, g_st + GELU_CHUNK_G)
-                                            if cid_g == cutlass.Int32(c_idx):
-                                                n_valid_g = cutlass.Int32(g_ed - g_st)
-                                                cur_facc = final_acc0 if cutlass.const_expr(mw_c == 0) else final_acc1
-                                                for ii in cutlass.range_constexpr(g_ed - g_st):
-                                                    ga = g_st + ii
-                                                    sts_v4_f32(
-                                                        sD_f32_base + thr_off_b + cutlass.Uint32(ii * NUM_MATH_THREADS * 16),
-                                                        cur_facc[((0, 0, ga), 0, 0)],
-                                                        cur_facc[((1, 0, ga), 0, 0)],
-                                                        cur_facc[((0, 1, ga), 0, 0)],
-                                                        cur_facc[((1, 1, ga), 0, 0)],
+                                    if cutlass.const_expr(DIRECT_REG_GELU):
+                                        for ga in cutlass.range_constexpr(num_groups):
+                                            v0, v1, v2, v3 = dense_gelu_erf_f32_x4(
+                                                final_acc0[((0, 0, ga), 0, 0)],
+                                                final_acc0[((1, 0, ga), 0, 0)],
+                                                final_acc0[((0, 1, ga), 0, 0)],
+                                                final_acc0[((1, 1, ga), 0, 0)],
+                                            )
+                                            final_acc0[((0, 0, ga), 0, 0)] = v0
+                                            final_acc0[((1, 0, ga), 0, 0)] = v1
+                                            final_acc0[((0, 1, ga), 0, 0)] = v2
+                                            final_acc0[((1, 1, ga), 0, 0)] = v3
+                                    else:
+                                        sd_scratch_used = cutlass.Int32(1)
+                                        if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
+                                            cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                        epi_bar.arrive_and_wait()
+                                        sD_f32_base = smem_ptr_to_u32(storage.sD.data_ptr())
+                                        thr_off_b = cutlass.Uint32(tidx * cutlass.Int32(16))
+                                        stride_b = cutlass.Uint32(NUM_MATH_THREADS * 16)
+                                        for cid_g in cutlass.range(cutlass.Int32(TOTAL_GELU_CHUNKS), unroll=1):
+                                            n_valid_g = cutlass.Int32(GELU_CHUNK_G)
+                                            for c_idx in cutlass.range_constexpr(TOTAL_GELU_CHUNKS):
+                                                mw_c = c_idx // GELU_CHUNKS_PER_WAVE
+                                                ch_c = c_idx % GELU_CHUNKS_PER_WAVE
+                                                g_st = ch_c * GELU_CHUNK_G
+                                                g_ed = min(num_groups, g_st + GELU_CHUNK_G)
+                                                if cid_g == cutlass.Int32(c_idx):
+                                                    n_valid_g = cutlass.Int32(g_ed - g_st)
+                                                    cur_facc = final_acc0 if cutlass.const_expr(mw_c == 0) else final_acc1
+                                                    for ii in cutlass.range_constexpr(g_ed - g_st):
+                                                        ga = g_st + ii
+                                                        sts_v4_f32(
+                                                            sD_f32_base + thr_off_b + cutlass.Uint32(ii * NUM_MATH_THREADS * 16),
+                                                            cur_facc[((0, 0, ga), 0, 0)],
+                                                            cur_facc[((1, 0, ga), 0, 0)],
+                                                            cur_facc[((0, 1, ga), 0, 0)],
+                                                            cur_facc[((1, 1, ga), 0, 0)],
+                                                        )
+                                            if cutlass.const_expr(M_WAVES == 2):
+                                                for ii_rt in cutlass.range(n_valid_g * cutlass.Int32(4), unroll=1):
+                                                    addr_g = (
+                                                        sD_f32_base
+                                                        + thr_off_b
+                                                        + cutlass.Uint32(ii_rt >> cutlass.Int32(2)) * stride_b
+                                                        + cutlass.Uint32((ii_rt & cutlass.Int32(3)) << cutlass.Int32(2))
                                                     )
-                                        if cutlass.const_expr(M_WAVES == 2):
-                                            for ii_rt in cutlass.range(n_valid_g * cutlass.Int32(4), unroll=1):
-                                                addr_g = (
-                                                    sD_f32_base
-                                                    + thr_off_b
-                                                    + cutlass.Uint32(ii_rt >> cutlass.Int32(2)) * stride_b
-                                                    + cutlass.Uint32((ii_rt & cutlass.Int32(3)) << cutlass.Int32(2))
-                                                )
-                                                vv = lds_f32(addr_g)
-                                                vv = dense_gelu_erf_f32(vv)
-                                                sts_f32(addr_g, vv)
-                                        else:
-                                            for ii_rt in cutlass.range(n_valid_g, unroll=1):
-                                                addr_g = sD_f32_base + thr_off_b + cutlass.Uint32(ii_rt) * stride_b
-                                                v0, v1, v2, v3 = lds_v4_f32(addr_g)
-                                                v0, v1, v2, v3 = dense_gelu_erf_f32_x4(v0, v1, v2, v3)
-                                                sts_v4_f32(addr_g, v0, v1, v2, v3)
-                                        for c_idx in cutlass.range_constexpr(TOTAL_GELU_CHUNKS):
-                                            mw_c = c_idx // GELU_CHUNKS_PER_WAVE
-                                            ch_c = c_idx % GELU_CHUNKS_PER_WAVE
-                                            g_st = ch_c * GELU_CHUNK_G
-                                            g_ed = min(num_groups, g_st + GELU_CHUNK_G)
-                                            if cid_g == cutlass.Int32(c_idx):
-                                                cur_facc = final_acc0 if cutlass.const_expr(mw_c == 0) else final_acc1
-                                                for ii in cutlass.range_constexpr(g_ed - g_st):
-                                                    ga = g_st + ii
-                                                    v0, v1, v2, v3 = lds_v4_f32(
-                                                        sD_f32_base + thr_off_b + cutlass.Uint32(ii * NUM_MATH_THREADS * 16)
-                                                    )
-                                                    cur_facc[((0, 0, ga), 0, 0)] = v0
-                                                    cur_facc[((1, 0, ga), 0, 0)] = v1
-                                                    cur_facc[((0, 1, ga), 0, 0)] = v2
-                                                    cur_facc[((1, 1, ga), 0, 0)] = v3
+                                                    vv = lds_f32(addr_g)
+                                                    vv = dense_gelu_erf_f32(vv)
+                                                    sts_f32(addr_g, vv)
+                                            else:
+                                                for ii_rt in cutlass.range(n_valid_g, unroll=1):
+                                                    addr_g = sD_f32_base + thr_off_b + cutlass.Uint32(ii_rt) * stride_b
+                                                    v0, v1, v2, v3 = lds_v4_f32(addr_g)
+                                                    v0, v1, v2, v3 = dense_gelu_erf_f32_x4(v0, v1, v2, v3)
+                                                    sts_v4_f32(addr_g, v0, v1, v2, v3)
+                                            for c_idx in cutlass.range_constexpr(TOTAL_GELU_CHUNKS):
+                                                mw_c = c_idx // GELU_CHUNKS_PER_WAVE
+                                                ch_c = c_idx % GELU_CHUNKS_PER_WAVE
+                                                g_st = ch_c * GELU_CHUNK_G
+                                                g_ed = min(num_groups, g_st + GELU_CHUNK_G)
+                                                if cid_g == cutlass.Int32(c_idx):
+                                                    cur_facc = final_acc0 if cutlass.const_expr(mw_c == 0) else final_acc1
+                                                    for ii in cutlass.range_constexpr(g_ed - g_st):
+                                                        ga = g_st + ii
+                                                        v0, v1, v2, v3 = lds_v4_f32(
+                                                            sD_f32_base + thr_off_b + cutlass.Uint32(ii * NUM_MATH_THREADS * 16)
+                                                        )
+                                                        cur_facc[((0, 0, ga), 0, 0)] = v0
+                                                        cur_facc[((1, 0, ga), 0, 0)] = v1
+                                                        cur_facc[((0, 1, ga), 0, 0)] = v2
+                                                        cur_facc[((1, 1, ga), 0, 0)] = v3
 
                                 # Pass 3: Residual (separate compact pass, parallel burst LDG from L2)
-                                if has_res != cutlass.Int32(0):
-                                    if res_al4 != cutlass.Int32(0):
-                                        row_stride8_b = cutlass.Int64(N) << cutlass.Int64(4)
-                                        for mw in cutlass.range_constexpr(M_WAVES):
-                                            cur_facc = final_acc0 if cutlass.const_expr(mw == 0) else final_acc1
-                                            row0 = m0_tile + cutlass.Int32(mw * BM_WAVE) + r0_local
-                                            row1 = row0 + cutlass.Int32(8)
-                                            r0_ok = row0 < M
-                                            r1_ok = row1 < M
-                                            base_r0 = res_base + (cutlass.Int64(row0) * cutlass.Int64(N) << cutlass.Int64(1))
-                                            base_r1 = base_r0 + row_stride8_b
-                                            for g0 in cutlass.range_constexpr(0, num_groups, EPI_STEP):
-                                                g_cnt = min(EPI_STEP, num_groups - g0)
-                                                r_w0 = cute.make_rmem_tensor((g_cnt,), cutlass.Uint32)
-                                                r_w1 = cute.make_rmem_tensor((g_cnt,), cutlass.Uint32)
-                                                for k in cutlass.range_constexpr(g_cnt):
-                                                    col_k = n0 + cutlass.Int32((g0 + k) * 8) + col_lane_off
-                                                    c_off = cutlass.Int64(col_k) << cutlass.Int64(1)
-                                                    c_ok = col_k < N
-                                                    r_w0[k] = ld_global_u32_coherent(base_r0 + c_off) if (r0_ok and c_ok) else cutlass.Uint32(0)
-                                                    r_w1[k] = ld_global_u32_coherent(base_r1 + c_off) if (r1_ok and c_ok) else cutlass.Uint32(0)
-                                                for k in cutlass.range_constexpr(g_cnt):
-                                                    w0 = r_w0[k]
-                                                    w1 = r_w1[k]
-                                                    ga = g0 + k
-                                                    cur_facc[((0, 0, ga), 0, 0)] = add_rn_f32(cur_facc[((0, 0, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16(w0 & cutlass.Uint32(0xFFFF))))
-                                                    cur_facc[((1, 0, ga), 0, 0)] = add_rn_f32(cur_facc[((1, 0, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16((w0 >> cutlass.Uint32(16)) & cutlass.Uint32(0xFFFF))))
-                                                    cur_facc[((0, 1, ga), 0, 0)] = add_rn_f32(cur_facc[((0, 1, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16(w1 & cutlass.Uint32(0xFFFF))))
-                                                    cur_facc[((1, 1, ga), 0, 0)] = add_rn_f32(cur_facc[((1, 1, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16((w1 >> cutlass.Uint32(16)) & cutlass.Uint32(0xFFFF))))
-                                                if cutlass.const_expr(M_WAVES == 2):
-                                                    sync_warp()
-                                    else:
-                                        if cutlass.const_expr(M_WAVES == 2):
-                                            assert GELU_CHUNK_G == num_groups
-                                            if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
-                                                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                                            epi_bar.arrive_and_wait()
-                                            sD_f32_base = smem_ptr_to_u32(storage.sD.data_ptr())
-                                            thr_off_b = cutlass.Uint32(tidx * cutlass.Int32(16))
-                                            stride_b = cutlass.Uint32(NUM_MATH_THREADS * 16)
-                                            for mw_rt in cutlass.range(cutlass.Int32(2), unroll=1):
-                                                if mw_rt == cutlass.Int32(0):
-                                                    for ga in cutlass.range_constexpr(num_groups):
-                                                        sts_v4_f32(
-                                                            sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16),
-                                                            final_acc0[((0, 0, ga), 0, 0)],
-                                                            final_acc0[((1, 0, ga), 0, 0)],
-                                                            final_acc0[((0, 1, ga), 0, 0)],
-                                                            final_acc0[((1, 1, ga), 0, 0)],
-                                                        )
-                                                else:
-                                                    for ga in cutlass.range_constexpr(num_groups):
-                                                        sts_v4_f32(
-                                                            sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16),
-                                                            final_acc1[((0, 0, ga), 0, 0)],
-                                                            final_acc1[((1, 0, ga), 0, 0)],
-                                                            final_acc1[((0, 1, ga), 0, 0)],
-                                                            final_acc1[((1, 1, ga), 0, 0)],
-                                                        )
-                                                row0 = m0_tile + mw_rt * cutlass.Int32(BM_WAVE) + r0_local
+                                if cutlass.const_expr(ENABLE_RES):
+                                    if has_res != cutlass.Int32(0):
+                                        if res_al4 != cutlass.Int32(0):
+                                            row_stride8_b = cutlass.Int64(N) << cutlass.Int64(4)
+                                            for mw in cutlass.range_constexpr(M_WAVES):
+                                                cur_facc = final_acc0 if cutlass.const_expr(mw == 0) else final_acc1
+                                                row0 = m0_tile + cutlass.Int32(mw * BM_WAVE) + r0_local
                                                 row1 = row0 + cutlass.Int32(8)
                                                 r0_ok = row0 < M
                                                 r1_ok = row1 < M
-                                                for ga_rt in cutlass.range(cutlass.Int32(num_groups), unroll=1):
-                                                    addr_g = sD_f32_base + thr_off_b + cutlass.Uint32(ga_rt) * stride_b
-                                                    v0, v1, v2, v3 = lds_v4_f32(addr_g)
-                                                    col_k = n0 + (ga_rt << cutlass.Int32(3)) + col_lane_off
-                                                    c0_ok = col_k < N
-                                                    c1_ok = (col_k + cutlass.Int32(1)) < N
+                                                base_r0 = res_base + (cutlass.Int64(row0) * cutlass.Int64(N) << cutlass.Int64(1))
+                                                base_r1 = base_r0 + row_stride8_b
+                                                for g0 in cutlass.range_constexpr(0, num_groups, EPI_STEP):
+                                                    g_cnt = min(EPI_STEP, num_groups - g0)
+                                                    r_w0 = cute.make_rmem_tensor((g_cnt,), cutlass.Uint32)
+                                                    r_w1 = cute.make_rmem_tensor((g_cnt,), cutlass.Uint32)
+                                                    for k in cutlass.range_constexpr(g_cnt):
+                                                        col_k = n0 + cutlass.Int32((g0 + k) * 8) + col_lane_off
+                                                        c_off = cutlass.Int64(col_k) << cutlass.Int64(1)
+                                                        c_ok = col_k < N
+                                                        r_w0[k] = ld_global_u32_coherent(base_r0 + c_off) if (r0_ok and c_ok) else cutlass.Uint32(0)
+                                                        r_w1[k] = ld_global_u32_coherent(base_r1 + c_off) if (r1_ok and c_ok) else cutlass.Uint32(0)
+                                                    for k in cutlass.range_constexpr(g_cnt):
+                                                        w0 = r_w0[k]
+                                                        w1 = r_w1[k]
+                                                        ga = g0 + k
+                                                        cur_facc[((0, 0, ga), 0, 0)] = add_rn_f32(cur_facc[((0, 0, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16(w0 & cutlass.Uint32(0xFFFF))))
+                                                        cur_facc[((1, 0, ga), 0, 0)] = add_rn_f32(cur_facc[((1, 0, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16((w0 >> cutlass.Uint32(16)) & cutlass.Uint32(0xFFFF))))
+                                                        cur_facc[((0, 1, ga), 0, 0)] = add_rn_f32(cur_facc[((0, 1, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16(w1 & cutlass.Uint32(0xFFFF))))
+                                                        cur_facc[((1, 1, ga), 0, 0)] = add_rn_f32(cur_facc[((1, 1, ga), 0, 0)], bf16_u16_to_f32(cutlass.Uint16((w1 >> cutlass.Uint32(16)) & cutlass.Uint32(0xFFFF))))
+                                                    if cutlass.const_expr(M_WAVES == 2):
+                                                        sync_warp()
+                                        else:
+                                            if cutlass.const_expr(M_WAVES == 2):
+                                                assert GELU_CHUNK_G == num_groups
+                                                sd_scratch_used = cutlass.Int32(1)
+                                                if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
+                                                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                                epi_bar.arrive_and_wait()
+                                                sD_f32_base = smem_ptr_to_u32(storage.sD.data_ptr())
+                                                thr_off_b = cutlass.Uint32(tidx * cutlass.Int32(16))
+                                                stride_b = cutlass.Uint32(NUM_MATH_THREADS * 16)
+                                                for mw_rt in cutlass.range(cutlass.Int32(2), unroll=1):
+                                                    if mw_rt == cutlass.Int32(0):
+                                                        for ga in cutlass.range_constexpr(num_groups):
+                                                            sts_v4_f32(
+                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16),
+                                                                final_acc0[((0, 0, ga), 0, 0)],
+                                                                final_acc0[((1, 0, ga), 0, 0)],
+                                                                final_acc0[((0, 1, ga), 0, 0)],
+                                                                final_acc0[((1, 1, ga), 0, 0)],
+                                                            )
+                                                    else:
+                                                        for ga in cutlass.range_constexpr(num_groups):
+                                                            sts_v4_f32(
+                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16),
+                                                                final_acc1[((0, 0, ga), 0, 0)],
+                                                                final_acc1[((1, 0, ga), 0, 0)],
+                                                                final_acc1[((0, 1, ga), 0, 0)],
+                                                                final_acc1[((1, 1, ga), 0, 0)],
+                                                            )
+                                                    row0 = m0_tile + mw_rt * cutlass.Int32(BM_WAVE) + r0_local
+                                                    row1 = row0 + cutlass.Int32(8)
+                                                    r0_ok = row0 < M
+                                                    r1_ok = row1 < M
+                                                    for ga_rt in cutlass.range(cutlass.Int32(num_groups), unroll=1):
+                                                        addr_g = sD_f32_base + thr_off_b + cutlass.Uint32(ga_rt) * stride_b
+                                                        v0, v1, v2, v3 = lds_v4_f32(addr_g)
+                                                        col_k = n0 + (ga_rt << cutlass.Int32(3)) + col_lane_off
+                                                        c0_ok = col_k < N
+                                                        c1_ok = (col_k + cutlass.Int32(1)) < N
+                                                        off0 = cutlass.Int64(row0) * cutlass.Int64(N) + cutlass.Int64(col_k)
+                                                        off1 = cutlass.Int64(row1) * cutlass.Int64(N) + cutlass.Int64(col_k)
+                                                        r00_u16, r10_u16 = load_bf16_pair_coherent(
+                                                            res_base, off0, cutlass.Int32(0), r0_ok and c0_ok, r0_ok and c1_ok,
+                                                        )
+                                                        r01_u16, r11_u16 = load_bf16_pair_coherent(
+                                                            res_base, off1, cutlass.Int32(0), r1_ok and c0_ok, r1_ok and c1_ok,
+                                                        )
+                                                        sts_v4_f32(
+                                                            addr_g,
+                                                            add_rn_f32(v0, bf16_u16_to_f32(r00_u16)),
+                                                            add_rn_f32(v1, bf16_u16_to_f32(r10_u16)),
+                                                            add_rn_f32(v2, bf16_u16_to_f32(r01_u16)),
+                                                            add_rn_f32(v3, bf16_u16_to_f32(r11_u16)),
+                                                        )
+                                                    if mw_rt == cutlass.Int32(0):
+                                                        for ga in cutlass.range_constexpr(num_groups):
+                                                            v0, v1, v2, v3 = lds_v4_f32(
+                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16)
+                                                            )
+                                                            final_acc0[((0, 0, ga), 0, 0)] = v0
+                                                            final_acc0[((1, 0, ga), 0, 0)] = v1
+                                                            final_acc0[((0, 1, ga), 0, 0)] = v2
+                                                            final_acc0[((1, 1, ga), 0, 0)] = v3
+                                                    else:
+                                                        for ga in cutlass.range_constexpr(num_groups):
+                                                            v0, v1, v2, v3 = lds_v4_f32(
+                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16)
+                                                            )
+                                                            final_acc1[((0, 0, ga), 0, 0)] = v0
+                                                            final_acc1[((1, 0, ga), 0, 0)] = v1
+                                                            final_acc1[((0, 1, ga), 0, 0)] = v2
+                                                            final_acc1[((1, 1, ga), 0, 0)] = v3
+                                            else:
+                                                row0 = m0_tile + r0_local
+                                                row1 = row0 + cutlass.Int32(8)
+                                                for ga in cutlass.range_constexpr(num_groups):
+                                                    col_k = n0 + cutlass.Int32(ga * 8) + col_lane_off
                                                     off0 = cutlass.Int64(row0) * cutlass.Int64(N) + cutlass.Int64(col_k)
                                                     off1 = cutlass.Int64(row1) * cutlass.Int64(N) + cutlass.Int64(col_k)
                                                     r00_u16, r10_u16 = load_bf16_pair_coherent(
-                                                        res_base, off0, cutlass.Int32(0), r0_ok and c0_ok, r0_ok and c1_ok,
+                                                        res_base, off0, cutlass.Int32(0),
+                                                        (row0 < M) and (col_k < N),
+                                                        (row0 < M) and ((col_k + cutlass.Int32(1)) < N),
                                                     )
                                                     r01_u16, r11_u16 = load_bf16_pair_coherent(
-                                                        res_base, off1, cutlass.Int32(0), r1_ok and c0_ok, r1_ok and c1_ok,
+                                                        res_base, off1, cutlass.Int32(0),
+                                                        (row1 < M) and (col_k < N),
+                                                        (row1 < M) and ((col_k + cutlass.Int32(1)) < N),
                                                     )
-                                                    sts_v4_f32(
-                                                        addr_g,
-                                                        add_rn_f32(v0, bf16_u16_to_f32(r00_u16)),
-                                                        add_rn_f32(v1, bf16_u16_to_f32(r10_u16)),
-                                                        add_rn_f32(v2, bf16_u16_to_f32(r01_u16)),
-                                                        add_rn_f32(v3, bf16_u16_to_f32(r11_u16)),
-                                                    )
-                                                if mw_rt == cutlass.Int32(0):
-                                                    for ga in cutlass.range_constexpr(num_groups):
-                                                        v0, v1, v2, v3 = lds_v4_f32(
-                                                            sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16)
-                                                        )
-                                                        final_acc0[((0, 0, ga), 0, 0)] = v0
-                                                        final_acc0[((1, 0, ga), 0, 0)] = v1
-                                                        final_acc0[((0, 1, ga), 0, 0)] = v2
-                                                        final_acc0[((1, 1, ga), 0, 0)] = v3
-                                                else:
-                                                    for ga in cutlass.range_constexpr(num_groups):
-                                                        v0, v1, v2, v3 = lds_v4_f32(
-                                                            sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16)
-                                                        )
-                                                        final_acc1[((0, 0, ga), 0, 0)] = v0
-                                                        final_acc1[((1, 0, ga), 0, 0)] = v1
-                                                        final_acc1[((0, 1, ga), 0, 0)] = v2
-                                                        final_acc1[((1, 1, ga), 0, 0)] = v3
-                                        else:
-                                            row0 = m0_tile + r0_local
-                                            row1 = row0 + cutlass.Int32(8)
-                                            for ga in cutlass.range_constexpr(num_groups):
-                                                col_k = n0 + cutlass.Int32(ga * 8) + col_lane_off
-                                                off0 = cutlass.Int64(row0) * cutlass.Int64(N) + cutlass.Int64(col_k)
-                                                off1 = cutlass.Int64(row1) * cutlass.Int64(N) + cutlass.Int64(col_k)
-                                                r00_u16, r10_u16 = load_bf16_pair_coherent(
-                                                    res_base, off0, cutlass.Int32(0),
-                                                    (row0 < M) and (col_k < N),
-                                                    (row0 < M) and ((col_k + cutlass.Int32(1)) < N),
-                                                )
-                                                r01_u16, r11_u16 = load_bf16_pair_coherent(
-                                                    res_base, off1, cutlass.Int32(0),
-                                                    (row1 < M) and (col_k < N),
-                                                    (row1 < M) and ((col_k + cutlass.Int32(1)) < N),
-                                                )
-                                                final_acc0[((0, 0, ga), 0, 0)] = add_rn_f32(final_acc0[((0, 0, ga), 0, 0)], bf16_u16_to_f32(r00_u16))
-                                                final_acc0[((1, 0, ga), 0, 0)] = add_rn_f32(final_acc0[((1, 0, ga), 0, 0)], bf16_u16_to_f32(r10_u16))
-                                                final_acc0[((0, 1, ga), 0, 0)] = add_rn_f32(final_acc0[((0, 1, ga), 0, 0)], bf16_u16_to_f32(r01_u16))
-                                                final_acc0[((1, 1, ga), 0, 0)] = add_rn_f32(final_acc0[((1, 1, ga), 0, 0)], bf16_u16_to_f32(r11_u16))
+                                                    final_acc0[((0, 0, ga), 0, 0)] = add_rn_f32(final_acc0[((0, 0, ga), 0, 0)], bf16_u16_to_f32(r00_u16))
+                                                    final_acc0[((1, 0, ga), 0, 0)] = add_rn_f32(final_acc0[((1, 0, ga), 0, 0)], bf16_u16_to_f32(r10_u16))
+                                                    final_acc0[((0, 1, ga), 0, 0)] = add_rn_f32(final_acc0[((0, 1, ga), 0, 0)], bf16_u16_to_f32(r01_u16))
+                                                    final_acc0[((1, 1, ga), 0, 0)] = add_rn_f32(final_acc0[((1, 1, ga), 0, 0)], bf16_u16_to_f32(r11_u16))
 
                         if cutlass.const_expr(FULL_SD):
-                            if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
-                                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                            epi_bar.arrive_and_wait()
+                            if cutlass.const_expr(M_WAVES == 2):
+                                if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
+                                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                epi_bar.arrive_and_wait()
+                            elif cutlass.const_expr(ENABLE_EPILOGUE and not DIRECT_REG_GELU):
+                                if cid != cluster_id or sd_scratch_used != cutlass.Int32(0):
+                                    if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
+                                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                    epi_bar.arrive_and_wait()
+                            else:
+                                if cid != cluster_id:
+                                    if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
+                                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                    epi_bar.arrive_and_wait()
                             for mw in cutlass.range_constexpr(M_WAVES):
                                 cur_facc = final_acc0 if cutlass.const_expr(mw == 0) else final_acc1
                                 for sub in cutlass.range_constexpr(EPI_SUBTILES):
@@ -1333,13 +1417,9 @@ def make_dense_bsfp8_gemm_sm90(
 
                 if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
                     cute.arch.cp_async_bulk_wait_group(0, read=True)
-                epi_bar.arrive_and_wait()
 
-            if cutlass.const_expr(CLUSTER_SIZE > 1):
-                cute.arch.cluster_arrive_relaxed()
-                cute.arch.cluster_wait()
-
-    cls_tag = f"dense_bsfp8_gemm_{BM}x{BN}_c{CLUSTER_M}x{CLUSTER_N}_s{NUM_STAGES}{'_2s' if TWO_SETS else ''}{'' if ENABLE_EPILOGUE else '_noepi'}"
+    epi_suf = "_bgelu" if BIAS_GELU_ONLY else ("" if ENABLE_EPILOGUE else "_noepi")
+    cls_tag = f"dense_bsfp8_gemm_{BM}x{BN}_c{CLUSTER_M}x{CLUSTER_N}_s{NUM_STAGES}{'_2s' if TWO_SETS else ''}{epi_suf}"
     DenseBsFp8GemmSm90.__name__ = cls_tag
     DenseBsFp8GemmSm90.__qualname__ = cls_tag
     return DenseBsFp8GemmSm90()
@@ -2567,7 +2647,7 @@ def make_dense_bsfp8_swapab_sm90(
 import re as _re
 
 _RE_NORMAL = _re.compile(
-    r"^dense_bsfp8_gemm_(\d+)x(\d+)_c(\d+)x(\d+)_s(\d+)(_2s)?(_noepi)?_sm90$"
+    r"^dense_bsfp8_gemm_(\d+)x(\d+)_c(\d+)x(\d+)_s(\d+)(_2s)?(_noepi|_bgelu)?_sm90$"
 )
 _RE_SWAPAB_C1 = _re.compile(
     r"^dense_bsfp8_gemm_swapab_(\d+)x(\d+)_s(\d+)(_noepi)?_sm90$"
@@ -2590,7 +2670,8 @@ def __getattr__(name: str):
             CLUSTER_N=int(m.group(4)),
             NUM_STAGES=int(m.group(5)),
             TWO_SETS=(m.group(6) is not None),
-            ENABLE_EPILOGUE=(m.group(7) is None),
+            ENABLE_EPILOGUE=(m.group(7) != "_noepi"),
+            BIAS_GELU_ONLY=(m.group(7) == "_bgelu"),
         )
     m = _RE_SWAPAB_C1.match(name)
     if m:
