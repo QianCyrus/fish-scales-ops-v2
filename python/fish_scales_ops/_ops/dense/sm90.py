@@ -542,6 +542,16 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
             best_key = key
             best = (kname, bm, bn, cm, cn)
 
+    # On 2-WG non-uniform wide-N tiles (128x160 s5 / 128x192 s4), shallow 4-5 stage rings
+    # pay cross-CTA DSMEM empty-barrier skew on every K-block while swz_w=16 already gives
+    # 16x L2 weight reuse; unclustered c1x1 consistently outperforms c2x1/c1x2 up to M<=4096.
+    _, bm_b, bn_b, cm_b, cn_b = best
+    if bm_b == 128 and (cm_b * cn_b) > 1 and M <= 4096:
+        if bn_b == 160:
+            best = ("dense_bsfp8_gemm_128x160_c1x1_s5_sm90", 128, 160, 1, 1)
+        elif bn_b == 192:
+            best = ("dense_bsfp8_gemm_128x192_c1x1_s4_sm90", 128, 192, 1, 1)
+
     return best
 
 
