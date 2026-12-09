@@ -84,7 +84,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("prefill_tile_order", "pdl_enabled"),
-        reg_cap=192,
+        reg_cap=255,
         make_fake_args=_attn_prefill_args,
     ),
     KernelSpec(

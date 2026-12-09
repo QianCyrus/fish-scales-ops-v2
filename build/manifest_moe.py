@@ -593,6 +593,16 @@ MOE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_grouped_bf16_decode_args,
     ),
     KernelSpec(
+        name="moe_grouped_bf16_mid32x64s3_sm120",
+        module="kernels.sm120.moe_grouped",
+        fn="moe_grouped_bf16_mid32x64s3_sm120",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=_MOE_GROUPED_FIELDS,
+        reg_cap=168,
+        make_fake_args=_grouped_bf16_decode_args,
+    ),
+    KernelSpec(
         name="moe_grouped_swiglu_mid32_sm120",
         module="kernels.sm120.moe_grouped",
         fn="moe_grouped_swiglu_mid32_sm120",

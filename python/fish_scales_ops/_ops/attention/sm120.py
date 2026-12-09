@@ -27,14 +27,26 @@ def _attn_tuning_flags() -> tuple[int, int]:
     return tile_order, pdl
 
 
+_PREFILL_CTAS_PER_SM: dict[int, int] = {32: 3, 64: 4, 128: 2, 256: 1}
+
+
 class PrefillSM120(PrefillBase):
     """SM120 AOT contiguous MXFP8 attention prefill."""
 
-    __slots__ = ("_tile_order", "_pdl")
+    __slots__ = ("_tile_order", "_pdl", "_dev_idx", "_fns")
 
     def __init__(self, ctx: DeviceContext) -> None:
         super().__init__(ctx)
         self._tile_order, self._pdl = _attn_tuning_flags()
+        self._dev_idx = int(ctx.device_index)
+        self._fns: dict[int, Callable[..., Any]] = {}
+
+    def _get_fn(self, D: int) -> Callable[..., Any]:
+        fn = self._fns.get(D)
+        if fn is None:
+            fn = get_kernel(f"mxfp8_attn_fwd_d{D}_sm120", 12)
+            self._fns[D] = fn
+        return fn
 
     def _launch(
         self,
@@ -56,16 +68,49 @@ class PrefillSM120(PrefillBase):
         D: int,
         dev: torch.device,
     ) -> None:
-        fn = get_kernel(f"mxfp8_attn_fwd_d{D}_sm120", 12)
-        with device_guard(dev):
+        fn = self._get_fn(D)
+        grid_x = min(total_work, self.sm_count * _PREFILL_CTAS_PER_SM.get(D, 2))
+        dev_idx = self._dev_idx if self._dev_idx >= 0 else (
+            dev.index if dev.index is not None else torch.cuda.current_device()
+        )
+        q_v = q_c.view(-1).view(torch.uint32)
+        qs_v = qs_c.view(-1)
+        k_v = k_c.view(torch.uint8).view(-1)
+        ks_v = ks_c.view(-1)
+        v_v = v_c.view(torch.uint8).view(-1)
+        vs_v = vs_c.view(-1)
+        o_v = o.view(-1).view(torch.uint32)
+        if torch.cuda.current_device() != dev_idx:
+            with device_guard(dev):
+                fn(
+                    q_v,
+                    qs_v,
+                    k_v,
+                    ks_v,
+                    v_v,
+                    vs_v,
+                    o_v,
+                    B,
+                    H_q,
+                    H_kv,
+                    Sq,
+                    Sk,
+                    scale_log2,
+                    causal_i,
+                    total_work,
+                    grid_x,
+                    self._tile_order,
+                    self._pdl,
+                )
+        else:
             fn(
-                q_c.view(-1).view(torch.uint32),
-                qs_c.view(-1),
-                k_c.view(torch.uint8).view(-1),
-                ks_c.view(-1),
-                v_c.view(torch.uint8).view(-1),
-                vs_c.view(-1),
-                o.view(-1).view(torch.uint32),
+                q_v,
+                qs_v,
+                k_v,
+                ks_v,
+                v_v,
+                vs_v,
+                o_v,
                 B,
                 H_q,
                 H_kv,
@@ -74,7 +119,7 @@ class PrefillSM120(PrefillBase):
                 scale_log2,
                 causal_i,
                 total_work,
-                total_work,
+                grid_x,
                 self._tile_order,
                 self._pdl,
             )
