@@ -1,0 +1,265 @@
+{
+  "machine": "h200",
+  "gpu_uuid": "GPU-5196f71e-adba-60e9-42b8-2b24cac33e76",
+  "fso_030_path": "/home/aniya/fish-scales-ops/python",
+  "fso_v2_path": "/home/aniya/fish-scales-ops-v2/python",
+  "failed_count": 0,
+  "runs": [
+    {
+      "step": "dense_A",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 269.42,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/gemm_sm90_qwen3_4b.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_dense_A.log"
+    },
+    {
+      "step": "dense_A",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 196.12,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/gemm_sm90_qwen3_4b.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_dense_A.log"
+    },
+    {
+      "step": "dense_B",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 87.46,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/gemm_sm90_qwen3_30a3_dense.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_dense_B.log"
+    },
+    {
+      "step": "dense_B",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 70.16,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/gemm_sm90_qwen3_30a3_dense.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_dense_B.log"
+    },
+    {
+      "step": "dense_C",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 253.55,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/gemm_sm90_qwen3_35a3_dense.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_dense_C.log"
+    },
+    {
+      "step": "dense_C",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 199.65,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/gemm_sm90_qwen3_35a3_dense.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_dense_C.log"
+    },
+    {
+      "step": "mlp_fwd",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 127.26,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/gemm_sm90_qwen3_4b_mlp_fwd.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_mlp_fwd.log"
+    },
+    {
+      "step": "mlp_fwd",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 111.72,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/gemm_sm90_qwen3_4b_mlp_fwd.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_mlp_fwd.log"
+    },
+    {
+      "step": "issue12_roles",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 462.18,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/issue12_roles_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_issue12_roles.log"
+    },
+    {
+      "step": "issue12_roles",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 387.21,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/issue12_roles_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_issue12_roles.log"
+    },
+    {
+      "step": "moe_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 45.11,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_30a3_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_30a3.log"
+    },
+    {
+      "step": "moe_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 36.3,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_30a3_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_30a3.log"
+    },
+    {
+      "step": "moe_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 47.86,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_35a3_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_35a3.log"
+    },
+    {
+      "step": "moe_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 36.88,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_35a3_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_35a3.log"
+    },
+    {
+      "step": "moe_35a3_shared",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 121.25,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_35a3_shared_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_35a3_shared.log"
+    },
+    {
+      "step": "moe_35a3_shared",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 107.5,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_35a3_shared_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_35a3_shared.log"
+    },
+    {
+      "step": "moe_skew_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 45.64,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_30a3_skew_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_skew_30a3.log"
+    },
+    {
+      "step": "moe_skew_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 37.25,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_30a3_skew_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_skew_30a3.log"
+    },
+    {
+      "step": "moe_skew_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 48.43,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_35a3_skew_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_skew_35a3.log"
+    },
+    {
+      "step": "moe_skew_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 37.92,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_35a3_skew_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_skew_35a3.log"
+    },
+    {
+      "step": "moe_padded_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 27.47,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_30a3_padded_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_padded_30a3.log"
+    },
+    {
+      "step": "moe_padded_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 21.57,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_30a3_padded_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_padded_30a3.log"
+    },
+    {
+      "step": "moe_padded_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 30.25,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_35a3_padded_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_padded_35a3.log"
+    },
+    {
+      "step": "moe_padded_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 22.4,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_35a3_padded_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_padded_35a3.log"
+    },
+    {
+      "step": "moe_ep2_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 44.59,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_30a3_ep2_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_ep2_30a3.log"
+    },
+    {
+      "step": "moe_ep2_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 35.9,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_30a3_ep2_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_ep2_30a3.log"
+    },
+    {
+      "step": "moe_ep2_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 47.01,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/perf_moe_qwen3_35a3_ep2_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_moe_ep2_35a3.log"
+    },
+    {
+      "step": "moe_ep2_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 36.83,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/perf_moe_qwen3_35a3_ep2_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_moe_ep2_35a3.log"
+    },
+    {
+      "step": "quant",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 69.99,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/quant_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_quant.log"
+    },
+    {
+      "step": "quant",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 70.91,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/quant_h200.jsonl",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_quant.log"
+    },
+    {
+      "step": "cupti_breakdown",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 131.82,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/030/cupti_breakdown_h200.json",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/030_cupti_breakdown.log"
+    },
+    {
+      "step": "cupti_breakdown",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 86.72,
+      "out": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/v2/cupti_breakdown_h200.json",
+      "log": "/home/aniya/.gemini/antigravity-cli/brain/a7c97039-e722-40c6-a796-148b8995dd44/scratch/v1_ab_results/h200/logs/v2_cupti_breakdown.log"
+    }
+  ]
+}

@@ -1,0 +1,2631 @@
+{
+  "meta": {
+    "machine": "5090",
+    "llm_tp": 1,
+    "pdl_modes": [
+      "pdl_on",
+      "pdl_off"
+    ],
+    "timestamp_utc": "2026-12-09T12:53:12+00:00",
+    "methodology_note": "DD-931 CUPTI torch.profiler accounting: pdl_on captures production wall-clock graph_us with PDL enabled (where per-kernel CUPTI durations include griddepcontrol.wait time and overlapping kernels can make cupti_sum_us > graph_us); pdl_off (FSO_DISABLE_PDL=1) isolates pure per-kernel compute time without PDL wait time.",
+    "device": "NVIDIA GeForce RTX 5090",
+    "sm": 120,
+    "l2_bytes": 100663296,
+    "vram_bytes": 33670758400,
+    "torch": "2.13.0+cu130",
+    "fso_version": "0.3.0",
+    "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops"
+  },
+  "audio_tower_32l": [
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1916.97,
+      "graph_ms": 1.917,
+      "graph_rounds_us": [
+        1914.267,
+        1916.97,
+        1917.608
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 1882.454,
+      "cupti_union_us": 1882.454,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 1414.995,
+        "Quant": 0.0,
+        "Epilogue_Torch": 467.459,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 75.17,
+        "Quant": 0.0,
+        "Epilogue_Torch": 24.83,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 130.0,
+          "total_us_per_pass": 543.657,
+          "avg_us": 4.182
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 375.594,
+          "avg_us": 1.936
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 337.991,
+          "avg_us": 10.242
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 273.449,
+          "avg_us": 1.402
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 259.899,
+          "avg_us": 8.122
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 51.743,
+          "avg_us": 0.808
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 40.122,
+          "avg_us": 1.216
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1866.139,
+      "graph_ms": 1.8661,
+      "graph_rounds_us": [
+        1861.862,
+        1866.659,
+        1866.139
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 1854.756,
+      "cupti_union_us": 1854.756,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 1388.727,
+        "Quant": 0.0,
+        "Epilogue_Torch": 466.03,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 74.87,
+        "Quant": 0.0,
+        "Epilogue_Torch": 25.13,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 130.0,
+          "total_us_per_pass": 542.381,
+          "avg_us": 4.172
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 374.747,
+          "avg_us": 1.932
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 337.473,
+          "avg_us": 10.226
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 259.316,
+          "avg_us": 8.104
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 249.557,
+          "avg_us": 1.28
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 51.621,
+          "avg_us": 0.807
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 39.661,
+          "avg_us": 1.202
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1575.243,
+      "graph_ms": 1.5752,
+      "graph_rounds_us": [
+        1572.896,
+        1576.491,
+        1575.243
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 1551.669,
+      "cupti_union_us": 1551.625,
+      "pdl_overlap_us": 0.045,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1551.669,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 130.0,
+          "total_us_per_pass": 611.722,
+          "avg_us": 4.706
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 348.569,
+          "avg_us": 10.893
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 302.337,
+          "avg_us": 9.448
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 274.98,
+          "avg_us": 1.41
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 14.061,
+          "avg_us": 14.061
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1524.27,
+      "graph_ms": 1.5243,
+      "graph_rounds_us": [
+        1522.392,
+        1524.344,
+        1524.27
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 1524.806,
+      "cupti_union_us": 1524.806,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1524.806,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 130.0,
+          "total_us_per_pass": 610.603,
+          "avg_us": 4.697
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 347.937,
+          "avg_us": 10.873
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 301.716,
+          "avg_us": 9.429
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 250.49,
+          "avg_us": 1.285
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 14.061,
+          "avg_us": 14.061
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1362.774,
+      "graph_ms": 1.3628,
+      "graph_rounds_us": [
+        1361.227,
+        1362.774,
+        1363.76
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 1908.192,
+      "cupti_union_us": 1375.412,
+      "pdl_overlap_us": 532.781,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1908.192,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 293.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 129.0,
+          "total_us_per_pass": 842.658,
+          "avg_us": 6.532
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 601.232,
+          "avg_us": 18.788
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false,",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 309.077,
+          "avg_us": 9.659
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 136.083,
+          "avg_us": 1.389
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 14.157,
+          "avg_us": 14.157
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 4.986,
+          "avg_us": 4.986
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1400.312,
+      "graph_ms": 1.4003,
+      "graph_rounds_us": [
+        1398.947,
+        1400.312,
+        1400.856
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 1400.992,
+      "cupti_union_us": 1400.992,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1400.992,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 293.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 129.0,
+          "total_us_per_pass": 604.66,
+          "avg_us": 4.687
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, fa",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 349.029,
+          "avg_us": 10.907
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false,",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 301.477,
+          "avg_us": 9.421
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 126.907,
+          "avg_us": 1.295
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 14.138,
+          "avg_us": 14.138
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 64, 6, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 4.781,
+          "avg_us": 4.781
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 3527.504,
+      "graph_ms": 3.5275,
+      "graph_rounds_us": [
+        3522.237,
+        3527.504,
+        3534.822
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3512.127,
+      "cupti_union_us": 3512.127,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 2809.134,
+        "Quant": 0.0,
+        "Epilogue_Torch": 702.993,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 79.98,
+        "Quant": 0.0,
+        "Epilogue_Torch": 20.02,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 1963.373,
+          "avg_us": 12.12
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 526.526,
+          "avg_us": 2.714
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 483.451,
+          "avg_us": 15.108
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 352.915,
+          "avg_us": 1.81
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 89.447,
+          "avg_us": 2.711
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 87.02,
+          "avg_us": 1.36
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 9.395,
+          "avg_us": 9.395
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 3470.043,
+      "graph_ms": 3.47,
+      "graph_rounds_us": [
+        3465.107,
+        3470.043,
+        3478.683
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3480.304,
+      "cupti_union_us": 3480.304,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 2778.225,
+        "Quant": 0.0,
+        "Epilogue_Torch": 702.079,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 79.83,
+        "Quant": 0.0,
+        "Epilogue_Torch": 20.17,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 1958.783,
+          "avg_us": 12.091
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 526.053,
+          "avg_us": 2.712
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 482.292,
+          "avg_us": 15.072
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 327.793,
+          "avg_us": 1.681
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 89.364,
+          "avg_us": 2.708
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 86.662,
+          "avg_us": 1.354
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 9.357,
+          "avg_us": 9.357
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 3129.875,
+      "graph_ms": 3.1299,
+      "graph_rounds_us": [
+        3122.074,
+        3129.875,
+        3139.973
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3118.809,
+      "cupti_union_us": 3118.745,
+      "pdl_overlap_us": 0.064,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 3118.809,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 161.0,
+          "total_us_per_pass": 2089.529,
+          "avg_us": 12.978
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 635.558,
+          "avg_us": 19.861
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 347.347,
+          "avg_us": 1.781
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 34.24,
+          "avg_us": 34.24
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 12.134,
+          "avg_us": 12.134
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 3074.602,
+      "graph_ms": 3.0746,
+      "graph_rounds_us": [
+        3067.16,
+        3074.602,
+        3085.987
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3084.983,
+      "cupti_union_us": 3084.983,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 3084.983,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 161.0,
+          "total_us_per_pass": 2081.538,
+          "avg_us": 12.929
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 634.783,
+          "avg_us": 19.837
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 322.531,
+          "avg_us": 1.654
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 34.298,
+          "avg_us": 34.298
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 11.834,
+          "avg_us": 11.834
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 2936.021,
+      "graph_ms": 2.936,
+      "graph_rounds_us": [
+        2929.63,
+        2936.021,
+        2952.877
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3678.98,
+      "cupti_union_us": 2973.383,
+      "pdl_overlap_us": 705.597,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 3678.98,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 293.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 160.0,
+          "total_us_per_pass": 2807.643,
+          "avg_us": 17.548
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 652.597,
+          "avg_us": 20.394
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 156.839,
+          "avg_us": 1.6
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 34.189,
+          "avg_us": 34.189
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 17.517,
+          "avg_us": 17.517
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false,",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 10.195,
+          "avg_us": 10.195
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 2908.374,
+      "graph_ms": 2.9084,
+      "graph_rounds_us": [
+        2900.102,
+        2908.374,
+        2925.501
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 2920.684,
+      "cupti_union_us": 2920.684,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 2920.684,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 293.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 160.0,
+          "total_us_per_pass": 2075.168,
+          "avg_us": 12.97
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 644.072,
+          "avg_us": 20.127
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 145.162,
+          "avg_us": 1.481
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 34.33,
+          "avg_us": 34.33
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 11.827,
+          "avg_us": 11.827
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<32, 128, 4, 1, 16, false,",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 10.125,
+          "avg_us": 10.125
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 4701.05,
+      "graph_ms": 4.701,
+      "graph_rounds_us": [
+        4596.386,
+        4701.05,
+        4792.457
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 4654.058,
+      "cupti_union_us": 4654.058,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 3544.942,
+        "Quant": 0.0,
+        "Epilogue_Torch": 1109.116,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 76.17,
+        "Quant": 0.0,
+        "Epilogue_Torch": 23.83,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 2219.471,
+          "avg_us": 13.7
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 872.886,
+          "avg_us": 27.278
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 840.213,
+          "avg_us": 4.331
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 439.266,
+          "avg_us": 2.253
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 152.999,
+          "avg_us": 4.636
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 115.905,
+          "avg_us": 1.811
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 13.319,
+          "avg_us": 13.319
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 4666.018,
+      "graph_ms": 4.666,
+      "graph_rounds_us": [
+        4551.245,
+        4666.018,
+        4761.389
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 4637.826,
+      "cupti_union_us": 4637.826,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 3525.491,
+        "Quant": 0.0,
+        "Epilogue_Torch": 1112.335,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 76.02,
+        "Quant": 0.0,
+        "Epilogue_Torch": 23.98,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 2220.666,
+          "avg_us": 13.708
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 874.567,
+          "avg_us": 27.33
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 842.759,
+          "avg_us": 4.344
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 416.998,
+          "avg_us": 2.138
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 153.575,
+          "avg_us": 4.654
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 116.001,
+          "avg_us": 1.813
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 13.261,
+          "avg_us": 13.261
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 4214.509,
+      "graph_ms": 4.2145,
+      "graph_rounds_us": [
+        4140.68,
+        4214.509,
+        4316.676
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 4159.062,
+      "cupti_union_us": 4158.979,
+      "pdl_overlap_us": 0.083,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 4159.062,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 129.0,
+          "total_us_per_pass": 2058.86,
+          "avg_us": 15.96
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 1199.386,
+          "avg_us": 37.481
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 452.322,
+          "avg_us": 2.32
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 383.782,
+          "avg_us": 11.993
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 41.952,
+          "avg_us": 41.952
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 22.759,
+          "avg_us": 22.759
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 4160.994,
+      "graph_ms": 4.161,
+      "graph_rounds_us": [
+        4094.453,
+        4160.994,
+        4280.491
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 4145.123,
+      "cupti_union_us": 4145.123,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 4145.123,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 390.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 129.0,
+          "total_us_per_pass": 2060.66,
+          "avg_us": 15.974
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 1204.19,
+          "avg_us": 37.631
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 430.48,
+          "avg_us": 2.208
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 384.738,
+          "avg_us": 12.023
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 42.208,
+          "avg_us": 42.208
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 22.848,
+          "avg_us": 22.848
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 3954.767,
+      "graph_ms": 3.9548,
+      "graph_rounds_us": [
+        3903.228,
+        3954.767,
+        4069.295
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 4639.696,
+      "cupti_union_us": 3964.64,
+      "pdl_overlap_us": 675.055,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 4639.696,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 293.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 128.0,
+          "total_us_per_pass": 2735.366,
+          "avg_us": 21.37
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 1239.043,
+          "avg_us": 38.72
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 389.017,
+          "avg_us": 12.157
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 191.897,
+          "avg_us": 1.958
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 42.579,
+          "avg_us": 42.579
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 28.339,
+          "avg_us": 28.339
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false,",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 13.453,
+          "avg_us": 13.453
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 3926.664,
+      "graph_ms": 3.9267,
+      "graph_rounds_us": [
+        3860.006,
+        3926.664,
+        4049.997
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3928.335,
+      "cupti_union_us": 3928.335,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 3928.335,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 100.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 293.0,
+        "Quant": 0.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 128.0,
+          "total_us_per_pass": 2067.341,
+          "avg_us": 16.151
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 1213.774,
+          "avg_us": 37.93
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, false, f",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 387.892,
+          "avg_us": 12.122
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "GEMM",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 180.359,
+          "avg_us": 1.84
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 42.714,
+          "avg_us": 42.714
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseEpiBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, ",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 22.899,
+          "avg_us": 22.899
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120DenseQuantBuilder<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 3, 1, 16, false,",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 13.357,
+          "avg_us": 13.357
+        }
+      ]
+    }
+  ],
+  "qwen35_35a3_40l": [
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M1",
+      "M": 1,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 8,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 2277.733,
+      "graph_ms": 2.2777,
+      "per_layer_us": 56.943,
+      "graph_rounds_us": [
+        2276.557,
+        2279.688,
+        2277.733
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3861.048,
+      "cupti_union_us": 2286.38,
+      "pdl_overlap_us": 1574.668,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 2134.943,
+        "MoE_GEMM": 1343.0,
+        "MoE_Routing_Combine": 383.105,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 55.29,
+        "MoE_GEMM": 34.78,
+        "MoE_Routing_Combine": 9.92,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 320.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::sm120_smallm_kernel<1, 1, 1, 8, false, false>(tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::SmallmParams)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 965.942,
+          "avg_us": 24.149
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 746.825,
+          "avg_us": 18.671
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 128, 4, 1, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 713.688,
+          "avg_us": 17.842
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 554.229,
+          "avg_us": 13.856
+        },
+        {
+          "name": "blockscale_gemm::(anonymous namespace)::moe_routing_compact_small_kernel(blockscale_gemm::(anonymous namespace)::CompactRoutingSmallArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 232.513,
+          "avg_us": 5.813
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 150.592,
+          "avg_us": 3.765
+        },
+        {
+          "name": "void tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::sm120_smallm_kernel<0, 1, 1, 8, false, false>(tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::SmallmParams)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 127.575,
+          "avg_us": 3.189
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 109.256,
+          "avg_us": 1.366
+        },
+        {
+          "name": "void tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::sm120_smallm_kernel<0, 1, 2, 8, false, false>(tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::SmallmParams)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 99.105,
+          "avg_us": 2.478
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_gather_kernel<true, 8, false>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bool)",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 75.083,
+          "avg_us": 1.877
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 55.808,
+          "avg_us": 1.395
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 30.432,
+          "avg_us": 0.761
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M1",
+      "M": 1,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 8,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 2410.803,
+      "graph_ms": 2.4108,
+      "per_layer_us": 60.27,
+      "graph_rounds_us": [
+        2410.158,
+        2410.803,
+        2411.259
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 2417.804,
+      "cupti_union_us": 2417.804,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 1402.921,
+        "MoE_GEMM": 904.228,
+        "MoE_Routing_Combine": 110.655,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 58.02,
+        "MoE_GEMM": 37.4,
+        "MoE_Routing_Combine": 4.58,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 320.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 128, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 673.57,
+          "avg_us": 16.839
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 524.758,
+          "avg_us": 13.119
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 128, 4, 1, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 324.502,
+          "avg_us": 8.113
+        },
+        {
+          "name": "void tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::sm120_smallm_kernel<1, 1, 1, 8, false, false>(tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::SmallmParams)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 323.863,
+          "avg_us": 8.097
+        },
+        {
+          "name": "void tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::sm120_smallm_kernel<0, 1, 1, 8, false, false>(tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::SmallmParams)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 128.492,
+          "avg_us": 3.212
+        },
+        {
+          "name": "void tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::sm120_smallm_kernel<0, 1, 2, 8, false, false>(tensorrt_llm::kernels::blockscale_gemm::sm120_smallm::SmallmParams)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 99.715,
+          "avg_us": 2.493
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 97.589,
+          "avg_us": 1.22
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 58.753,
+          "avg_us": 1.469
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_gather_kernel<true, 8, false>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bool)",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 54.968,
+          "avg_us": 1.374
+        },
+        {
+          "name": "blockscale_gemm::(anonymous namespace)::moe_routing_compact_small_kernel(blockscale_gemm::(anonymous namespace)::CompactRoutingSmallArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 51.903,
+          "avg_us": 1.298
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 49.292,
+          "avg_us": 1.232
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 30.401,
+          "avg_us": 0.76
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M256",
+      "M": 256,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 23306.071,
+      "graph_ms": 23.3061,
+      "per_layer_us": 582.652,
+      "graph_rounds_us": [
+        23303.691,
+        23306.071,
+        23306.651
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 32564.717,
+      "cupti_union_us": 23299.815,
+      "pdl_overlap_us": 9264.902,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 2354.684,
+        "MoE_GEMM": 22818.992,
+        "MoE_Routing_Combine": 7391.041,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 7.23,
+        "MoE_GEMM": 70.07,
+        "MoE_Routing_Combine": 22.7,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 360.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 13914.678,
+          "avg_us": 347.867
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 8733.638,
+          "avg_us": 218.341
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 6807.147,
+          "avg_us": 170.179
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 969.154,
+          "avg_us": 8.076
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<96, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 842.445,
+          "avg_us": 28.082
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_routing_compact_cta_kernel<2, false, false>(blockscale_gemm::(anonymous namespace)::CompactRoutingArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 583.894,
+          "avg_us": 14.597
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 256.553,
+          "avg_us": 2.138
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 179.755,
+          "avg_us": 17.976
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_scatter_kernel<true, 8, false, 8>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bo",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 170.676,
+          "avg_us": 4.267
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 60.972,
+          "avg_us": 1.524
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 45.805,
+          "avg_us": 1.145
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M256",
+      "M": 256,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 23348.256,
+      "graph_ms": 23.3483,
+      "per_layer_us": 583.706,
+      "graph_rounds_us": [
+        23348.712,
+        23348.256,
+        23344.586
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 23365.007,
+      "cupti_union_us": 23357.071,
+      "pdl_overlap_us": 7.936,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 2324.566,
+        "MoE_GEMM": 20758.829,
+        "MoE_Routing_Combine": 281.612,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 9.95,
+        "MoE_GEMM": 88.85,
+        "MoE_Routing_Combine": 1.21,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 360.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 13742.005,
+          "avg_us": 343.55
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 6900.366,
+          "avg_us": 172.509
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 963.744,
+          "avg_us": 8.031
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<96, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 842.647,
+          "avg_us": 28.088
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 237.597,
+          "avg_us": 1.98
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 195.126,
+          "avg_us": 4.878
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 180.373,
+          "avg_us": 18.037
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_scatter_kernel<true, 8, false, 8>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bo",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 116.459,
+          "avg_us": 2.911
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_routing_compact_cta_kernel<2, false, false>(blockscale_gemm::(anonymous namespace)::CompactRoutingArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 86.486,
+          "avg_us": 2.162
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 54.423,
+          "avg_us": 1.361
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 45.782,
+          "avg_us": 1.145
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M4096",
+      "M": 4096,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 57283.307,
+      "graph_ms": 57.2833,
+      "per_layer_us": 1432.083,
+      "graph_rounds_us": [
+        56432.41,
+        57283.307,
+        57299.042
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 66573.173,
+      "cupti_union_us": 54183.876,
+      "pdl_overlap_us": 12389.296,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 21223.442,
+        "MoE_GEMM": 30925.954,
+        "MoE_Routing_Combine": 14423.776,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 31.88,
+        "MoE_GEMM": 46.45,
+        "MoE_Routing_Combine": 21.67,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 360.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 18276.615,
+          "avg_us": 456.915
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 17592.297,
+          "avg_us": 146.602
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 12761.309,
+          "avg_us": 319.033
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 10381.736,
+          "avg_us": 259.543
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_scatter_kernel<true, 8, false, 8>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bo",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 2267.604,
+          "avg_us": 56.69
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 1793.558,
+          "avg_us": 14.946
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_routing_compact_cta_kernel<4, true, false>(blockscale_gemm::(anonymous namespace)::CompactRoutingArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1662.467,
+          "avg_us": 41.562
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1345.905,
+          "avg_us": 33.648
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 367.953,
+          "avg_us": 9.199
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 123.728,
+          "avg_us": 3.093
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M4096",
+      "M": 4096,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 57389.429,
+      "graph_ms": 57.3894,
+      "per_layer_us": 1434.736,
+      "graph_rounds_us": [
+        56511.713,
+        57389.429,
+        57431.299
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 54462.432,
+      "cupti_union_us": 54399.658,
+      "pdl_overlap_us": 62.774,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 21338.471,
+        "MoE_GEMM": 29919.631,
+        "MoE_Routing_Combine": 3204.33,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 39.18,
+        "MoE_GEMM": 54.94,
+        "MoE_Routing_Combine": 5.88,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 360.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 17964.313,
+          "avg_us": 449.108
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<160, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 17716.146,
+          "avg_us": 147.635
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 128, 2, 1, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 9896.339,
+          "avg_us": 247.408
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 3025.561,
+          "avg_us": 75.639
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_scatter_kernel<true, 8, false, 8>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bo",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 2058.979,
+          "avg_us": 51.474
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 1778.773,
+          "avg_us": 14.823
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1359.554,
+          "avg_us": 33.989
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 365.967,
+          "avg_us": 9.149
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_routing_compact_cta_kernel<4, true, false>(blockscale_gemm::(anonymous namespace)::CompactRoutingArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 178.769,
+          "avg_us": 4.469
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 118.032,
+          "avg_us": 2.951
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "padded_256_1",
+      "M": 256,
+      "routing": "padded",
+      "live": 1,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 8,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 3328.909,
+      "graph_ms": 3.3289,
+      "per_layer_us": 83.223,
+      "graph_rounds_us": [
+        3319.96,
+        3328.909,
+        3330.829
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 4602.618,
+      "cupti_union_us": 3333.435,
+      "pdl_overlap_us": 1269.183,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 2322.266,
+        "MoE_GEMM": 1528.247,
+        "MoE_Routing_Combine": 752.105,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 50.46,
+        "MoE_GEMM": 33.2,
+        "MoE_Routing_Combine": 16.34,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 360.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 973.751,
+          "avg_us": 8.115
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<96, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 845.303,
+          "avg_us": 28.177
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 761.824,
+          "avg_us": 19.046
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 627.146,
+          "avg_us": 15.679
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_routing_compact_cta_kernel<2, false, false>(blockscale_gemm::(anonymous namespace)::CompactRoutingArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 581.27,
+          "avg_us": 14.532
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 214.603,
+          "avg_us": 1.788
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 181.994,
+          "avg_us": 18.199
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 170.835,
+          "avg_us": 4.271
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_scatter_kernel<true, 8, false, 8>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bo",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 139.277,
+          "avg_us": 3.482
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 60.608,
+          "avg_us": 1.515
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 46.006,
+          "avg_us": 1.15
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "padded_256_1",
+      "M": 256,
+      "routing": "padded",
+      "live": 1,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 8,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 3450.022,
+      "graph_ms": 3.45,
+      "per_layer_us": 86.251,
+      "graph_rounds_us": [
+        3440.902,
+        3450.022,
+        3452.542
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.3.0",
+      "fso_file": "/home/aniya/fso-030-kit/python/fish_scales_ops",
+      "cupti_sum_us": 3447.248,
+      "cupti_union_us": 3447.248,
+      "pdl_overlap_us": 0.0,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 2295.195,
+        "MoE_GEMM": 985.527,
+        "MoE_Routing_Combine": 166.526,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 66.58,
+        "MoE_GEMM": 28.59,
+        "MoE_Routing_Combine": 4.83,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 360.0,
+        "MoE_GEMM": 120.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<64, 64, 4, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cut",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 969.315,
+          "avg_us": 8.078
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<96, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, cu",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 843.33,
+          "avg_us": 28.111
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 555.788,
+          "avg_us": 13.895
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<16, 64, 4, 2, 16, true, true, cute::Layout<cute::tuple<cute::C<8>, cute:",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 340.449,
+          "avg_us": 8.511
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 198.816,
+          "avg_us": 1.657
+        },
+        {
+          "name": "void cutlass::device_kernel<sm120_blockscaled_gemm::SM120BlockScaledKernel<sm120_blockscaled_gemm::SM120MxFP8BlockScaledBuilder<128, 128, 2, 1, 16, false, false, cute::Layout<cute::tuple<cute::C<8>, c",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 182.977,
+          "avg_us": 18.298
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::fp8bs_quantize_1x32_packed_grouped_scatter_kernel<true, 8, false, 8>(__nv_fp8_e4m3*, int*, __nv_bfloat16 const*, int const*, int, int, int, int, bo",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 89.29,
+          "avg_us": 2.232
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_routing_compact_cta_kernel<2, false, false>(blockscale_gemm::(anonymous namespace)::CompactRoutingArgs, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 85.62,
+          "avg_us": 2.14
+        },
+        {
+          "name": "void blockscale_gemm::(anonymous namespace)::moe_combine_kernel<false, false>(__nv_bfloat16 const*, int const*, float const*, __nv_bfloat16*, __nv_bfloat16 const*, float const*, int, int, int, bool)",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 80.906,
+          "avg_us": 2.023
+        },
+        {
+          "name": "void blockscale_gemm::detail::(anonymous namespace)::silu_chunk_mul_quantize_1x32_packed_kernel<true, 8, (blockscale_gemm::detail::(anonymous namespace)::MxSfLayout)0>(__nv_fp8_e4m3*, int*, __nv_bfloa",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 54.677,
+          "avg_us": 1.367
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 46.08,
+          "avg_us": 1.152
+        }
+      ]
+    }
+  ]
+}

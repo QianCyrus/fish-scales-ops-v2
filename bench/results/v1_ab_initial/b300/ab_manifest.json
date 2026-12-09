@@ -1,0 +1,265 @@
+{
+  "machine": "b300",
+  "gpu_uuid": "GPU-6a103091-fad7-784d-8531-6166a4e300c8",
+  "fso_030_path": "/home/aniya/fish-scales-ops/python",
+  "fso_v2_path": "/home/aniya/fish-scales-ops-v2/python",
+  "failed_count": 0,
+  "runs": [
+    {
+      "step": "dense_A",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 326.84,
+      "out": "/tmp/fso_v1_ab_results/b300/030/gemm_sm100_qwen3_4b.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_dense_A.log"
+    },
+    {
+      "step": "dense_A",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 266.32,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/gemm_sm100_qwen3_4b.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_dense_A.log"
+    },
+    {
+      "step": "dense_B",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 121.53,
+      "out": "/tmp/fso_v1_ab_results/b300/030/gemm_sm100_qwen3_30a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_dense_B.log"
+    },
+    {
+      "step": "dense_B",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 94.09,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/gemm_sm100_qwen3_30a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_dense_B.log"
+    },
+    {
+      "step": "dense_C",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 365.92,
+      "out": "/tmp/fso_v1_ab_results/b300/030/gemm_sm100_qwen3_35a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_dense_C.log"
+    },
+    {
+      "step": "dense_C",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 287.23,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/gemm_sm100_qwen3_35a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_dense_C.log"
+    },
+    {
+      "step": "mlp_fwd",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 149.2,
+      "out": "/tmp/fso_v1_ab_results/b300/030/gemm_sm100_qwen3_4b_mlp_fwd.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_mlp_fwd.log"
+    },
+    {
+      "step": "mlp_fwd",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 136.55,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/gemm_sm100_qwen3_4b_mlp_fwd.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_mlp_fwd.log"
+    },
+    {
+      "step": "issue12_roles",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 676.9,
+      "out": "/tmp/fso_v1_ab_results/b300/030/issue12_roles_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_issue12_roles.log"
+    },
+    {
+      "step": "issue12_roles",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 554.18,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/issue12_roles_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_issue12_roles.log"
+    },
+    {
+      "step": "moe_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 166.27,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_30a3_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_30a3.log"
+    },
+    {
+      "step": "moe_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 160.25,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_30a3_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_30a3.log"
+    },
+    {
+      "step": "moe_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 161.67,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_35a3_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_35a3.log"
+    },
+    {
+      "step": "moe_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 163.87,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_35a3_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_35a3.log"
+    },
+    {
+      "step": "moe_35a3_shared",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 87.8,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_35a3_shared_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_35a3_shared.log"
+    },
+    {
+      "step": "moe_35a3_shared",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 71.37,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_35a3_shared_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_35a3_shared.log"
+    },
+    {
+      "step": "moe_skew_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 70.44,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_30a3_skew_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_skew_30a3.log"
+    },
+    {
+      "step": "moe_skew_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 69.99,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_30a3_skew_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_skew_30a3.log"
+    },
+    {
+      "step": "moe_skew_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 69.97,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_35a3_skew_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_skew_35a3.log"
+    },
+    {
+      "step": "moe_skew_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 72.11,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_35a3_skew_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_skew_35a3.log"
+    },
+    {
+      "step": "moe_padded_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 41.08,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_30a3_padded_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_padded_30a3.log"
+    },
+    {
+      "step": "moe_padded_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 41.49,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_30a3_padded_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_padded_30a3.log"
+    },
+    {
+      "step": "moe_padded_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 41.54,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_35a3_padded_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_padded_35a3.log"
+    },
+    {
+      "step": "moe_padded_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 41.55,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_35a3_padded_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_padded_35a3.log"
+    },
+    {
+      "step": "moe_ep2_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 69.8,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_30a3_ep2_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_ep2_30a3.log"
+    },
+    {
+      "step": "moe_ep2_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 69.64,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_30a3_ep2_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_ep2_30a3.log"
+    },
+    {
+      "step": "moe_ep2_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 69.35,
+      "out": "/tmp/fso_v1_ab_results/b300/030/perf_moe_qwen3_35a3_ep2_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_moe_ep2_35a3.log"
+    },
+    {
+      "step": "moe_ep2_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 71.02,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/perf_moe_qwen3_35a3_ep2_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_moe_ep2_35a3.log"
+    },
+    {
+      "step": "quant",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 155.7,
+      "out": "/tmp/fso_v1_ab_results/b300/030/quant_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_quant.log"
+    },
+    {
+      "step": "quant",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 157.02,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/quant_b300.jsonl",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_quant.log"
+    },
+    {
+      "step": "cupti_breakdown",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 147.12,
+      "out": "/tmp/fso_v1_ab_results/b300/030/cupti_breakdown_b300.json",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/030_cupti_breakdown.log"
+    },
+    {
+      "step": "cupti_breakdown",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 107.42,
+      "out": "/tmp/fso_v1_ab_results/b300/v2/cupti_breakdown_b300.json",
+      "log": "/tmp/fso_v1_ab_results/b300/logs/v2_cupti_breakdown.log"
+    }
+  ]
+}
