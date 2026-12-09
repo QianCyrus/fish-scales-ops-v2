@@ -307,7 +307,7 @@ def make_dense_bsfp8_gemm_sm90(
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdimx, _, _ = cute.arch.grid_dim()
-            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(cute.arch.warp_idx(), "min"))
             lane_idx = tidx & cutlass.Int32(31)
 
             @cute.struct
@@ -377,7 +377,7 @@ def make_dense_bsfp8_gemm_sm90(
             num_launch_clusters = gdimx // cutlass.Int32(CLUSTER_SIZE)
             cluster_id = bidx // cutlass.Int32(CLUSTER_SIZE)
             rank_in_cluster = (
-                cute.arch.block_idx_in_cluster()
+                cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(cute.arch.block_idx_in_cluster(), "min"))
                 if cutlass.const_expr(CLUSTER_SIZE > 1)
                 else cutlass.Int32(0)
             )
@@ -442,6 +442,9 @@ def make_dense_bsfp8_gemm_sm90(
                                 cm = first_cm + cm_off
                         tm = cm * cutlass.Int32(CLUSTER_M) + rank_m
                         tn = cn * cutlass.Int32(CLUSTER_N) + rank_n
+                        if cutlass.const_expr(not TWO_SETS):
+                            tm = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(tm, "min"))
+                            tn = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(tn, "min"))
 
                         tAgA_tile = tAgA[(None, tm, None)]
                         tBgB_tile = tBgB[(None, tn, None)]
@@ -477,17 +480,57 @@ def make_dense_bsfp8_gemm_sm90(
                     cute.group_modes(sD, 0, 2), cute.group_modes(gD_tiled, 0, 2),
                 )
 
-                wg_u = cute.arch.make_warp_uniform(warp_idx >> cutlass.Int32(2))
+                wg_u = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(warp_idx >> cutlass.Int32(2), "min"))
                 thr_mma_u = tiled_mma.get_slice(wg_u * cutlass.Int32(128))
                 if cutlass.const_expr(M_WAVES == 2):
                     sA_w0 = cute.local_tile(sA, (BM_WAVE, BK, NUM_STAGES), (0, 0, 0))
                     sA_w1 = cute.local_tile(sA, (BM_WAVE, BK, NUM_STAGES), (1, 0, 0))
-                    tCrA0 = tiled_mma.make_fragment_A(thr_mma_u.partition_A(sA_w0))
-                    tCrA1 = tiled_mma.make_fragment_A(thr_mma_u.partition_A(sA_w1))
+                    pA0_raw = thr_mma_u.partition_A(sA_w0)
+                    pA1_raw = thr_mma_u.partition_A(sA_w1)
+                    pA0_u32 = cute.arch.warp_redux_sync(keep_live_u32(smem_ptr_to_u32(pA0_raw.iterator)), "min")
+                    pA1_u32 = cute.arch.warp_redux_sync(keep_live_u32(smem_ptr_to_u32(pA1_raw.iterator)), "min")
+                    tCrA0 = tiled_mma.make_fragment_A(
+                        cute.make_tensor(
+                            cute.make_ptr(
+                                cutlass.Float8E4M3FN, pA0_u32, cute.AddressSpace.smem,
+                                assumed_align=1024, swizzle_=sA_layout.inner,
+                            ),
+                            pA0_raw.layout,
+                        )
+                    )
+                    tCrA1 = tiled_mma.make_fragment_A(
+                        cute.make_tensor(
+                            cute.make_ptr(
+                                cutlass.Float8E4M3FN, pA1_u32, cute.AddressSpace.smem,
+                                assumed_align=1024, swizzle_=sA_layout.inner,
+                            ),
+                            pA1_raw.layout,
+                        )
+                    )
                 else:
-                    tCrA0 = tiled_mma.make_fragment_A(thr_mma_u.partition_A(sA_wgmma))
+                    pA0_raw = thr_mma_u.partition_A(sA_wgmma)
+                    pA0_u32 = cute.arch.warp_redux_sync(keep_live_u32(smem_ptr_to_u32(pA0_raw.iterator)), "min")
+                    tCrA0 = tiled_mma.make_fragment_A(
+                        cute.make_tensor(
+                            cute.make_ptr(
+                                cutlass.Float8E4M3FN, pA0_u32, cute.AddressSpace.smem,
+                                assumed_align=1024, swizzle_=sA_wgmma_layout.inner,
+                            ),
+                            pA0_raw.layout,
+                        )
+                    )
                     tCrA1 = tCrA0
-                tCrB = tiled_mma.make_fragment_B(thr_mma_u.partition_B(sB))
+                pB_raw = thr_mma_u.partition_B(sB)
+                pB_u32 = cute.arch.warp_redux_sync(keep_live_u32(smem_ptr_to_u32(pB_raw.iterator)), "min")
+                tCrB = tiled_mma.make_fragment_B(
+                    cute.make_tensor(
+                        cute.make_ptr(
+                            cutlass.Float8E4M3FN, pB_u32, cute.AddressSpace.smem,
+                            assumed_align=1024, swizzle_=sB_layout.inner,
+                        ),
+                        pB_raw.layout,
+                    )
+                )
 
                 acc_wave_shape = tiled_mma.partition_shape_C((BM_WAVE, BN))
                 acc0 = cute.make_rmem_tensor(acc_wave_shape, cutlass.Float32)
@@ -574,6 +617,9 @@ def make_dense_bsfp8_gemm_sm90(
                             cm = first_cm + cm_off
                     tm = cm * cutlass.Int32(CLUSTER_M) + rank_m
                     tn = cn * cutlass.Int32(CLUSTER_N) + rank_n
+                    if cutlass.const_expr(not TWO_SETS):
+                        tm = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(tm, "min"))
+                        tn = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(tn, "min"))
 
                     m0_tile = tm * cutlass.Int32(BM)
                     n0 = tn * cutlass.Int32(BN)
@@ -661,7 +707,7 @@ def make_dense_bsfp8_gemm_sm90(
                                         acc_prev = acc1 if cutlass.const_expr(c % 2 == 0) else acc0
                                         sb0 = lds_f32(sSFB_base + cutlass.Uint32(cur_kb << cutlass.Int32(2)))
                                         pipe.consumer_wait(cons_state, peek)
-                                        st = cute.arch.make_warp_uniform(cons_state.index)
+                                        st = cons_state.index
                                         sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                         sa0 = lds_f32(sfa_a)
                                         sa1 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -701,7 +747,7 @@ def make_dense_bsfp8_gemm_sm90(
                                 while kb_base < kb_total:
                                     sb0 = lds_f32(sSFB_base + cutlass.Uint32(kb_base << cutlass.Int32(2)))
                                     pipe.consumer_wait(cons_state)
-                                    st = cute.arch.make_warp_uniform(cons_state.index)
+                                    st = cons_state.index
                                     sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                     sa0 = lds_f32(sfa_a)
                                     sa1 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -746,7 +792,7 @@ def make_dense_bsfp8_gemm_sm90(
                                                     else sb0
                                                 )
                                                 pipe.consumer_wait(cons_state, peek)
-                                                st = cute.arch.make_warp_uniform(cons_state.index)
+                                                st = cons_state.index
                                                 sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                                 sa0 = lds_f32(sfa_a)
                                                 sa1 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -797,7 +843,7 @@ def make_dense_bsfp8_gemm_sm90(
                                                 else sb0
                                             )
                                             pipe.consumer_wait(cons_state)
-                                            st = cute.arch.make_warp_uniform(cons_state.index)
+                                            st = cons_state.index
                                             sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                             sa0 = lds_f32(sfa_a)
                                             sa1 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -837,7 +883,7 @@ def make_dense_bsfp8_gemm_sm90(
                                 for kb in cutlass.range(kb_total, unroll=UNROLL_K):
                                     sb0 = lds_f32(sSFB_base + cutlass.Uint32(kb << cutlass.Int32(2)))
                                     pipe.consumer_wait(cons_state, peek)
-                                    st = cute.arch.make_warp_uniform(cons_state.index)
+                                    st = cons_state.index
                                     sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                     sa0_0 = lds_f32(sfa_a)
                                     sa1_0 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -899,7 +945,7 @@ def make_dense_bsfp8_gemm_sm90(
                                                 else sb0
                                             )
                                             pipe.consumer_wait(cons_state, peek)
-                                            st = cute.arch.make_warp_uniform(cons_state.index)
+                                            st = cons_state.index
                                             sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                                             sa0_0 = lds_f32(sfa_a)
                                             sa1_0 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -937,7 +983,7 @@ def make_dense_bsfp8_gemm_sm90(
                                 else sb0
                             )
                             pipe.consumer_wait(cons_state)
-                            st = cute.arch.make_warp_uniform(cons_state.index)
+                            st = cons_state.index
                             sfa_a = sSFA_r0_base + cutlass.Uint32(st * cutlass.Int32(SFA_STAGE_STRIDE * 4))
                             sa0_0 = lds_f32(sfa_a)
                             sa1_0 = lds_f32(sfa_a + cutlass.Uint32(32))
@@ -1528,7 +1574,7 @@ def make_dense_bsfp8_swapab_sm90(
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
             gdimx, _, _ = cute.arch.grid_dim()
-            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(cute.arch.warp_idx(), "min"))
             lane_idx = tidx & cutlass.Int32(31)
 
             @cute.struct
@@ -2027,7 +2073,7 @@ def make_dense_bsfp8_swapab_sm90(
 
                                 for kb in cutlass.range(cutlass.Int32(1), kb_count, unroll=1):
                                     pipe.consumer_wait(cons_state, peek)
-                                    st = cute.arch.make_warp_uniform(cons_state.index)
+                                    st = cons_state.index
                                     warpgroup.fence()
                                     tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
                                     for k_sub in cutlass.range_constexpr(num_k_sub):
@@ -2078,7 +2124,7 @@ def make_dense_bsfp8_swapab_sm90(
                                         acc_cur = acc0 if cutlass.const_expr(c % 2 == 0) else acc1
                                         acc_prev = acc1 if cutlass.const_expr(c % 2 == 0) else acc0
                                         pipe.consumer_wait(cons_state, peek)
-                                        st = cute.arch.make_warp_uniform(cons_state.index)
+                                        st = cons_state.index
                                         warpgroup.fence()
                                         tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
                                         for k_sub in cutlass.range_constexpr(num_k_sub):
@@ -2155,7 +2201,7 @@ def make_dense_bsfp8_swapab_sm90(
                                     acc_cur = acc0 if cutlass.const_expr(c % 2 == 0) else acc1
                                     acc_prev = acc1 if cutlass.const_expr(c % 2 == 0) else acc0
                                     pipe.consumer_wait(cons_state, peek)
-                                    st = cute.arch.make_warp_uniform(cons_state.index)
+                                    st = cons_state.index
                                     warpgroup.fence()
                                     tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
                                     for k_sub in cutlass.range_constexpr(num_k_sub):

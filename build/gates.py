@@ -327,6 +327,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
                 unwaited_str = ""
                 unwaited_cnt = 0
                 c7514_bad = False
+                bra_u_any = 0
                 if arch.startswith("sm_90") and kinfo.get("family") in ("dense", "moe_gemm"):
                     rs = subprocess.run([cuobjdump, "-sass", str(cubin)], capture_output=True, text=True)
                     if rs.returncode != 0:
@@ -337,7 +338,11 @@ def gate_binary_cubins() -> tuple[bool, str]:
                     n_qgmma = rs.stdout.count("QGMMA.")
                     n_dep0 = rs.stdout.count("WARPGROUP.DEPBAR.LE gsb0, 0x0")
                     c7514_bad = (n_qgmma >= 8 and (n_dep0 / max(1, n_qgmma)) > 0.35)
-                    unwaited_str = f" UNWAITED={unwaited_cnt} DEP0={n_dep0}/{n_qgmma}"
+                    if kname.startswith("dense_bsfp8_gemm_") and not kname.startswith("dense_bsfp8_gemm_swapab_"):
+                        bra_u_any = len(re.findall(r"\bBRA\.U\.ANY\b", rs.stdout))
+                        unwaited_str = f" UNWAITED={unwaited_cnt} DEP0={n_dep0}/{n_qgmma} BRA_ANY={bra_u_any}"
+                    else:
+                        unwaited_str = f" UNWAITED={unwaited_cnt} DEP0={n_dep0}/{n_qgmma}"
 
                 cap = int(kinfo["reg_cap"])
                 ok = (
@@ -347,6 +352,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
                     and not o_mismatch
                     and unwaited_cnt == 0
                     and not c7514_bad
+                    and bra_u_any == 0
                 )
                 status = "OK" if ok else "FAIL"
                 lines.append(
@@ -354,7 +360,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
                 )
                 if not ok and not o_mismatch:
                     failures.append(
-                        f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}, UNWAITED={unwaited_cnt}, C7514={c7514_bad}"
+                        f"{kname}: REG={reg} (cap {cap}), STACK={stack}, LOCAL={local}, UNWAITED={unwaited_cnt}, C7514={c7514_bad}, BRA_U_ANY={bra_u_any}"
                     )
 
             for sha, names in dense_hashes.items():
