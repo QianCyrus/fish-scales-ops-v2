@@ -255,8 +255,15 @@ class MoESM100(MoEBase):
         )
 
     # ------------------------------------------------------------------
-    # Glue paths (compact routing + combine)
+    # Glue paths (router top-k, compact routing + combine)
     # ------------------------------------------------------------------
+
+    def _topk_reg_suffix(self, num_experts: int) -> str:
+        if num_experts <= 128:
+            return "_reg128"
+        if num_experts <= 256:
+            return "_reg256"
+        return ""
 
     def _compact_sched_len(self, num_groups: int, num_blocks: int, with_tiles: bool) -> int:
         return 2 + 2 * num_groups + (int(num_blocks) if with_tiles else 0)
@@ -305,10 +312,10 @@ class MoESM100(MoEBase):
         has_bias_scale: bool,
         pdl: int,
     ) -> None:
-        ctas = M * _ceil_div(H // 8, 64)
-        grid_x = min(ctas, max(1, self.ctx.sm_count) * 32)
-        dn_u32 = dn.view(-1).view(torch.uint32)
+        ctas = M * _ceil_div(H // 8, 256)
+        grid_x = min(ctas, max(1, self.ctx.sm_count) * 8)
         out_u32 = out.view(-1).view(torch.uint32)
+        dn_u32 = dn.view(-1).view(torch.uint32) if dn.numel() > 0 else out_u32
         bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
         self._kernel("moe_combine_sm100")(
             dn_u32,

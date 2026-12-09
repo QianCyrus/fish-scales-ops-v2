@@ -88,3 +88,17 @@ def pdl_prologue(pdl: cutlass.Int32, tidx: cutlass.Int32, release_at_start: cutl
         if release_at_start != cutlass.Int32(0):
             if tidx == cutlass.Int32(0):
                 pdl_launch_dependents_fence()
+
+
+@cute.jit
+def pdl_prologue_gated(pdl: cutlass.Int32, tidx: cutlass.Int32, release_at_start: cutlass.Int32):
+    """Runtime-gated PDL prologue for kernels whose host .launch branches use_pdl on pdl != 0.
+
+    When pdl == 0, the host launches with use_pdl=False (full CUDA stream boundary),
+    so neither griddepcontrol.wait nor griddepcontrol.launch_dependents is issued.
+    """
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
+        if release_at_start != cutlass.Int32(0):
+            if tidx == cutlass.Int32(0):
+                pdl_launch_dependents_fence()

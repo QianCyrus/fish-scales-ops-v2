@@ -417,6 +417,33 @@ def _fp8x4_from_floats_ord(
     return cutlass.Uint32(res)
 
 
+@cute.jit
+def _softmax_pair_f32x2_to_fp8_ord(
+    s00: cutlass.Float32,
+    s01: cutlass.Float32,
+    s10: cutlass.Float32,
+    s11: cutlass.Float32,
+    neg_m: cutlass.Float32,
+    eff_scale: cutlass.Float32,
+    p_bias: cutlass.Float32,
+    lsum0: cutlass.Float32,
+    lsum1: cutlass.Float32,
+):
+    """SIMD FADD2 + FFMA2 unfolded softmax for 2 adjacent pairs (zero per-elem setp/selp)."""
+    d00, d01 = add_rn_f32x2(s00, s01, neg_m, neg_m)
+    e00, e01 = fma_rn_f32x2(d00, d01, eff_scale, eff_scale, p_bias, p_bias)
+    p00 = _ex2_approx_f32_ord(e00)
+    p01 = _ex2_approx_f32_ord(e01)
+    lsum0, lsum1 = add_rn_f32x2(lsum0, lsum1, p00, p01)
+    d10, d11 = add_rn_f32x2(s10, s11, neg_m, neg_m)
+    e10, e11 = fma_rn_f32x2(d10, d11, eff_scale, eff_scale, p_bias, p_bias)
+    p10 = _ex2_approx_f32_ord(e10)
+    p11 = _ex2_approx_f32_ord(e11)
+    lsum0, lsum1 = add_rn_f32x2(lsum0, lsum1, p10, p11)
+    u = _fp8x4_from_floats_ord(p00, p01, p10, p11)
+    return u, lsum0, lsum1
+
+
 @dsl_user_op
 def _softmax_pair_to_fp8_ord(
     s00: cutlass.Float32,
@@ -712,6 +739,10 @@ def _mxfp8_attn_fwd_kernel(
     Q_gmem_base = cutlass.Uint64(Q_u32.iterator.toint())
 
     neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
+    eff_scale_log2 = softmax_scale_log2
+    if cutlass.const_expr(head_dim == 128):
+        if softmax_scale_log2 == cutlass.Float32(0.0):
+            eff_scale_log2 = cutlass.Float32(1.0)
     p_sf_u32 = cutlass.Uint32(_P_SCALE_UE8M0)
 
     # Row-major rmem layouts (stride=(4, 1)): contiguous 4-word MMA fragments
@@ -1050,6 +1081,14 @@ def _mxfp8_attn_fwd_kernel(
                         if kc1 > q8:
                             s_frag[nt, 3] = neg_inf
 
+            if cutlass.const_expr(head_dim == 128):
+                if softmax_scale_log2 == cutlass.Float32(0.0):
+                    _no_ifcvt_fence()
+                    for nt in cutlass.range_constexpr(n_qk_tiles):
+                        for j in cutlass.range_constexpr(4):
+                            if s_frag[nt, j] != neg_inf:
+                                s_frag[nt, j] = cutlass.Float32(0.0)
+
             # Vectorized L1/L2-cached V scales (overlapped with softmax: ~200+ cycles before PV!)
             vs_word = cutlass.Uint32(0)
             if cutlass.const_expr(n_v_kblk == 1):
@@ -1060,7 +1099,7 @@ def _mxfp8_attn_fwd_kernel(
                 vs_word = ldg32_nc(vs_ptr)
             vs_ptr = vs_ptr + cutlass.Uint64(vs_tile_stride)
 
-            # Online softmax max reduction + alpha + unfolded (s - m) * softmax_scale_log2 + 8.0
+            # Online softmax max reduction
             lmax_lo = neg_inf
             lmax_hi = neg_inf
             for nt in cutlass.range_constexpr(n_qk_tiles):
@@ -1071,51 +1110,59 @@ def _mxfp8_attn_fwd_kernel(
             lmax_lo = fmax_f32(lmax_lo, shfl_bfly_f32(lmax_lo, cutlass.Int32(1)))
             lmax_hi = fmax_f32(lmax_hi, shfl_bfly_f32(lmax_hi, cutlass.Int32(1)))
 
-            new_max_lo = fmax_f32(m_lo, lmax_lo)
-            new_max_hi = fmax_f32(m_hi, lmax_hi)
-
-            alpha_lo = cutlass.Float32(1.0)
-            if softmax_scale_log2 != cutlass.Float32(0.0) and m_lo != neg_inf and new_max_lo > m_lo:
-                alpha_lo = ex2_approx_f32((m_lo - new_max_lo) * softmax_scale_log2)
-            alpha_hi = cutlass.Float32(1.0)
-            if softmax_scale_log2 != cutlass.Float32(0.0) and m_hi != neg_inf and new_max_hi > m_hi:
-                alpha_hi = ex2_approx_f32((m_hi - new_max_hi) * softmax_scale_log2)
-
-            m_lo = new_max_lo
-            m_hi = new_max_hi
-
-            # True warp-uniform branch skip of all pv_acc rescales when alpha == 1.0 (~90% of tiles)
-            if _warp_any_ne_one_pair(alpha_lo, alpha_hi) != cutlass.Int32(0):
-                _no_ifcvt_fence()
-                l_lo = l_lo * alpha_lo
-                l_hi = l_hi * alpha_hi
-                for nt in cutlass.range_constexpr(n_pv_tiles):
-                    pv_acc[nt, 0], pv_acc[nt, 1] = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], alpha_lo, alpha_lo)
-                    pv_acc[nt, 2], pv_acc[nt, 3] = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], alpha_hi, alpha_hi)
-
             v_st_cur_addr = k_st_cur + v_k_delta
-            if cutlass.const_expr(bc == 64):
-                # 2-phase interleaved Softmax + PV for D=64/128:
-                # Phase 1: Softmax kb=0 (unfolded (s - m) * softmax_scale_log2 + 8.0) -> pack a0..a3 -> PV kb=0 overlapped with Softmax kb=1!
+            if cutlass.const_expr(head_dim == 128):
+                # D=128 (Bc=64, min_blocks_per_mp=2): lazy FP8-headroom rescale + SIMD FADD2/FFMA2 softmax
+                if m_lo == neg_inf:
+                    m_lo = lmax_lo
+                if m_hi == neg_inf:
+                    m_hi = lmax_hi
+
+                d_lo = (lmax_lo - m_lo) * eff_scale_log2
+                d_hi = (lmax_hi - m_hi) * eff_scale_log2
+                if _warp_any_gt_075_pair(d_lo, d_hi) != cutlass.Int32(0):
+                    _no_ifcvt_fence()
+                    alpha_lo = cutlass.Float32(1.0)
+                    if d_lo > cutlass.Float32(0.75):
+                        alpha_lo = ex2_approx_f32(cutlass.Float32(0.0) - d_lo)
+                        m_lo = lmax_lo
+                    alpha_hi = cutlass.Float32(1.0)
+                    if d_hi > cutlass.Float32(0.75):
+                        alpha_hi = ex2_approx_f32(cutlass.Float32(0.0) - d_hi)
+                        m_hi = lmax_hi
+                    l_lo = l_lo * alpha_lo
+                    l_hi = l_hi * alpha_hi
+                    for nt in cutlass.range_constexpr(n_pv_tiles):
+                        pv_acc[nt, 0], pv_acc[nt, 1] = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], alpha_lo, alpha_lo)
+                        pv_acc[nt, 2], pv_acc[nt, 3] = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], alpha_hi, alpha_hi)
+
+                neg_m_lo = cutlass.Float32(0.0)
+                if m_lo != neg_inf:
+                    neg_m_lo = cutlass.Float32(0.0) - m_lo
+                neg_m_hi = cutlass.Float32(0.0)
+                if m_hi != neg_inf:
+                    neg_m_hi = cutlass.Float32(0.0) - m_hi
+                p_bias = cutlass.Float32(_P_EXP_BIAS_F32)
+
                 lsum_lo0 = cutlass.Float32(0.0)
                 lsum_lo1 = cutlass.Float32(0.0)
                 lsum_hi0 = cutlass.Float32(0.0)
                 lsum_hi1 = cutlass.Float32(0.0)
-                u01_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                u01_lo, lsum_lo0, lsum_lo1 = _softmax_pair_f32x2_to_fp8_ord(
                     s_frag[0, 0], s_frag[0, 1], s_frag[1, 0], s_frag[1, 1],
-                    m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                    neg_m_lo, eff_scale_log2, p_bias, lsum_lo0, lsum_lo1,
                 )
-                u01_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                u01_hi, lsum_hi0, lsum_hi1 = _softmax_pair_f32x2_to_fp8_ord(
                     s_frag[0, 2], s_frag[0, 3], s_frag[1, 2], s_frag[1, 3],
-                    m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                    neg_m_hi, eff_scale_log2, p_bias, lsum_hi0, lsum_hi1,
                 )
-                u23_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                u23_lo, lsum_lo0, lsum_lo1 = _softmax_pair_f32x2_to_fp8_ord(
                     s_frag[2, 0], s_frag[2, 1], s_frag[3, 0], s_frag[3, 1],
-                    m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                    neg_m_lo, eff_scale_log2, p_bias, lsum_lo0, lsum_lo1,
                 )
-                u23_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                u23_hi, lsum_hi0, lsum_hi1 = _softmax_pair_f32x2_to_fp8_ord(
                     s_frag[2, 2], s_frag[2, 3], s_frag[3, 2], s_frag[3, 3],
-                    m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                    neg_m_hi, eff_scale_log2, p_bias, lsum_hi0, lsum_hi1,
                 )
 
                 a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo, u01_hi, u23_lo, u23_hi, lane)
@@ -1145,25 +1192,24 @@ def _mxfp8_attn_fwd_kernel(
                         0, 0,
                     )
                     if cutlass.const_expr(np == 0):
-                        u01_lo1, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                        u01_lo1, lsum_lo0, lsum_lo1 = _softmax_pair_f32x2_to_fp8_ord(
                             s_frag[4, 0], s_frag[4, 1], s_frag[5, 0], s_frag[5, 1],
-                            m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                            neg_m_lo, eff_scale_log2, p_bias, lsum_lo0, lsum_lo1,
                         )
-                        u01_hi1, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                        u01_hi1, lsum_hi0, lsum_hi1 = _softmax_pair_f32x2_to_fp8_ord(
                             s_frag[4, 2], s_frag[4, 3], s_frag[5, 2], s_frag[5, 3],
-                            m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                            neg_m_hi, eff_scale_log2, p_bias, lsum_hi0, lsum_hi1,
                         )
                     if cutlass.const_expr(np == 2):
-                        u23_lo1, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                        u23_lo1, lsum_lo0, lsum_lo1 = _softmax_pair_f32x2_to_fp8_ord(
                             s_frag[6, 0], s_frag[6, 1], s_frag[7, 0], s_frag[7, 1],
-                            m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                            neg_m_lo, eff_scale_log2, p_bias, lsum_lo0, lsum_lo1,
                         )
-                        u23_hi1, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                        u23_hi1, lsum_hi0, lsum_hi1 = _softmax_pair_f32x2_to_fp8_ord(
                             s_frag[6, 2], s_frag[6, 3], s_frag[7, 2], s_frag[7, 3],
-                            m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                            neg_m_hi, eff_scale_log2, p_bias, lsum_hi0, lsum_hi1,
                         )
 
-                # Phase 2: PV kb=1 overlapped with lsum warp reduction (zero trailing ALU after last QMMA!)
                 a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo1, u01_hi1, u23_lo1, u23_hi1, lane)
                 lsum_lo = lsum_lo0 + lsum_lo1
                 lsum_hi = lsum_hi0 + lsum_hi1
@@ -1194,92 +1240,61 @@ def _mxfp8_attn_fwd_kernel(
                         lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(1))
                         l_lo = l_lo + lsum_lo
                         l_hi = l_hi + lsum_hi
-            elif cutlass.const_expr(bc == 32):
-                # D=256 (Bc=32, n_v_kblk=1): direct 4-tile softmax -> PV overlapped with lsum reduction
-                lsum_lo0 = cutlass.Float32(0.0)
-                lsum_lo1 = cutlass.Float32(0.0)
-                lsum_hi0 = cutlass.Float32(0.0)
-                lsum_hi1 = cutlass.Float32(0.0)
-                u01_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
-                    s_frag[0, 0], s_frag[0, 1], s_frag[1, 0], s_frag[1, 1],
-                    m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
-                )
-                u01_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
-                    s_frag[0, 2], s_frag[0, 3], s_frag[1, 2], s_frag[1, 3],
-                    m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
-                )
-                u23_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
-                    s_frag[2, 0], s_frag[2, 1], s_frag[3, 0], s_frag[3, 1],
-                    m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
-                )
-                u23_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
-                    s_frag[2, 2], s_frag[2, 3], s_frag[3, 2], s_frag[3, 3],
-                    m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
-                )
-
-                a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo, u01_hi, u23_lo, u23_hi, lane)
-                lsum_lo = lsum_lo0 + lsum_lo1
-                lsum_hi = lsum_hi0 + lsum_hi1
-                v_kb0 = v_st_cur_addr + cutlass.Uint32(v_base0)
-                for np in cutlass.range_constexpr(n_pv_pairs):
-                    b00, b01, b10, b11 = ldmatrix_x4(v_kb0 + cutlass.Uint32(np * 16 * bc))
-                    p_nt0 = np * 2
-                    p_nt1 = p_nt0 + 1
-                    pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3] = mma_m16n8k32_mxf8_f32(
-                        pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3],
-                        a0, a1, a2, a3,
-                        b00, b01,
-                        p_sf_u32, vs_word,
-                        0, 0,
-                    )
-                    pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3] = mma_m16n8k32_mxf8_f32(
-                        pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3],
-                        a0, a1, a2, a3,
-                        b10, b11,
-                        p_sf_u32, vs_word,
-                        0, 0,
-                    )
-                    if cutlass.const_expr(np == 0):
-                        lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(2))
-                        lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(2))
-                    if cutlass.const_expr(np == 1):
-                        lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(1))
-                        lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(1))
-                        l_lo = l_lo + lsum_lo
-                        l_hi = l_hi + lsum_hi
             else:
-                # D=32 (Bc=128, n_v_kblk=4): fused per-kb softmax+PV eliminates p_u32 (16 regs) & keeps REG <= 168, STACK=0
-                lsum_lo0 = cutlass.Float32(0.0)
-                lsum_lo1 = cutlass.Float32(0.0)
-                lsum_hi0 = cutlass.Float32(0.0)
-                lsum_hi1 = cutlass.Float32(0.0)
-                for kb in cutlass.range_constexpr(n_v_kblk):
-                    nt0 = kb * 4
-                    nt1 = nt0 + 1
-                    nt2 = nt0 + 2
-                    nt3 = nt0 + 3
+                # D=32/64 (min_blocks_per_mp=3/4, tight 128..168 reg budget): zero-spill inline PTX softmax
+                new_m_lo = fmax_f32(m_lo, lmax_lo)
+                new_m_hi = fmax_f32(m_hi, lmax_hi)
+                alpha_lo = cutlass.Float32(1.0)
+                if new_m_lo > m_lo:
+                    if m_lo != neg_inf:
+                        alpha_lo = ex2_approx_f32((m_lo - new_m_lo) * softmax_scale_log2)
+                    m_lo = new_m_lo
+                alpha_hi = cutlass.Float32(1.0)
+                if new_m_hi > m_hi:
+                    if m_hi != neg_inf:
+                        alpha_hi = ex2_approx_f32((m_hi - new_m_hi) * softmax_scale_log2)
+                    m_hi = new_m_hi
 
+                if _warp_any_ne_one_pair(alpha_lo, alpha_hi) != cutlass.Int32(0):
+                    _no_ifcvt_fence()
+                    l_lo = l_lo * alpha_lo
+                    l_hi = l_hi * alpha_hi
+                    for nt in cutlass.range_constexpr(n_pv_tiles):
+                        pv_acc[nt, 0], pv_acc[nt, 1] = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], alpha_lo, alpha_lo)
+                        pv_acc[nt, 2], pv_acc[nt, 3] = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], alpha_hi, alpha_hi)
+
+                if cutlass.const_expr(bc == 64):
+                    lsum_lo0 = cutlass.Float32(0.0)
+                    lsum_lo1 = cutlass.Float32(0.0)
+                    lsum_hi0 = cutlass.Float32(0.0)
+                    lsum_hi1 = cutlass.Float32(0.0)
                     u01_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
-                        s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt1, 0], s_frag[nt1, 1],
+                        s_frag[0, 0], s_frag[0, 1], s_frag[1, 0], s_frag[1, 1],
                         m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
                     )
                     u01_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
-                        s_frag[nt0, 2], s_frag[nt0, 3], s_frag[nt1, 2], s_frag[nt1, 3],
+                        s_frag[0, 2], s_frag[0, 3], s_frag[1, 2], s_frag[1, 3],
                         m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
                     )
                     u23_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
-                        s_frag[nt2, 0], s_frag[nt2, 1], s_frag[nt3, 0], s_frag[nt3, 1],
+                        s_frag[2, 0], s_frag[2, 1], s_frag[3, 0], s_frag[3, 1],
                         m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
                     )
                     u23_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
-                        s_frag[nt2, 2], s_frag[nt2, 3], s_frag[nt3, 2], s_frag[nt3, 3],
+                        s_frag[2, 2], s_frag[2, 3], s_frag[3, 2], s_frag[3, 3],
                         m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
                     )
 
                     a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo, u01_hi, u23_lo, u23_hi, lane)
-                    v_kb_base = v_st_cur_addr + cutlass.Uint32(v_base0 ^ cutlass.Int32(kb << 5))
+
+                    u01_lo1 = cutlass.Uint32(0)
+                    u01_hi1 = cutlass.Uint32(0)
+                    u23_lo1 = cutlass.Uint32(0)
+                    u23_hi1 = cutlass.Uint32(0)
+
+                    v_kb0 = v_st_cur_addr + cutlass.Uint32(v_base0)
                     for np in cutlass.range_constexpr(n_pv_pairs):
-                        b00, b01, b10, b11 = ldmatrix_x4(v_kb_base + cutlass.Uint32(np * 16 * bc))
+                        b00, b01, b10, b11 = ldmatrix_x4(v_kb0 + cutlass.Uint32(np * 16 * bc))
                         p_nt0 = np * 2
                         p_nt1 = p_nt0 + 1
                         pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3] = mma_m16n8k32_mxf8_f32(
@@ -1287,24 +1302,122 @@ def _mxfp8_attn_fwd_kernel(
                             a0, a1, a2, a3,
                             b00, b01,
                             p_sf_u32, vs_word,
-                            0, kb & 3,
+                            0, 0,
                         )
                         pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3] = mma_m16n8k32_mxf8_f32(
                             pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3],
                             a0, a1, a2, a3,
                             b10, b11,
                             p_sf_u32, vs_word,
-                            0, kb & 3,
+                            0, 0,
+                        )
+                        if cutlass.const_expr(np == 0):
+                            u01_lo1, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                                s_frag[4, 0], s_frag[4, 1], s_frag[5, 0], s_frag[5, 1],
+                                m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                            )
+                            u01_hi1, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                                s_frag[4, 2], s_frag[4, 3], s_frag[5, 2], s_frag[5, 3],
+                                m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                            )
+                        if cutlass.const_expr(np == 1):
+                            u23_lo1, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                                s_frag[6, 0], s_frag[6, 1], s_frag[7, 0], s_frag[7, 1],
+                                m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                            )
+                            u23_hi1, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                                s_frag[6, 2], s_frag[6, 3], s_frag[7, 2], s_frag[7, 3],
+                                m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                            )
+
+                    a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo1, u01_hi1, u23_lo1, u23_hi1, lane)
+                    lsum_lo = lsum_lo0 + lsum_lo1
+                    lsum_hi = lsum_hi0 + lsum_hi1
+                    v_kb1 = v_st_cur_addr + cutlass.Uint32(v_base0 ^ cutlass.Int32(32))
+                    for np in cutlass.range_constexpr(n_pv_pairs):
+                        b00, b01, b10, b11 = ldmatrix_x4(v_kb1 + cutlass.Uint32(np * 16 * bc))
+                        p_nt0 = np * 2
+                        p_nt1 = p_nt0 + 1
+                        pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3] = mma_m16n8k32_mxf8_f32(
+                            pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3],
+                            a0, a1, a2, a3,
+                            b00, b01,
+                            p_sf_u32, vs_word,
+                            0, 1,
+                        )
+                        pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3] = mma_m16n8k32_mxf8_f32(
+                            pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3],
+                            a0, a1, a2, a3,
+                            b10, b11,
+                            p_sf_u32, vs_word,
+                            0, 1,
+                        )
+                        if cutlass.const_expr(np == 0):
+                            lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(2))
+                            lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(2))
+                        if cutlass.const_expr(np == 1):
+                            lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(1))
+                            lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(1))
+                            l_lo = l_lo + lsum_lo
+                            l_hi = l_hi + lsum_hi
+                else:
+                    # D=32 (Bc=128, n_v_kblk=4): fused per-kb softmax+PV eliminates p_u32 (16 regs) & keeps REG <= 168, STACK=0
+                    lsum_lo0 = cutlass.Float32(0.0)
+                    lsum_lo1 = cutlass.Float32(0.0)
+                    lsum_hi0 = cutlass.Float32(0.0)
+                    lsum_hi1 = cutlass.Float32(0.0)
+                    for kb in cutlass.range_constexpr(n_v_kblk):
+                        nt0 = kb * 4
+                        nt1 = nt0 + 1
+                        nt2 = nt0 + 2
+                        nt3 = nt0 + 3
+
+                        u01_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                            s_frag[nt0, 0], s_frag[nt0, 1], s_frag[nt1, 0], s_frag[nt1, 1],
+                            m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                        )
+                        u01_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                            s_frag[nt0, 2], s_frag[nt0, 3], s_frag[nt1, 2], s_frag[nt1, 3],
+                            m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
+                        )
+                        u23_lo, lsum_lo0, lsum_lo1 = _softmax_pair_to_fp8_ord(
+                            s_frag[nt2, 0], s_frag[nt2, 1], s_frag[nt3, 0], s_frag[nt3, 1],
+                            m_lo, softmax_scale_log2, lsum_lo0, lsum_lo1,
+                        )
+                        u23_hi, lsum_hi0, lsum_hi1 = _softmax_pair_to_fp8_ord(
+                            s_frag[nt2, 2], s_frag[nt2, 3], s_frag[nt3, 2], s_frag[nt3, 3],
+                            m_hi, softmax_scale_log2, lsum_hi0, lsum_hi1,
                         )
 
-                lsum_lo = lsum_lo0 + lsum_lo1
-                lsum_hi = lsum_hi0 + lsum_hi1
-                lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(2))
-                lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(2))
-                lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(1))
-                lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(1))
-                l_lo = l_lo + lsum_lo
-                l_hi = l_hi + lsum_hi
+                        a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo, u01_hi, u23_lo, u23_hi, lane)
+                        v_kb_base = v_st_cur_addr + cutlass.Uint32(v_base0 ^ cutlass.Int32(kb << 5))
+                        for np in cutlass.range_constexpr(n_pv_pairs):
+                            b00, b01, b10, b11 = ldmatrix_x4(v_kb_base + cutlass.Uint32(np * 16 * bc))
+                            p_nt0 = np * 2
+                            p_nt1 = p_nt0 + 1
+                            pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3] = mma_m16n8k32_mxf8_f32(
+                                pv_acc[p_nt0, 0], pv_acc[p_nt0, 1], pv_acc[p_nt0, 2], pv_acc[p_nt0, 3],
+                                a0, a1, a2, a3,
+                                b00, b01,
+                                p_sf_u32, vs_word,
+                                0, kb & 3,
+                            )
+                            pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3] = mma_m16n8k32_mxf8_f32(
+                                pv_acc[p_nt1, 0], pv_acc[p_nt1, 1], pv_acc[p_nt1, 2], pv_acc[p_nt1, 3],
+                                a0, a1, a2, a3,
+                                b10, b11,
+                                p_sf_u32, vs_word,
+                                0, kb & 3,
+                            )
+
+                    lsum_lo = lsum_lo0 + lsum_lo1
+                    lsum_hi = lsum_hi0 + lsum_hi1
+                    lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(2))
+                    lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(2))
+                    lsum_lo = lsum_lo + shfl_bfly_f32(lsum_lo, cutlass.Int32(1))
+                    lsum_hi = lsum_hi + shfl_bfly_f32(lsum_hi, cutlass.Int32(1))
+                    l_lo = l_lo + lsum_lo
+                    l_hi = l_hi + lsum_hi
 
             # Single CTA barrier per KV tile: completes next stage AND releases curr stage
             if cutlass.const_expr(stages == 2):
@@ -1335,16 +1448,51 @@ def _mxfp8_attn_fwd_kernel(
         if l_hi > cutlass.Float32(0.0):
             inv_l_hi = div_rn_f32(cutlass.Float32(_P_SCALE_F32), l_hi)
 
-        o_row_stride_u32 = cutlass.Int64(num_q_heads) * cutlass.Int64(head_dim // 2)
-        O_base_u32 = (cutlass.Int64(b) * cutlass.Int64(seq_q) + cutlass.Int64(q_row_base)) * o_row_stride_u32 + cutlass.Int64(h * cutlass.Int32(head_dim // 2))
-        o_r0_off = O_base_u32 + cutlass.Int64(row) * o_row_stride_u32
-        o_r8_off = O_base_u32 + cutlass.Int64(row + cutlass.Int32(8)) * o_row_stride_u32
-        for nt in cutlass.range_constexpr(n_pv_tiles):
-            n_u32 = cutlass.Int64(nt * 4) + cutlass.Int64(tid_g)
-            o0, o1 = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], inv_l_lo, inv_l_lo)
-            o2, o3 = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], inv_l_hi, inv_l_hi)
-            O_u32[o_r0_off + n_u32] = f32x2_to_bf16x2(o0, o1)
-            O_u32[o_r8_off + n_u32] = f32x2_to_bf16x2(o2, o3)
+        if cutlass.const_expr(head_dim == 128):
+            # Coalesced 128-bit streaming O store: 4 warps x 2 KiB swizzled slice of dead s_K
+            ep_tidx = _live_i32(tidx)
+            ep_warp = ep_tidx >> cutlass.Int32(5)
+            ep_lane = ep_tidx & cutlass.Int32(31)
+            ep_row = ep_lane >> cutlass.Int32(2)
+            ep_tid_g = ep_lane & cutlass.Int32(3)
+            r_in4 = ep_lane >> cutlass.Int32(3)
+            c16_rd = ep_lane & cutlass.Int32(7)
+            w_smem = _live_u32(s_K_base) + cutlass.Uint32(ep_warp << cutlass.Int32(11))
+            w_row_off = cutlass.Uint32((ep_row << cutlass.Int32(7)) + (ep_tid_g << cutlass.Int32(2)))
+            o_row_stride_u8 = cutlass.Int64(num_q_heads) * cutlass.Int64(256)
+            O_warp_u8 = cutlass.Uint64(O_u32.iterator.toint()) + cutlass.Uint64(
+                (cutlass.Int64(b) * cutlass.Int64(seq_q) + cutlass.Int64(q_row_base)) * o_row_stride_u8
+                + cutlass.Int64(h << cutlass.Int32(8))
+            )
+            for ck in cutlass.range_constexpr(2):
+                for lnt in cutlass.range_constexpr(8):
+                    idx = ck * 8 + lnt
+                    o0, o1 = mul_rn_f32x2(pv_acc[idx, 0], pv_acc[idx, 1], inv_l_lo, inv_l_lo)
+                    o2, o3 = mul_rn_f32x2(pv_acc[idx, 2], pv_acc[idx, 3], inv_l_hi, inv_l_hi)
+                    c16_sw = cutlass.Int32(lnt) ^ ep_row
+                    s_off = w_smem + w_row_off + cutlass.Uint32(c16_sw << cutlass.Int32(4))
+                    sts32(s_off, f32x2_to_bf16x2(o0, o1))
+                    sts32(s_off + cutlass.Uint32(1024), f32x2_to_bf16x2(o2, o3))
+                _syncwarp()
+                g_ck = O_warp_u8 + cutlass.Uint64(ck * 128 + (c16_rd << cutlass.Int32(4)))
+                for p in cutlass.range_constexpr(4):
+                    r_p = cutlass.Int32(p * 4) + r_in4
+                    c_sw = c16_rd ^ (r_p & cutlass.Int32(7))
+                    v0, v1, v2, v3 = lds128(w_smem + cutlass.Uint32((r_p << cutlass.Int32(7)) + (c_sw << cutlass.Int32(4))))
+                    _stg128_cs_u32(g_ck + cutlass.Uint64(cutlass.Int64(r_p) * o_row_stride_u8), v0, v1, v2, v3)
+                if cutlass.const_expr(ck == 0):
+                    _syncwarp()
+        else:
+            o_row_stride_u32 = cutlass.Int64(num_q_heads) * cutlass.Int64(head_dim // 2)
+            O_base_u32 = (cutlass.Int64(b) * cutlass.Int64(seq_q) + cutlass.Int64(q_row_base)) * o_row_stride_u32 + cutlass.Int64(h * cutlass.Int32(head_dim // 2))
+            o_r0_off = O_base_u32 + cutlass.Int64(row) * o_row_stride_u32
+            o_r8_off = O_base_u32 + cutlass.Int64(row + cutlass.Int32(8)) * o_row_stride_u32
+            for nt in cutlass.range_constexpr(n_pv_tiles):
+                n_u32 = cutlass.Int64(nt * 4) + cutlass.Int64(tid_g)
+                o0, o1 = mul_rn_f32x2(pv_acc[nt, 0], pv_acc[nt, 1], inv_l_lo, inv_l_lo)
+                o2, o3 = mul_rn_f32x2(pv_acc[nt, 2], pv_acc[nt, 3], inv_l_hi, inv_l_hi)
+                O_u32[o_r0_off + n_u32] = f32x2_to_bf16x2(o0, o1)
+                O_u32[o_r8_off + n_u32] = f32x2_to_bf16x2(o2, o3)
 
         wu = wu + gdim
         if wu < total_work:
@@ -1464,7 +1612,7 @@ def mxfp8_attn_fwd_d128_sm120(
         cluster=[1, 1, 1],
         stream=stream,
         use_pdl=True,
-        min_blocks_per_mp=3,
+        min_blocks_per_mp=2,
         preferred_smem_carveout=100,
     )
 
@@ -1625,26 +1773,10 @@ def _mxfp8_attn_fwd_d256_kernel(
     q_ldm_row = (warp << cutlass.Int32(4)) + (lane & cutlass.Int32(15))
     q_ldm_base0 = cutlass.Uint32(_swizzle_off(q_ldm_row, lane & cutlass.Int32(16), 256))
 
-    # Cooperative 256-thread Q load coordinates (16 rows/iter x 4 iters = 16 KiB)
-    qr0 = tidx >> cutlass.Int32(4)
-    qc0 = (tidx & cutlass.Int32(15)) << cutlass.Int32(4)
-    q_dst0 = s_Q_base + cutlass.Uint32(_swizzle_off(qr0, qc0, 256))
-
-    q_tiles_per_head = seq_q >> cutlass.Int32(6)
-    wu_per_batch = num_q_heads * q_tiles_per_head
-    bh_count = batch * num_q_heads
-    gqa_group = num_q_heads // num_kv_heads
-    wu_per_kv = q_tiles_per_head * gqa_group
-    n_kv32_full = seq_k >> cutlass.Int32(5)
-
     ks_tile32_stride = cutlass.Uint64(cutlass.Int64(num_kv_heads) << cutlass.Int64(3))
     ks_wg_step = ks_tile32_stride << cutlass.Uint64(2)
     vs_tile32_stride = cutlass.Uint64(num_kv_heads)
     vs_wg_step = vs_tile32_stride << cutlass.Uint64(2)
-
-    Ks_gmem_base = cutlass.Uint64(Ks_u8.iterator.toint())
-    Vs_gmem_base = cutlass.Uint64(Vs_u8.iterator.toint())
-    Q_gmem_base = cutlass.Uint64(Q_u32.iterator.toint())
 
     neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
     eff_scale_log2 = softmax_scale_log2
@@ -1666,6 +1798,11 @@ def _mxfp8_attn_fwd_d256_kernel(
         cute.arch.barrier()
         fence_proxy_async_cta()
 
+        q_tiles_per_head = seq_q >> cutlass.Int32(6)
+        wu_per_batch = num_q_heads * q_tiles_per_head
+        gqa_group = num_q_heads // num_kv_heads
+        n_kv32_full = seq_k >> cutlass.Int32(5)
+
         b = cutlass.Int32(0)
         h = cutlass.Int32(0)
         q_tile = cutlass.Int32(0)
@@ -1680,12 +1817,14 @@ def _mxfp8_attn_fwd_d256_kernel(
                 q_tile = qt_raw
         else:
             if causal != cutlass.Int32(0):
+                bh_count = batch * num_q_heads
                 qt_rev = wu // bh_count
                 bh = wu - qt_rev * bh_count
                 b = bh // num_q_heads
                 h = bh - b * num_q_heads
                 q_tile = (q_tiles_per_head - cutlass.Int32(1)) - qt_rev
             else:
+                wu_per_kv = q_tiles_per_head * gqa_group
                 b = wu // wu_per_batch
                 rem = wu - b * wu_per_batch
                 h_kv_ord = rem // wu_per_kv
@@ -1699,13 +1838,15 @@ def _mxfp8_attn_fwd_d256_kernel(
         q_row_base = q_cta_min + (warp << cutlass.Int32(4))
 
         # Cooperative 256-thread s_Q load (4 cp.async/thread!)
+        qr0 = tidx >> cutlass.Int32(4)
+        qc0 = (tidx & cutlass.Int32(15)) << cutlass.Int32(4)
+        q_dst_p = s_Q_base + cutlass.Uint32(_swizzle_off(qr0, qc0, 256))
         q_byte_stride = cutlass.Int64(num_q_heads) * cutlass.Int64(256)
-        q_src_p = Q_gmem_base + cutlass.Uint64(
+        q_src_p = cutlass.Uint64(Q_u32.iterator.toint()) + cutlass.Uint64(
             (cutlass.Int64(b) * cutlass.Int64(seq_q) + cutlass.Int64(q_cta_min) + cutlass.Int64(qr0)) * q_byte_stride
             + cutlass.Int64((h << cutlass.Int32(8)) + qc0)
         )
         q_src_step = cutlass.Uint64(cutlass.Int64(16) * q_byte_stride)
-        q_dst_p = q_dst0
         for _ in cutlass.range_constexpr(4):
             _cp_async_cg_16_u32(q_dst_p, q_src_p)
             q_dst_p = q_dst_p + cutlass.Uint32(4096)
@@ -1733,11 +1874,11 @@ def _mxfp8_attn_fwd_d256_kernel(
             wg_tiles = (n_kv64 + cutlass.Int32(1) - wg) >> cutlass.Int32(1)
 
         wg_t32_start = cutlass.Uint64(wg << cutlass.Int32(1))
-        ks_ptr = Ks_gmem_base + cutlass.Uint64(
+        ks_ptr = cutlass.Uint64(Ks_u8.iterator.toint()) + cutlass.Uint64(
             cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(num_kv_heads << cutlass.Int32(3))
             + cutlass.Int64(h_kv << cutlass.Int32(3))
         ) + wg_t32_start * ks_tile32_stride
-        vs_ptr = Vs_gmem_base + cutlass.Uint64(
+        vs_ptr = cutlass.Uint64(Vs_u8.iterator.toint()) + cutlass.Uint64(
             cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(num_kv_heads)
             + cutlass.Int64(h_kv)
         ) + wg_t32_start * vs_tile32_stride
