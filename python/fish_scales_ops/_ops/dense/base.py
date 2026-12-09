@@ -105,7 +105,10 @@ def compute_split_k(
     num_tiles = max(1, tiles_m * tiles_n)
 
     if k_blocks >= min_kb and num_tiles * ratio_den < sm_count * ratio_num:
-        target_s = (sm_count + num_tiles - 1) // num_tiles
+        if num_tiles >= 32:
+            target_s = sm_count // num_tiles
+        else:
+            target_s = (sm_count + num_tiles - 1) // num_tiles
         split_k = min(max_s, target_s, max(1, k_blocks // 2))
         split_k = max(1, split_k)
         if split_k > 1:
@@ -176,8 +179,9 @@ def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLa
     if M <= 8:
         if (N % 32 == 0) and (K <= 1024):
             ntg = max(1, N // 32)
-            grid_x = min(ntg, sm * 2)
-            return SmallMLaunchPlan("m8_rt2", 1, 2, 8, 0, 44288, grid_x, 1)
+            passes = (ntg + sm - 1) // sm
+            grid_x = (ntg + passes - 1) // passes
+            return SmallMLaunchPlan("m8_rt2", 1, 2, 8, 0, 52224, grid_x, 1)
         ntg = max(1, N // 16)
         passes = (ntg + sm - 1) // sm
         grid_x = (ntg + passes - 1) // passes
@@ -217,13 +221,11 @@ def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
     if cj != 0 or nc > _K_R1_NC_MAX:
         return False
     ntg = n // (16 * rt)
-    # RT=1 runs balanced-wave up to 2x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M caps at 1 wave.
+    # RT=1 runs balanced-wave up to 2x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M / RT=2 caps at 1 wave.
     if rt == 1 and ((m <= 8 and k <= 4096) or (m <= 16 and k <= 2048)):
         max_tgs = sms * 2
-    elif rt == 1:
-        max_tgs = sms
     else:
-        max_tgs = (sms * 6) // 5
+        max_tgs = sms
     if ntg > max_tgs:
         return False
     if ntg < _K_R1_DRAM_TGS:

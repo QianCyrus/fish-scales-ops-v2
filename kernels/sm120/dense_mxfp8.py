@@ -35,6 +35,7 @@ from kernels.common.epilogue import (
     fence_mbarrier_init_release,
     gather_scale_word_16lanes,
     ldg128_nc,
+    ldg32_nc,
     ldmatrix_x4,
     lds32,
     mbarrier_arrive_expect_tx_u32,
@@ -747,6 +748,494 @@ def _epilogue_reg_quant_32x64(
                 else:
                     p3 = pk
         _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rB, col_w, M, N, m_pad, tid)
+
+
+@cute.jit
+def _prefetch_bias_4x_u32(
+    bias_u16: cute.Tensor,
+    col_w: cutlass.Int32,
+    tid: cutlass.Int32,
+    has_bias: cutlass.Int32,
+):
+    """Prefetch 4 packed bf16x2 bias words (8 bf16) before mainloop to hide Cold-DRAM latency."""
+    bw0 = cutlass.Uint32(0)
+    bw1 = cutlass.Uint32(0)
+    bw2 = cutlass.Uint32(0)
+    bw3 = cutlass.Uint32(0)
+    if has_bias != cutlass.Int32(0):
+        c_tid = col_w + (tid << cutlass.Int32(1))
+        g_b = cutlass.Uint64(bias_u16.iterator.toint())
+        if (g_b & cutlass.Uint64(3)) == cutlass.Uint64(0):
+            p_b = g_b + cutlass.Uint64(cutlass.Int64(c_tid) << cutlass.Int64(1))
+            bw0 = ldg32_nc(p_b)
+            bw1 = ldg32_nc(p_b + cutlass.Uint64(16))
+            bw2 = ldg32_nc(p_b + cutlass.Uint64(32))
+            bw3 = ldg32_nc(p_b + cutlass.Uint64(48))
+        else:
+            bw0 = cutlass.Uint32(bias_u16[c_tid]) | (cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(1)]) << cutlass.Uint32(16))
+            bw1 = cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(8)]) | (cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(9)]) << cutlass.Uint32(16))
+            bw2 = cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(16)]) | (cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(17)]) << cutlass.Uint32(16))
+            bw3 = cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(24)]) | (cutlass.Uint32(bias_u16[c_tid + cutlass.Int32(25)]) << cutlass.Uint32(16))
+    return bw0, bw1, bw2, bw3
+
+
+@cute.jit
+def _epilogue_reg_bf16_32cols_mi_pb(
+    acc: cute.Tensor,
+    MI: cutlass.Constexpr[int],
+    n_base: cutlass.Constexpr[int],
+    bw0: cutlass.Uint32,
+    bw1: cutlass.Uint32,
+    bw2: cutlass.Uint32,
+    bw3: cutlass.Uint32,
+    res_u16: cute.Tensor,
+    gD_base: cutlass.Uint64,
+    m_base: cutlass.Int32,
+    col_w: cutlass.Int32,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_res: cutlass.Int32,
+    act_code: cutlass.Int32,
+    group: cutlass.Int32,
+    tid: cutlass.Int32,
+):
+    """Zero-SMEM, zero-barrier BF16 epilogue for MI x 4 ni using prologue-prefetched bias words."""
+    if m_base < M:
+        has_epi = has_bias | has_res | act_code
+        lane_byte = cutlass.Uint64(tid << cutlass.Int32(4))
+        n64 = cutlass.Int64(N)
+        if has_epi == cutlass.Int32(0):
+            for mi in cutlass.range_constexpr(MI):
+                if m_base + cutlass.Int32(mi * 16) < M:
+                    rA = m_base + cutlass.Int32(mi * 16) + group
+                    rB = rA + cutlass.Int32(8)
+                    o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
+                        f32x2_to_bf16x2(acc[mi, n_base, 0], acc[mi, n_base, 1]),
+                        f32x2_to_bf16x2(acc[mi, n_base + 1, 0], acc[mi, n_base + 1, 1]),
+                        f32x2_to_bf16x2(acc[mi, n_base + 2, 0], acc[mi, n_base + 2, 1]),
+                        f32x2_to_bf16x2(acc[mi, n_base + 3, 0], acc[mi, n_base + 3, 1]),
+                        tid,
+                    )
+                    if rA < M:
+                        offA = (cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                        stg128_u32(gD_base + cutlass.Uint64(offA) + lane_byte, o0, o1, o2, o3)
+                    o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
+                        f32x2_to_bf16x2(acc[mi, n_base, 2], acc[mi, n_base, 3]),
+                        f32x2_to_bf16x2(acc[mi, n_base + 1, 2], acc[mi, n_base + 1, 3]),
+                        f32x2_to_bf16x2(acc[mi, n_base + 2, 2], acc[mi, n_base + 2, 3]),
+                        f32x2_to_bf16x2(acc[mi, n_base + 3, 2], acc[mi, n_base + 3, 3]),
+                        tid,
+                    )
+                    if rB < M:
+                        offB = (cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                        stg128_u32(gD_base + cutlass.Uint64(offB) + lane_byte, o0, o1, o2, o3)
+        else:
+            c_tid = col_w + (tid << cutlass.Int32(1))
+            b0, b1 = unpack_bf16x2_to_f32_pair(bw0)
+            b2, b3 = unpack_bf16x2_to_f32_pair(bw1)
+            b4, b5 = unpack_bf16x2_to_f32_pair(bw2)
+            b6, b7 = unpack_bf16x2_to_f32_pair(bw3)
+            b_reg = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
+            b_reg[0], b_reg[1] = b0, b1
+            b_reg[2], b_reg[3] = b2, b3
+            b_reg[4], b_reg[5] = b4, b5
+            b_reg[6], b_reg[7] = b6, b7
+            for mi in cutlass.range_constexpr(MI):
+                if m_base + cutlass.Int32(mi * 16) < M:
+                    rA = m_base + cutlass.Int32(mi * 16) + group
+                    rB = rA + cutlass.Int32(8)
+                    p0 = cutlass.Uint32(0)
+                    p1 = cutlass.Uint32(0)
+                    p2 = cutlass.Uint32(0)
+                    p3 = cutlass.Uint32(0)
+                    if rA < M:
+                        rowA = cutlass.Int64(rA) * n64 + cutlass.Int64(c_tid)
+                        for j in cutlass.range_constexpr(4):
+                            r0 = cutlass.Float32(0.0)
+                            r1 = cutlass.Float32(0.0)
+                            if has_res != cutlass.Int32(0):
+                                r0 = bf16_u16_to_f32(res_u16[rowA + cutlass.Int64(j * 8)])
+                                r1 = bf16_u16_to_f32(res_u16[rowA + cutlass.Int64(j * 8 + 1)])
+                            v0, v1 = apply_dense_epilogue_pair(
+                                acc[mi, n_base + j, 0], acc[mi, n_base + j, 1],
+                                has_bias, b_reg[2 * j], b_reg[2 * j + 1], has_res, r0, r1, act_code,
+                            )
+                            pk = f32x2_to_bf16x2(v0, v1)
+                            if cutlass.const_expr(j == 0):
+                                p0 = pk
+                            elif cutlass.const_expr(j == 1):
+                                p1 = pk
+                            elif cutlass.const_expr(j == 2):
+                                p2 = pk
+                            else:
+                                p3 = pk
+                    o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(p0, p1, p2, p3, tid)
+                    if rA < M:
+                        offA = (cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                        stg128_u32(gD_base + cutlass.Uint64(offA) + lane_byte, o0, o1, o2, o3)
+
+                    p0 = cutlass.Uint32(0)
+                    p1 = cutlass.Uint32(0)
+                    p2 = cutlass.Uint32(0)
+                    p3 = cutlass.Uint32(0)
+                    if rB < M:
+                        rowB = cutlass.Int64(rB) * n64 + cutlass.Int64(c_tid)
+                        for j in cutlass.range_constexpr(4):
+                            r0 = cutlass.Float32(0.0)
+                            r1 = cutlass.Float32(0.0)
+                            if has_res != cutlass.Int32(0):
+                                r0 = bf16_u16_to_f32(res_u16[rowB + cutlass.Int64(j * 8)])
+                                r1 = bf16_u16_to_f32(res_u16[rowB + cutlass.Int64(j * 8 + 1)])
+                            v0, v1 = apply_dense_epilogue_pair(
+                                acc[mi, n_base + j, 2], acc[mi, n_base + j, 3],
+                                has_bias, b_reg[2 * j], b_reg[2 * j + 1], has_res, r0, r1, act_code,
+                            )
+                            pk = f32x2_to_bf16x2(v0, v1)
+                            if cutlass.const_expr(j == 0):
+                                p0 = pk
+                            elif cutlass.const_expr(j == 1):
+                                p1 = pk
+                            elif cutlass.const_expr(j == 2):
+                                p2 = pk
+                            else:
+                                p3 = pk
+                    o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(p0, p1, p2, p3, tid)
+                    if rB < M:
+                        offB = (cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                        stg128_u32(gD_base + cutlass.Uint64(offB) + lane_byte, o0, o1, o2, o3)
+
+
+@cute.jit
+def _epilogue_reg_quant_32cols_mi_pb(
+    acc: cute.Tensor,
+    MI: cutlass.Constexpr[int],
+    bw0: cutlass.Uint32,
+    bw1: cutlass.Uint32,
+    bw2: cutlass.Uint32,
+    bw3: cutlass.Uint32,
+    gQ_base: cutlass.Uint64,
+    gSF_base: cutlass.Uint64,
+    m_base: cutlass.Int32,
+    col_w: cutlass.Int32,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    act_code: cutlass.Int32,
+    group: cutlass.Int32,
+    tid: cutlass.Int32,
+):
+    """Zero-SMEM register-direct 1x32 MXFP8 quant epilogue using prologue-prefetched bias words."""
+    if m_base < m_pad:
+        has_epi = has_bias | act_code
+        if has_epi == cutlass.Int32(0):
+            for mi in cutlass.range_constexpr(MI):
+                if m_base + cutlass.Int32(mi * 16) < m_pad:
+                    rA = m_base + cutlass.Int32(mi * 16) + group
+                    rB = rA + cutlass.Int32(8)
+                    p0 = cutlass.Uint32(0)
+                    p1 = cutlass.Uint32(0)
+                    p2 = cutlass.Uint32(0)
+                    p3 = cutlass.Uint32(0)
+                    if rA < M:
+                        p0 = f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1])
+                        p1 = f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1])
+                        p2 = f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1])
+                        p3 = f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1])
+                    _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rA, col_w, M, N, m_pad, tid)
+
+                    p0 = cutlass.Uint32(0)
+                    p1 = cutlass.Uint32(0)
+                    p2 = cutlass.Uint32(0)
+                    p3 = cutlass.Uint32(0)
+                    if rB < M:
+                        p0 = f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3])
+                        p1 = f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3])
+                        p2 = f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3])
+                        p3 = f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3])
+                    _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rB, col_w, M, N, m_pad, tid)
+        else:
+            b0, b1 = unpack_bf16x2_to_f32_pair(bw0)
+            b2, b3 = unpack_bf16x2_to_f32_pair(bw1)
+            b4, b5 = unpack_bf16x2_to_f32_pair(bw2)
+            b6, b7 = unpack_bf16x2_to_f32_pair(bw3)
+            b_reg = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
+            b_reg[0], b_reg[1] = b0, b1
+            b_reg[2], b_reg[3] = b2, b3
+            b_reg[4], b_reg[5] = b4, b5
+            b_reg[6], b_reg[7] = b6, b7
+            for mi in cutlass.range_constexpr(MI):
+                if m_base + cutlass.Int32(mi * 16) < m_pad:
+                    rA = m_base + cutlass.Int32(mi * 16) + group
+                    rB = rA + cutlass.Int32(8)
+                    p0 = cutlass.Uint32(0)
+                    p1 = cutlass.Uint32(0)
+                    p2 = cutlass.Uint32(0)
+                    p3 = cutlass.Uint32(0)
+                    if rA < M:
+                        for j in cutlass.range_constexpr(4):
+                            v0, v1 = apply_dense_epilogue_pair(
+                                acc[mi, j, 0], acc[mi, j, 1],
+                                has_bias, b_reg[2 * j], b_reg[2 * j + 1],
+                                cutlass.Int32(0), cutlass.Float32(0.0), cutlass.Float32(0.0),
+                                act_code,
+                            )
+                            pk = f32x2_to_bf16x2(v0, v1)
+                            if cutlass.const_expr(j == 0):
+                                p0 = pk
+                            elif cutlass.const_expr(j == 1):
+                                p1 = pk
+                            elif cutlass.const_expr(j == 2):
+                                p2 = pk
+                            else:
+                                p3 = pk
+                    _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rA, col_w, M, N, m_pad, tid)
+
+                    p0 = cutlass.Uint32(0)
+                    p1 = cutlass.Uint32(0)
+                    p2 = cutlass.Uint32(0)
+                    p3 = cutlass.Uint32(0)
+                    if rB < M:
+                        for j in cutlass.range_constexpr(4):
+                            v0, v1 = apply_dense_epilogue_pair(
+                                acc[mi, j, 2], acc[mi, j, 3],
+                                has_bias, b_reg[2 * j], b_reg[2 * j + 1],
+                                cutlass.Int32(0), cutlass.Float32(0.0), cutlass.Float32(0.0),
+                                act_code,
+                            )
+                            pk = f32x2_to_bf16x2(v0, v1)
+                            if cutlass.const_expr(j == 0):
+                                p0 = pk
+                            elif cutlass.const_expr(j == 1):
+                                p1 = pk
+                            elif cutlass.const_expr(j == 2):
+                                p2 = pk
+                            else:
+                                p3 = pk
+                    _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rB, col_w, M, N, m_pad, tid)
+
+
+@cute.jit
+def _epilogue_reg_bf16_32x64_pb(
+    acc: cute.Tensor,
+    bw0: cutlass.Uint32,
+    bw1: cutlass.Uint32,
+    bw2: cutlass.Uint32,
+    bw3: cutlass.Uint32,
+    res_u16: cute.Tensor,
+    gD_base: cutlass.Uint64,
+    m_base: cutlass.Int32,
+    col_w: cutlass.Int32,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_res: cutlass.Int32,
+    act_code: cutlass.Int32,
+    group: cutlass.Int32,
+    tid: cutlass.Int32,
+):
+    """Zero-SMEM, zero-barrier BF16 epilogue for 16 rows x 32 cols/warp using prefetched bias words."""
+    if m_base < M:
+        has_epi = has_bias | has_res | act_code
+        lane_byte = cutlass.Uint64(tid << cutlass.Int32(4))
+        n64 = cutlass.Int64(N)
+        rA = m_base + group
+        rB = rA + cutlass.Int32(8)
+        if has_epi == cutlass.Int32(0):
+            o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
+                f32x2_to_bf16x2(acc[0, 0], acc[0, 1]),
+                f32x2_to_bf16x2(acc[1, 0], acc[1, 1]),
+                f32x2_to_bf16x2(acc[2, 0], acc[2, 1]),
+                f32x2_to_bf16x2(acc[3, 0], acc[3, 1]),
+                tid,
+            )
+            if rA < M:
+                offA = (cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                stg128_u32(gD_base + cutlass.Uint64(offA) + lane_byte, o0, o1, o2, o3)
+            o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
+                f32x2_to_bf16x2(acc[0, 2], acc[0, 3]),
+                f32x2_to_bf16x2(acc[1, 2], acc[1, 3]),
+                f32x2_to_bf16x2(acc[2, 2], acc[2, 3]),
+                f32x2_to_bf16x2(acc[3, 2], acc[3, 3]),
+                tid,
+            )
+            if rB < M:
+                offB = (cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                stg128_u32(gD_base + cutlass.Uint64(offB) + lane_byte, o0, o1, o2, o3)
+        else:
+            c_tid = col_w + (tid << cutlass.Int32(1))
+            b0, b1 = unpack_bf16x2_to_f32_pair(bw0)
+            b2, b3 = unpack_bf16x2_to_f32_pair(bw1)
+            b4, b5 = unpack_bf16x2_to_f32_pair(bw2)
+            b6, b7 = unpack_bf16x2_to_f32_pair(bw3)
+            b_reg = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
+            b_reg[0], b_reg[1] = b0, b1
+            b_reg[2], b_reg[3] = b2, b3
+            b_reg[4], b_reg[5] = b4, b5
+            b_reg[6], b_reg[7] = b6, b7
+            p0 = cutlass.Uint32(0)
+            p1 = cutlass.Uint32(0)
+            p2 = cutlass.Uint32(0)
+            p3 = cutlass.Uint32(0)
+            if rA < M:
+                rowA = cutlass.Int64(rA) * n64 + cutlass.Int64(c_tid)
+                for j in cutlass.range_constexpr(4):
+                    r0 = cutlass.Float32(0.0)
+                    r1 = cutlass.Float32(0.0)
+                    if has_res != cutlass.Int32(0):
+                        r0 = bf16_u16_to_f32(res_u16[rowA + cutlass.Int64(j * 8)])
+                        r1 = bf16_u16_to_f32(res_u16[rowA + cutlass.Int64(j * 8 + 1)])
+                    v0, v1 = apply_dense_epilogue_pair(
+                        acc[j, 0], acc[j, 1],
+                        has_bias, b_reg[2 * j], b_reg[2 * j + 1], has_res, r0, r1, act_code,
+                    )
+                    pk = f32x2_to_bf16x2(v0, v1)
+                    if cutlass.const_expr(j == 0):
+                        p0 = pk
+                    elif cutlass.const_expr(j == 1):
+                        p1 = pk
+                    elif cutlass.const_expr(j == 2):
+                        p2 = pk
+                    else:
+                        p3 = pk
+            o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(p0, p1, p2, p3, tid)
+            if rA < M:
+                offA = (cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                stg128_u32(gD_base + cutlass.Uint64(offA) + lane_byte, o0, o1, o2, o3)
+
+            p0 = cutlass.Uint32(0)
+            p1 = cutlass.Uint32(0)
+            p2 = cutlass.Uint32(0)
+            p3 = cutlass.Uint32(0)
+            if rB < M:
+                rowB = cutlass.Int64(rB) * n64 + cutlass.Int64(c_tid)
+                for j in cutlass.range_constexpr(4):
+                    r0 = cutlass.Float32(0.0)
+                    r1 = cutlass.Float32(0.0)
+                    if has_res != cutlass.Int32(0):
+                        r0 = bf16_u16_to_f32(res_u16[rowB + cutlass.Int64(j * 8)])
+                        r1 = bf16_u16_to_f32(res_u16[rowB + cutlass.Int64(j * 8 + 1)])
+                    v0, v1 = apply_dense_epilogue_pair(
+                        acc[j, 2], acc[j, 3],
+                        has_bias, b_reg[2 * j], b_reg[2 * j + 1], has_res, r0, r1, act_code,
+                    )
+                    pk = f32x2_to_bf16x2(v0, v1)
+                    if cutlass.const_expr(j == 0):
+                        p0 = pk
+                    elif cutlass.const_expr(j == 1):
+                        p1 = pk
+                    elif cutlass.const_expr(j == 2):
+                        p2 = pk
+                    else:
+                        p3 = pk
+            o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(p0, p1, p2, p3, tid)
+            if rB < M:
+                offB = (cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
+                stg128_u32(gD_base + cutlass.Uint64(offB) + lane_byte, o0, o1, o2, o3)
+
+
+@cute.jit
+def _epilogue_reg_quant_32x64_pb(
+    acc: cute.Tensor,
+    bw0: cutlass.Uint32,
+    bw1: cutlass.Uint32,
+    bw2: cutlass.Uint32,
+    bw3: cutlass.Uint32,
+    gQ_base: cutlass.Uint64,
+    gSF_base: cutlass.Uint64,
+    m_base: cutlass.Int32,
+    col_w: cutlass.Int32,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    act_code: cutlass.Int32,
+    group: cutlass.Int32,
+    tid: cutlass.Int32,
+):
+    """Zero-SMEM register-direct 1x32 MXFP8 quant epilogue for 16 rows x 32 cols/warp using prefetched bias words."""
+    if m_base < m_pad:
+        has_epi = has_bias | act_code
+        rA = m_base + group
+        rB = rA + cutlass.Int32(8)
+        if has_epi == cutlass.Int32(0):
+            p0 = cutlass.Uint32(0)
+            p1 = cutlass.Uint32(0)
+            p2 = cutlass.Uint32(0)
+            p3 = cutlass.Uint32(0)
+            if rA < M:
+                p0 = f32x2_to_bf16x2(acc[0, 0], acc[0, 1])
+                p1 = f32x2_to_bf16x2(acc[1, 0], acc[1, 1])
+                p2 = f32x2_to_bf16x2(acc[2, 0], acc[2, 1])
+                p3 = f32x2_to_bf16x2(acc[3, 0], acc[3, 1])
+            _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rA, col_w, M, N, m_pad, tid)
+
+            p0 = cutlass.Uint32(0)
+            p1 = cutlass.Uint32(0)
+            p2 = cutlass.Uint32(0)
+            p3 = cutlass.Uint32(0)
+            if rB < M:
+                p0 = f32x2_to_bf16x2(acc[0, 2], acc[0, 3])
+                p1 = f32x2_to_bf16x2(acc[1, 2], acc[1, 3])
+                p2 = f32x2_to_bf16x2(acc[2, 2], acc[2, 3])
+                p3 = f32x2_to_bf16x2(acc[3, 2], acc[3, 3])
+            _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rB, col_w, M, N, m_pad, tid)
+        else:
+            b0, b1 = unpack_bf16x2_to_f32_pair(bw0)
+            b2, b3 = unpack_bf16x2_to_f32_pair(bw1)
+            b4, b5 = unpack_bf16x2_to_f32_pair(bw2)
+            b6, b7 = unpack_bf16x2_to_f32_pair(bw3)
+            b_reg = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
+            b_reg[0], b_reg[1] = b0, b1
+            b_reg[2], b_reg[3] = b2, b3
+            b_reg[4], b_reg[5] = b4, b5
+            b_reg[6], b_reg[7] = b6, b7
+            p0 = cutlass.Uint32(0)
+            p1 = cutlass.Uint32(0)
+            p2 = cutlass.Uint32(0)
+            p3 = cutlass.Uint32(0)
+            if rA < M:
+                for j in cutlass.range_constexpr(4):
+                    v0, v1 = apply_dense_epilogue_pair(
+                        acc[j, 0], acc[j, 1],
+                        has_bias, b_reg[2 * j], b_reg[2 * j + 1],
+                        cutlass.Int32(0), cutlass.Float32(0.0), cutlass.Float32(0.0),
+                        act_code,
+                    )
+                    pk = f32x2_to_bf16x2(v0, v1)
+                    if cutlass.const_expr(j == 0):
+                        p0 = pk
+                    elif cutlass.const_expr(j == 1):
+                        p1 = pk
+                    elif cutlass.const_expr(j == 2):
+                        p2 = pk
+                    else:
+                        p3 = pk
+            _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rA, col_w, M, N, m_pad, tid)
+
+            p0 = cutlass.Uint32(0)
+            p1 = cutlass.Uint32(0)
+            p2 = cutlass.Uint32(0)
+            p3 = cutlass.Uint32(0)
+            if rB < M:
+                for j in cutlass.range_constexpr(4):
+                    v0, v1 = apply_dense_epilogue_pair(
+                        acc[j, 2], acc[j, 3],
+                        has_bias, b_reg[2 * j], b_reg[2 * j + 1],
+                        cutlass.Int32(0), cutlass.Float32(0.0), cutlass.Float32(0.0),
+                        act_code,
+                    )
+                    pk = f32x2_to_bf16x2(v0, v1)
+                    if cutlass.const_expr(j == 0):
+                        p0 = pk
+                    elif cutlass.const_expr(j == 1):
+                        p1 = pk
+                    elif cutlass.const_expr(j == 2):
+                        p2 = pk
+                    else:
+                        p3 = pk
+            _quant_row_bf16x8_store(p0, p1, p2, p3, gQ_base, gSF_base, rB, col_w, M, N, m_pad, tid)
 
 
 # =============================================================================
@@ -1639,18 +2128,20 @@ def _dense_mxfp8_bf16_64x64_kernel(
             tm, tn, m0, n0, N, m_pad, cutlass.Int32(0), total_kp, lane,
         )
     else:
+        col_w = n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
         acc = _mxfp8_ws_tma_consumer_64x64_4stage(
             smem_base, sf_base,
             mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3,
             mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3,
             cutlass.Int32(0), total_kp, warp_id, lane,
         )
-        _epilogue_reg_bf16_32cols_mi(
-            acc, 2, 0, bias_u16, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+        _epilogue_reg_bf16_32cols_mi_pb(
+            acc, 2, 0, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
             m0 + ((warp_id >> cutlass.Int32(1)) << cutlass.Int32(5)),
-            n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5)),
-            M, N, has_bias, has_res, act_code,
-            lane >> cutlass.Int32(2), lane & cutlass.Int32(3),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
         )
 
 
@@ -1794,20 +2285,22 @@ def _dense_mxfp8_quant_64x64_kernel(
             tm, tn, m0, n0, N, m_pad, cutlass.Int32(0), total_kp, lane,
         )
     else:
+        col_w = n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
         acc = _mxfp8_ws_tma_consumer_64x64_4stage(
             smem_base, sf_base,
             mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3,
             mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3,
             cutlass.Int32(0), total_kp, warp_id, lane,
         )
-        _epilogue_reg_quant_32cols_mi(
-            acc, 2, bias_u16,
+        _epilogue_reg_quant_32cols_mi_pb(
+            acc, 2, bw0, bw1, bw2, bw3,
             cutlass.Uint64(out_q_u8.iterator.toint()),
             cutlass.Uint64(out_sf_i32.iterator.toint()),
             m0 + ((warp_id >> cutlass.Int32(1)) << cutlass.Int32(5)),
-            n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5)),
-            M, N, m_pad, has_bias, act_code,
-            lane >> cutlass.Int32(2), lane & cutlass.Int32(3),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
         )
 
 
@@ -1976,18 +2469,20 @@ def _dense_mxfp8_bf16_32x64_kernel(
             tm, tn, m0, n0, N, m_pad, total_kp, lane,
         )
     else:
+        col_w = n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
         acc = _mxfp8_ws_tma_consumer_32x64_6stage(
             smem_base, sf_base,
             mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
             mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
             total_kp, warp_id, lane,
         )
-        _epilogue_reg_bf16_32x64(
-            acc, bias_u16, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+        _epilogue_reg_bf16_32x64_pb(
+            acc, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
             m0 + ((warp_id >> cutlass.Int32(1)) << cutlass.Int32(4)),
-            n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5)),
-            M, N, has_bias, has_res, act_code,
-            lane >> cutlass.Int32(2), lane & cutlass.Int32(3),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
         )
 
 
@@ -2155,20 +2650,22 @@ def _dense_mxfp8_quant_32x64_kernel(
             tm, tn, m0, n0, N, m_pad, total_kp, lane,
         )
     else:
+        col_w = n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
         acc = _mxfp8_ws_tma_consumer_32x64_6stage(
             smem_base, sf_base,
             mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
             mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
             total_kp, warp_id, lane,
         )
-        _epilogue_reg_quant_32x64(
-            acc, bias_u16,
+        _epilogue_reg_quant_32x64_pb(
+            acc, bw0, bw1, bw2, bw3,
             cutlass.Uint64(out_q_u8.iterator.toint()),
             cutlass.Uint64(out_sf_i32.iterator.toint()),
             m0 + ((warp_id >> cutlass.Int32(1)) << cutlass.Int32(4)),
-            n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5)),
-            M, N, m_pad, has_bias, act_code,
-            lane >> cutlass.Int32(2), lane & cutlass.Int32(3),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
         )
 
 
@@ -2786,7 +3283,8 @@ def _mxfp8_ws_tma_producer_128x64_2stage(
     n0: cutlass.Int32,
     N: cutlass.Int32,
     m_pad: cutlass.Int32,
-    total_kp: cutlass.Int32,
+    kp_start: cutlass.Int32,
+    kp_end: cutlass.Int32,
     lane: cutlass.Int32,
 ):
     """Warp 8 (lane 0) 2-stage 2D TMA A/B + 1D bulk TMA scale producer for BM=128, BN=64, BK=128."""
@@ -2815,9 +3313,13 @@ def _mxfp8_ws_tma_producer_128x64_2stage(
         sb_bytes = cutlass.Uint32(256)
         tx_bytes = cutlass.Uint32(16384 + 8192 + 256) + sa_bytes
 
-        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(m0) << cutlass.Int64(2))
+        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(
+            (cutlass.Int64(kp_start) * cutlass.Int64(m_pad) + cutlass.Int64(m0)) << cutlass.Int64(2)
+        )
         gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
-        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(n0) << cutlass.Int64(2))
+        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(
+            (cutlass.Int64(kp_start) * cutlass.Int64(N) + cutlass.Int64(n0)) << cutlass.Int64(2)
+        )
         gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
 
         sf0_a = sf_base
@@ -2826,8 +3328,8 @@ def _mxfp8_ws_tma_producer_128x64_2stage(
         sf1_b = sf_base + cutlass.Uint32(1280)
 
         empty_parity = cutlass.Int32(1)
-        kp = cutlass.Int32(0)
-        kp_even_end = total_kp - cutlass.Int32(1)
+        kp = kp_start
+        kp_even_end = kp_end - cutlass.Int32(1)
         while kp < kp_even_end:
             mbarrier_wait_u32(mbar_empty_0, empty_parity)
             mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
@@ -2851,7 +3353,7 @@ def _mxfp8_ws_tma_producer_128x64_2stage(
             empty_parity = empty_parity ^ cutlass.Int32(1)
             kp = kp + cutlass.Int32(2)
 
-        if kp < total_kp:
+        if kp < kp_end:
             mbarrier_wait_u32(mbar_empty_0, empty_parity)
             mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
             cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
@@ -2868,7 +3370,8 @@ def _mxfp8_ws_tma_consumer_128x64_2stage(
     mbar_full_1: cutlass.Uint32,
     mbar_empty_0: cutlass.Uint32,
     mbar_empty_1: cutlass.Uint32,
-    total_kp: cutlass.Int32,
+    kp_start: cutlass.Int32,
+    kp_end: cutlass.Int32,
     warp_id: cutlass.Int32,
     lane: cutlass.Int32,
 ):
@@ -2901,8 +3404,8 @@ def _mxfp8_ws_tma_consumer_128x64_2stage(
     sf1_b = sf_base + cutlass.Uint32(768) + sf_b_off
 
     full_parity = cutlass.Int32(0)
-    kp = cutlass.Int32(0)
-    kp_even_end = total_kp - cutlass.Int32(1)
+    kp = kp_start
+    kp_even_end = kp_end - cutlass.Int32(1)
     while kp < kp_even_end:
         mbarrier_wait_u32(mbar_full_0, full_parity)
         sfa0 = lds32(sf0_a)
@@ -2929,7 +3432,7 @@ def _mxfp8_ws_tma_consumer_128x64_2stage(
         full_parity = full_parity ^ cutlass.Int32(1)
         kp = kp + cutlass.Int32(2)
 
-    if kp < total_kp:
+    if kp < kp_end:
         mbarrier_wait_u32(mbar_full_0, full_parity)
         sfa0 = lds32(sf0_a)
         sfa1 = lds32(sf0_a + cutlass.Uint32(64))
@@ -3022,21 +3525,23 @@ def _dense_mxfp8_bf16_128x64_kernel(
             mbar_full_0_ptr, mbar_full_1_ptr,
             mbar_full_0, mbar_full_1,
             mbar_empty_0, mbar_empty_1,
-            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+            tm, tn, m0, n0, N, m_pad, cutlass.Int32(0), total_kp, lane,
         )
     else:
+        col_w = n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
         acc = _mxfp8_ws_tma_consumer_128x64_2stage(
             smem_base, sf_base,
             mbar_full_0, mbar_full_1,
             mbar_empty_0, mbar_empty_1,
-            total_kp, warp_id, lane,
+            cutlass.Int32(0), total_kp, warp_id, lane,
         )
-        _epilogue_reg_bf16_32cols_mi(
-            acc, 2, 0, bias_u16, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+        _epilogue_reg_bf16_32cols_mi_pb(
+            acc, 2, 0, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
             m0 + ((warp_id >> cutlass.Int32(1)) << cutlass.Int32(5)),
-            n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5)),
-            M, N, has_bias, has_res, act_code,
-            lane >> cutlass.Int32(2), lane & cutlass.Int32(3),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
         )
 
 
@@ -3165,23 +3670,25 @@ def _dense_mxfp8_quant_128x64_kernel(
             mbar_full_0_ptr, mbar_full_1_ptr,
             mbar_full_0, mbar_full_1,
             mbar_empty_0, mbar_empty_1,
-            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+            tm, tn, m0, n0, N, m_pad, cutlass.Int32(0), total_kp, lane,
         )
     else:
+        col_w = n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
         acc = _mxfp8_ws_tma_consumer_128x64_2stage(
             smem_base, sf_base,
             mbar_full_0, mbar_full_1,
             mbar_empty_0, mbar_empty_1,
-            total_kp, warp_id, lane,
+            cutlass.Int32(0), total_kp, warp_id, lane,
         )
-        _epilogue_reg_quant_32cols_mi(
-            acc, 2, bias_u16,
+        _epilogue_reg_quant_32cols_mi_pb(
+            acc, 2, bw0, bw1, bw2, bw3,
             cutlass.Uint64(out_q_u8.iterator.toint()),
             cutlass.Uint64(out_sf_i32.iterator.toint()),
             m0 + ((warp_id >> cutlass.Int32(1)) << cutlass.Int32(5)),
-            n0 + ((warp_id & cutlass.Int32(1)) << cutlass.Int32(5)),
-            M, N, m_pad, has_bias, act_code,
-            lane >> cutlass.Int32(2), lane & cutlass.Int32(3),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
         )
 
 
@@ -4670,6 +5177,2625 @@ def dense_mxfp8_bf16_256x128_sm120(
     ).launch(
         grid=[grid_x, 1, 1],
         block=[256, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+# =============================================================================
+# PART 6 (Round 6): Dedicated 128x64 WS-TMA Split-K & Wave-Matched 128-Col DP Tiles
+#   - dense_mxfp8_splitk_128x64_sm120:     2-stage WS 2D TMA 128x64x128  -> FP32 partials
+#   - dense_mxfp8_{bf16,quant}_16x128_sm120:  6-stage WS 2D TMA 16x128x64   (1x4 math + 1 TMA, 1 CTA/SM)
+#   - dense_mxfp8_{bf16,quant}_32x128_sm120:  6-stage WS 2D TMA 32x128x64   (2x4 math + 1 TMA, 1 CTA/SM)
+#   - dense_mxfp8_{bf16,quant}_64x128_sm120:  3-stage WS 2D TMA 64x128x128  (2x4 math + 1 TMA, 1 CTA/SM)
+#   - dense_mxfp8_{bf16,quant}_96x128_sm120:  2-stage WS 2D TMA 96x128x128  (2x4 math + 1 TMA, MI=3)
+#   - dense_mxfp8_{bf16,quant}_160x128_sm120: 2-stage WS 2D TMA 160x128x128 (2x4 math + 1 TMA, MI=5)
+# =============================================================================
+
+@cute.kernel
+def _dense_mxfp8_splitk_128x64_kernel(
+    tma_a: cute.CopyAtom,
+    mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom,
+    mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor,
+    SB_i32: cute.Tensor,
+    partials_f32: cute.Tensor,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    split_k: cutlass.Int32,
+    swizzle_log2: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, bidy, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)),
+    )
+    sB_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)),
+    )
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1536,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(49152)
+    mbar_full_0_ptr = s_mbar_f0.iterator
+    mbar_full_1_ptr = s_mbar_f1.iterator
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+
+    tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
+    tiles_n = N >> cutlass.Int32(6)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(7)
+    n0 = tn << cutlass.Int32(6)
+
+    total_kp = K >> cutlass.Int32(7)
+    kp_start = (bidy * total_kp) // split_k
+    kp_end = ((bidy + cutlass.Int32(1)) * total_kp) // split_k
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_128x64_2stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sf_base,
+            mbar_full_0_ptr, mbar_full_1_ptr,
+            mbar_full_0, mbar_full_1,
+            mbar_empty_0, mbar_empty_1,
+            tm, tn, m0, n0, N, m_pad, kp_start, kp_end, lane,
+        )
+    else:
+        acc = _mxfp8_ws_tma_consumer_128x64_2stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1,
+            mbar_empty_0, mbar_empty_1,
+            kp_start, kp_end, warp_id, lane,
+        )
+        warp_m = warp_id >> cutlass.Int32(1)
+        warp_n = warp_id & cutlass.Int32(1)
+        group = lane >> cutlass.Int32(2)
+        tid = lane & cutlass.Int32(3)
+        slice_base = cutlass.Int64(bidy) * cutlass.Int64(M) * cutlass.Int64(N)
+        gP_base = cutlass.Uint64(partials_f32.iterator.toint())
+        for mi in cutlass.range_constexpr(2):
+            rA = m0 + (warp_m << cutlass.Int32(5)) + cutlass.Int32(mi * 16) + group
+            rB = rA + cutlass.Int32(8)
+            for ni in cutlass.range_constexpr(4):
+                c0 = n0 + (warp_n << cutlass.Int32(5)) + cutlass.Int32(ni * 8) + (tid << cutlass.Int32(1))
+                if rA < M:
+                    idxA = slice_base + cutlass.Int64(rA) * cutlass.Int64(N) + cutlass.Int64(c0)
+                    stg64_f32(gP_base + cutlass.Uint64(idxA << cutlass.Int64(2)), acc[mi, ni, 0], acc[mi, ni, 1])
+                if rB < M:
+                    idxB = slice_base + cutlass.Int64(rB) * cutlass.Int64(N) + cutlass.Int64(c0)
+                    stg64_f32(gP_base + cutlass.Uint64(idxB << cutlass.Int64(2)), acc[mi, ni, 2], acc[mi, ni, 3])
+
+
+@cute.jit
+def dense_mxfp8_splitk_128x64_sm120(
+    A_u8: cute.Tensor,
+    B_u8: cute.Tensor,
+    SA_i32: cute.Tensor,
+    SB_i32: cute.Tensor,
+    partials_f32: cute.Tensor,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    split_k: cutlass.Int32,
+    swizzle_log2: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)),
+    )
+    sB_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)),
+    )
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (128, 128),
+    )
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128),
+    )
+    _dense_mxfp8_splitk_128x64_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, partials_f32,
+        M, N, K, m_pad, split_k, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, split_k, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+# -----------------------------------------------------------------------------
+# BM=16, BN=128, BK=64 6-Stage WS 2D TMA (56.0 KiB, 160 threads 1x4+1, 1 CTA/SM)
+# -----------------------------------------------------------------------------
+
+@cute.jit
+def _mxfp8_ws_tma_producer_16x128_6stage(
+    tma_a, mA_tma: cute.Tensor,
+    tma_b, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    sA0: cute.Tensor, sB0: cute.Tensor,
+    sA1: cute.Tensor, sB1: cute.Tensor,
+    sA2: cute.Tensor, sB2: cute.Tensor,
+    sA3: cute.Tensor, sB3: cute.Tensor,
+    sA4: cute.Tensor, sB4: cute.Tensor,
+    sA5: cute.Tensor, sB5: cute.Tensor,
+    sf_base: cutlass.Uint32,
+    mbar_full_0_ptr, mbar_full_1_ptr, mbar_full_2_ptr, mbar_full_3_ptr, mbar_full_4_ptr, mbar_full_5_ptr,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32, mbar_full_2: cutlass.Uint32,
+    mbar_full_3: cutlass.Uint32, mbar_full_4: cutlass.Uint32, mbar_full_5: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32, mbar_empty_2: cutlass.Uint32,
+    mbar_empty_3: cutlass.Uint32, mbar_empty_4: cutlass.Uint32, mbar_empty_5: cutlass.Uint32,
+    tm: cutlass.Int32, tn: cutlass.Int32,
+    m0: cutlass.Int32, n0: cutlass.Int32,
+    N: cutlass.Int32, m_pad: cutlass.Int32,
+    total_kp: cutlass.Int32, lane: cutlass.Int32,
+):
+    if lane == cutlass.Int32(0):
+        gA_tile = cute.local_tile(mA_tma, (16, 64), (tm, None))
+        gB_tile = cute.local_tile(mB_tma, (128, 64), (tn, None))
+        tAsA0, tAgA = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA0, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA1, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA1, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA2, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA2, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA3, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA3, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA4, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA4, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA5, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA5, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tBsB0, tBgB = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB0, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB1, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB1, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB2, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB2, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB3, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB3, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB4, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB4, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB5, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB5, 0, 2), cute.group_modes(gB_tile, 0, 2))
+
+        sa_rows = min_i32(cutlass.Int32(16), m_pad - m0)
+        sa_bytes = cutlass.Uint32(sa_rows << cutlass.Int32(2))
+        sb_bytes = cutlass.Uint32(512)
+        tx_ab = cutlass.Uint32(9216)
+        tx_sf = cutlass.Uint32(9216 + 512) + sa_bytes
+
+        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(m0) << cutlass.Int64(2))
+        gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
+        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(n0) << cutlass.Int64(2))
+        gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+
+        sf0_a = sf_base
+        sf0_b = sf_base + cutlass.Uint32(64)
+        sf1_a = sf_base + cutlass.Uint32(640)
+        sf1_b = sf_base + cutlass.Uint32(704)
+        sf2_a = sf_base + cutlass.Uint32(1280)
+        sf2_b = sf_base + cutlass.Uint32(1344)
+
+        empty_parity = cutlass.Int32(1)
+        kp = cutlass.Int32(0)
+        while kp + cutlass.Int32(2) < total_kp:
+            k0 = kp << cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k0)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, k0)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k1 = k0 + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, k1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+
+            k2 = k0 + cutlass.Int32(2)
+            mbarrier_wait_u32(mbar_empty_2, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_2, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k2)], tAsA2, tma_bar_ptr=mbar_full_2_ptr)
+            cute.copy(tma_b, tBgB[(None, k2)], tBsB2, tma_bar_ptr=mbar_full_2_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_2)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_2)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k3 = k0 + cutlass.Int32(3)
+            mbarrier_wait_u32(mbar_empty_3, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_3, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k3)], tAsA3, tma_bar_ptr=mbar_full_3_ptr)
+            cute.copy(tma_b, tBgB[(None, k3)], tBsB3, tma_bar_ptr=mbar_full_3_ptr)
+
+            k4 = k0 + cutlass.Int32(4)
+            mbarrier_wait_u32(mbar_empty_4, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_4, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k4)], tAsA4, tma_bar_ptr=mbar_full_4_ptr)
+            cute.copy(tma_b, tBgB[(None, k4)], tBsB4, tma_bar_ptr=mbar_full_4_ptr)
+            cp_async_bulk_1d(sf2_a, gSA_p, sa_bytes, mbar_full_4)
+            cp_async_bulk_1d(sf2_b, gSB_p, sb_bytes, mbar_full_4)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k5 = k0 + cutlass.Int32(5)
+            mbarrier_wait_u32(mbar_empty_5, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_5, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k5)], tAsA5, tma_bar_ptr=mbar_full_5_ptr)
+            cute.copy(tma_b, tBgB[(None, k5)], tBsB5, tma_bar_ptr=mbar_full_5_ptr)
+
+            empty_parity = empty_parity ^ cutlass.Int32(1)
+            kp = kp + cutlass.Int32(3)
+
+        if kp < total_kp:
+            k0 = kp << cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k0)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, k0)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k1 = k0 + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, k1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+            kp = kp + cutlass.Int32(1)
+
+        if kp < total_kp:
+            k0 = kp << cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_2, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_2, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k0)], tAsA2, tma_bar_ptr=mbar_full_2_ptr)
+            cute.copy(tma_b, tBgB[(None, k0)], tBsB2, tma_bar_ptr=mbar_full_2_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_2)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_2)
+
+            k1 = k0 + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_3, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_3, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k1)], tAsA3, tma_bar_ptr=mbar_full_3_ptr)
+            cute.copy(tma_b, tBgB[(None, k1)], tBsB3, tma_bar_ptr=mbar_full_3_ptr)
+
+
+@cute.jit
+def _mxfp8_ws_tma_consumer_16x128_6stage(
+    smem_base: cutlass.Uint32,
+    sf_base: cutlass.Uint32,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32, mbar_full_2: cutlass.Uint32,
+    mbar_full_3: cutlass.Uint32, mbar_full_4: cutlass.Uint32, mbar_full_5: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32, mbar_empty_2: cutlass.Uint32,
+    mbar_empty_3: cutlass.Uint32, mbar_empty_4: cutlass.Uint32, mbar_empty_5: cutlass.Uint32,
+    total_kp: cutlass.Int32,
+    warp_id: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Warps 0..3 (1x4 layout, 16x32/warp -> 16 FP32 acc/thread) 6-stage BK=64 consumer."""
+    acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
+    acc.fill(0.0)
+
+    group = lane >> cutlass.Int32(2)
+    la_row = group + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+    lb_row = (warp_id << cutlass.Int32(5)) + group
+    sf_a_off = cutlass.Uint32(la_row << cutlass.Int32(2))
+    sf_b_off = cutlass.Uint32(64 + (lb_row << cutlass.Int32(2)))
+
+    a_row0 = lane & cutlass.Int32(15)
+    a_c0 = (lane >> cutlass.Int32(4)) ^ ((a_row0 >> cutlass.Int32(1)) & cutlass.Int32(3))
+    ldA_off0 = cutlass.Uint32((a_row0 << cutlass.Int32(6)) + (a_c0 << cutlass.Int32(4)))
+
+    b_row0 = (warp_id << cutlass.Int32(5)) + (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
+    b_c0 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ ((b_row0 >> cutlass.Int32(1)) & cutlass.Int32(3))
+    ldB_off0 = cutlass.Uint32(1024 + (b_row0 << cutlass.Int32(6)) + (b_c0 << cutlass.Int32(4)))
+
+    st0 = smem_base
+    st1 = smem_base + cutlass.Uint32(9216)
+    st2 = smem_base + cutlass.Uint32(18432)
+    st3 = smem_base + cutlass.Uint32(27648)
+    st4 = smem_base + cutlass.Uint32(36864)
+    st5 = smem_base + cutlass.Uint32(46080)
+    sf0_a = sf_base + sf_a_off
+    sf0_b = sf_base + sf_b_off
+    sf1_a = sf_base + cutlass.Uint32(640) + sf_a_off
+    sf1_b = sf_base + cutlass.Uint32(640) + sf_b_off
+    sf2_a = sf_base + cutlass.Uint32(1280) + sf_a_off
+    sf2_b = sf_base + cutlass.Uint32(1280) + sf_b_off
+
+    full_parity = cutlass.Int32(0)
+    kp = cutlass.Int32(0)
+    while kp + cutlass.Int32(2) < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st0, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st1, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc, 2, 3)
+
+        mbarrier_wait_u32(mbar_full_2, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st2, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_2, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_3, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st3, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_3, acc, 2, 3)
+
+        mbarrier_wait_u32(mbar_full_4, full_parity)
+        sfa0 = lds32(sf2_a)
+        sfb0 = lds32(sf2_b)
+        sfb1 = lds32(sf2_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf2_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf2_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st4, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_4, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_5, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st5, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_5, acc, 2, 3)
+
+        full_parity = full_parity ^ cutlass.Int32(1)
+        kp = kp + cutlass.Int32(3)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st0, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st1, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc, 2, 3)
+        kp = kp + cutlass.Int32(1)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_2, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st2, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_2, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_3, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st3, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_3, acc, 2, 3)
+
+    return acc
+
+
+@cute.kernel
+def _dense_mxfp8_bf16_16x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((16, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA3 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB3 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA4 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB4 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA5 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB5 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1920,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(55296)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_full_3 = cutlass.Uint32(s_mbar_f3.iterator.toint())
+    mbar_full_4 = cutlass.Uint32(s_mbar_f4.iterator.toint())
+    mbar_full_5 = cutlass.Uint32(s_mbar_f5.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+    mbar_empty_3 = cutlass.Uint32(s_mbar_e3.iterator.toint())
+    mbar_empty_4 = cutlass.Uint32(s_mbar_e4.iterator.toint())
+    mbar_empty_5 = cutlass.Uint32(s_mbar_e5.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_3, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_4, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_5, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_4, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(4)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(4):
+        _mxfp8_ws_tma_producer_16x128_6stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sA2, sB2, sA3, sB3, sA4, sB4, sA5, sB5, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator, s_mbar_f2.iterator,
+            s_mbar_f3.iterator, s_mbar_f4.iterator, s_mbar_f5.iterator,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + (warp_id << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_16x128_6stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_bf16_32x64_pb(
+            acc, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+            m0, col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_bf16_16x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((16, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 64))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
+    _dense_mxfp8_bf16_16x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS5, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+@cute.kernel
+def _dense_mxfp8_quant_16x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((16, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA3 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB3 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA4 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB4 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA5 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB5 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1920,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(55296)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_full_3 = cutlass.Uint32(s_mbar_f3.iterator.toint())
+    mbar_full_4 = cutlass.Uint32(s_mbar_f4.iterator.toint())
+    mbar_full_5 = cutlass.Uint32(s_mbar_f5.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+    mbar_empty_3 = cutlass.Uint32(s_mbar_e3.iterator.toint())
+    mbar_empty_4 = cutlass.Uint32(s_mbar_e4.iterator.toint())
+    mbar_empty_5 = cutlass.Uint32(s_mbar_e5.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_3, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_4, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_5, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_4, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(4)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(4):
+        _mxfp8_ws_tma_producer_16x128_6stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sA2, sB2, sA3, sB3, sA4, sB4, sA5, sB5, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator, s_mbar_f2.iterator,
+            s_mbar_f3.iterator, s_mbar_f4.iterator, s_mbar_f5.iterator,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + (warp_id << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_16x128_6stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_quant_32x64_pb(
+            acc, bw0, bw1, bw2, bw3,
+            cutlass.Uint64(out_q_u8.iterator.toint()),
+            cutlass.Uint64(out_sf_i32.iterator.toint()),
+            m0, col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_quant_16x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((16, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 64))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
+    _dense_mxfp8_quant_16x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS5, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+# -----------------------------------------------------------------------------
+# BM=32, BN=128, BK=64 6-Stage WS 2D TMA (62.0 KiB, 288 threads 2x4+1, 1 CTA/SM)
+# -----------------------------------------------------------------------------
+
+@cute.jit
+def _mxfp8_ws_tma_producer_32x128_6stage(
+    tma_a, mA_tma: cute.Tensor,
+    tma_b, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    sA0: cute.Tensor, sB0: cute.Tensor,
+    sA1: cute.Tensor, sB1: cute.Tensor,
+    sA2: cute.Tensor, sB2: cute.Tensor,
+    sA3: cute.Tensor, sB3: cute.Tensor,
+    sA4: cute.Tensor, sB4: cute.Tensor,
+    sA5: cute.Tensor, sB5: cute.Tensor,
+    sf_base: cutlass.Uint32,
+    mbar_full_0_ptr, mbar_full_1_ptr, mbar_full_2_ptr, mbar_full_3_ptr, mbar_full_4_ptr, mbar_full_5_ptr,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32, mbar_full_2: cutlass.Uint32,
+    mbar_full_3: cutlass.Uint32, mbar_full_4: cutlass.Uint32, mbar_full_5: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32, mbar_empty_2: cutlass.Uint32,
+    mbar_empty_3: cutlass.Uint32, mbar_empty_4: cutlass.Uint32, mbar_empty_5: cutlass.Uint32,
+    tm: cutlass.Int32, tn: cutlass.Int32,
+    m0: cutlass.Int32, n0: cutlass.Int32,
+    N: cutlass.Int32, m_pad: cutlass.Int32,
+    total_kp: cutlass.Int32, lane: cutlass.Int32,
+):
+    if lane == cutlass.Int32(0):
+        gA_tile = cute.local_tile(mA_tma, (32, 64), (tm, None))
+        gB_tile = cute.local_tile(mB_tma, (128, 64), (tn, None))
+        tAsA0, tAgA = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA0, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA1, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA1, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA2, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA2, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA3, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA3, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA4, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA4, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA5, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA5, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tBsB0, tBgB = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB0, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB1, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB1, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB2, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB2, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB3, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB3, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB4, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB4, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB5, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB5, 0, 2), cute.group_modes(gB_tile, 0, 2))
+
+        sa_rows = min_i32(cutlass.Int32(32), m_pad - m0)
+        sa_bytes = cutlass.Uint32(sa_rows << cutlass.Int32(2))
+        sb_bytes = cutlass.Uint32(512)
+        tx_ab = cutlass.Uint32(10240)
+        tx_sf = cutlass.Uint32(10240 + 512) + sa_bytes
+
+        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(m0) << cutlass.Int64(2))
+        gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
+        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(n0) << cutlass.Int64(2))
+        gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+
+        sf0_a = sf_base
+        sf0_b = sf_base + cutlass.Uint32(128)
+        sf1_a = sf_base + cutlass.Uint32(640)
+        sf1_b = sf_base + cutlass.Uint32(768)
+        sf2_a = sf_base + cutlass.Uint32(1280)
+        sf2_b = sf_base + cutlass.Uint32(1408)
+
+        empty_parity = cutlass.Int32(1)
+        kp = cutlass.Int32(0)
+        while kp + cutlass.Int32(2) < total_kp:
+            k0 = kp << cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k0)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, k0)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k1 = k0 + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, k1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+
+            k2 = k0 + cutlass.Int32(2)
+            mbarrier_wait_u32(mbar_empty_2, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_2, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k2)], tAsA2, tma_bar_ptr=mbar_full_2_ptr)
+            cute.copy(tma_b, tBgB[(None, k2)], tBsB2, tma_bar_ptr=mbar_full_2_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_2)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_2)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k3 = k0 + cutlass.Int32(3)
+            mbarrier_wait_u32(mbar_empty_3, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_3, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k3)], tAsA3, tma_bar_ptr=mbar_full_3_ptr)
+            cute.copy(tma_b, tBgB[(None, k3)], tBsB3, tma_bar_ptr=mbar_full_3_ptr)
+
+            k4 = k0 + cutlass.Int32(4)
+            mbarrier_wait_u32(mbar_empty_4, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_4, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k4)], tAsA4, tma_bar_ptr=mbar_full_4_ptr)
+            cute.copy(tma_b, tBgB[(None, k4)], tBsB4, tma_bar_ptr=mbar_full_4_ptr)
+            cp_async_bulk_1d(sf2_a, gSA_p, sa_bytes, mbar_full_4)
+            cp_async_bulk_1d(sf2_b, gSB_p, sb_bytes, mbar_full_4)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k5 = k0 + cutlass.Int32(5)
+            mbarrier_wait_u32(mbar_empty_5, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_5, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k5)], tAsA5, tma_bar_ptr=mbar_full_5_ptr)
+            cute.copy(tma_b, tBgB[(None, k5)], tBsB5, tma_bar_ptr=mbar_full_5_ptr)
+
+            empty_parity = empty_parity ^ cutlass.Int32(1)
+            kp = kp + cutlass.Int32(3)
+
+        if kp < total_kp:
+            k0 = kp << cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k0)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, k0)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            k1 = k0 + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, k1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+            kp = kp + cutlass.Int32(1)
+
+        if kp < total_kp:
+            k0 = kp << cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_2, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_2, tx_sf)
+            cute.copy(tma_a, tAgA[(None, k0)], tAsA2, tma_bar_ptr=mbar_full_2_ptr)
+            cute.copy(tma_b, tBgB[(None, k0)], tBsB2, tma_bar_ptr=mbar_full_2_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_2)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_2)
+
+            k1 = k0 + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_3, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_3, tx_ab)
+            cute.copy(tma_a, tAgA[(None, k1)], tAsA3, tma_bar_ptr=mbar_full_3_ptr)
+            cute.copy(tma_b, tBgB[(None, k1)], tBsB3, tma_bar_ptr=mbar_full_3_ptr)
+
+
+@cute.jit
+def _mxfp8_ws_tma_consumer_32x128_6stage(
+    smem_base: cutlass.Uint32,
+    sf_base: cutlass.Uint32,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32, mbar_full_2: cutlass.Uint32,
+    mbar_full_3: cutlass.Uint32, mbar_full_4: cutlass.Uint32, mbar_full_5: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32, mbar_empty_2: cutlass.Uint32,
+    mbar_empty_3: cutlass.Uint32, mbar_empty_4: cutlass.Uint32, mbar_empty_5: cutlass.Uint32,
+    total_kp: cutlass.Int32,
+    warp_id: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Warps 0..7 (2x4 layout, 16x32/warp -> 16 FP32 acc/thread) 6-stage BK=64 consumer."""
+    warp_m = warp_id >> cutlass.Int32(2)
+    warp_n = warp_id & cutlass.Int32(3)
+
+    acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
+    acc.fill(0.0)
+
+    group = lane >> cutlass.Int32(2)
+    la_row = (warp_m << cutlass.Int32(4)) + group + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+    lb_row = (warp_n << cutlass.Int32(5)) + group
+    sf_a_off = cutlass.Uint32(la_row << cutlass.Int32(2))
+    sf_b_off = cutlass.Uint32(128 + (lb_row << cutlass.Int32(2)))
+
+    a_row0 = (warp_m << cutlass.Int32(4)) + (lane & cutlass.Int32(15))
+    a_c0 = (lane >> cutlass.Int32(4)) ^ ((a_row0 >> cutlass.Int32(1)) & cutlass.Int32(3))
+    ldA_off0 = cutlass.Uint32((a_row0 << cutlass.Int32(6)) + (a_c0 << cutlass.Int32(4)))
+
+    b_row0 = (warp_n << cutlass.Int32(5)) + (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
+    b_c0 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ ((b_row0 >> cutlass.Int32(1)) & cutlass.Int32(3))
+    ldB_off0 = cutlass.Uint32(2048 + (b_row0 << cutlass.Int32(6)) + (b_c0 << cutlass.Int32(4)))
+
+    st0 = smem_base
+    st1 = smem_base + cutlass.Uint32(10240)
+    st2 = smem_base + cutlass.Uint32(20480)
+    st3 = smem_base + cutlass.Uint32(30720)
+    st4 = smem_base + cutlass.Uint32(40960)
+    st5 = smem_base + cutlass.Uint32(51200)
+    sf0_a = sf_base + sf_a_off
+    sf0_b = sf_base + sf_b_off
+    sf1_a = sf_base + cutlass.Uint32(640) + sf_a_off
+    sf1_b = sf_base + cutlass.Uint32(640) + sf_b_off
+    sf2_a = sf_base + cutlass.Uint32(1280) + sf_a_off
+    sf2_b = sf_base + cutlass.Uint32(1280) + sf_b_off
+
+    full_parity = cutlass.Int32(0)
+    kp = cutlass.Int32(0)
+    while kp + cutlass.Int32(2) < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st0, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st1, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc, 2, 3)
+
+        mbarrier_wait_u32(mbar_full_2, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st2, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_2, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_3, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st3, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_3, acc, 2, 3)
+
+        mbarrier_wait_u32(mbar_full_4, full_parity)
+        sfa0 = lds32(sf2_a)
+        sfb0 = lds32(sf2_b)
+        sfb1 = lds32(sf2_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf2_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf2_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st4, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_4, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_5, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st5, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_5, acc, 2, 3)
+
+        full_parity = full_parity ^ cutlass.Int32(1)
+        kp = kp + cutlass.Int32(3)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st0, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st1, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc, 2, 3)
+        kp = kp + cutlass.Int32(1)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_2, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_32x64_k64(st2, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_2, acc, 0, 1)
+        mbarrier_wait_u32(mbar_full_3, full_parity)
+        _mxfp8_compute_stage_32x64_k64(st3, ldA_off0, ldB_off0, sfa0, sfb0, sfb1, sfb2, sfb3, mbar_empty_3, acc, 2, 3)
+
+    return acc
+
+
+@cute.kernel
+def _dense_mxfp8_bf16_32x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((32, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA3 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB3 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA4 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB4 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA5 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB5 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1920,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(61440)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_full_3 = cutlass.Uint32(s_mbar_f3.iterator.toint())
+    mbar_full_4 = cutlass.Uint32(s_mbar_f4.iterator.toint())
+    mbar_full_5 = cutlass.Uint32(s_mbar_f5.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+    mbar_empty_3 = cutlass.Uint32(s_mbar_e3.iterator.toint())
+    mbar_empty_4 = cutlass.Uint32(s_mbar_e4.iterator.toint())
+    mbar_empty_5 = cutlass.Uint32(s_mbar_e5.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_3, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_4, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_5, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_3, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_4, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_5, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(5)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_32x128_6stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sA2, sB2, sA3, sB3, sA4, sB4, sA5, sB5, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator, s_mbar_f2.iterator,
+            s_mbar_f3.iterator, s_mbar_f4.iterator, s_mbar_f5.iterator,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_32x128_6stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_bf16_32x64_pb(
+            acc, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+            m0 + ((warp_id >> cutlass.Int32(2)) << cutlass.Int32(4)),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_bf16_32x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((32, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (32, 64))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
+    _dense_mxfp8_bf16_32x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+@cute.kernel
+def _dense_mxfp8_quant_32x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((32, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA3 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB3 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA4 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB4 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA5 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB5 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1920,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e3 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e4 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e5 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(61440)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_full_3 = cutlass.Uint32(s_mbar_f3.iterator.toint())
+    mbar_full_4 = cutlass.Uint32(s_mbar_f4.iterator.toint())
+    mbar_full_5 = cutlass.Uint32(s_mbar_f5.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+    mbar_empty_3 = cutlass.Uint32(s_mbar_e3.iterator.toint())
+    mbar_empty_4 = cutlass.Uint32(s_mbar_e4.iterator.toint())
+    mbar_empty_5 = cutlass.Uint32(s_mbar_e5.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_3, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_4, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_5, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_3, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_4, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_5, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(5)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_32x128_6stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sA2, sB2, sA3, sB3, sA4, sB4, sA5, sB5, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator, s_mbar_f2.iterator,
+            s_mbar_f3.iterator, s_mbar_f4.iterator, s_mbar_f5.iterator,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_32x128_6stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1, mbar_full_2, mbar_full_3, mbar_full_4, mbar_full_5,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2, mbar_empty_3, mbar_empty_4, mbar_empty_5,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_quant_32x64_pb(
+            acc, bw0, bw1, bw2, bw3,
+            cutlass.Uint64(out_q_u8.iterator.toint()),
+            cutlass.Uint64(out_sf_i32.iterator.toint()),
+            m0 + ((warp_id >> cutlass.Int32(2)) << cutlass.Int32(4)),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_quant_32x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((32, 64), stride=(64, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (32, 64))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
+    _dense_mxfp8_quant_32x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+# -----------------------------------------------------------------------------
+# BM=64, BN=128, BK=128 3-Stage WS 2D TMA (74.4 KiB, 288 threads 2x4+1, 1 CTA/SM)
+# -----------------------------------------------------------------------------
+
+@cute.jit
+def _mxfp8_ws_tma_producer_64x128_3stage(
+    tma_a, mA_tma: cute.Tensor,
+    tma_b, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    sA0: cute.Tensor, sB0: cute.Tensor,
+    sA1: cute.Tensor, sB1: cute.Tensor,
+    sA2: cute.Tensor, sB2: cute.Tensor,
+    sf_base: cutlass.Uint32,
+    mbar_full_0_ptr, mbar_full_1_ptr, mbar_full_2_ptr,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32, mbar_full_2: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32, mbar_empty_2: cutlass.Uint32,
+    tm: cutlass.Int32, tn: cutlass.Int32,
+    m0: cutlass.Int32, n0: cutlass.Int32,
+    N: cutlass.Int32, m_pad: cutlass.Int32,
+    total_kp: cutlass.Int32, lane: cutlass.Int32,
+):
+    if lane == cutlass.Int32(0):
+        gA_tile = cute.local_tile(mA_tma, (64, 128), (tm, None))
+        gB_tile = cute.local_tile(mB_tma, (128, 128), (tn, None))
+        tAsA0, tAgA = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA0, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA1, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA1, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA2, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA2, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tBsB0, tBgB = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB0, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB1, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB1, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB2, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB2, 0, 2), cute.group_modes(gB_tile, 0, 2))
+
+        sa_rows = min_i32(cutlass.Int32(64), m_pad - m0)
+        sa_bytes = cutlass.Uint32(sa_rows << cutlass.Int32(2))
+        sb_bytes = cutlass.Uint32(512)
+        tx_bytes = cutlass.Uint32(24576 + 512) + sa_bytes
+
+        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(m0) << cutlass.Int64(2))
+        gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
+        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(n0) << cutlass.Int64(2))
+        gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+
+        sf0_a = sf_base
+        sf0_b = sf_base + cutlass.Uint32(256)
+        sf1_a = sf_base + cutlass.Uint32(768)
+        sf1_b = sf_base + cutlass.Uint32(1024)
+        sf2_a = sf_base + cutlass.Uint32(1536)
+        sf2_b = sf_base + cutlass.Uint32(1792)
+
+        empty_parity = cutlass.Int32(1)
+        kp = cutlass.Int32(0)
+        while kp + cutlass.Int32(2) < total_kp:
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            kp1 = kp + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, kp1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_1)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_1)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            kp2 = kp + cutlass.Int32(2)
+            mbarrier_wait_u32(mbar_empty_2, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_2, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp2)], tAsA2, tma_bar_ptr=mbar_full_2_ptr)
+            cute.copy(tma_b, tBgB[(None, kp2)], tBsB2, tma_bar_ptr=mbar_full_2_ptr)
+            cp_async_bulk_1d(sf2_a, gSA_p, sa_bytes, mbar_full_2)
+            cp_async_bulk_1d(sf2_b, gSB_p, sb_bytes, mbar_full_2)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            empty_parity = empty_parity ^ cutlass.Int32(1)
+            kp = kp + cutlass.Int32(3)
+
+        if kp < total_kp:
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+            kp = kp + cutlass.Int32(1)
+
+        if kp < total_kp:
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_1)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_1)
+
+
+@cute.jit
+def _mxfp8_ws_tma_consumer_64x128_3stage(
+    smem_base: cutlass.Uint32,
+    sf_base: cutlass.Uint32,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32, mbar_full_2: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32, mbar_empty_2: cutlass.Uint32,
+    total_kp: cutlass.Int32,
+    warp_id: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Warps 0..7 (2x4 layout, 32x32/warp -> 32 FP32 acc/thread) 3-stage BK=128 consumer."""
+    warp_m = warp_id >> cutlass.Int32(2)
+    warp_n = warp_id & cutlass.Int32(3)
+
+    acc = cute.make_rmem_tensor(cute.make_layout((2, 4, 4), stride=(16, 4, 1)), cutlass.Float32)
+    acc.fill(0.0)
+
+    group = lane >> cutlass.Int32(2)
+    la_row = (warp_m << cutlass.Int32(5)) + group + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+    lb_row = (warp_n << cutlass.Int32(5)) + group
+    sf_a_off = cutlass.Uint32(la_row << cutlass.Int32(2))
+    sf_b_off = cutlass.Uint32(256 + (lb_row << cutlass.Int32(2)))
+
+    a_row0 = (warp_m << cutlass.Int32(5)) + (lane & cutlass.Int32(15))
+    a_c0 = (lane >> cutlass.Int32(4)) ^ (a_row0 & cutlass.Int32(7))
+    ldA_off0 = cutlass.Uint32((a_row0 << cutlass.Int32(7)) + (a_c0 << cutlass.Int32(4)))
+
+    b_row0 = (warp_n << cutlass.Int32(5)) + (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
+    b_c0 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ (b_row0 & cutlass.Int32(7))
+    ldB_off0 = cutlass.Uint32(8192 + (b_row0 << cutlass.Int32(7)) + (b_c0 << cutlass.Int32(4)))
+
+    st0 = smem_base
+    st1 = smem_base + cutlass.Uint32(24576)
+    st2 = smem_base + cutlass.Uint32(49152)
+    sf0_a = sf_base + sf_a_off
+    sf0_b = sf_base + sf_b_off
+    sf1_a = sf_base + cutlass.Uint32(768) + sf_a_off
+    sf1_b = sf_base + cutlass.Uint32(768) + sf_b_off
+    sf2_a = sf_base + cutlass.Uint32(1536) + sf_a_off
+    sf2_b = sf_base + cutlass.Uint32(1536) + sf_b_off
+
+    full_parity = cutlass.Int32(0)
+    kp = cutlass.Int32(0)
+    while kp + cutlass.Int32(2) < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfa1 = lds32(sf0_a + cutlass.Uint32(64))
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_128x64_bk128(st0, ldA_off0, ldB_off0, sfa0, sfa1, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc)
+
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfa1 = lds32(sf1_a + cutlass.Uint32(64))
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_128x64_bk128(st1, ldA_off0, ldB_off0, sfa0, sfa1, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc)
+
+        mbarrier_wait_u32(mbar_full_2, full_parity)
+        sfa0 = lds32(sf2_a)
+        sfa1 = lds32(sf2_a + cutlass.Uint32(64))
+        sfb0 = lds32(sf2_b)
+        sfb1 = lds32(sf2_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf2_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf2_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_128x64_bk128(st2, ldA_off0, ldB_off0, sfa0, sfa1, sfb0, sfb1, sfb2, sfb3, mbar_empty_2, acc)
+
+        full_parity = full_parity ^ cutlass.Int32(1)
+        kp = kp + cutlass.Int32(3)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfa1 = lds32(sf0_a + cutlass.Uint32(64))
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_128x64_bk128(st0, ldA_off0, ldB_off0, sfa0, sfa1, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc)
+        kp = kp + cutlass.Int32(1)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfa1 = lds32(sf1_a + cutlass.Uint32(64))
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_128x64_bk128(st1, ldA_off0, ldB_off0, sfa0, sfa1, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc)
+
+    return acc
+
+
+@cute.kernel
+def _dense_mxfp8_bf16_64x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2304,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(73728)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(6)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_64x128_3stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sA2, sB2, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator, s_mbar_f2.iterator,
+            mbar_full_0, mbar_full_1, mbar_full_2,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_64x128_3stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1, mbar_full_2,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_bf16_32cols_mi_pb(
+            acc, 2, 0, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+            m0 + ((warp_id >> cutlass.Int32(2)) << cutlass.Int32(5)),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_bf16_64x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (64, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
+    _dense_mxfp8_bf16_64x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+@cute.kernel
+def _dense_mxfp8_quant_64x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2304,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(73728)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(6)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_64x128_3stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sA2, sB2, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator, s_mbar_f2.iterator,
+            mbar_full_0, mbar_full_1, mbar_full_2,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_64x128_3stage(
+            smem_base, sf_base,
+            mbar_full_0, mbar_full_1, mbar_full_2,
+            mbar_empty_0, mbar_empty_1, mbar_empty_2,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_quant_32cols_mi_pb(
+            acc, 2, bw0, bw1, bw2, bw3,
+            cutlass.Uint64(out_q_u8.iterator.toint()),
+            cutlass.Uint64(out_sf_i32.iterator.toint()),
+            m0 + ((warp_id >> cutlass.Int32(2)) << cutlass.Int32(5)),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_quant_64x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (64, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
+    _dense_mxfp8_quant_64x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+# -----------------------------------------------------------------------------
+# BM=96, BN=128, BK=128 2-Stage WS 2D TMA (57.9 KiB, 288 threads 2x4+1, MI=3)
+# -----------------------------------------------------------------------------
+
+@cute.jit
+def _mxfp8_compute_stage_96x128_bk128(
+    stage_base: cutlass.Uint32,
+    ldA_off0: cutlass.Uint32,
+    ldB_off0: cutlass.Uint32,
+    sfa0: cutlass.Uint32,
+    sfa1: cutlass.Uint32,
+    sfa2: cutlass.Uint32,
+    sfb0: cutlass.Uint32,
+    sfb1: cutlass.Uint32,
+    sfb2: cutlass.Uint32,
+    sfb3: cutlass.Uint32,
+    mbar_empty: cutlass.Uint32,
+    acc: cute.Tensor,
+):
+    """48 QMMA.SF.16832/warp over Swizzle<3,4,3> 96x128x128 stage (MI=3); early mbar_empty!"""
+    a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(stage_base + ldA_off0)
+    a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(stage_base + ldA_off0 + cutlass.Uint32(2048))
+    b0_0, b0_1, b1_0, b1_1 = ldmatrix_x4(stage_base + ldB_off0)
+    b2_0, b2_1, b3_0, b3_1 = ldmatrix_x4(stage_base + ldB_off0 + cutlass.Uint32(2048))
+
+    for k32 in cutlass.range_constexpr(3):
+        if cutlass.const_expr(k32 == 0):
+            ldA_k = ldA_off0
+        else:
+            ldA_k = ldA_off0 ^ cutlass.Uint32(k32 * 32)
+        ldA_nxt = ldA_off0 ^ cutlass.Uint32((k32 + 1) * 32)
+        ldB_nxt = ldB_off0 ^ cutlass.Uint32((k32 + 1) * 32)
+
+        _mma_row4_128(acc, 0, a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                      sfa0, sfb0, sfb1, sfb2, sfb3, k32)
+        a2_0, a2_1, a2_2, a2_3 = ldmatrix_x4(stage_base + ldA_k + cutlass.Uint32(4096))
+
+        _mma_row4_128(acc, 1, a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                      sfa1, sfb0, sfb1, sfb2, sfb3, k32)
+        a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(stage_base + ldA_nxt)
+        a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(stage_base + ldA_nxt + cutlass.Uint32(2048))
+
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[2, 0, 0], acc[2, 0, 1], acc[2, 0, 2], acc[2, 0, 3],
+            a2_0, a2_1, a2_2, a2_3, b0_0, b0_1, sfa2, sfb0, k32, k32,
+        )
+        acc[2, 0, 0], acc[2, 0, 1], acc[2, 0, 2], acc[2, 0, 3] = r0, r1, r2, r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[2, 1, 0], acc[2, 1, 1], acc[2, 1, 2], acc[2, 1, 3],
+            a2_0, a2_1, a2_2, a2_3, b1_0, b1_1, sfa2, sfb1, k32, k32,
+        )
+        acc[2, 1, 0], acc[2, 1, 1], acc[2, 1, 2], acc[2, 1, 3] = r0, r1, r2, r3
+        b0_0, b0_1, b1_0, b1_1 = ldmatrix_x4(stage_base + ldB_nxt)
+
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[2, 2, 0], acc[2, 2, 1], acc[2, 2, 2], acc[2, 2, 3],
+            a2_0, a2_1, a2_2, a2_3, b2_0, b2_1, sfa2, sfb2, k32, k32,
+        )
+        acc[2, 2, 0], acc[2, 2, 1], acc[2, 2, 2], acc[2, 2, 3] = r0, r1, r2, r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[2, 3, 0], acc[2, 3, 1], acc[2, 3, 2], acc[2, 3, 3],
+            a2_0, a2_1, a2_2, a2_3, b3_0, b3_1, sfa2, sfb3, k32, k32,
+        )
+        acc[2, 3, 0], acc[2, 3, 1], acc[2, 3, 2], acc[2, 3, 3] = r0, r1, r2, r3
+        b2_0, b2_1, b3_0, b3_1 = ldmatrix_x4(stage_base + ldB_nxt + cutlass.Uint32(2048))
+
+    ldA_3 = ldA_off0 ^ cutlass.Uint32(96)
+    _mma_row4_128(acc, 0, a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa0, sfb0, sfb1, sfb2, sfb3, 3)
+    a2_0, a2_1, a2_2, a2_3 = ldmatrix_x4(stage_base + ldA_3 + cutlass.Uint32(4096))
+
+    # Issue #11 MANDATORY: generic->async proxy fence immediately after final ldmatrix_x4!
+    fence_proxy_async_cta()
+    mbarrier_arrive_u32(mbar_empty)
+
+    _mma_row4_128(acc, 1, a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa1, sfb0, sfb1, sfb2, sfb3, 3)
+    _mma_row4_128(acc, 2, a2_0, a2_1, a2_2, a2_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa2, sfb0, sfb1, sfb2, sfb3, 3)
+
+
+@cute.jit
+def _mxfp8_ws_tma_producer_96x128_2stage(
+    tma_a, mA_tma: cute.Tensor,
+    tma_b, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    sA0: cute.Tensor, sB0: cute.Tensor,
+    sA1: cute.Tensor, sB1: cute.Tensor,
+    sf_base: cutlass.Uint32,
+    mbar_full_0_ptr, mbar_full_1_ptr,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32,
+    tm: cutlass.Int32, tn: cutlass.Int32,
+    m0: cutlass.Int32, n0: cutlass.Int32,
+    N: cutlass.Int32, m_pad: cutlass.Int32,
+    total_kp: cutlass.Int32, lane: cutlass.Int32,
+):
+    if lane == cutlass.Int32(0):
+        gA_tile = cute.local_tile(mA_tma, (96, 128), (tm, None))
+        gB_tile = cute.local_tile(mB_tma, (128, 128), (tn, None))
+        tAsA0, tAgA = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA0, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA1, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA1, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tBsB0, tBgB = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB0, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB1, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB1, 0, 2), cute.group_modes(gB_tile, 0, 2))
+
+        sa_rows = min_i32(cutlass.Int32(96), m_pad - m0)
+        sa_bytes = cutlass.Uint32(sa_rows << cutlass.Int32(2))
+        sb_bytes = cutlass.Uint32(512)
+        tx_bytes = cutlass.Uint32(28672 + 512) + sa_bytes
+
+        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(m0) << cutlass.Int64(2))
+        gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
+        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(n0) << cutlass.Int64(2))
+        gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+
+        sf0_a = sf_base
+        sf0_b = sf_base + cutlass.Uint32(384)
+        sf1_a = sf_base + cutlass.Uint32(896)
+        sf1_b = sf_base + cutlass.Uint32(1280)
+
+        empty_parity = cutlass.Int32(1)
+        kp = cutlass.Int32(0)
+        kp_even_end = total_kp - cutlass.Int32(1)
+        while kp < kp_even_end:
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            kp1 = kp + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, kp1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_1)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_1)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            empty_parity = empty_parity ^ cutlass.Int32(1)
+            kp = kp + cutlass.Int32(2)
+
+        if kp < total_kp:
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+
+
+@cute.jit
+def _mxfp8_ws_tma_consumer_96x128_2stage(
+    smem_base: cutlass.Uint32,
+    sf_base: cutlass.Uint32,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32,
+    total_kp: cutlass.Int32,
+    warp_id: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Warps 0..7 (2x4 layout, 48x32/warp -> 48 FP32 acc/thread) 2-stage BK=128 consumer."""
+    warp_m = warp_id >> cutlass.Int32(2)
+    warp_n = warp_id & cutlass.Int32(3)
+    m_w_base = warp_m * cutlass.Int32(48)
+
+    acc = cute.make_rmem_tensor(cute.make_layout((3, 4, 4), stride=(16, 4, 1)), cutlass.Float32)
+    acc.fill(0.0)
+
+    group = lane >> cutlass.Int32(2)
+    la_row = m_w_base + group + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+    lb_row = (warp_n << cutlass.Int32(5)) + group
+    sf_a_off = cutlass.Uint32(la_row << cutlass.Int32(2))
+    sf_b_off = cutlass.Uint32(384 + (lb_row << cutlass.Int32(2)))
+
+    a_row0 = m_w_base + (lane & cutlass.Int32(15))
+    a_c0 = (lane >> cutlass.Int32(4)) ^ (a_row0 & cutlass.Int32(7))
+    ldA_off0 = cutlass.Uint32((a_row0 << cutlass.Int32(7)) + (a_c0 << cutlass.Int32(4)))
+
+    b_row0 = (warp_n << cutlass.Int32(5)) + (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
+    b_c0 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ (b_row0 & cutlass.Int32(7))
+    ldB_off0 = cutlass.Uint32(12288 + (b_row0 << cutlass.Int32(7)) + (b_c0 << cutlass.Int32(4)))
+
+    st0 = smem_base
+    st1 = smem_base + cutlass.Uint32(28672)
+    sf0_a = sf_base + sf_a_off
+    sf0_b = sf_base + sf_b_off
+    sf1_a = sf_base + cutlass.Uint32(896) + sf_a_off
+    sf1_b = sf_base + cutlass.Uint32(896) + sf_b_off
+
+    full_parity = cutlass.Int32(0)
+    kp = cutlass.Int32(0)
+    kp_even_end = total_kp - cutlass.Int32(1)
+    while kp < kp_even_end:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfa1 = lds32(sf0_a + cutlass.Uint32(64))
+        sfa2 = lds32(sf0_a + cutlass.Uint32(128))
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_96x128_bk128(
+            st0, ldA_off0, ldB_off0, sfa0, sfa1, sfa2, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc,
+        )
+
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfa1 = lds32(sf1_a + cutlass.Uint32(64))
+        sfa2 = lds32(sf1_a + cutlass.Uint32(128))
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_96x128_bk128(
+            st1, ldA_off0, ldB_off0, sfa0, sfa1, sfa2, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc,
+        )
+
+        full_parity = full_parity ^ cutlass.Int32(1)
+        kp = kp + cutlass.Int32(2)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfa1 = lds32(sf0_a + cutlass.Uint32(64))
+        sfa2 = lds32(sf0_a + cutlass.Uint32(128))
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_96x128_bk128(
+            st0, ldA_off0, ldB_off0, sfa0, sfa1, sfa2, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc,
+        )
+
+    return acc
+
+
+@cute.kernel
+def _dense_mxfp8_bf16_96x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((96, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1792,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(57344)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(95)) // cutlass.Int32(96)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm * cutlass.Int32(96)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_96x128_2stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator,
+            mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_96x128_2stage(
+            smem_base, sf_base, mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_bf16_32cols_mi_pb(
+            acc, 3, 0, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+            m0 + (warp_id >> cutlass.Int32(2)) * cutlass.Int32(48),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_bf16_96x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((96, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (96, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
+    _dense_mxfp8_bf16_96x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+@cute.kernel
+def _dense_mxfp8_quant_96x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((96, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1792,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(57344)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(95)) // cutlass.Int32(96)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm * cutlass.Int32(96)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_96x128_2stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator,
+            mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_96x128_2stage(
+            smem_base, sf_base, mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_quant_32cols_mi_pb(
+            acc, 3, bw0, bw1, bw2, bw3,
+            cutlass.Uint64(out_q_u8.iterator.toint()),
+            cutlass.Uint64(out_sf_i32.iterator.toint()),
+            m0 + (warp_id >> cutlass.Int32(2)) * cutlass.Int32(48),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_quant_96x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((96, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (96, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
+    _dense_mxfp8_quant_96x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+# -----------------------------------------------------------------------------
+# BM=160, BN=128, BK=128 2-Stage WS 2D TMA (74.4 KiB, 288 threads 2x4+1, MI=5)
+# -----------------------------------------------------------------------------
+
+@cute.jit
+def _mxfp8_compute_stage_160x128_bk128(
+    stage_base: cutlass.Uint32,
+    ldA_off0: cutlass.Uint32,
+    ldB_off0: cutlass.Uint32,
+    sfa0: cutlass.Uint32,
+    sfa1: cutlass.Uint32,
+    sfa2: cutlass.Uint32,
+    sfa3: cutlass.Uint32,
+    sfa4: cutlass.Uint32,
+    sfb0: cutlass.Uint32,
+    sfb1: cutlass.Uint32,
+    sfb2: cutlass.Uint32,
+    sfb3: cutlass.Uint32,
+    mbar_empty: cutlass.Uint32,
+    acc: cute.Tensor,
+):
+    """80 QMMA.SF.16832/warp over Swizzle<3,4,3> 160x128x128 stage (MI=5); early mbar_empty!"""
+    a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(stage_base + ldA_off0)
+    a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(stage_base + ldA_off0 + cutlass.Uint32(2048))
+    b0_0, b0_1, b1_0, b1_1 = ldmatrix_x4(stage_base + ldB_off0)
+    b2_0, b2_1, b3_0, b3_1 = ldmatrix_x4(stage_base + ldB_off0 + cutlass.Uint32(2048))
+
+    for k32 in cutlass.range_constexpr(3):
+        if cutlass.const_expr(k32 == 0):
+            ldA_k = ldA_off0
+        else:
+            ldA_k = ldA_off0 ^ cutlass.Uint32(k32 * 32)
+        ldA_nxt = ldA_off0 ^ cutlass.Uint32((k32 + 1) * 32)
+        ldB_nxt = ldB_off0 ^ cutlass.Uint32((k32 + 1) * 32)
+
+        _mma_row4_128(acc, 0, a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                      sfa0, sfb0, sfb1, sfb2, sfb3, k32)
+        a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(stage_base + ldA_k + cutlass.Uint32(4096))
+
+        _mma_row4_128(acc, 1, a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                      sfa1, sfb0, sfb1, sfb2, sfb3, k32)
+        a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(stage_base + ldA_k + cutlass.Uint32(6144))
+
+        _mma_row4_128(acc, 2, a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                      sfa2, sfb0, sfb1, sfb2, sfb3, k32)
+        a2_0, a2_1, a2_2, a2_3 = ldmatrix_x4(stage_base + ldA_k + cutlass.Uint32(8192))
+
+        _mma_row4_128(acc, 3, a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                      sfa3, sfb0, sfb1, sfb2, sfb3, k32)
+        a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(stage_base + ldA_nxt)
+        a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(stage_base + ldA_nxt + cutlass.Uint32(2048))
+
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[4, 0, 0], acc[4, 0, 1], acc[4, 0, 2], acc[4, 0, 3],
+            a2_0, a2_1, a2_2, a2_3, b0_0, b0_1, sfa4, sfb0, k32, k32,
+        )
+        acc[4, 0, 0], acc[4, 0, 1], acc[4, 0, 2], acc[4, 0, 3] = r0, r1, r2, r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[4, 1, 0], acc[4, 1, 1], acc[4, 1, 2], acc[4, 1, 3],
+            a2_0, a2_1, a2_2, a2_3, b1_0, b1_1, sfa4, sfb1, k32, k32,
+        )
+        acc[4, 1, 0], acc[4, 1, 1], acc[4, 1, 2], acc[4, 1, 3] = r0, r1, r2, r3
+        b0_0, b0_1, b1_0, b1_1 = ldmatrix_x4(stage_base + ldB_nxt)
+
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[4, 2, 0], acc[4, 2, 1], acc[4, 2, 2], acc[4, 2, 3],
+            a2_0, a2_1, a2_2, a2_3, b2_0, b2_1, sfa4, sfb2, k32, k32,
+        )
+        acc[4, 2, 0], acc[4, 2, 1], acc[4, 2, 2], acc[4, 2, 3] = r0, r1, r2, r3
+        r0, r1, r2, r3 = mma_m16n8k32_mxf8_f32(
+            acc[4, 3, 0], acc[4, 3, 1], acc[4, 3, 2], acc[4, 3, 3],
+            a2_0, a2_1, a2_2, a2_3, b3_0, b3_1, sfa4, sfb3, k32, k32,
+        )
+        acc[4, 3, 0], acc[4, 3, 1], acc[4, 3, 2], acc[4, 3, 3] = r0, r1, r2, r3
+        b2_0, b2_1, b3_0, b3_1 = ldmatrix_x4(stage_base + ldB_nxt + cutlass.Uint32(2048))
+
+    ldA_3 = ldA_off0 ^ cutlass.Uint32(96)
+    _mma_row4_128(acc, 0, a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa0, sfb0, sfb1, sfb2, sfb3, 3)
+    a0_0, a0_1, a0_2, a0_3 = ldmatrix_x4(stage_base + ldA_3 + cutlass.Uint32(4096))
+
+    _mma_row4_128(acc, 1, a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa1, sfb0, sfb1, sfb2, sfb3, 3)
+    a1_0, a1_1, a1_2, a1_3 = ldmatrix_x4(stage_base + ldA_3 + cutlass.Uint32(6144))
+
+    _mma_row4_128(acc, 2, a0_0, a0_1, a0_2, a0_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa2, sfb0, sfb1, sfb2, sfb3, 3)
+    a2_0, a2_1, a2_2, a2_3 = ldmatrix_x4(stage_base + ldA_3 + cutlass.Uint32(8192))
+
+    # Issue #11 MANDATORY: generic->async proxy fence immediately after final ldmatrix_x4!
+    fence_proxy_async_cta()
+    mbarrier_arrive_u32(mbar_empty)
+
+    _mma_row4_128(acc, 3, a1_0, a1_1, a1_2, a1_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa3, sfb0, sfb1, sfb2, sfb3, 3)
+    _mma_row4_128(acc, 4, a2_0, a2_1, a2_2, a2_3, b0_0, b0_1, b1_0, b1_1, b2_0, b2_1, b3_0, b3_1,
+                  sfa4, sfb0, sfb1, sfb2, sfb3, 3)
+
+
+@cute.jit
+def _mxfp8_ws_tma_producer_160x128_2stage(
+    tma_a, mA_tma: cute.Tensor,
+    tma_b, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    sA0: cute.Tensor, sB0: cute.Tensor,
+    sA1: cute.Tensor, sB1: cute.Tensor,
+    sf_base: cutlass.Uint32,
+    mbar_full_0_ptr, mbar_full_1_ptr,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32,
+    tm: cutlass.Int32, tn: cutlass.Int32,
+    m0: cutlass.Int32, n0: cutlass.Int32,
+    N: cutlass.Int32, m_pad: cutlass.Int32,
+    total_kp: cutlass.Int32, lane: cutlass.Int32,
+):
+    if lane == cutlass.Int32(0):
+        gA_tile = cute.local_tile(mA_tma, (160, 128), (tm, None))
+        gB_tile = cute.local_tile(mB_tma, (128, 128), (tn, None))
+        tAsA0, tAgA = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA0, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tAsA1, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA1, 0, 2), cute.group_modes(gA_tile, 0, 2))
+        tBsB0, tBgB = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB0, 0, 2), cute.group_modes(gB_tile, 0, 2))
+        tBsB1, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB1, 0, 2), cute.group_modes(gB_tile, 0, 2))
+
+        sa_rows = min_i32(cutlass.Int32(160), m_pad - m0)
+        sa_bytes = cutlass.Uint32(sa_rows << cutlass.Int32(2))
+        sb_bytes = cutlass.Uint32(512)
+        tx_bytes = cutlass.Uint32(36864 + 512) + sa_bytes
+
+        gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(m0) << cutlass.Int64(2))
+        gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
+        gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64(cutlass.Int64(n0) << cutlass.Int64(2))
+        gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+
+        sf0_a = sf_base
+        sf0_b = sf_base + cutlass.Uint32(640)
+        sf1_a = sf_base + cutlass.Uint32(1152)
+        sf1_b = sf_base + cutlass.Uint32(1792)
+
+        empty_parity = cutlass.Int32(1)
+        kp = cutlass.Int32(0)
+        kp_even_end = total_kp - cutlass.Int32(1)
+        while kp < kp_even_end:
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            kp1 = kp + cutlass.Int32(1)
+            mbarrier_wait_u32(mbar_empty_1, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_1, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp1)], tAsA1, tma_bar_ptr=mbar_full_1_ptr)
+            cute.copy(tma_b, tBgB[(None, kp1)], tBsB1, tma_bar_ptr=mbar_full_1_ptr)
+            cp_async_bulk_1d(sf1_a, gSA_p, sa_bytes, mbar_full_1)
+            cp_async_bulk_1d(sf1_b, gSB_p, sb_bytes, mbar_full_1)
+            gSA_p = gSA_p + gSA_step
+            gSB_p = gSB_p + gSB_step
+
+            empty_parity = empty_parity ^ cutlass.Int32(1)
+            kp = kp + cutlass.Int32(2)
+
+        if kp < total_kp:
+            mbarrier_wait_u32(mbar_empty_0, empty_parity)
+            mbarrier_arrive_expect_tx_u32(mbar_full_0, tx_bytes)
+            cute.copy(tma_a, tAgA[(None, kp)], tAsA0, tma_bar_ptr=mbar_full_0_ptr)
+            cute.copy(tma_b, tBgB[(None, kp)], tBsB0, tma_bar_ptr=mbar_full_0_ptr)
+            cp_async_bulk_1d(sf0_a, gSA_p, sa_bytes, mbar_full_0)
+            cp_async_bulk_1d(sf0_b, gSB_p, sb_bytes, mbar_full_0)
+
+
+@cute.jit
+def _mxfp8_ws_tma_consumer_160x128_2stage(
+    smem_base: cutlass.Uint32,
+    sf_base: cutlass.Uint32,
+    mbar_full_0: cutlass.Uint32, mbar_full_1: cutlass.Uint32,
+    mbar_empty_0: cutlass.Uint32, mbar_empty_1: cutlass.Uint32,
+    total_kp: cutlass.Int32,
+    warp_id: cutlass.Int32,
+    lane: cutlass.Int32,
+):
+    """Warps 0..7 (2x4 layout, 80x32/warp -> 80 FP32 acc/thread) 2-stage BK=128 consumer."""
+    warp_m = warp_id >> cutlass.Int32(2)
+    warp_n = warp_id & cutlass.Int32(3)
+    m_w_base = warp_m * cutlass.Int32(80)
+
+    acc = cute.make_rmem_tensor(cute.make_layout((5, 4, 4), stride=(16, 4, 1)), cutlass.Float32)
+    acc.fill(0.0)
+
+    group = lane >> cutlass.Int32(2)
+    la_row = m_w_base + group + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+    lb_row = (warp_n << cutlass.Int32(5)) + group
+    sf_a_off = cutlass.Uint32(la_row << cutlass.Int32(2))
+    sf_b_off = cutlass.Uint32(640 + (lb_row << cutlass.Int32(2)))
+
+    a_row0 = m_w_base + (lane & cutlass.Int32(15))
+    a_c0 = (lane >> cutlass.Int32(4)) ^ (a_row0 & cutlass.Int32(7))
+    ldA_off0 = cutlass.Uint32((a_row0 << cutlass.Int32(7)) + (a_c0 << cutlass.Int32(4)))
+
+    b_row0 = (warp_n << cutlass.Int32(5)) + (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
+    b_c0 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ (b_row0 & cutlass.Int32(7))
+    ldB_off0 = cutlass.Uint32(20480 + (b_row0 << cutlass.Int32(7)) + (b_c0 << cutlass.Int32(4)))
+
+    st0 = smem_base
+    st1 = smem_base + cutlass.Uint32(36864)
+    sf0_a = sf_base + sf_a_off
+    sf0_b = sf_base + sf_b_off
+    sf1_a = sf_base + cutlass.Uint32(1152) + sf_a_off
+    sf1_b = sf_base + cutlass.Uint32(1152) + sf_b_off
+
+    full_parity = cutlass.Int32(0)
+    kp = cutlass.Int32(0)
+    kp_even_end = total_kp - cutlass.Int32(1)
+    while kp < kp_even_end:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfa1 = lds32(sf0_a + cutlass.Uint32(64))
+        sfa2 = lds32(sf0_a + cutlass.Uint32(128))
+        sfa3 = lds32(sf0_a + cutlass.Uint32(192))
+        sfa4 = lds32(sf0_a + cutlass.Uint32(256))
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_160x128_bk128(
+            st0, ldA_off0, ldB_off0, sfa0, sfa1, sfa2, sfa3, sfa4, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc,
+        )
+
+        mbarrier_wait_u32(mbar_full_1, full_parity)
+        sfa0 = lds32(sf1_a)
+        sfa1 = lds32(sf1_a + cutlass.Uint32(64))
+        sfa2 = lds32(sf1_a + cutlass.Uint32(128))
+        sfa3 = lds32(sf1_a + cutlass.Uint32(192))
+        sfa4 = lds32(sf1_a + cutlass.Uint32(256))
+        sfb0 = lds32(sf1_b)
+        sfb1 = lds32(sf1_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf1_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf1_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_160x128_bk128(
+            st1, ldA_off0, ldB_off0, sfa0, sfa1, sfa2, sfa3, sfa4, sfb0, sfb1, sfb2, sfb3, mbar_empty_1, acc,
+        )
+
+        full_parity = full_parity ^ cutlass.Int32(1)
+        kp = kp + cutlass.Int32(2)
+
+    if kp < total_kp:
+        mbarrier_wait_u32(mbar_full_0, full_parity)
+        sfa0 = lds32(sf0_a)
+        sfa1 = lds32(sf0_a + cutlass.Uint32(64))
+        sfa2 = lds32(sf0_a + cutlass.Uint32(128))
+        sfa3 = lds32(sf0_a + cutlass.Uint32(192))
+        sfa4 = lds32(sf0_a + cutlass.Uint32(256))
+        sfb0 = lds32(sf0_b)
+        sfb1 = lds32(sf0_b + cutlass.Uint32(32))
+        sfb2 = lds32(sf0_b + cutlass.Uint32(64))
+        sfb3 = lds32(sf0_b + cutlass.Uint32(96))
+        _mxfp8_compute_stage_160x128_bk128(
+            st0, ldA_off0, ldB_off0, sfa0, sfa1, sfa2, sfa3, sfa4, sfb0, sfb1, sfb2, sfb3, mbar_empty_0, acc,
+        )
+
+    return acc
+
+
+@cute.kernel
+def _dense_mxfp8_bf16_160x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((160, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2304,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(73728)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(159)) // cutlass.Int32(160)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm * cutlass.Int32(160)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_160x128_2stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator,
+            mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_160x128_2stage(
+            smem_base, sf_base, mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_bf16_32cols_mi_pb(
+            acc, 5, 0, bw0, bw1, bw2, bw3, res_u16, cutlass.Uint64(D_u16.iterator.toint()),
+            m0 + (warp_id >> cutlass.Int32(2)) * cutlass.Int32(80),
+            col_w, M, N, has_bias, has_res, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_bf16_160x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, res_u16: cute.Tensor, D_u16: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, has_res: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((160, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (160, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
+    _dense_mxfp8_bf16_160x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
+        cluster=[1, 1, 1],
+        stream=stream,
+        use_pdl=True,
+        min_blocks_per_mp=1,
+        preferred_smem_carveout=100,
+    )
+
+
+@cute.kernel
+def _dense_mxfp8_quant_160x128_kernel(
+    tma_a: cute.CopyAtom, mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom, mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((160, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2304,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(73728)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(256))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    tiles_m = (M + cutlass.Int32(159)) // cutlass.Int32(160)
+    tiles_n = N >> cutlass.Int32(7)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm * cutlass.Int32(160)
+    n0 = tn << cutlass.Int32(7)
+    total_kp = K >> cutlass.Int32(7)
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(8):
+        _mxfp8_ws_tma_producer_160x128_2stage(
+            tma_a, mA_tma, tma_b, mB_tma, SA_i32, SB_i32,
+            sA0, sB0, sA1, sB1, sf_base,
+            s_mbar_f0.iterator, s_mbar_f1.iterator,
+            mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            tm, tn, m0, n0, N, m_pad, total_kp, lane,
+        )
+    else:
+        col_w = n0 + ((warp_id & cutlass.Int32(3)) << cutlass.Int32(5))
+        tid = lane & cutlass.Int32(3)
+        bw0, bw1, bw2, bw3 = _prefetch_bias_4x_u32(bias_u16, col_w, tid, has_bias)
+        acc = _mxfp8_ws_tma_consumer_160x128_2stage(
+            smem_base, sf_base, mbar_full_0, mbar_full_1, mbar_empty_0, mbar_empty_1,
+            total_kp, warp_id, lane,
+        )
+        _epilogue_reg_quant_32cols_mi_pb(
+            acc, 5, bw0, bw1, bw2, bw3,
+            cutlass.Uint64(out_q_u8.iterator.toint()),
+            cutlass.Uint64(out_sf_i32.iterator.toint()),
+            m0 + (warp_id >> cutlass.Int32(2)) * cutlass.Int32(80),
+            col_w, M, N, m_pad, has_bias, act_code,
+            lane >> cutlass.Int32(2), tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_quant_160x128_sm120(
+    A_u8: cute.Tensor, B_u8: cute.Tensor,
+    SA_i32: cute.Tensor, SB_i32: cute.Tensor,
+    bias_u16: cute.Tensor, out_q_u8: cute.Tensor, out_sf_i32: cute.Tensor,
+    M: cutlass.Int32, N: cutlass.Int32, K: cutlass.Int32, m_pad: cutlass.Int32,
+    has_bias: cutlass.Int32, act_code: cutlass.Int32,
+    swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((160, 128), stride=(128, 1)))
+    sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (160, 128))
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
+    _dense_mxfp8_quant_160x128_kernel(
+        tma_a, mA_tma, tma_b, mB_tma,
+        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+    ).launch(
+        grid=[grid_x, 1, 1],
+        block=[_THREADS_WS9, 1, 1],
         cluster=[1, 1, 1],
         stream=stream,
         use_pdl=True,
