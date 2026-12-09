@@ -601,59 +601,42 @@ def _make_topk_reg_sm90(k_slots: int, is_f32: bool):
                         if lane + cutlass.Int32(224) < E:
                             v7 = logits[token, lane + cutlass.Int32(224)]
                 else:
-                    r0 = logits[token, lane] if lane < E else cutlass.Uint16(0)
-                    r1 = logits[token, lane + cutlass.Int32(32)] if lane + cutlass.Int32(32) < E else cutlass.Uint16(0)
-                    r2 = logits[token, lane + cutlass.Int32(64)] if lane + cutlass.Int32(64) < E else cutlass.Uint16(0)
-                    r3 = logits[token, lane + cutlass.Int32(96)] if lane + cutlass.Int32(96) < E else cutlass.Uint16(0)
-                    r4 = cutlass.Uint16(0)
-                    r5 = cutlass.Uint16(0)
-                    r6 = cutlass.Uint16(0)
-                    r7 = cutlass.Uint16(0)
-                    if cutlass.const_expr(_eight):
-                        if lane + cutlass.Int32(128) < E:
-                            r4 = logits[token, lane + cutlass.Int32(128)]
-                        if lane + cutlass.Int32(160) < E:
-                            r5 = logits[token, lane + cutlass.Int32(160)]
-                        if lane + cutlass.Int32(192) < E:
-                            r6 = logits[token, lane + cutlass.Int32(192)]
-                        if lane + cutlass.Int32(224) < E:
-                            r7 = logits[token, lane + cutlass.Int32(224)]
                     if is_fp16 == cutlass.Int32(0):
                         if lane < E:
-                            v0 = bf16_u16_to_f32(r0)
+                            v0 = bf16_u16_to_f32(logits[token, lane])
                         if lane + cutlass.Int32(32) < E:
-                            v1 = bf16_u16_to_f32(r1)
+                            v1 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(32)])
                         if lane + cutlass.Int32(64) < E:
-                            v2 = bf16_u16_to_f32(r2)
+                            v2 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(64)])
                         if lane + cutlass.Int32(96) < E:
-                            v3 = bf16_u16_to_f32(r3)
+                            v3 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(96)])
                         if cutlass.const_expr(_eight):
                             if lane + cutlass.Int32(128) < E:
-                                v4 = bf16_u16_to_f32(r4)
+                                v4 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(128)])
                             if lane + cutlass.Int32(160) < E:
-                                v5 = bf16_u16_to_f32(r5)
+                                v5 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(160)])
                             if lane + cutlass.Int32(192) < E:
-                                v6 = bf16_u16_to_f32(r6)
+                                v6 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(192)])
                             if lane + cutlass.Int32(224) < E:
-                                v7 = bf16_u16_to_f32(r7)
+                                v7 = bf16_u16_to_f32(logits[token, lane + cutlass.Int32(224)])
                     else:
                         if lane < E:
-                            v0 = f16_u16_to_f32(r0)
+                            v0 = f16_u16_to_f32(logits[token, lane])
                         if lane + cutlass.Int32(32) < E:
-                            v1 = f16_u16_to_f32(r1)
+                            v1 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(32)])
                         if lane + cutlass.Int32(64) < E:
-                            v2 = f16_u16_to_f32(r2)
+                            v2 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(64)])
                         if lane + cutlass.Int32(96) < E:
-                            v3 = f16_u16_to_f32(r3)
+                            v3 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(96)])
                         if cutlass.const_expr(_eight):
                             if lane + cutlass.Int32(128) < E:
-                                v4 = f16_u16_to_f32(r4)
+                                v4 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(128)])
                             if lane + cutlass.Int32(160) < E:
-                                v5 = f16_u16_to_f32(r5)
+                                v5 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(160)])
                             if lane + cutlass.Int32(192) < E:
-                                v6 = f16_u16_to_f32(r6)
+                                v6 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(192)])
                             if lane + cutlass.Int32(224) < E:
-                                v7 = f16_u16_to_f32(r7)
+                                v7 = f16_u16_to_f32(logits[token, lane + cutlass.Int32(224)])
 
                 full_denom = cutlass.Float32(0.0)
                 if renormalize == cutlass.Int32(0):

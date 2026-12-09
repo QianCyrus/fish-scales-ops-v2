@@ -871,15 +871,21 @@ def main():
     os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
 
     if args.probe:
-        import fish_scales_ops as fso
+        fso_ver, fso_file = None, None
+        try:
+            import fish_scales_ops as fso
+            fso_ver = getattr(fso, "__version__", None)
+            fso_file = os.path.dirname(os.path.abspath(fso.__file__))
+        except Exception:
+            pass
         cap = torch.cuda.get_device_capability(0)
         sys.stdout.write(json.dumps({
             "device": torch.cuda.get_device_name(0),
             "sm_major": int(cap[0]),
             "sm_minor": int(cap[1]),
             "torch": str(torch.__version__),
-            "fso_version": getattr(fso, "__version__", None),
-            "fso_file": os.path.dirname(os.path.abspath(fso.__file__)),
+            "fso_version": fso_ver,
+            "fso_file": fso_file,
         }) + "\n")
         return
 
