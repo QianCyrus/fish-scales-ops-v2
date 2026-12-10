@@ -801,16 +801,19 @@ def compute_cold_rotations(
 ) -> int:
     tb = _import_tests_bench()
     if tb is not None:
-        r = int(
-            tb.compute_cold_rotations(
-                unit_bytes,
-                l2_bytes,
-                target_mult=target_mult,
-                min_mult=min_mult,
-                max_r=max_r,
-                full_copy_bytes=full_copy_bytes,
-                vram_budget_bytes=vram_budget_bytes,
-            )
+        r = min(
+            int(max_r),
+            int(
+                tb.compute_cold_rotations(
+                    unit_bytes,
+                    l2_bytes,
+                    target_mult=target_mult,
+                    min_mult=min_mult,
+                    max_r=max_r,
+                    full_copy_bytes=full_copy_bytes,
+                    vram_budget_bytes=vram_budget_bytes,
+                )
+            ),
         )
     else:
         unit = max(int(unit_bytes), 1)
