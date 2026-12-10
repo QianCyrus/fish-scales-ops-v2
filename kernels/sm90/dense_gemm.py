@@ -56,7 +56,7 @@ from .common import (
     mapa_cluster_u32,
     mbar_arrive_expect_tx,
     mbar_init,
-    mbar_wait,
+    mbar_wait_cluster,
     mul_rn_f32,
     pdl_wait_fence,
     pin_f32_2,
@@ -116,7 +116,7 @@ def make_dense_bsfp8_gemm_sm90(
     EPI_BN = 64 if (BN % 64 == 0) else (32 if (BN % 32 == 0) else 16)
     EPI_SUBTILES = BN // EPI_BN
     EPI_GROUPS_PER_SUB = EPI_BN // 8
-    FULL_SD = not ((BM == 256 and NUM_STAGES >= 4) or (BM <= 64 and BN >= 160))
+    FULL_SD = not ((BM == 256 and NUM_STAGES >= 4) or (BM == 16 and BN >= 160 and NUM_STAGES >= 10))
     SD_SLOTS = (EPI_SUBTILES * M_WAVES) if FULL_SD else 1
     EPI_TILE = (BM_WAVE, EPI_BN)
     SD_BYTES = BM_WAVE * EPI_BN * SD_SLOTS * 2
@@ -162,6 +162,7 @@ def make_dense_bsfp8_gemm_sm90(
             has_bias: cutlass.Int32,
             has_res: cutlass.Int32,
             act_code: cutlass.Int32,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             tiled_mma = hh.make_trivial_tiled_mma(
@@ -236,48 +237,93 @@ def make_dense_bsfp8_gemm_sm90(
 
             smem_bytes = SharedStorage.size_in_bytes()
             if cutlass.const_expr(CLUSTER_SIZE > 1):
-                self._kernel(
-                    tma_a, gA_tma,
-                    tma_b, gB_tma,
-                    tma_sfa, gSFA_tma,
-                    tma_d, gD_tma,
-                    SB, Bias, Res,
-                    M, N, K,
-                    swizzle_log2,
-                    grp_tiles, grp_mul, grp_sh1, grp_sh2,
-                    last_w, last_mul, last_sh1, last_sh2,
-                    has_bias, has_res, act_code,
-                    tiled_mma, sA_layout, sA_wgmma_layout, sB_layout, sSFA_layout, sD_layout,
-                ).launch(
-                    grid=[grid_x, 1, 1],
-                    block=[NUM_THREADS, 1, 1],
-                    cluster=[CLUSTER_SIZE, 1, 1],
-                    smem=smem_bytes,
-                    stream=stream,
-                    use_pdl=USE_PDL,
-                    min_blocks_per_mp=MIN_CTA,
-                )
+                if pdl != cutlass.Int32(0):
+                    self._kernel(
+                        tma_a, gA_tma,
+                        tma_b, gB_tma,
+                        tma_sfa, gSFA_tma,
+                        tma_d, gD_tma,
+                        SB, Bias, Res,
+                        M, N, K,
+                        swizzle_log2,
+                        grp_tiles, grp_mul, grp_sh1, grp_sh2,
+                        last_w, last_mul, last_sh1, last_sh2,
+                        has_bias, has_res, act_code, pdl,
+                        tiled_mma, sA_layout, sA_wgmma_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        cluster=[CLUSTER_SIZE, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=True,
+                        min_blocks_per_mp=MIN_CTA,
+                    )
+                else:
+                    self._kernel(
+                        tma_a, gA_tma,
+                        tma_b, gB_tma,
+                        tma_sfa, gSFA_tma,
+                        tma_d, gD_tma,
+                        SB, Bias, Res,
+                        M, N, K,
+                        swizzle_log2,
+                        grp_tiles, grp_mul, grp_sh1, grp_sh2,
+                        last_w, last_mul, last_sh1, last_sh2,
+                        has_bias, has_res, act_code, pdl,
+                        tiled_mma, sA_layout, sA_wgmma_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        cluster=[CLUSTER_SIZE, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=False,
+                        min_blocks_per_mp=MIN_CTA,
+                    )
             else:
-                self._kernel(
-                    tma_a, gA_tma,
-                    tma_b, gB_tma,
-                    tma_sfa, gSFA_tma,
-                    tma_d, gD_tma,
-                    SB, Bias, Res,
-                    M, N, K,
-                    swizzle_log2,
-                    grp_tiles, grp_mul, grp_sh1, grp_sh2,
-                    last_w, last_mul, last_sh1, last_sh2,
-                    has_bias, has_res, act_code,
-                    tiled_mma, sA_layout, sA_wgmma_layout, sB_layout, sSFA_layout, sD_layout,
-                ).launch(
-                    grid=[grid_x, 1, 1],
-                    block=[NUM_THREADS, 1, 1],
-                    smem=smem_bytes,
-                    stream=stream,
-                    use_pdl=USE_PDL,
-                    min_blocks_per_mp=MIN_CTA,
-                )
+                if pdl != cutlass.Int32(0):
+                    self._kernel(
+                        tma_a, gA_tma,
+                        tma_b, gB_tma,
+                        tma_sfa, gSFA_tma,
+                        tma_d, gD_tma,
+                        SB, Bias, Res,
+                        M, N, K,
+                        swizzle_log2,
+                        grp_tiles, grp_mul, grp_sh1, grp_sh2,
+                        last_w, last_mul, last_sh1, last_sh2,
+                        has_bias, has_res, act_code, pdl,
+                        tiled_mma, sA_layout, sA_wgmma_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=True,
+                        min_blocks_per_mp=MIN_CTA,
+                    )
+                else:
+                    self._kernel(
+                        tma_a, gA_tma,
+                        tma_b, gB_tma,
+                        tma_sfa, gSFA_tma,
+                        tma_d, gD_tma,
+                        SB, Bias, Res,
+                        M, N, K,
+                        swizzle_log2,
+                        grp_tiles, grp_mul, grp_sh1, grp_sh2,
+                        last_w, last_mul, last_sh1, last_sh2,
+                        has_bias, has_res, act_code, pdl,
+                        tiled_mma, sA_layout, sA_wgmma_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=False,
+                        min_blocks_per_mp=MIN_CTA,
+                    )
 
         @cute.kernel
         def _kernel(
@@ -304,6 +350,7 @@ def make_dense_bsfp8_gemm_sm90(
             has_bias: cutlass.Int32,
             has_res: cutlass.Int32,
             act_code: cutlass.Int32,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sA_layout: cute.ComposedLayout,
             sA_wgmma_layout: cute.ComposedLayout,
@@ -369,9 +416,11 @@ def make_dense_bsfp8_gemm_sm90(
             else:
                 cute.arch.sync_threads()
 
-            # Unconditional PDL wait BEFORE any TMA / global operand load (A, SA, Bias, Res).
+            # Runtime-gated PDL wait BEFORE any TMA / global operand load (A, SA, Bias, Res).
             if cutlass.const_expr(USE_PDL):
-                pdl_wait_fence()
+                pdl_u = cute.arch.make_warp_uniform(cute.arch.warp_redux_sync(pdl, "min"))
+                if pdl_u != cutlass.Int32(0):
+                    pdl_wait_fence()
 
             kb_total = K >> cutlass.Int32(7)
             tiles_m_raw = (M + cutlass.Int32(BM - 1)) // cutlass.Int32(BM)
@@ -936,9 +985,6 @@ def make_dense_bsfp8_gemm_sm90(
                                         tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                     warpgroup.commit_group()
                                     if cutlass.const_expr(M_WAVES == 1):
-                                        sc00 = mul_rn_f32(sa0_0, sb0)
-                                        sc10 = mul_rn_f32(sa1_0, sb0)
-                                        pin_f32_2(sc00, sc10)
                                         fence_proxy_async_cta()
                                         sync_warp()
                                     warpgroup.wait_group(0)
@@ -947,9 +993,8 @@ def make_dense_bsfp8_gemm_sm90(
                                         cons_state.advance()
                                         if kb + cutlass.Int32(1) < kb_total:
                                             peek = pipe.consumer_try_wait(cons_state)
-                                    else:
-                                        sc00 = mul_rn_f32(sa0_0, sb0)
-                                        sc10 = mul_rn_f32(sa1_0, sb0)
+                                    sc00 = mul_rn_f32(sa0_0, sb0)
+                                    sc10 = mul_rn_f32(sa1_0, sb0)
                                     for g in cutlass.range_constexpr(num_groups):
                                         final_acc0[((0, 0, g), 0, 0)] = fma_rn_f32(sc00, acc0[((0, 0, g), 0, 0)], final_acc0[((0, 0, g), 0, 0)])
                                         final_acc0[((1, 0, g), 0, 0)] = fma_rn_f32(sc00, acc0[((1, 0, g), 0, 0)], final_acc0[((1, 0, g), 0, 0)])
@@ -1258,7 +1303,6 @@ def make_dense_bsfp8_gemm_sm90(
                                                         sync_warp()
                                         else:
                                             if cutlass.const_expr(M_WAVES == 2):
-                                                assert GELU_CHUNK_G == num_groups
                                                 sd_scratch_used = cutlass.Int32(1)
                                                 if warp_idx == cutlass.Int32(0) and lane_idx == cutlass.Int32(0):
                                                     cute.arch.cp_async_bulk_wait_group(0, read=True)
@@ -1266,32 +1310,37 @@ def make_dense_bsfp8_gemm_sm90(
                                                 sD_f32_base = smem_ptr_to_u32(storage.sD.data_ptr())
                                                 thr_off_b = cutlass.Uint32(tidx * cutlass.Int32(16))
                                                 stride_b = cutlass.Uint32(NUM_MATH_THREADS * 16)
-                                                for mw_rt in cutlass.range(cutlass.Int32(2), unroll=1):
-                                                    if mw_rt == cutlass.Int32(0):
-                                                        for ga in cutlass.range_constexpr(num_groups):
-                                                            sts_v4_f32(
-                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16),
-                                                                final_acc0[((0, 0, ga), 0, 0)],
-                                                                final_acc0[((1, 0, ga), 0, 0)],
-                                                                final_acc0[((0, 1, ga), 0, 0)],
-                                                                final_acc0[((1, 1, ga), 0, 0)],
-                                                            )
-                                                    else:
-                                                        for ga in cutlass.range_constexpr(num_groups):
-                                                            sts_v4_f32(
-                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16),
-                                                                final_acc1[((0, 0, ga), 0, 0)],
-                                                                final_acc1[((1, 0, ga), 0, 0)],
-                                                                final_acc1[((0, 1, ga), 0, 0)],
-                                                                final_acc1[((1, 1, ga), 0, 0)],
-                                                            )
+                                                for cid_r in cutlass.range(cutlass.Int32(TOTAL_GELU_CHUNKS), unroll=1):
+                                                    n_valid_r = cutlass.Int32(GELU_CHUNK_G)
+                                                    mw_rt = cutlass.Int32(0)
+                                                    g_base_rt = cutlass.Int32(0)
+                                                    for c_idx in cutlass.range_constexpr(TOTAL_GELU_CHUNKS):
+                                                        mw_c = c_idx // GELU_CHUNKS_PER_WAVE
+                                                        ch_c = c_idx % GELU_CHUNKS_PER_WAVE
+                                                        g_st = ch_c * GELU_CHUNK_G
+                                                        g_ed = min(num_groups, g_st + GELU_CHUNK_G)
+                                                        if cid_r == cutlass.Int32(c_idx):
+                                                            n_valid_r = cutlass.Int32(g_ed - g_st)
+                                                            mw_rt = cutlass.Int32(mw_c)
+                                                            g_base_rt = cutlass.Int32(g_st)
+                                                            cur_facc = final_acc0 if cutlass.const_expr(mw_c == 0) else final_acc1
+                                                            for ii in cutlass.range_constexpr(g_ed - g_st):
+                                                                ga = g_st + ii
+                                                                sts_v4_f32(
+                                                                    sD_f32_base + thr_off_b + cutlass.Uint32(ii * NUM_MATH_THREADS * 16),
+                                                                    cur_facc[((0, 0, ga), 0, 0)],
+                                                                    cur_facc[((1, 0, ga), 0, 0)],
+                                                                    cur_facc[((0, 1, ga), 0, 0)],
+                                                                    cur_facc[((1, 1, ga), 0, 0)],
+                                                                )
                                                     row0 = m0_tile + mw_rt * cutlass.Int32(BM_WAVE) + r0_local
                                                     row1 = row0 + cutlass.Int32(8)
                                                     r0_ok = row0 < M
                                                     r1_ok = row1 < M
-                                                    for ga_rt in cutlass.range(cutlass.Int32(num_groups), unroll=1):
-                                                        addr_g = sD_f32_base + thr_off_b + cutlass.Uint32(ga_rt) * stride_b
+                                                    for ii_rt in cutlass.range(n_valid_r, unroll=1):
+                                                        addr_g = sD_f32_base + thr_off_b + cutlass.Uint32(ii_rt) * stride_b
                                                         v0, v1, v2, v3 = lds_v4_f32(addr_g)
+                                                        ga_rt = g_base_rt + ii_rt
                                                         col_k = n0 + (ga_rt << cutlass.Int32(3)) + col_lane_off
                                                         c0_ok = col_k < N
                                                         c1_ok = (col_k + cutlass.Int32(1)) < N
@@ -1310,24 +1359,22 @@ def make_dense_bsfp8_gemm_sm90(
                                                             add_rn_f32(v2, bf16_u16_to_f32(r01_u16)),
                                                             add_rn_f32(v3, bf16_u16_to_f32(r11_u16)),
                                                         )
-                                                    if mw_rt == cutlass.Int32(0):
-                                                        for ga in cutlass.range_constexpr(num_groups):
-                                                            v0, v1, v2, v3 = lds_v4_f32(
-                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16)
-                                                            )
-                                                            final_acc0[((0, 0, ga), 0, 0)] = v0
-                                                            final_acc0[((1, 0, ga), 0, 0)] = v1
-                                                            final_acc0[((0, 1, ga), 0, 0)] = v2
-                                                            final_acc0[((1, 1, ga), 0, 0)] = v3
-                                                    else:
-                                                        for ga in cutlass.range_constexpr(num_groups):
-                                                            v0, v1, v2, v3 = lds_v4_f32(
-                                                                sD_f32_base + thr_off_b + cutlass.Uint32(ga * NUM_MATH_THREADS * 16)
-                                                            )
-                                                            final_acc1[((0, 0, ga), 0, 0)] = v0
-                                                            final_acc1[((1, 0, ga), 0, 0)] = v1
-                                                            final_acc1[((0, 1, ga), 0, 0)] = v2
-                                                            final_acc1[((1, 1, ga), 0, 0)] = v3
+                                                    for c_idx in cutlass.range_constexpr(TOTAL_GELU_CHUNKS):
+                                                        mw_c = c_idx // GELU_CHUNKS_PER_WAVE
+                                                        ch_c = c_idx % GELU_CHUNKS_PER_WAVE
+                                                        g_st = ch_c * GELU_CHUNK_G
+                                                        g_ed = min(num_groups, g_st + GELU_CHUNK_G)
+                                                        if cid_r == cutlass.Int32(c_idx):
+                                                            cur_facc = final_acc0 if cutlass.const_expr(mw_c == 0) else final_acc1
+                                                            for ii in cutlass.range_constexpr(g_ed - g_st):
+                                                                ga = g_st + ii
+                                                                v0, v1, v2, v3 = lds_v4_f32(
+                                                                    sD_f32_base + thr_off_b + cutlass.Uint32(ii * NUM_MATH_THREADS * 16)
+                                                                )
+                                                                cur_facc[((0, 0, ga), 0, 0)] = v0
+                                                                cur_facc[((1, 0, ga), 0, 0)] = v1
+                                                                cur_facc[((0, 1, ga), 0, 0)] = v2
+                                                                cur_facc[((1, 1, ga), 0, 0)] = v3
                                             else:
                                                 row0 = m0_tile + r0_local
                                                 row1 = row0 + cutlass.Int32(8)
@@ -1471,17 +1518,12 @@ def make_dense_bsfp8_swapab_sm90(
     MAILBOX_FLOATS = max(4, (MAILBOX_SLOTS * FRAG_BYTES) // 4)
 
     if MAX_SLICE is None:
-        if CLUSTER_C == 1:
-            MAX_SLICE = 128 if BLOCK_T <= 24 else 96
-        elif NUM_MATH_WGS == 1:
-            MAX_SLICE = 64
-        else:
-            MAX_SLICE = 28 if (BLOCK_T >= 112 or WEIGHT_HALVES) else 32
+        MAX_SLICE = 128
 
     SW_PER_THR = (MAX_SLICE + NUM_MATH_THREADS - 1) // NUM_MATH_THREADS
-    SX_PER_THR = (MAX_SLICE * BLOCK_T + NUM_MATH_THREADS - 1) // NUM_MATH_THREADS
+    SX_STAGE_STRIDE = ((BLOCK_T + 31) // 32) * 32  # 128-byte aligned TMA destination per stage
     SMEM_SW_FLOATS = MAX_SLICE
-    SMEM_SX_FLOATS = MAX_SLICE * BLOCK_T
+    SMEM_SX_FLOATS = NUM_STAGES * SX_STAGE_STRIDE
     USE_CLUSTER_LAUNCH = CLUSTER_C > 1
     K_CHUNK_BIG = 4 if (NUM_STAGES <= 4 or (CLUSTER_C == 1 and BLOCK_T == 48)) else 8
 
@@ -1492,7 +1534,7 @@ def make_dense_bsfp8_swapab_sm90(
             W: cute.Tensor,          # [N, K] fp8 (WGMMA A)
             X: cute.Tensor,          # [M, K] fp8 (WGMMA B)
             SW: cute.Tensor,         # [ceil(N/128) * K//128] fp32
-            SX: cute.Tensor,         # [K//128 * m_pad] fp32
+            SA: cute.Tensor,         # [m_pad, K//128] fp32 col-major (M fastest)
             Bias: cute.Tensor,       # [N] or [1] uint16
             Res: cute.Tensor,        # [M*N] or [1] uint16
             D: cute.Tensor,          # [M, N] bf16
@@ -1508,6 +1550,7 @@ def make_dense_bsfp8_swapab_sm90(
             has_bias: cutlass.Int32,
             has_res: cutlass.Int32,
             act_code: cutlass.Int32,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             mma_grid = (2, 1, 1) if WEIGHT_HALVES else (1, NUM_MATH_WGS, 1)
@@ -1526,6 +1569,7 @@ def make_dense_bsfp8_swapab_sm90(
             sX_layout = hh.make_smem_layout_b(
                 LayoutEnum.ROW_MAJOR, (BLOCK_W, BLOCK_T, BK), cutlass.Float8E4M3FN, NUM_STAGES
             )
+            sSX_layout = cute.make_layout((BLOCK_T, 1, NUM_STAGES), stride=(1, BLOCK_T, SX_STAGE_STRIDE))
             sD_layout = cute.make_layout((WG_T, 16, SD_STRIPS), stride=(16, 1, WG_T * 16))
 
             tma_w, gW_tma = cpasync.make_tiled_tma_atom(
@@ -1535,6 +1579,10 @@ def make_dense_bsfp8_swapab_sm90(
             tma_x, gX_tma = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(),
                 X, cute.select(sX_layout, mode=[0, 1]), (BLOCK_T, BK), num_multicast=1,
+            )
+            tma_sx, gSX_tma = cpasync.make_tiled_tma_atom(
+                cpasync.CopyBulkTensorTileG2SOp(),
+                SA, cute.select(sSX_layout, mode=[0, 1]), (BLOCK_T, 1), num_multicast=1,
             )
             tma_d, gD_tma = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileS2GOp(),
@@ -1560,79 +1608,147 @@ def make_dense_bsfp8_swapab_sm90(
             USE_MIN_CTA_1 = (NUM_MATH_WGS == 2) or (ONE_CTA_PER_SM and CLUSTER_C > 1)
             if cutlass.const_expr(USE_CLUSTER_LAUNCH):
                 if cutlass.const_expr(USE_MIN_CTA_1):
-                    self._kernel(
-                        tma_w, gW_tma, tma_x, gX_tma, tma_d, gD_tma,
-                        SW, SX, Bias, Res,
-                        M, N, K, m_pad,
-                        tiles_t, tt_mul, tt_sh1, tt_sh2,
-                        has_bias, has_res, act_code,
-                        tiled_mma, sW_layout, sX_layout, sD_layout,
-                    ).launch(
-                        grid=[grid_x, 1, 1],
-                        block=[NUM_THREADS, 1, 1],
-                        cluster=[CLUSTER_C, 1, 1],
-                        smem=smem_bytes,
-                        stream=stream,
-                        use_pdl=USE_PDL,
-                        min_blocks_per_mp=1,
-                    )
+                    if pdl != cutlass.Int32(0):
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            cluster=[CLUSTER_C, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=True,
+                            min_blocks_per_mp=1,
+                        )
+                    else:
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            cluster=[CLUSTER_C, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=False,
+                            min_blocks_per_mp=1,
+                        )
                 else:
-                    self._kernel(
-                        tma_w, gW_tma, tma_x, gX_tma, tma_d, gD_tma,
-                        SW, SX, Bias, Res,
-                        M, N, K, m_pad,
-                        tiles_t, tt_mul, tt_sh1, tt_sh2,
-                        has_bias, has_res, act_code,
-                        tiled_mma, sW_layout, sX_layout, sD_layout,
-                    ).launch(
-                        grid=[grid_x, 1, 1],
-                        block=[NUM_THREADS, 1, 1],
-                        cluster=[CLUSTER_C, 1, 1],
-                        smem=smem_bytes,
-                        stream=stream,
-                        use_pdl=USE_PDL,
-                    )
+                    if pdl != cutlass.Int32(0):
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            cluster=[CLUSTER_C, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=True,
+                        )
+                    else:
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            cluster=[CLUSTER_C, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=False,
+                        )
             else:
                 if cutlass.const_expr(USE_MIN_CTA_1):
-                    self._kernel(
-                        tma_w, gW_tma, tma_x, gX_tma, tma_d, gD_tma,
-                        SW, SX, Bias, Res,
-                        M, N, K, m_pad,
-                        tiles_t, tt_mul, tt_sh1, tt_sh2,
-                        has_bias, has_res, act_code,
-                        tiled_mma, sW_layout, sX_layout, sD_layout,
-                    ).launch(
-                        grid=[grid_x, 1, 1],
-                        block=[NUM_THREADS, 1, 1],
-                        smem=smem_bytes,
-                        stream=stream,
-                        use_pdl=USE_PDL,
-                        min_blocks_per_mp=1,
-                    )
+                    if pdl != cutlass.Int32(0):
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=True,
+                            min_blocks_per_mp=1,
+                        )
+                    else:
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=False,
+                            min_blocks_per_mp=1,
+                        )
                 else:
-                    self._kernel(
-                        tma_w, gW_tma, tma_x, gX_tma, tma_d, gD_tma,
-                        SW, SX, Bias, Res,
-                        M, N, K, m_pad,
-                        tiles_t, tt_mul, tt_sh1, tt_sh2,
-                        has_bias, has_res, act_code,
-                        tiled_mma, sW_layout, sX_layout, sD_layout,
-                    ).launch(
-                        grid=[grid_x, 1, 1],
-                        block=[NUM_THREADS, 1, 1],
-                        smem=smem_bytes,
-                        stream=stream,
-                        use_pdl=USE_PDL,
-                    )
+                    if pdl != cutlass.Int32(0):
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=True,
+                        )
+                    else:
+                        self._kernel(
+                            tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                            SW, Bias, Res,
+                            M, N, K, m_pad,
+                            tiles_t, tt_mul, tt_sh1, tt_sh2,
+                            has_bias, has_res, act_code, pdl,
+                            tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                        ).launch(
+                            grid=[grid_x, 1, 1],
+                            block=[NUM_THREADS, 1, 1],
+                            smem=smem_bytes,
+                            stream=stream,
+                            use_pdl=False,
+                        )
 
         @cute.kernel
         def _kernel(
             self,
             tma_w: cute.CopyAtom, gW_tma: cute.Tensor,
             tma_x: cute.CopyAtom, gX_tma: cute.Tensor,
+            tma_sx: cute.CopyAtom, gSX_tma: cute.Tensor,
             tma_d: cute.CopyAtom, gD_tma: cute.Tensor,
             SW: cute.Tensor,
-            SX: cute.Tensor,
             Bias: cute.Tensor,
             Res: cute.Tensor,
             M: cutlass.Int32,
@@ -1646,9 +1762,11 @@ def make_dense_bsfp8_swapab_sm90(
             has_bias: cutlass.Int32,
             has_res: cutlass.Int32,
             act_code: cutlass.Int32,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sW_layout: cute.ComposedLayout,
             sX_layout: cute.ComposedLayout,
+            sSX_layout: cute.Layout,
             sD_layout: cute.Layout,
         ):
             tidx, _, _ = cute.arch.thread_idx()
@@ -1674,7 +1792,7 @@ def make_dense_bsfp8_swapab_sm90(
             sX = storage.sX.get_tensor(sX_layout.outer, swizzle=sX_layout.inner)
             sD = storage.sD.get_tensor(sD_layout)
             sSW = storage.sSW.get_tensor(cute.make_layout(SMEM_SW_FLOATS))
-            sSX = storage.sSX.get_tensor(cute.make_layout(SMEM_SX_FLOATS))
+            sSX = storage.sSX.get_tensor(sSX_layout)
             sSX_base = smem_ptr_to_u32(storage.sSX.data_ptr())
 
             kb_total = K >> cutlass.Int32(7)
@@ -1683,9 +1801,10 @@ def make_dense_bsfp8_swapab_sm90(
             if warp_idx == cutlass.Int32(NUM_MATH_WARPS):
                 cpasync.prefetch_descriptor(tma_w)
                 cpasync.prefetch_descriptor(tma_x)
+                cpasync.prefetch_descriptor(tma_sx)
                 cpasync.prefetch_descriptor(tma_d)
 
-            tma_tx_bytes = BLOCK_W * BK + BLOCK_T * BK
+            tma_tx_bytes = BLOCK_W * BK + BLOCK_T * BK + BLOCK_T * 4
             pipe = pipeline.PipelineTmaAsync.create(
                 barrier_storage=storage.mbar_pipe.data_ptr(),
                 num_stages=NUM_STAGES,
@@ -1710,15 +1829,15 @@ def make_dense_bsfp8_swapab_sm90(
                             mbar_arrive_expect_tx(mbar_u, expect_bytes)
                     cute.arch.fence_view_async_shared()
                     fence_mbar_init_cluster()
-            else:
-                cute.arch.mbarrier_init_fence()
 
+            cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
             if cutlass.const_expr(CLUSTER_C > 1):
                 cute.arch.cluster_arrive_relaxed()
 
             if cutlass.const_expr(USE_PDL):
-                pdl_wait_fence()
+                if pdl != cutlass.Int32(0):
+                    pdl_wait_fence()
 
             tiles_w = (N + cutlass.Int32(BLOCK_W - 1)) // cutlass.Int32(BLOCK_W)
             total_tiles = tiles_w * tiles_t
@@ -1741,6 +1860,7 @@ def make_dense_bsfp8_swapab_sm90(
                 if warp_idx == cutlass.Int32(NUM_MATH_WARPS):
                     gW_tiled = cute.local_tile(gW_tma, (BLOCK_W, BK), (None, None))
                     gX_tiled = cute.local_tile(gX_tma, (BLOCK_T, BK), (None, None))
+                    gSX_tiled = cute.local_tile(gSX_tma, (BLOCK_T, 1), (None, None))
                     tWsW, tWgW = cpasync.tma_partition(
                         tma_w, cutlass.Int32(0), cute.make_layout(1),
                         cute.group_modes(sW, 0, 2), cute.group_modes(gW_tiled, 0, 2),
@@ -1749,6 +1869,10 @@ def make_dense_bsfp8_swapab_sm90(
                         tma_x, cutlass.Int32(0), cute.make_layout(1),
                         cute.group_modes(sX, 0, 2), cute.group_modes(gX_tiled, 0, 2),
                     )
+                    tSXsSX, tSXgSX = cpasync.tma_partition(
+                        tma_sx, cutlass.Int32(0), cute.make_layout(1),
+                        cute.group_modes(sSX, 0, 2), cute.group_modes(gSX_tiled, 0, 2),
+                    )
                     prod_state = pipeline.make_pipeline_state(
                         pipeline.PipelineUserType.Producer, NUM_STAGES
                     )
@@ -1756,12 +1880,14 @@ def make_dense_bsfp8_swapab_sm90(
                         tile_w = bidx // cutlass.Int32(CLUSTER_C)
                         tWgW_tile = tWgW[(None, tile_w, None)]
                         tXgX_tile = tXgX[(None, 0, None)]
+                        tSXgSX_tile = tSXgSX[(None, 0, None)]
                         for kb in cutlass.range(kb_count, unroll=4):
                             pipe.producer_acquire(prod_state)
                             mbar_ptr = pipe.producer_get_barrier(prod_state)
                             gk = kb_begin + kb
                             cute.copy(tma_w, tWgW_tile[(None, gk)], tWsW[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
                             cute.copy(tma_x, tXgX_tile[(None, gk)], tXsX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                            cute.copy(tma_sx, tSXgSX_tile[(None, gk)], tSXsSX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
                             pipe.producer_commit(prod_state)
                             prod_state.advance()
                     else:
@@ -1770,11 +1896,13 @@ def make_dense_bsfp8_swapab_sm90(
                             tile_w, tile_t = fast_divmod_u32(tile_idx, tiles_t, tt_mul, tt_sh1, tt_sh2)
                             tWgW_tile = tWgW[(None, tile_w, None)]
                             tXgX_tile = tXgX[(None, tile_t, None)]
+                            tSXgSX_tile = tSXgSX[(None, tile_t, None)]
                             for kb in cutlass.range(kb_count, unroll=4):
                                 pipe.producer_acquire(prod_state)
                                 mbar_ptr = pipe.producer_get_barrier(prod_state)
                                 cute.copy(tma_w, tWgW_tile[(None, kb)], tWsW[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
                                 cute.copy(tma_x, tXgX_tile[(None, kb)], tXsX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                                cute.copy(tma_sx, tSXgSX_tile[(None, kb)], tSXsSX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
                                 pipe.producer_commit(prod_state)
                                 prod_state.advance()
                             tile_idx = tile_idx + gdimx
@@ -1875,37 +2003,18 @@ def make_dense_bsfp8_swapab_sm90(
                                             prefetch_l2(res_base + ((cutlass.Int64(gt_pf) * cutlass.Int64(N) + cutlass.Int64(w_strip0)) << cutlass.Int64(1)))
 
                     if kb_count > cutlass.Int32(0):
-                        # Load global SW/SX into registers (non-blocking LDG overlapped with TMA stage 0).
-                        r_sw = cute.make_rmem_tensor((SW_PER_THR,), cutlass.Float32)
-                        r_sx = cute.make_rmem_tensor((SX_PER_THR,), cutlass.Float32)
-                        for j in cutlass.range_constexpr(SW_PER_THR):
-                            if cutlass.Int32(j * NUM_MATH_THREADS) < kb_count:
-                                idx_sw = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
-                                r_sw[j] = SW[sw_row_base + kb_begin + idx_sw] if idx_sw < kb_count else cutlass.Float32(0.0)
-                        total_sx = kb_count * cutlass.Int32(BLOCK_T)
-                        BT_POW2 = (BLOCK_T & (BLOCK_T - 1)) == 0
-                        BT_SHIFT = (BLOCK_T.bit_length() - 1) if BT_POW2 else 0
-                        BT_MASK = (BLOCK_T - 1) if BT_POW2 else 0
-                        for j in cutlass.range_constexpr(SX_PER_THR):
-                            if cutlass.Int32(j * NUM_MATH_THREADS) < total_sx:
-                                idx_sx = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
-                                if cutlass.const_expr(BT_POW2):
-                                    k_loc = idx_sx >> cutlass.Int32(BT_SHIFT)
-                                    t_loc = idx_sx & cutlass.Int32(BT_MASK)
-                                else:
-                                    k_loc = idx_sx // cutlass.Int32(BLOCK_T)
-                                    t_loc = idx_sx - k_loc * cutlass.Int32(BLOCK_T)
-                                gt = tok_tile0 + t_loc
-                                r_sx[j] = SX[(kb_begin + k_loc) * m_pad + gt] if (idx_sx < total_sx and gt < M) else cutlass.Float32(0.0)
-
                         sSW_base = smem_ptr_to_u32(storage.sSW.data_ptr())
                         sSX_tok_base = sSX_base + cutlass.Uint32((tok_base + tok_off) * cutlass.Int32(4))
-                        BATCH_SC = (QUADS <= 4)
-                        PRELOAD_SC = (CLUSTER_C > 1) and (NUM_MATH_WGS == 2)
+                        use_smem_sw = kb_count <= cutlass.Int32(MAX_SLICE)
+                        r_sw = cute.make_rmem_tensor((SW_PER_THR,), cutlass.Float32)
+                        if use_smem_sw:
+                            for j in cutlass.range_constexpr(SW_PER_THR):
+                                idx_sw = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
+                                r_sw[j] = SW[sw_row_base + kb_begin + idx_sw] if idx_sw < kb_count else cutlass.Float32(0.0)
 
                         if cutlass.const_expr(CLUSTER_C > 1):
-                            # Split-K (C > 1): issue K-block 0 WGMMA BEFORE writing sSW/sSX + bar.sync 1
-                            # so global scale LDG latency + STS + math_bar overlap K-block 0 WGMMA.
+                            # Split-K (C > 1): issue K-block 0 WGMMA BEFORE writing sSW + bar.sync 1
+                            # while sSX arrives per-stage via TMA tma_sx.
                             pipe.consumer_wait(cons_state)
                             st0 = cute.arch.make_warp_uniform(cons_state.index)
                             warpgroup.fence()
@@ -1916,22 +2025,14 @@ def make_dense_bsfp8_swapab_sm90(
                             warpgroup.commit_group()
                             cons_state.advance()
 
-                            for j in cutlass.range_constexpr(SW_PER_THR):
-                                if cutlass.Int32(j * NUM_MATH_THREADS) < kb_count:
+                            if use_smem_sw:
+                                for j in cutlass.range_constexpr(SW_PER_THR):
                                     idx_sw = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
                                     if idx_sw < kb_count:
                                         sSW[idx_sw] = r_sw[j]
-                            for j in cutlass.range_constexpr(SX_PER_THR):
-                                if cutlass.Int32(j * NUM_MATH_THREADS) < total_sx:
-                                    idx_sx = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
-                                    if idx_sx < total_sx:
-                                        sSX[idx_sx] = r_sx[j]
-                            math_bar.arrive_and_wait()
+                                math_bar.arrive_and_wait()
 
                             if cutlass.const_expr(TWO_SETS):
-                                # Continuous acc0 <-> acc1 ping-pong with ZERO mid-loop wait_group(0) drains.
-                                # IMPORTANT: NEVER call consumer_try_wait on an unproduced stage (Hopper
-                                # mbarrier.try_wait suspends the warp for ~3.5 us on a never-arriving phase!).
                                 kb = cutlass.Int32(0)
                                 peek = cutlass.Boolean(False)
                                 if cutlass.Int32(1) < kb_count:
@@ -1947,41 +2048,26 @@ def make_dense_bsfp8_swapab_sm90(
                                         tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                     warpgroup.commit_group()
                                     cons_state.advance()
-                                    if cutlass.const_expr(PRELOAD_SC):
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        warpgroup.wait_group(1)
-                                        if ring_wraps:
-                                            fence_proxy_async_cta()
-                                            sync_warp()
-                                            pipe.consumer_release(release_state)
-                                            release_state.advance()
-                                        peek = pipe.consumer_try_wait(cons_state)
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            s0 = mul_rn_f32(p_sw, r_sc[q * 2])
-                                            s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                    else:
-                                        warpgroup.wait_group(1)
-                                        if ring_wraps:
-                                            pipe.consumer_release(release_state)
-                                            release_state.advance()
-                                        peek = pipe.consumer_try_wait(cons_state)
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            s0 = mul_rn_f32(p_sw, sx0)
-                                            s1 = mul_rn_f32(p_sw, sx1)
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+
+                                    rel_st0 = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_begin + kb]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st0 * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                    warpgroup.wait_group(1)
+                                    if ring_wraps:
+                                        fence_proxy_async_cta()
+                                        sync_warp()
+                                        pipe.consumer_release(release_state)
+                                    release_state.advance()
+                                    peek = pipe.consumer_try_wait(cons_state)
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                        s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
 
                                     # acc1 holds kb+1 in flight -> issue kb+2 into acc0
                                     pipe.consumer_wait(cons_state, peek)
@@ -1994,43 +2080,26 @@ def make_dense_bsfp8_swapab_sm90(
                                     warpgroup.commit_group()
                                     cons_state.advance()
                                     kb1 = kb + cutlass.Int32(1)
-                                    if cutlass.const_expr(PRELOAD_SC):
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb1 << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb1 * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        warpgroup.wait_group(1)
-                                        if ring_wraps:
-                                            fence_proxy_async_cta()
-                                            sync_warp()
-                                            pipe.consumer_release(release_state)
-                                            release_state.advance()
-                                        if kb + cutlass.Int32(3) < kb_count:
-                                            peek = pipe.consumer_try_wait(cons_state)
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            s0 = mul_rn_f32(p_sw, r_sc[q * 2])
-                                            s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                    else:
-                                        warpgroup.wait_group(1)
-                                        if ring_wraps:
-                                            pipe.consumer_release(release_state)
-                                            release_state.advance()
-                                        if kb + cutlass.Int32(3) < kb_count:
-                                            peek = pipe.consumer_try_wait(cons_state)
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb1 << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb1 * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            s0 = mul_rn_f32(p_sw, sx0)
-                                            s1 = mul_rn_f32(p_sw, sx1)
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                    rel_st1 = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb1 << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_begin + kb1]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st1 * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                    warpgroup.wait_group(1)
+                                    if ring_wraps:
+                                        fence_proxy_async_cta()
+                                        sync_warp()
+                                        pipe.consumer_release(release_state)
+                                    release_state.advance()
+                                    if kb + cutlass.Int32(3) < kb_count:
+                                        peek = pipe.consumer_try_wait(cons_state)
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                        s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                     kb = kb + cutlass.Int32(2)
 
                                 # Epilogue of ping-pong: acc0 holds kb in flight (1 or 2 blocks left)
@@ -2044,102 +2113,77 @@ def make_dense_bsfp8_swapab_sm90(
                                         tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                     warpgroup.commit_group()
                                     cons_state.advance()
-                                    if cutlass.const_expr(PRELOAD_SC):
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        warpgroup.wait_group(1)
-                                        if ring_wraps:
-                                            fence_proxy_async_cta()
-                                            sync_warp()
-                                            pipe.consumer_release(release_state)
-                                            release_state.advance()
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            s0 = mul_rn_f32(p_sw, r_sc[q * 2])
-                                            s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                        kb_last = kb + cutlass.Int32(1)
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb_last << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb_last * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        warpgroup.wait_group(0)
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            s0 = mul_rn_f32(p_sw, r_sc[q * 2])
-                                            s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                    else:
-                                        warpgroup.wait_group(1)
-                                        if ring_wraps:
-                                            pipe.consumer_release(release_state)
-                                            release_state.advance()
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            s0 = mul_rn_f32(p_sw, sx0)
-                                            s1 = mul_rn_f32(p_sw, sx1)
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                        warpgroup.wait_group(0)
-                                        kb_last = kb + cutlass.Int32(1)
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb_last << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb_last * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            s0 = mul_rn_f32(p_sw, sx0)
-                                            s1 = mul_rn_f32(p_sw, sx1)
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+
+                                    rel_st_a = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_begin + kb]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st_a * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                    warpgroup.wait_group(1)
+                                    if ring_wraps:
+                                        fence_proxy_async_cta()
+                                        sync_warp()
+                                        pipe.consumer_release(release_state)
+                                    release_state.advance()
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                        s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+
+                                    kb_last = kb + cutlass.Int32(1)
+                                    rel_st_b = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb_last << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_begin + kb_last]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st_b * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                    warpgroup.wait_group(0)
+                                    if ring_wraps:
+                                        fence_proxy_async_cta()
+                                        sync_warp()
+                                        pipe.consumer_release(release_state)
+                                    release_state.advance()
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                        s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                 else:
-                                    if cutlass.const_expr(PRELOAD_SC):
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        warpgroup.wait_group(0)
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            s0 = mul_rn_f32(p_sw, r_sc[q * 2])
-                                            s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                    else:
-                                        warpgroup.wait_group(0)
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            s0 = mul_rn_f32(p_sw, sx0)
-                                            s1 = mul_rn_f32(p_sw, sx1)
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                    rel_st_f = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_begin + kb]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st_f * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                    warpgroup.wait_group(0)
+                                    if ring_wraps:
+                                        fence_proxy_async_cta()
+                                        sync_warp()
+                                        pipe.consumer_release(release_state)
+                                    release_state.advance()
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                        s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                             else:
-                                # 1-set mainloop (WG_T > 64 weight-halves): kb=0 already in flight & scales staged.
-                                # Preload ONLY raw LDS before wait_group(0); FMUL runs AFTER consumer_release!
-                                p_sw = lds_f32(sSW_base)
+                                # 1-set mainloop (WG_T > 96 weight-halves): kb=0 already in flight & sSW staged.
+                                rel_st0 = cute.arch.make_warp_uniform(release_state.index)
+                                p_sw = lds_f32(sSW_base) if use_smem_sw else SW[sw_row_base + kb_begin]
+                                sx_b0 = sSX_tok_base + cutlass.Uint32(rel_st0 * cutlass.Int32(SX_STAGE_STRIDE * 4))
                                 for q in cutlass.range_constexpr(QUADS):
-                                    r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sSX_tok_base + cutlass.Uint32(q * 32))
+                                    r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b0 + cutlass.Uint32(q * 32))
                                 warpgroup.wait_group(0)
                                 if ring_wraps:
                                     fence_proxy_async_cta()
                                     sync_warp()
                                     pipe.consumer_release(release_state)
-                                    release_state.advance()
+                                release_state.advance()
                                 peek = cutlass.Boolean(False)
                                 if cutlass.Int32(1) < kb_count:
                                     peek = pipe.consumer_try_wait(cons_state)
@@ -2161,8 +2205,9 @@ def make_dense_bsfp8_swapab_sm90(
                                         tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                     warpgroup.commit_group()
                                     cons_state.advance()
-                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
-                                    sx_b = sSX_tok_base + cutlass.Uint32((kb * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
+                                    rel_st = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_begin + kb]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st * cutlass.Int32(SX_STAGE_STRIDE * 4))
                                     for q in cutlass.range_constexpr(QUADS):
                                         r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(0)
@@ -2170,7 +2215,7 @@ def make_dense_bsfp8_swapab_sm90(
                                         fence_proxy_async_cta()
                                         sync_warp()
                                         pipe.consumer_release(release_state)
-                                        release_state.advance()
+                                    release_state.advance()
                                     if kb + cutlass.Int32(1) < kb_count:
                                         peek = pipe.consumer_try_wait(cons_state)
                                     for q in cutlass.range_constexpr(QUADS):
@@ -2181,20 +2226,16 @@ def make_dense_bsfp8_swapab_sm90(
                                         final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
                                         final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                         else:
-                            # Persistent non-split-K (C == 1): stage SW/SX before WGMMA loop (zero C7514 across multi-tile).
-                            if tile_iter >= gdimx:
-                                math_bar.arrive_and_wait()
-                            for j in cutlass.range_constexpr(SW_PER_THR):
-                                if cutlass.Int32(j * NUM_MATH_THREADS) < kb_count:
+                            # Persistent non-split-K (C == 1): sSX streamed per-stage via tma_sx;
+                            # stage tiny 1-float/thread sSW and run 8->4->2->1 ping-pong (zero C7514 across multi-tile).
+                            if use_smem_sw:
+                                if tile_iter >= gdimx:
+                                    math_bar.arrive_and_wait()
+                                for j in cutlass.range_constexpr(SW_PER_THR):
                                     idx_sw = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
                                     if idx_sw < kb_count:
                                         sSW[idx_sw] = r_sw[j]
-                            for j in cutlass.range_constexpr(SX_PER_THR):
-                                if cutlass.Int32(j * NUM_MATH_THREADS) < total_sx:
-                                    idx_sx = tidx + cutlass.Int32(j * NUM_MATH_THREADS)
-                                    if idx_sx < total_sx:
-                                        sSX[idx_sx] = r_sx[j]
-                            math_bar.arrive_and_wait()
+                                math_bar.arrive_and_wait()
 
                             kb_base = cutlass.Int32(0)
                             if cutlass.const_expr(K_CHUNK_BIG == 8):
@@ -2214,65 +2255,47 @@ def make_dense_bsfp8_swapab_sm90(
                                         cons_state.advance()
                                         if cutlass.const_expr(c > 0):
                                             p_k = kb_base + cutlass.Int32(c - 1)
+                                            rel_st = cute.arch.make_warp_uniform(release_state.index)
+                                            p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + p_k]
+                                            sx_b = sSX_tok_base + cutlass.Uint32(rel_st * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                            for q in cutlass.range_constexpr(QUADS):
+                                                r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                             warpgroup.wait_group(1)
                                             if ring_wraps:
+                                                fence_proxy_async_cta()
+                                                sync_warp()
                                                 pipe.consumer_release(release_state)
-                                                release_state.advance()
+                                            release_state.advance()
                                             if cutlass.const_expr(c < 7):
                                                 peek = pipe.consumer_try_wait(cons_state)
-                                            p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2)))
-                                            sx_b = sSX_tok_base + cutlass.Uint32((p_k * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                            if cutlass.const_expr(BATCH_SC):
-                                                for q in cutlass.range_constexpr(QUADS):
-                                                    sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                                    r_sc[q * 2] = mul_rn_f32(p_sw, sx0)
-                                                    r_sc[q * 2 + 1] = mul_rn_f32(p_sw, sx1)
-                                                for q in cutlass.range_constexpr(QUADS):
-                                                    s0 = r_sc[q * 2]
-                                                    s1 = r_sc[q * 2 + 1]
-                                                    final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                                    final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                                    final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                                    final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                            else:
-                                                for q in cutlass.range_constexpr(QUADS):
-                                                    sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                                    s0 = mul_rn_f32(p_sw, sx0)
-                                                    s1 = mul_rn_f32(p_sw, sx1)
-                                                    final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                                    final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                                    final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                                    final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                            for q in cutlass.range_constexpr(QUADS):
+                                                s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                                s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                                final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                                final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                                final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                                final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                         else:
                                             peek = pipe.consumer_try_wait(cons_state)
                                     p_k = kb_base + cutlass.Int32(7)
+                                    rel_st = cute.arch.make_warp_uniform(release_state.index)
+                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + p_k]
+                                    sx_b = sSX_tok_base + cutlass.Uint32(rel_st * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(0)
                                     if ring_wraps:
+                                        fence_proxy_async_cta()
+                                        sync_warp()
                                         pipe.consumer_release(release_state)
-                                        release_state.advance()
-                                    p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2)))
-                                    sx_b = sSX_tok_base + cutlass.Uint32((p_k * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                    if cutlass.const_expr(BATCH_SC):
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            r_sc[q * 2] = mul_rn_f32(p_sw, sx0)
-                                            r_sc[q * 2 + 1] = mul_rn_f32(p_sw, sx1)
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            s0 = r_sc[q * 2]
-                                            s1 = r_sc[q * 2 + 1]
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                    else:
-                                        for q in cutlass.range_constexpr(QUADS):
-                                            sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                            s0 = mul_rn_f32(p_sw, sx0)
-                                            s1 = mul_rn_f32(p_sw, sx1)
-                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                    release_state.advance()
+                                    for q in cutlass.range_constexpr(QUADS):
+                                        s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                        s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                     kb_base = kb_base + cutlass.Int32(8)
 
                             while kb_base + cutlass.Int32(4) <= kb_count:
@@ -2291,66 +2314,111 @@ def make_dense_bsfp8_swapab_sm90(
                                     cons_state.advance()
                                     if cutlass.const_expr(c > 0):
                                         p_k = kb_base + cutlass.Int32(c - 1)
+                                        rel_st = cute.arch.make_warp_uniform(release_state.index)
+                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + p_k]
+                                        sx_b = sSX_tok_base + cutlass.Uint32(rel_st * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                        for q in cutlass.range_constexpr(QUADS):
+                                            r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                         warpgroup.wait_group(1)
                                         if ring_wraps:
+                                            fence_proxy_async_cta()
+                                            sync_warp()
                                             pipe.consumer_release(release_state)
-                                            release_state.advance()
+                                        release_state.advance()
                                         if cutlass.const_expr(c < 3):
                                             peek = pipe.consumer_try_wait(cons_state)
-                                        p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2)))
-                                        sx_b = sSX_tok_base + cutlass.Uint32((p_k * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                        if cutlass.const_expr(BATCH_SC):
-                                            for q in cutlass.range_constexpr(QUADS):
-                                                sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                                r_sc[q * 2] = mul_rn_f32(p_sw, sx0)
-                                                r_sc[q * 2 + 1] = mul_rn_f32(p_sw, sx1)
-                                            for q in cutlass.range_constexpr(QUADS):
-                                                s0 = r_sc[q * 2]
-                                                s1 = r_sc[q * 2 + 1]
-                                                final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                                final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                                final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                                final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                        else:
-                                            for q in cutlass.range_constexpr(QUADS):
-                                                sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                                s0 = mul_rn_f32(p_sw, sx0)
-                                                s1 = mul_rn_f32(p_sw, sx1)
-                                                final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                                final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                                final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                                final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                        for q in cutlass.range_constexpr(QUADS):
+                                            s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                            s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                            final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                            final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                            final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc_prev[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                            final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc_prev[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                     else:
                                         peek = pipe.consumer_try_wait(cons_state)
                                 p_k = kb_base + cutlass.Int32(3)
+                                rel_st = cute.arch.make_warp_uniform(release_state.index)
+                                p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + p_k]
+                                sx_b = sSX_tok_base + cutlass.Uint32(rel_st * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                for q in cutlass.range_constexpr(QUADS):
+                                    r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                 warpgroup.wait_group(0)
                                 if ring_wraps:
+                                    fence_proxy_async_cta()
+                                    sync_warp()
                                     pipe.consumer_release(release_state)
-                                    release_state.advance()
-                                p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k << cutlass.Int32(2)))
-                                sx_b = sSX_tok_base + cutlass.Uint32((p_k * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
-                                if cutlass.const_expr(BATCH_SC):
-                                    for q in cutlass.range_constexpr(QUADS):
-                                        sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        r_sc[q * 2] = mul_rn_f32(p_sw, sx0)
-                                        r_sc[q * 2 + 1] = mul_rn_f32(p_sw, sx1)
-                                    for q in cutlass.range_constexpr(QUADS):
-                                        s0 = r_sc[q * 2]
-                                        s1 = r_sc[q * 2 + 1]
-                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
-                                else:
-                                    for q in cutlass.range_constexpr(QUADS):
-                                        sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                        s0 = mul_rn_f32(p_sw, sx0)
-                                        s1 = mul_rn_f32(p_sw, sx1)
-                                        final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
-                                        final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
-                                        final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
-                                        final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                release_state.advance()
+                                for q in cutlass.range_constexpr(QUADS):
+                                    s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                    s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                    final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                    final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                    final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                    final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                 kb_base = kb_base + cutlass.Int32(4)
+
+                            if kb_base + cutlass.Int32(2) <= kb_count:
+                                peek = pipe.consumer_try_wait(cons_state)
+                                pipe.consumer_wait(cons_state, peek)
+                                st_c0 = cons_state.index
+                                warpgroup.fence()
+                                tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
+                                for k_sub in cutlass.range_constexpr(num_k_sub):
+                                    cute.gemm(tiled_mma, acc0, tCrW[(None, None, k_sub, st_c0)], tCrX[(None, None, k_sub, st_c0)], acc0)
+                                    tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+                                warpgroup.commit_group()
+                                cons_state.advance()
+                                peek = pipe.consumer_try_wait(cons_state)
+
+                                pipe.consumer_wait(cons_state, peek)
+                                st_c1 = cons_state.index
+                                warpgroup.fence()
+                                tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
+                                for k_sub in cutlass.range_constexpr(num_k_sub):
+                                    cute.gemm(tiled_mma, acc1, tCrW[(None, None, k_sub, st_c1)], tCrX[(None, None, k_sub, st_c1)], acc1)
+                                    tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+                                warpgroup.commit_group()
+                                cons_state.advance()
+
+                                rel_st_c0 = cute.arch.make_warp_uniform(release_state.index)
+                                p_sw = lds_f32(sSW_base + cutlass.Uint32(kb_base << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_base]
+                                sx_b = sSX_tok_base + cutlass.Uint32(rel_st_c0 * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                for q in cutlass.range_constexpr(QUADS):
+                                    r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                warpgroup.wait_group(1)
+                                if ring_wraps:
+                                    fence_proxy_async_cta()
+                                    sync_warp()
+                                    pipe.consumer_release(release_state)
+                                release_state.advance()
+                                for q in cutlass.range_constexpr(QUADS):
+                                    s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                    s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                    final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                    final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                    final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                    final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+
+                                p_k1 = kb_base + cutlass.Int32(1)
+                                rel_st_c1 = cute.arch.make_warp_uniform(release_state.index)
+                                p_sw = lds_f32(sSW_base + cutlass.Uint32(p_k1 << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + p_k1]
+                                sx_b = sSX_tok_base + cutlass.Uint32(rel_st_c1 * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                for q in cutlass.range_constexpr(QUADS):
+                                    r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
+                                warpgroup.wait_group(0)
+                                if ring_wraps:
+                                    fence_proxy_async_cta()
+                                    sync_warp()
+                                    pipe.consumer_release(release_state)
+                                release_state.advance()
+                                for q in cutlass.range_constexpr(QUADS):
+                                    s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                    s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
+                                    final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
+                                    final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
+                                    final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc1[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
+                                    final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
+                                kb_base = kb_base + cutlass.Int32(2)
 
                             while kb_base < kb_count:
                                 pipe.consumer_wait(cons_state)
@@ -2362,16 +2430,20 @@ def make_dense_bsfp8_swapab_sm90(
                                     tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                                 warpgroup.commit_group()
                                 cons_state.advance()
+                                rel_st = cute.arch.make_warp_uniform(release_state.index)
+                                p_sw = lds_f32(sSW_base + cutlass.Uint32(kb_base << cutlass.Int32(2))) if use_smem_sw else SW[sw_row_base + kb_base]
+                                sx_b = sSX_tok_base + cutlass.Uint32(rel_st * cutlass.Int32(SX_STAGE_STRIDE * 4))
+                                for q in cutlass.range_constexpr(QUADS):
+                                    r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                 warpgroup.wait_group(0)
                                 if ring_wraps:
+                                    fence_proxy_async_cta()
+                                    sync_warp()
                                     pipe.consumer_release(release_state)
-                                    release_state.advance()
-                                p_sw = lds_f32(sSW_base + cutlass.Uint32(kb_base << cutlass.Int32(2)))
-                                sx_b = sSX_tok_base + cutlass.Uint32((kb_base * cutlass.Int32(BLOCK_T)) << cutlass.Int32(2))
+                                release_state.advance()
                                 for q in cutlass.range_constexpr(QUADS):
-                                    sx0, sx1 = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
-                                    s0 = mul_rn_f32(p_sw, sx0)
-                                    s1 = mul_rn_f32(p_sw, sx1)
+                                    s0 = mul_rn_f32(p_sw, r_sc[q * 2])
+                                    s1 = mul_rn_f32(p_sw, r_sc[q * 2 + 1])
                                     final_acc[((0, 0, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 0, q), 0, 0)], final_acc[((0, 0, q), 0, 0)])
                                     final_acc[((1, 0, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 0, q), 0, 0)], final_acc[((1, 0, q), 0, 0)])
                                     final_acc[((0, 1, q), 0, 0)] = fma_rn_f32(s0, acc0[((0, 1, q), 0, 0)], final_acc[((0, 1, q), 0, 0)])
@@ -2406,7 +2478,7 @@ def make_dense_bsfp8_swapab_sm90(
                                 )
                         else:
                             mbar_u = mail_bar_base + cutlass.Uint32(local_slab * cutlass.Int32(8))
-                            mbar_wait(mbar_u, cutlass.Int32(0))
+                            mbar_wait_cluster(mbar_u, cutlass.Int32(0))
                             slab_mail_base = mail_data_base + cutlass.Uint32(
                                 local_slab * cutlass.Int32((CLUSTER_C - 1) * FRAG_BYTES)
                             )
@@ -2463,11 +2535,10 @@ def make_dense_bsfp8_swapab_sm90(
 
                     # ---------------- POST-REDUCTION EPILOGUE + STSM_T + TMA STORE ----------------
                     if is_owner:
-                        if cutlass.const_expr(CLUSTER_C == 1):
-                            if tile_iter >= gdimx:
-                                if lane_idx == cutlass.Int32(0):
-                                    cute.arch.cp_async_bulk_wait_group(0, read=True)
-                                sync_warp()
+                        if tile_iter >= gdimx:
+                            if lane_idx == cutlass.Int32(0):
+                                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                            sync_warp()
 
                         strip_base = sD_base + cutlass.Uint32(local_slab * cutlass.Int32(WG_T * 16 * 2))
 
@@ -2624,10 +2695,15 @@ def make_dense_bsfp8_swapab_sm90(
 
                     tile_iter = tile_iter + tile_step
 
-                if cutlass.const_expr(CLUSTER_C == 1):
+                is_exit_owner = True if cutlass.const_expr(CLUSTER_C == 1) else (rank == (warp_idx % cutlass.Int32(CLUSTER_C)))
+                if is_exit_owner:
                     if lane_idx == cutlass.Int32(0):
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
                     sync_warp()
+
+            if cutlass.const_expr(CLUSTER_C > 1):
+                cute.arch.cluster_arrive_relaxed()
+                cute.arch.cluster_wait()
 
     if CLUSTER_C == 1:
         cls_tag = f"dense_bsfp8_gemm_swapab_{BLOCK_W}x{BLOCK_T}_s{NUM_STAGES}{'' if ENABLE_EPILOGUE else '_noepi'}"

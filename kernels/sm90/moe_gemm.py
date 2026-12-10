@@ -175,6 +175,7 @@ def make_moe_grouped_normal_sm90(
             last_mul: cutlass.Int32,
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             tiled_mma = hh.make_trivial_tiled_mma(
@@ -229,32 +230,61 @@ def make_moe_grouped_normal_sm90(
             assert smem_bytes <= 232448, f"SMEM {smem_bytes} > 232448"
 
             if cutlass.const_expr(USE_SETREG):
-                self._kernel(
-                    tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_d, gD_tma,
-                    SA, SB, LAYOUT, G, M_DIM, N, K,
-                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2,
-                    tiled_mma, sA_layout, sB_layout, sSFA_layout, sD_layout,
-                ).launch(
-                    grid=[grid_x, 1, 1],
-                    block=[NUM_THREADS, 1, 1],
-                    smem=smem_bytes,
-                    stream=stream,
-                    use_pdl=True,
-                    min_blocks_per_mp=1,
-                )
+                if pdl != cutlass.Int32(0):
+                    self._kernel(
+                        tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_d, gD_tma,
+                        SA, SB, LAYOUT, G, M_DIM, N, K,
+                        grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2, pdl,
+                        tiled_mma, sA_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=True,
+                        min_blocks_per_mp=1,
+                    )
+                else:
+                    self._kernel(
+                        tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_d, gD_tma,
+                        SA, SB, LAYOUT, G, M_DIM, N, K,
+                        grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2, pdl,
+                        tiled_mma, sA_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=False,
+                        min_blocks_per_mp=1,
+                    )
             else:
-                self._kernel(
-                    tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_d, gD_tma,
-                    SA, SB, LAYOUT, G, M_DIM, N, K,
-                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2,
-                    tiled_mma, sA_layout, sB_layout, sSFA_layout, sD_layout,
-                ).launch(
-                    grid=[grid_x, 1, 1],
-                    block=[NUM_THREADS, 1, 1],
-                    smem=smem_bytes,
-                    stream=stream,
-                    use_pdl=True,
-                )
+                if pdl != cutlass.Int32(0):
+                    self._kernel(
+                        tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_d, gD_tma,
+                        SA, SB, LAYOUT, G, M_DIM, N, K,
+                        grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2, pdl,
+                        tiled_mma, sA_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=True,
+                    )
+                else:
+                    self._kernel(
+                        tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_d, gD_tma,
+                        SA, SB, LAYOUT, G, M_DIM, N, K,
+                        grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2, pdl,
+                        tiled_mma, sA_layout, sB_layout, sSFA_layout, sD_layout,
+                    ).launch(
+                        grid=[grid_x, 1, 1],
+                        block=[NUM_THREADS, 1, 1],
+                        smem=smem_bytes,
+                        stream=stream,
+                        use_pdl=False,
+                    )
 
         @cute.kernel
         def _kernel(
@@ -278,6 +308,7 @@ def make_moe_grouped_normal_sm90(
             last_mul: cutlass.Int32,
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sA_layout: cute.ComposedLayout,
             sB_layout: cute.ComposedLayout,
@@ -327,7 +358,8 @@ def make_moe_grouped_normal_sm90(
             )
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
-            pdl_wait_fence()
+            if pdl != cutlass.Int32(0):
+                pdl_wait_fence()
 
             kb_total = K >> cutlass.Int32(7)
             tiles_n = N // cutlass.Int32(BN)
@@ -784,6 +816,7 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
             last_mul: cutlass.Int32,
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             # 1-WG MMA atom (each of the 2 math WGs runs an independent 64x128 WGMMA on gate/up)
@@ -854,19 +887,34 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
             assert smem_bytes <= 232448, f"2wg SMEM {smem_bytes} > 232448 (fused={FUSED_SWIGLU}, s={NUM_STAGES})"
 
             G_max = cutlass.Int32(B.shape[0]) // (I_dim << cutlass.Int32(1))
-            self._kernel(
-                tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_out, gOut_tma,
-                SB, SE, SD, P_max, I_dim, K, sd_ld, G_max,
-                grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2,
-                tiled_mma, sA_layout, sB_layout, sSFA_layout, sOut_layout,
-            ).launch(
-                grid=[grid_x, 1, 1],
-                block=[NUM_THREADS, 1, 1],
-                smem=smem_bytes,
-                stream=stream,
-                use_pdl=True,
-                min_blocks_per_mp=1,
-            )
+            if pdl != cutlass.Int32(0):
+                self._kernel(
+                    tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_out, gOut_tma,
+                    SB, SE, SD, P_max, I_dim, K, sd_ld, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2, pdl,
+                    tiled_mma, sA_layout, sB_layout, sSFA_layout, sOut_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=True,
+                    min_blocks_per_mp=1,
+                )
+            else:
+                self._kernel(
+                    tma_a, gA_tma, tma_b, gB_tma, tma_sfa, gSFA_tma, tma_out, gOut_tma,
+                    SB, SE, SD, P_max, I_dim, K, sd_ld, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2, pdl,
+                    tiled_mma, sA_layout, sB_layout, sSFA_layout, sOut_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=False,
+                    min_blocks_per_mp=1,
+                )
 
         @cute.kernel
         def _kernel(
@@ -891,6 +939,7 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
             last_mul: cutlass.Int32,
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sA_layout: cute.ComposedLayout,
             sB_layout: cute.ComposedLayout,
@@ -951,7 +1000,8 @@ def make_moe_contig_2wg_sm90(FUSED_SWIGLU: bool = False, NUM_STAGES: int = 4):
             )
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
-            pdl_wait_fence()
+            if pdl != cutlass.Int32(0):
+                pdl_wait_fence()
 
             kb_total = K >> cutlass.Int32(7)
             n_blocks = I_dim >> cutlass.Int32(7)  # I / 128 SwiGLU blocks
@@ -1291,6 +1341,7 @@ def make_moe_contig_swapab_sm90(
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
             w_cache_policy: cutlass.Int64,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             tiled_mma = hh.make_trivial_tiled_mma(
@@ -1337,20 +1388,36 @@ def make_moe_contig_swapab_sm90(
             assert CTAS_PER_SM * (smem_bytes + 1024) <= 232448, f"SwapAB SMEM {smem_bytes}x{CTAS_PER_SM} exceeds 232448"
 
             G_max = cutlass.Int32(W.shape[0]) // N
-            self._kernel(
-                tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
-                SW, SE, P_max, N, K, G_max,
-                grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
-                w_cache_policy, tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
-            ).launch(
-                grid=[grid_x, 1, 1],
-                block=[NUM_THREADS, 1, 1],
-                smem=smem_bytes,
-                stream=stream,
-                use_pdl=True,
-                min_blocks_per_mp=CTAS_PER_SM,
-                preferred_smem_carveout=100 if CTAS_PER_SM > 1 else None,
-            )
+            if pdl != cutlass.Int32(0):
+                self._kernel(
+                    tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                    SW, SE, P_max, N, K, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
+                    w_cache_policy, pdl, tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=True,
+                    min_blocks_per_mp=CTAS_PER_SM,
+                    preferred_smem_carveout=100 if CTAS_PER_SM > 1 else None,
+                )
+            else:
+                self._kernel(
+                    tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_d, gD_tma,
+                    SW, SE, P_max, N, K, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
+                    w_cache_policy, pdl, tiled_mma, sW_layout, sX_layout, sSX_layout, sD_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=False,
+                    min_blocks_per_mp=CTAS_PER_SM,
+                    preferred_smem_carveout=100 if CTAS_PER_SM > 1 else None,
+                )
 
         @cute.kernel
         def _kernel(
@@ -1374,6 +1441,7 @@ def make_moe_contig_swapab_sm90(
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
             w_cache_policy: cutlass.Int64,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sW_layout: cute.ComposedLayout,
             sX_layout: cute.ComposedLayout,
@@ -1421,7 +1489,8 @@ def make_moe_contig_swapab_sm90(
             )
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
-            pdl_wait_fence()
+            if pdl != cutlass.Int32(0):
+                pdl_wait_fence()
 
             kb_total = K >> cutlass.Int32(7)
             tiles_m = N >> cutlass.Int32(7)          # weight N / 128
@@ -1769,6 +1838,7 @@ def make_moe_contig_swapab_gateup_sm90(
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
             w_cache_policy: cutlass.Int64,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             tiled_mma = hh.make_trivial_tiled_mma(
@@ -1834,20 +1904,36 @@ def make_moe_contig_swapab_gateup_sm90(
             assert CTAS_PER_SM * (smem_bytes + 1024) <= 232448, f"SwapAB-GU SMEM {smem_bytes}x{CTAS_PER_SM} > 232448"
 
             G_max = cutlass.Int32(W.shape[0]) // (I_dim << cutlass.Int32(1))
-            self._kernel(
-                tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_out, gOut_tma,
-                SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
-                grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
-                w_cache_policy, tiled_mma, sW_layout, sX_layout, sSX_layout, sOut_layout,
-            ).launch(
-                grid=[grid_x, 1, 1],
-                block=[NUM_THREADS, 1, 1],
-                smem=smem_bytes,
-                stream=stream,
-                use_pdl=True,
-                min_blocks_per_mp=CTAS_PER_SM,
-                preferred_smem_carveout=100 if CTAS_PER_SM > 1 else None,
-            )
+            if pdl != cutlass.Int32(0):
+                self._kernel(
+                    tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_out, gOut_tma,
+                    SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
+                    w_cache_policy, pdl, tiled_mma, sW_layout, sX_layout, sSX_layout, sOut_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=True,
+                    min_blocks_per_mp=CTAS_PER_SM,
+                    preferred_smem_carveout=100 if CTAS_PER_SM > 1 else None,
+                )
+            else:
+                self._kernel(
+                    tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_out, gOut_tma,
+                    SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
+                    w_cache_policy, pdl, tiled_mma, sW_layout, sX_layout, sSX_layout, sOut_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=False,
+                    min_blocks_per_mp=CTAS_PER_SM,
+                    preferred_smem_carveout=100 if CTAS_PER_SM > 1 else None,
+                )
 
         @cute.kernel
         def _kernel(
@@ -1873,6 +1959,7 @@ def make_moe_contig_swapab_gateup_sm90(
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
             w_cache_policy: cutlass.Int64,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sW_layout: cute.ComposedLayout,
             sX_layout: cute.ComposedLayout,
@@ -1934,7 +2021,8 @@ def make_moe_contig_swapab_gateup_sm90(
             )
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
-            pdl_wait_fence()
+            if pdl != cutlass.Int32(0):
+                pdl_wait_fence()
 
             kb_total = K >> cutlass.Int32(7)
             n_blocks = I_dim >> cutlass.Int32(7)
@@ -2274,6 +2362,7 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
             w_cache_policy: cutlass.Int64,
+            pdl: cutlass.Int32,
             stream: cuda.CUstream,
         ):
             tiled_mma = hh.make_trivial_tiled_mma(
@@ -2324,20 +2413,36 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
             assert smem_bytes <= 232448, f"Split SMEM {smem_bytes} > 232448"
 
             G_max = cutlass.Int32(W.shape[0]) // (I_dim << cutlass.Int32(1))
-            self._kernel(
-                tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_dq, gDQ_tma,
-                SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
-                grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
-                w_cache_policy, tiled_mma, sW_layout, sX_layout, sSX_layout, sDQ_layout,
-            ).launch(
-                grid=[grid_x, 1, 1],
-                block=[NUM_THREADS, 1, 1],
-                cluster=[2, 1, 1],
-                smem=smem_bytes,
-                stream=stream,
-                use_pdl=True,
-                min_blocks_per_mp=1,
-            )
+            if pdl != cutlass.Int32(0):
+                self._kernel(
+                    tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_dq, gDQ_tma,
+                    SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
+                    w_cache_policy, pdl, tiled_mma, sW_layout, sX_layout, sSX_layout, sDQ_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    cluster=[2, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=True,
+                    min_blocks_per_mp=1,
+                )
+            else:
+                self._kernel(
+                    tma_w, gW_tma, tma_x, gX_tma, tma_sx, gSX_tma, tma_dq, gDQ_tma,
+                    SW, SE, SD, P_max, I_dim, K, sd_ld, G_max,
+                    grp_blocks, grp_mul, grp_sh1, grp_sh2, last_m, last_mul, last_sh1, last_sh2,
+                    w_cache_policy, pdl, tiled_mma, sW_layout, sX_layout, sSX_layout, sDQ_layout,
+                ).launch(
+                    grid=[grid_x, 1, 1],
+                    block=[NUM_THREADS, 1, 1],
+                    cluster=[2, 1, 1],
+                    smem=smem_bytes,
+                    stream=stream,
+                    use_pdl=False,
+                    min_blocks_per_mp=1,
+                )
 
         @cute.kernel
         def _kernel(
@@ -2363,6 +2468,7 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
             last_sh1: cutlass.Int32,
             last_sh2: cutlass.Int32,
             w_cache_policy: cutlass.Int64,
+            pdl: cutlass.Int32,
             tiled_mma: cute.TiledMma,
             sW_layout: cute.ComposedLayout,
             sX_layout: cute.ComposedLayout,
@@ -2423,10 +2529,12 @@ def make_moe_contig_swapab_swiglu_split_sm90(BLOCK_N: int = 16, NUM_STAGES: int 
                 mbar_init(xchg_local + cutlass.Uint32(8), cutlass.Int32(4))
                 cute.arch.fence_view_async_shared()
                 fence_mbar_init_cluster()
+            cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
-            pdl_wait_fence()
+            if pdl != cutlass.Int32(0):
+                pdl_wait_fence()
 
             kb_total = K >> cutlass.Int32(7)
             n_blocks = I_dim >> cutlass.Int32(7)
