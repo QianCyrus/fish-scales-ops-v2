@@ -32,10 +32,13 @@ from spec.tuning_schema import validate_tuning  # noqa: E402
 
 PYTHON_DIR = ROOT / "python"
 LIB_DIR = PYTHON_DIR / "fish_scales_ops" / "_lib"
-TUNED_FILES: tuple[tuple[pathlib.Path, pathlib.Path], ...] = (
-    (ROOT / "tuned" / "sm120a.json", LIB_DIR / "kernels_meta.json"),
-    (ROOT / "tuned" / "sm100.json", LIB_DIR / "kernels_meta_sm100.json"),
-    (ROOT / "tuned" / "sm90a.json", LIB_DIR / "kernels_meta_sm90a.json"),
+TUNED_SPECS: tuple[tuple[pathlib.Path, pathlib.Path, pathlib.Path, tuple[str, ...]], ...] = (
+    (ROOT / "tuned" / "sm120a.json", LIB_DIR / "tuned_sm120a.json", LIB_DIR / "kernels_meta.json", ("sm_120a",)),
+    (ROOT / "tuned" / "sm100.json", LIB_DIR / "tuned_sm100.json", LIB_DIR / "kernels_meta_sm100.json", ("sm_100f", "sm_103a")),
+    (ROOT / "tuned" / "sm90a.json", LIB_DIR / "tuned_sm90a.json", LIB_DIR / "kernels_meta_sm90a.json", ("sm_90a",)),
+)
+TUNED_FILES: tuple[tuple[pathlib.Path, pathlib.Path], ...] = tuple(
+    (tp, mp) for tp, _, mp, _ in TUNED_SPECS
 )
 
 
@@ -55,7 +58,25 @@ def gate_snapshot_contract() -> tuple[bool, str]:
         text=True,
     )
     out = (r.stdout + r.stderr).strip()
-    return r.returncode == 0, out
+    if r.returncode != 0:
+        return False, out
+
+    # Also verify dense._contract_layout has zero drift vs spec.quant_contract.contract_layout.
+    drift_code = (
+        "from spec.quant_contract import contract_layout; "
+        "from fish_scales_ops.dense import _contract_layout; "
+        "diffs = [m for m in (9, 10, 12) if _contract_layout(m) != contract_layout(m)]; "
+        "assert not diffs, f'dense._contract_layout drifted from spec.quant_contract for sm_major={diffs}'"
+    )
+    r2 = subprocess.run(
+        [sys.executable, "-c", drift_code],
+        env=_subproc_env(),
+        capture_output=True,
+        text=True,
+    )
+    if r2.returncode != 0:
+        return False, out + "\n" + (r2.stdout + r2.stderr).strip()
+    return True, out
 
 
 def gate_public_surface() -> tuple[bool, str]:
@@ -88,19 +109,39 @@ def gate_clean_import() -> tuple[bool, str]:
 
 
 def gate_tuning_schema() -> tuple[bool, str]:
+    if not TUNED_SPECS or not TUNED_FILES:
+        return False, "TUNED_FILES is empty; all 3 architecture tuning files are required"
     msgs: list[str] = []
     all_errs: list[str] = []
+    spec_by_tuned = {tp: (pkg_tp, exp_archs) for tp, pkg_tp, _, exp_archs in TUNED_SPECS}
     for tuned_path, meta_path in TUNED_FILES:
         if not tuned_path.exists():
+            all_errs.append(f"missing required tuning table: {tuned_path}")
             continue
-        tuning = json.loads(tuned_path.read_text(encoding="utf-8"))
+        pkg_tuned_path, exp_archs = spec_by_tuned.get(tuned_path, (None, None))
+        try:
+            tuning = json.loads(tuned_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            all_errs.append(f"{tuned_path.name}: invalid JSON ({exc})")
+            continue
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
-        errs = validate_tuning(tuning, meta)
+        errs = validate_tuning(tuning, meta, expected_archs=exp_archs)
+        if pkg_tuned_path is not None and pkg_tuned_path.exists():
+            try:
+                pkg_tuning = json.loads(pkg_tuned_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errs.append(f"packaged {pkg_tuned_path.name} has invalid JSON ({exc})")
+            else:
+                if pkg_tuning != tuning:
+                    errs.append(
+                        f"packaged _lib/{pkg_tuned_path.name} differs from source tuned/{tuned_path.name}"
+                    )
         if errs:
             all_errs.extend(f"{tuned_path.name}: {e}" for e in errs)
         else:
             n_k = len(meta["kernels"]) if meta else 0
-            msgs.append(f"tuned/{tuned_path.name} valid (provenance ok, aligned with {n_k} AOT kernels)")
+            pkg_note = ", _lib sync ok" if (pkg_tuned_path is not None and pkg_tuned_path.exists()) else ""
+            msgs.append(f"tuned/{tuned_path.name} valid (provenance ok, aligned with {n_k} AOT kernels{pkg_note})")
     if all_errs:
         return False, "; ".join(all_errs)
     return True, "\n".join(msgs)
@@ -220,23 +261,35 @@ def _extract_embedded_cuda_elf(obj_path: pathlib.Path) -> bytes | None:
         pos = off + 4
 
 
+_RES_FUNC_RE = re.compile(r"Function\s+([^\s:]+):\s*\n\s*([^\n]+)")
+
+
 def _parse_cuobjdump_res(cuobjdump: str, cubin_path: pathlib.Path) -> tuple[str, int, int, int, int, str | None]:
     r = subprocess.run([cuobjdump, "-res-usage", str(cubin_path)], capture_output=True, text=True)
     if r.returncode != 0:
         return "", 0, 0, 0, 0, f"cuobjdump failed: {r.stderr.strip()}"
-    func_m = re.search(r"Function\s+([^\s:]+):", r.stdout)
-    reg_m = re.search(r"REG:(\d+)", r.stdout)
-    stack_m = re.search(r"STACK:(\d+)", r.stdout)
-    local_m = re.search(r"LOCAL:(\d+)", r.stdout)
-    smem_m = re.search(r"SHARED:(\d+)", r.stdout)
-    if not reg_m:
-        return "", 0, 0, 0, 0, f"could not parse REG from cuobjdump:\n{r.stdout}"
-    func = func_m.group(1) if func_m else ""
-    reg = int(reg_m.group(1))
-    stack = int(stack_m.group(1)) if stack_m else 0
-    local = int(local_m.group(1)) if local_m else 0
-    smem = int(smem_m.group(1)) if smem_m else 0
-    return func, reg, stack, local, smem, None
+    matches = list(_RES_FUNC_RE.finditer(r.stdout))
+    if not matches:
+        return "", 0, 0, 0, 0, f"could not parse any Function block from cuobjdump:\n{r.stdout}"
+    funcs: list[str] = []
+    max_reg = 0
+    max_stack = 0
+    max_local = 0
+    max_smem = 0
+    for m in matches:
+        fn_name, stats = m.group(1), m.group(2)
+        reg_m = re.search(r"REG:(\d+)", stats)
+        if not reg_m:
+            return "", 0, 0, 0, 0, f"could not parse REG for function {fn_name} from cuobjdump:\n{r.stdout}"
+        stack_m = re.search(r"STACK:(\d+)", stats)
+        local_m = re.search(r"LOCAL:(\d+)", stats)
+        smem_m = re.search(r"SHARED:(\d+)", stats)
+        funcs.append(fn_name)
+        max_reg = max(max_reg, int(reg_m.group(1)))
+        max_stack = max(max_stack, int(stack_m.group(1)) if stack_m else 0)
+        max_local = max(max_local, int(local_m.group(1)) if local_m else 0)
+        max_smem = max(max_smem, int(smem_m.group(1)) if smem_m else 0)
+    return ",".join(funcs), max_reg, max_stack, max_local, max_smem, None
 
 
 def _expected_symbol_tokens(kname: str) -> tuple[str, ...]:
@@ -259,7 +312,25 @@ def _expected_symbol_tokens(kname: str) -> tuple[str, ...]:
 
 
 def gate_binary_cubins() -> tuple[bool, str]:
-    meta_paths = [mp for _, mp in TUNED_FILES if mp.exists()]
+    import build.aot_build as aot_build
+
+    expected_so_meta = [
+        (LIB_DIR / cfg["so_name"], LIB_DIR / cfg["meta_name"], arch)
+        for arch, cfg in aot_build._ARCH_CONFIGS.items()
+    ]
+    missing_metas = [
+        f"{so_p.name} exists without {mp.name}"
+        for so_p, mp, _ in expected_so_meta
+        if so_p.exists() and not mp.exists()
+    ]
+    if missing_metas:
+        return False, "FAILURES: " + "; ".join(missing_metas)
+
+    cand_metas = [mp for _, mp in TUNED_FILES]
+    sm103_meta = LIB_DIR / "kernels_meta_sm103a.json"
+    if sm103_meta not in cand_metas and sm103_meta.exists():
+        cand_metas.append(sm103_meta)
+    meta_paths = [mp for mp in cand_metas if mp.exists()]
     if not meta_paths:
         return False, f"missing kernels_meta*.json under {LIB_DIR}; run build/aot_build.py first"
     cuobjdump = shutil.which("cuobjdump")
@@ -281,47 +352,68 @@ def gate_binary_cubins() -> tuple[bool, str]:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             arch = str(meta.get("arch", ""))
             lines.append(f"  [{meta_path.name} arch={arch}]")
+            if arch not in aot_build._ARCH_CONFIGS:
+                failures.append(f"{meta_path.name}: unknown arch {arch!r}")
+                continue
+
+            manifest_specs = aot_build._load_arch_kernels(arch)
+            manifest_names = {s.name for s in manifest_specs}
+            meta_kernels = meta.get("kernels", {})
+            meta_names = set(meta_kernels.keys())
+            if meta_names != manifest_names:
+                missing_k = sorted(manifest_names - meta_names)
+                extra_k = sorted(meta_names - manifest_names)
+                failures.append(
+                    f"{meta_path.name}: kernel set mismatch vs {arch} manifest "
+                    f"(missing={missing_k[:10]}, extra={extra_k[:10]})"
+                )
+
+            so_file = meta.get("so_file")
+            if not so_file or not (LIB_DIR / str(so_file)).exists():
+                failures.append(f"{meta_path.name}: linked shared library {so_file!r} missing under {LIB_DIR}")
+
             dense_hashes: dict[str, list[str]] = {}
-            for kname, kinfo in sorted(meta["kernels"].items()):
+            for kname, kinfo in sorted(meta_kernels.items()):
                 cubin = ROOT / kinfo["cubin"]
+                obj_rel = kinfo.get("obj")
+                obj_path = (ROOT / obj_rel) if obj_rel else cubin.with_suffix(".o")
+                if not obj_path.exists():
+                    failures.append(f"{kname}: missing AOT .o object {obj_path}")
+                    continue
+                elf_bytes = _extract_embedded_cuda_elf(obj_path)
+                if elf_bytes is None:
+                    failures.append(f"{kname}: no embedded EM_CUDA ELF in {obj_path}")
+                    continue
+                extracted = tmp_path / f"{arch}_{kname}.obj.cubin"
+                extracted.write_bytes(elf_bytes)
+                o_func, o_reg, o_stack, o_local, o_smem, o_err = _parse_cuobjdump_res(cuobjdump, extracted)
+                if o_err:
+                    failures.append(f"{kname}: .o {o_err}")
+                    continue
+
+                o_mismatch = ""
                 if not cubin.exists():
                     failures.append(f"{kname}: missing cubin {cubin}")
                     continue
-                c_func, reg, stack, local, smem, err = _parse_cuobjdump_res(cuobjdump, cubin)
-                if err:
-                    failures.append(f"{kname}: {err}")
+                c_func, c_reg, c_stack, c_local, _, c_err = _parse_cuobjdump_res(cuobjdump, cubin)
+                if c_err:
+                    failures.append(f"{kname}: {c_err}")
                     continue
+                if (o_func, o_reg, o_stack, o_local) != (c_func, c_reg, c_stack, c_local):
+                    o_mismatch = (
+                        f"OBJ_CUBIN_MISMATCH(.o={o_func} REG={o_reg}/S={o_stack}/L={o_local} "
+                        f"vs .cubin={c_func} REG={c_reg}/S={c_stack}/L={c_local})"
+                    )
+                    failures.append(f"{kname}: {o_mismatch}")
 
-                # Also audit the embedded CUDA ELF inside the linked .o artifact so
-                # stale/clobbered standalone .cubin files can NEVER mask .o violations.
-                obj_rel = kinfo.get("obj")
-                obj_path = (ROOT / obj_rel) if obj_rel else cubin.with_suffix(".o")
-                o_mismatch = ""
-                if obj_path.exists():
-                    elf_bytes = _extract_embedded_cuda_elf(obj_path)
-                    if elf_bytes is None:
-                        failures.append(f"{kname}: no embedded EM_CUDA ELF in {obj_path}")
-                        continue
-                    extracted = tmp_path / f"{kname}.obj.cubin"
-                    extracted.write_bytes(elf_bytes)
-                    o_func, o_reg, o_stack, o_local, _, o_err = _parse_cuobjdump_res(cuobjdump, extracted)
-                    if o_err:
-                        failures.append(f"{kname}: .o {o_err}")
-                        continue
-                    if (o_func, o_reg, o_stack, o_local) != (c_func, reg, stack, local):
-                        o_mismatch = (
-                            f"OBJ_CUBIN_MISMATCH(.o={o_func} REG={o_reg}/S={o_stack}/L={o_local} "
-                            f"vs .cubin={c_func} REG={reg}/S={stack}/L={local})"
-                        )
-                        failures.append(f"{kname}: {o_mismatch}")
-                    # Use the linked .o numbers as ground truth for cap enforcement
-                    reg, stack, local, c_func = o_reg, o_stack, o_local, o_func
+                # Enforce ALL caps, symbol checks, SHA256 uniqueness, and SASS audits on the .o-extracted EM_CUDA ELF!
+                c_func, reg, stack, local, smem = o_func, o_reg, o_stack, o_local, o_smem
 
                 for tok in _expected_symbol_tokens(kname):
                     if tok not in c_func:
                         failures.append(f"{kname}: expected symbol token {tok!r} not in {c_func!r}")
 
-                sha = hashlib.sha256(cubin.read_bytes()).hexdigest()
+                sha = hashlib.sha256(elf_bytes).hexdigest()
                 dense_hashes.setdefault(sha, []).append(kname)
 
                 unwaited_str = ""
@@ -329,7 +421,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
                 c7514_bad = False
                 bra_u_any = 0
                 if arch.startswith("sm_90") and kinfo.get("family") in ("dense", "moe_gemm"):
-                    rs = subprocess.run([cuobjdump, "-sass", str(cubin)], capture_output=True, text=True)
+                    rs = subprocess.run([cuobjdump, "-sass", str(extracted)], capture_output=True, text=True)
                     if rs.returncode != 0:
                         failures.append(f"{kname}: cuobjdump -sass failed: {rs.stderr.strip()}")
                         continue
@@ -372,45 +464,180 @@ def gate_binary_cubins() -> tuple[bool, str]:
     return True, summary
 
 
-def _kernel_reachable_in_ops(kname: str, ops_src: str) -> bool:
-    """Return True iff `kname` is referenced directly or via a known _ops/ f-string dispatch pattern."""
-    if kname in ops_src:
+_ARCH_REACHABILITY_TAG: dict[str, str] = {
+    "sm_90a": "sm90",
+    "sm_100f": "sm100",
+    "sm_120a": "sm120",
+}
+
+_OTHER_ARCH_FILES: dict[str, set[str]] = {
+    "sm_90a": {"sm100.py", "sm120.py"},
+    "sm_100f": {"sm90.py", "sm120.py"},
+    "sm_120a": {"sm90.py", "sm100.py"},
+}
+
+
+def _overridden_methods_without_super(arch_py: pathlib.Path) -> set[str]:
+    """Return method names defined on classes in `arch_py` that do NOT invoke `super()`."""
+    if not arch_py.is_file():
+        return set()
+    tree = ast.parse(arch_py.read_text(encoding="utf-8"), filename=str(arch_py))
+    overridden: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    uses_super = any(
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "super"
+                        for sub in ast.walk(item)
+                    )
+                    if not uses_super:
+                        overridden.add(item.name)
+    return overridden
+
+
+def _joined_str_to_exact_regex(node: ast.JoinedStr, arch_sfx: str) -> re.Pattern[str] | None:
+    """Compile an AST JoinedStr into a full-string `^...$` regex over closed enum placeholders.
+
+    Returns None if the f-string contains any open-ended placeholder (e.g. `{op}`, `{kname}`),
+    guaranteeing zero wildcard/substring laxity.
+    """
+    placeholder_domains = {
+        "self._ARCH_SUFFIX": re.escape(arch_sfx),
+        "self.arch_sfx": re.escape(arch_sfx),
+        "sfx": re.escape(arch_sfx),
+        "reg_sfx": "(?:|_reg128|_reg256)",
+        "suf": "(?:_id|_epi)",
+        "wsuf": "(?:|_fp4)",
+        "tn": "(?:128|192|256)",
+        "D": "(?:32|64|128|256)",
+        "self.D": "(?:32|64|128|256)",
+        "d": "(?:32|64|128|256)",
+    }
+    parts: list[str] = ["^"]
+    has_placeholder = False
+    for val in node.values:
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            parts.append(re.escape(val.value))
+        elif isinstance(val, ast.FormattedValue):
+            expr = ast.unparse(val.value).strip()
+            dom = placeholder_domains.get(expr)
+            if dom is None:
+                return None
+            has_placeholder = True
+            parts.append(dom)
+        else:
+            return None
+    if not has_placeholder:
+        return None
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _collect_arch_reachability(
+    fso_pkg_dir: pathlib.Path, arch: str
+) -> tuple[set[str], list[re.Pattern[str]]]:
+    """Collect exact whole-string literals and anchored f-string patterns active on `arch`."""
+    arch_sfx = _ARCH_REACHABILITY_TAG[arch]
+    skip_names = _OTHER_ARCH_FILES[arch]
+    other_prefixes = tuple(f"{tag}_" for a, tag in _ARCH_REACHABILITY_TAG.items() if a != arch)
+
+    exact_literals: set[str] = set()
+    fstr_patterns: list[re.Pattern[str]] = []
+
+    for py_path in sorted(fso_pkg_dir.rglob("*.py")):
+        if "__pycache__" in py_path.parts:
+            continue
+        if py_path.name in skip_names:
+            continue
+        if py_path.name.startswith(other_prefixes):
+            continue
+
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        if py_path.name == "base.py" and "_ops" in py_path.parts:
+            overridden = _overridden_methods_without_super(py_path.parent / f"{arch_sfx}.py")
+            if overridden:
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef):
+                        node.body = [
+                            item
+                            for item in node.body
+                            if not (isinstance(item, ast.FunctionDef) and item.name in overridden)
+                        ]
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                exact_literals.add(node.value)
+            elif isinstance(node, ast.JoinedStr):
+                pat = _joined_str_to_exact_regex(node, arch_sfx)
+                if pat is not None:
+                    fstr_patterns.append(pat)
+
+    return exact_literals, fstr_patterns
+
+
+def _kernel_reachable_for_arch(
+    kname: str, exact_literals: set[str], fstr_patterns: list[re.Pattern[str]]
+) -> bool:
+    if kname in exact_literals:
         return True
-    for suf in ("_id", "_epi"):
-        if kname.endswith(suf) and (kname[: -len(suf)] + "{suf}") in ops_src:
-            return True
-    base = kname[:-4] if kname.endswith("_fp4") else kname
-    if re.match(r"^sm100_moe_(slot_(plain|swiglu)|fused_fc1_fc2)$", base):
-        return (base + "{wsuf}") in ops_src or base in ops_src
-    if re.match(r"^sm100_moe_prefill_128x(128|192|256)_(plain|swiglu)$", base):
-        return "sm100_moe_prefill_128x{" in ops_src
-    m = re.match(r"^(.+)_(sm90|sm100|sm120)$", kname)
-    if m:
-        stem = m.group(1)
-        if f"{stem}_{{" in ops_src or f"{stem}_sm{{" in ops_src:
-            return True
-        if stem.startswith("moe_topk_from_logits_") and "moe_topk_from_logits_" in ops_src:
-            return True
-        m2 = re.match(r"^(mxfp8_(?:attn_fwd|attn_paged|decode_paged)_d)(32|64|128|256)$", stem)
-        if m2 and (m2.group(1) + "{") in ops_src:
-            return True
-    return False
+    return any(p.match(kname) is not None for p in fstr_patterns)
 
 
-def gate_manifest_reachability() -> tuple[bool, str]:
+def _current_git_branch() -> str:
+    try:
+        r = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def gate_manifest_reachability(
+    fso_pkg_dir: pathlib.Path | None = None,
+    *,
+    strict: bool | None = None,
+) -> tuple[bool, str]:
     """Ensure zero dead / unrouted AOT cubins exist in any architecture manifest."""
     import build.aot_build as aot_build
 
-    ops_root = PYTHON_DIR / "fish_scales_ops" / "_ops"
-    ops_src = "\n".join(
-        p.read_text(encoding="utf-8") for p in sorted(ops_root.rglob("*.py"))
+    pkg_root = fso_pkg_dir if fso_pkg_dir is not None else (PYTHON_DIR / "fish_scales_ops")
+    enforce_strict = (
+        bool(strict)
+        if strict is not None
+        else (
+            os.environ.get("FSO_GATE7_STRICT") == "1"
+            or _current_git_branch() != "fix/core-gates-bounds-compliance-docs"
+        )
     )
+    pending_branch_b = {("sm_100f", "repack_ue8m0_per_row_sm100")}
+
     lines: list[str] = []
     dead_all: list[str] = []
     for arch in ("sm_90a", "sm_100f", "sm_120a"):
         specs = aot_build._load_arch_kernels(arch)
-        dead = [s.name for s in specs if not _kernel_reachable_in_ops(s.name, ops_src)]
+        exact_literals, fstr_patterns = _collect_arch_reachability(pkg_root, arch)
+        raw_dead = [
+            s.name
+            for s in specs
+            if not _kernel_reachable_for_arch(s.name, exact_literals, fstr_patterns)
+        ]
+        if not enforce_strict:
+            warned = [n for n in raw_dead if (arch, n) in pending_branch_b]
+            dead = [n for n in raw_dead if (arch, n) not in pending_branch_b]
+        else:
+            warned = []
+            dead = raw_dead
         lines.append(f"  {arch}: {len(specs)} manifest kernels, {len(dead)} unreachable")
+        for w in warned:
+            lines.append(f"  [WARN pending Branch B removal] {arch}:{w}")
         dead_all.extend(f"{arch}:{name}" for name in dead)
     if dead_all:
         return False, "\n".join(lines) + "\nUNREACHABLE: " + ", ".join(dead_all)

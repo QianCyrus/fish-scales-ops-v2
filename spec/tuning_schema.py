@@ -71,9 +71,34 @@ FAMILY_FIELDS: dict[str, tuple[str, ...]] = {
     "attention": ATTN_ROUTE_FIELDS,
 }
 
+# Inclusive numeric bounds (min_val, max_val_or_None) for every family route parameter.
+FIELD_BOUNDS: dict[str, tuple[int, int | None]] = {
+    "splitk_min_k_blocks": (1, None),
+    "splitk_max_s": (1, 64),
+    "splitk_tile_ratio_num": (1, None),
+    "splitk_tile_ratio_den": (1, None),
+    "raster_swizzle_log2": (0, 8),
+    "scatter_min_waves": (1, None),
+    "flat_max_waves": (1, None),
+    "stride_waves": (1, None),
+    "decode_m_gate": (0, None),
+    "group_order": (0, None),
+    "group_block": (1, None),
+    "decode_split_target_waves": (1, None),
+    "prefill_tile_order": (0, None),
+    "batch_invariant": (0, 1),
+    "pdl_enabled": (0, 1),
+    "force_route": (-1, None),
+}
 
-def validate_tuning(data: dict[str, Any], kernels_meta: dict[str, Any] | None = None) -> list[str]:
-    """Validate tuned/<arch>.json structure, provenance, types, and alignment with kernels_meta.json."""
+
+def validate_tuning(
+    data: dict[str, Any],
+    kernels_meta: dict[str, Any] | None = None,
+    *,
+    expected_archs: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Validate tuned/<arch>.json structure, provenance, types, bounds, and alignment with kernels_meta.json."""
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["tuning root must be a JSON object"]
@@ -88,6 +113,10 @@ def validate_tuning(data: dict[str, Any], kernels_meta: dict[str, Any] | None = 
             val = prov.get(key)
             if not isinstance(val, str) or not val.strip():
                 errors.append(f"provenance.{key} must be a non-empty string")
+        if expected_archs is not None:
+            arch_val = prov.get("arch")
+            if arch_val not in expected_archs:
+                errors.append(f"provenance.arch must be in {expected_archs}, got {arch_val!r}")
 
     host_select = data.get("host_family_select")
     if not isinstance(host_select, dict):
@@ -116,9 +145,17 @@ def validate_tuning(data: dict[str, Any], kernels_meta: dict[str, Any] | None = 
                 v = cfg.get(field)
                 if not isinstance(v, int) or isinstance(v, bool):
                     errors.append(f"families.{fam}.{field} must be int, got {v!r}")
+                elif field in FIELD_BOUNDS:
+                    lo, hi = FIELD_BOUNDS[field]
+                    if v < lo or (hi is not None and v > hi):
+                        bound_desc = f">= {lo}" if hi is None else f"in [{lo}, {hi}]"
+                        errors.append(f"families.{fam}.{field} must be {bound_desc}, got {v!r}")
             extra = set(cfg) - set(fields)
             if extra:
                 errors.append(f"families.{fam} has unknown keys: {sorted(extra)}")
+        extra_fams = set(families) - set(FAMILY_FIELDS)
+        if extra_fams:
+            errors.append(f"families has unknown family keys: {sorted(extra_fams)}")
 
     if kernels_meta is not None:
         meta_kernels = kernels_meta.get("kernels", {})

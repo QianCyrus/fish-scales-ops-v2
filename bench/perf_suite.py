@@ -141,7 +141,7 @@ B300 = [
     step("ref_35a3", "main", MOE_C, ["--run", "--impls", "torch_grouped_bf16_layer,torch_smm_mxfp8_layer"], "ref_new_35a3_b300.jsonl", "moe_ref"),
     step("ref_35a3_shared", "main", MOE_C, ["--run", "--impls", "torch_grouped_bf16_layer_shared,torch_smm_mxfp8_layer_shared"],
          "ref_new_35a3_shared_b300.jsonl", "shared"),
-    # vLLM + FlashInfer comparators in /home/aniya/venvs/fso-vllm (env "vllm")
+    # vLLM + FlashInfer comparators in dedicated vLLM environment (env "vllm")
     step("vllm_30a3", "vllm", MOE_B, ["--run", "--impls", "vllm_bf16,vllm_fp8b"], "ref_fix_30a3_vllm_b300.jsonl", "moe_ref"),
     step("vllm_35a3", "vllm", MOE_C, ["--run", "--impls", "vllm_bf16,vllm_fp8b"], "ref_fix_35a3_vllm_b300.jsonl", "moe_ref"),
     step("kern_vllm_30a3", "vllm", MOE_B, ["--run", "--impls", "vllm_triton_grouped_fp8b,vllm_triton_grouped_bf16", "--projs", "gate_up,down"],

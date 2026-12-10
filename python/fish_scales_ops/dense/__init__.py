@@ -459,7 +459,10 @@ def _contract_layout(major: int) -> dict:
             "padded_rows": "zero (0.f)",
             "rule": "per 128-element group of a row: amax = max |x| in fp32, floored at bf16(1e-10f) = 1.00044e-10 "
                     "(fp32 bits 0x2EDC0000) for every K; qs = 448.f / amax; scale = 1.f / qs (fp32, not a power of "
-                    "two); code = cvt.rn.satfinite.e4m3(x * qs).",
+                    "two); code = cvt.rn.satfinite.e4m3(x * qs). This is the quantize linear(x, w) runs inside "
+                    "linear_qx; fso.compat.quantize_1x128_fp8 differs from it for K % 512 == 0 (it floors at 1e-10f) "
+                    "on a group whose amax is below 1.00044e-10, and leaves the padded rows unwritten when "
+                    "K % 512 != 0",
             "header_functions": [
                 "fso_bsfp8_amax_floor()",
                 "fso_bsfp8_quant_scale(amax, &scale)",

@@ -18,8 +18,10 @@ import sys
 import threading
 import time
 
+import pytest
 import torch
 import fish_scales_ops as fso
+from tests.utils.arch import current_sm_major, is_exclusive_process_gpu
 
 E, H, I, TOPK = 256, 2048, 512, 8
 BIG = 6144
@@ -46,20 +48,23 @@ def gather_bursts_on_stream(priority: int, ready: threading.Event, stop: threadi
     result["bursts"] = n
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--seconds", type=float, default=30.0)
-    ap.add_argument("--local-experts", type=int, default=128)
-    ap.add_argument("--interferer", choices=("hiprio", "normal", "none"), default="hiprio")
-    ap.add_argument("--seed", type=int, default=3)
-    args = ap.parse_args()
-
+def run_issue11_stress(
+    *,
+    seconds: float = 30.0,
+    local_experts: int = 128,
+    interferer: str = "hiprio",
+    seed: int = 3,
+) -> int:
     dev = torch.device("cuda", torch.cuda.current_device())
     p = torch.cuda.get_device_properties(dev)
-    print(f"Issue #11 concurrency stress: {p.name} (sm_{p.major}{p.minor}), E_local={args.local_experts}, interferer={args.interferer}, seconds={args.seconds}", flush=True)
+    print(
+        f"Issue #11 concurrency stress: {p.name} (sm_{p.major}{p.minor}), "
+        f"E_local={local_experts}, interferer={interferer}, seconds={seconds}",
+        flush=True,
+    )
 
-    el = args.local_experts
-    torch.manual_seed(args.seed)
+    el = local_experts
+    torch.manual_seed(seed)
     w13 = torch.randn(el, 2 * I, H, device=dev, dtype=torch.bfloat16) * 0.02
     w2 = torch.randn(el, H, I, device=dev, dtype=torch.bfloat16) * 0.02
     experts = fso.moe.prepare_experts(w13, w2, format="mxfp8")
@@ -117,8 +122,8 @@ def main() -> int:
     ready = threading.Event()
     result: dict = {}
     th = None
-    if args.interferer != "none":
-        prio = -1 if args.interferer == "hiprio" else 0
+    if interferer != "none":
+        prio = -1 if interferer == "hiprio" else 0
         th = threading.Thread(target=gather_bursts_on_stream, args=(prio, ready, stop, result, dev.index), daemon=True)
         th.start()
         if not ready.wait(30):
@@ -128,7 +133,7 @@ def main() -> int:
 
     rounds = mism_moe = mism_dense = 0
     t0 = time.time()
-    stop_at = t0 + args.seconds
+    stop_at = t0 + seconds
     while time.time() < stop_at:
         for m in SIZES:
             graphs[BIG][0].replay()
@@ -151,11 +156,37 @@ def main() -> int:
         th.join()
     replays = rounds * len(SIZES)
     print(
-        f"RESULT interferer={args.interferer} bursts={result.get('bursts', 0)} seconds={elapsed:.1f} "
+        f"RESULT interferer={interferer} bursts={result.get('bursts', 0)} seconds={elapsed:.1f} "
         f"replays={replays} mism_moe={mism_moe} mism_dense={mism_dense}",
         flush=True,
     )
     return 1 if (mism_moe or mism_dense) else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seconds", type=float, default=30.0)
+    ap.add_argument("--local-experts", type=int, default=128)
+    ap.add_argument("--interferer", choices=("hiprio", "normal", "none"), default="hiprio")
+    ap.add_argument("--seed", type=int, default=3)
+    args = ap.parse_args()
+    return run_issue11_stress(
+        seconds=args.seconds,
+        local_experts=args.local_experts,
+        interferer=args.interferer,
+        seed=args.seed,
+    )
+
+
+@pytest.mark.sm120
+def test_issue11_concurrent_stream_cudagraph() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA GPU")
+    if current_sm_major() != 12:
+        pytest.skip("Issue #11 TMA/MoE concurrency stress targets sm_120/sm_121")
+    if is_exclusive_process_gpu():
+        pytest.skip("Concurrent stream stress skipped on Exclusive_Process GPUs")
+    assert run_issue11_stress(seconds=1.5) == 0
 
 
 if __name__ == "__main__":

@@ -122,7 +122,6 @@ def _build_mlp_fn(dtype, sm_major):
     if dtype in CMP_DTYPES:
         w_gate_up_bf, w_down_bf = _make_bf16_weights()
         return _CMP_BUILDERS[dtype](w_gate_up_bf, w_down_bf, sm_major)
-    import fish_scales_ops as fso
     w_gate_up_bf, w_down_bf = _make_bf16_weights()
 
     if dtype == "bf16":
@@ -132,6 +131,8 @@ def _build_mlp_fn(dtype, sm_major):
             h = F.silu(gate) * up
             return F.linear(h, w_down_bf)
         return fn
+
+    import fish_scales_ops as fso
 
     if dtype == "bsfp8":
         wgu_q, sgu = fso.compat.quantize_128x128_fp8(w_gate_up_bf)

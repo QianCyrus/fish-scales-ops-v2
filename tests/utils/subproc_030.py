@@ -26,9 +26,8 @@ _V2_PYTHON_DIR = os.path.realpath(
 )
 
 _DEFAULT_030_CANDIDATES = (
-    "/home/aniya/fso-030-kit/python",
+    "~/fso-030-kit/python",
     "~/fish-scales-ops/python",
-    "/Users/aniya/agy_fso/fish-scales-ops/python",
 )
 
 
@@ -253,17 +252,33 @@ def _run_oneshot_with_root(
         resp_path = os.path.join(td, "resp.pt")
         torch.save({"fn_spec": fn_spec, "payload": packed, "auto_cuda": bool(auto_cuda)}, req_path)
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, "-c", _WORKER_BOOTSTRAP, "--oneshot", req_path, resp_path],
             env=_worker_env(real_root, extra_pythonpath=extra_pythonpath),
             cwd=td,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
         )
+        try:
+            out_s, err_s = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
         if proc.returncode != 0:
             raise RuntimeError(
-                f"isolated worker ({real_root}) failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+                f"isolated worker ({real_root}) failed (rc={proc.returncode}):\nSTDOUT:\n{out_s}\nSTDERR:\n{err_s}"
             )
         raw = torch.load(resp_path, weights_only=False)
         return _unpack_obj(raw)
@@ -339,27 +354,44 @@ class Fso030Session:
         self._log_path = os.path.join(self._tmpdir, "worker.log")
         self._log_file = open(self._log_path, "w+", encoding="utf-8")
 
+        req_w_wrapped = False
+        resp_r_wrapped = False
         try:
-            self._proc = subprocess.Popen(
-                [sys.executable, "-c", _WORKER_BOOTSTRAP, "--serve", str(req_r), str(resp_w)],
-                env=_worker_env(real_030),
-                cwd=self._tmpdir,
-                stdout=self._log_file,
-                stderr=subprocess.STDOUT,
-                pass_fds=(req_r, resp_w),
-            )
-        finally:
-            os.close(req_r)
-            os.close(resp_w)
+            try:
+                self._proc = subprocess.Popen(
+                    [sys.executable, "-c", _WORKER_BOOTSTRAP, "--serve", str(req_r), str(resp_w)],
+                    env=_worker_env(real_030),
+                    cwd=self._tmpdir,
+                    stdout=self._log_file,
+                    stderr=subprocess.STDOUT,
+                    pass_fds=(req_r, resp_w),
+                )
+            finally:
+                os.close(req_r)
+                os.close(resp_w)
 
-        self._tx = os.fdopen(req_w, "w", encoding="utf-8")
-        self._rx = os.fdopen(resp_r, "r", encoding="utf-8")
+            self._tx = os.fdopen(req_w, "w", encoding="utf-8")
+            req_w_wrapped = True
+            self._rx = os.fdopen(resp_r, "r", encoding="utf-8")
+            resp_r_wrapped = True
 
-        ready_msg = self._read_reply(timeout_s=startup_timeout_s)
-        if not ready_msg.get("ready"):
+            ready_msg = self._read_reply(timeout_s=startup_timeout_s)
+            if not ready_msg.get("ready"):
+                raise RuntimeError(f"0.3.0 session failed handshake: {ready_msg}")
+            self.fso_file = str(ready_msg["fso_file"])
+        except BaseException:
+            if not req_w_wrapped:
+                try:
+                    os.close(req_w)
+                except OSError:
+                    pass
+            if not resp_r_wrapped:
+                try:
+                    os.close(resp_r)
+                except OSError:
+                    pass
             self.close()
-            raise RuntimeError(f"0.3.0 session failed handshake: {ready_msg}")
-        self.fso_file = str(ready_msg["fso_file"])
+            raise
 
     def _tail_log(self) -> str:
         try:
@@ -419,6 +451,9 @@ class Fso030Session:
                 raise RuntimeError(f"0.3.0 worker error:\n{ack.get('error', 'unknown error')}")
             raw = torch.load(resp_path, weights_only=False)
             return _unpack_obj(raw)
+        except TimeoutError:
+            self.close()
+            raise
         finally:
             for p in (req_path, resp_path):
                 if os.path.exists(p):
@@ -452,8 +487,9 @@ class Fso030Session:
         try:
             if self._proc is not None and self._proc.poll() is None:
                 try:
-                    self._tx.write(json.dumps({"cmd": "quit"}) + "\n")
-                    self._tx.flush()
+                    if self._tx is not None:
+                        self._tx.write(json.dumps({"cmd": "quit"}) + "\n")
+                        self._tx.flush()
                     self._proc.wait(timeout=3)
                 except Exception:
                     self._proc.terminate()
@@ -461,6 +497,10 @@ class Fso030Session:
                         self._proc.wait(timeout=2)
                     except Exception:
                         self._proc.kill()
+                        try:
+                            self._proc.wait(timeout=2)
+                        except Exception:
+                            pass
         finally:
             for f in (self._tx, self._rx, self._log_file):
                 if f is not None:
@@ -506,7 +546,8 @@ def _compare_values(
             )
         return
     if isinstance(actual, (tuple, list)) and isinstance(ref, (tuple, list)):
-        assert len(actual) == len(ref), f"{msg}: length mismatch {len(actual)} vs {len(ref)}"
+        if len(actual) != len(ref):
+            raise AssertionError(f"{msg}: length mismatch {len(actual)} vs {len(ref)}")
         for idx, (a_i, r_i) in enumerate(zip(actual, ref)):
             _compare_values(
                 a_i,
@@ -521,9 +562,8 @@ def _compare_values(
             )
         return
     if isinstance(actual, dict) and isinstance(ref, dict):
-        assert set(actual.keys()) == set(ref.keys()), (
-            f"{msg}: key mismatch {set(actual.keys()) ^ set(ref.keys())}"
-        )
+        if set(actual.keys()) != set(ref.keys()):
+            raise AssertionError(f"{msg}: key mismatch {set(actual.keys()) ^ set(ref.keys())}")
         for k in sorted(actual.keys()):
             _compare_values(
                 actual[k],
@@ -537,7 +577,8 @@ def _compare_values(
                 msg=f"{msg}.{k}" if msg else str(k),
             )
         return
-    assert actual == ref, f"{msg}: scalar mismatch {actual!r} vs {ref!r}"
+    if actual != ref:
+        raise AssertionError(f"{msg}: scalar mismatch {actual!r} vs {ref!r}")
 
 
 def compare_against_030(

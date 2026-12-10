@@ -174,7 +174,7 @@ def test_decode_paged_perf_vs_030(fso_030_path: str | None) -> None:
         res = make_bench_result(
             f"decode_B{b}_KV{kvl}_H{hq}_{hkv}_D{d}",
             timing,
-            flops=2.0 * b * kvl * hq * d,
+            flops=4.0 * b * kvl * hq * d,
             nbytes=nbytes,
             gpu_spec=spec,
             copy_floor_gbps=copy_floor,

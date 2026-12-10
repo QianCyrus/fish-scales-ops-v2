@@ -47,7 +47,7 @@
 │   │   ├── moe_glue_sm100.py                #     8-CTA DSMEM 聚类路由、slot-tile 构建器、零 SMEM Combine
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2（224 线程 mSched 重置）、Slot Decode、128×{128,192,256} Prefill（MXFP8 + MXFP4A8）
 │   │   ├── gdn.py                           #     流式 GDN Decode（FP32/BF16 状态、4-CTA DSMEM Gated-RMSNorm）与 Warp Conv1D
-│   │   └── _vendor/flashinfer_sm100_blockscaled/  # Apache-2.0 上游 SM100 基础模板及 TRIM.diff
+│   │   └── _vendor/flashinfer_sm100_blockscaled/  # NVIDIA BSD-3-Clause 上游 SM100 基础模板及 TRIM.diff
 │   └── sm120/                               #   RTX 5090 sm_120a（77 个内核）
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 量化与 UE8M0 重排
 │       ├── dense_{mxfp8,bsfp8,smallm}.py    #     QMMA.SF Hybrid Stream-K、2-CTA/SM m16_rt1 Small-M、单发射 32×64、Split-K 与 BSFP8/BF16 GEMM
@@ -79,7 +79,7 @@
 │   └── include/fso/activation_contract.h    #   自动生成的 C 激活枚举头文件（单源于 spec/quant_contract.py）
 │
 ├── tuned/                                   # [第 2 层 - 策略配置] 经 Schema 校验的离线调优路由表（sm90a/sm100/sm120a.json）
-├── spec/                                    # 算子 schema、量化/激活契约与调优表 JSON Schema 定义
+├── spec/                                    # 单源量化/激活契约与调优表 JSON Schema 定义
 ├── contracts/0.3.0/                         # 冻结 0.3.0 契约快照（59 schemas、85 签名、架构矩阵）与 31 个回归测试
 ├── tests/                                   # 硬化模块化 Pytest 套件（conftest, utils/, cpu/, gpu/, quant/, dense/, moe/, attention/, comm/）
 ├── bench/                                   # 冷 L2 MBU & 双时钟 MFU 基准脚本 + README{,_zh}.md + 全平台总表 BENCHMARK_SUMMARY.md
@@ -114,7 +114,7 @@
 | 算子族 | 公共 API 入口 | 支持格式与融合能力 | 各架构核数（`sm_90a` / `sm_100f` / `sm_120a`） | 帕累托内核特化谱系 |
 |---|---|---|---|---|
 | **1. 量化与重排**（`quant`） | `fso.dense.quantize_activation`、`fso.compat.{quantize_1x32*, quantize_1x128*, quantize_128x128*, silu_chunk_mul_quantize*, repack_fp8_*_scales}` | `1×32` MXFP8（UE8M0）、`1×128` 与 `128×128` Block-FP8、融合 SwiGLU 量化、MoE 分组/排序 gather 量化、`128×4` 原子与逐行 scale 重排 | `8` / `14` / `10`（**32**） | 向量化 packed / narrow / wide / grouped / sorted 量化器（`q128×128` 在 5090 快 `4.63×`、B300 快 `9.10×`） |
-| **2. Dense 矩阵乘**（`dense`） | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`、`fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`、`Block-FP8`、`BF16`；融合 `bias`、`residual`、`gelu_erf`、`silu` 及融合输出 MXFP8 量化（`linear_quantized`）；`K==0` 与非对齐残差安全 | `78` / `44` / `20`（**142**） | **sm_90a**：`TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K；**sm_100f**：`tcgen05` UMMA 单波/CLC Peak + 双缓冲 `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`；**sm_120a**：`QMMA.SF` Hybrid Stream-K + 单发射 `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
+| **2. Dense 矩阵乘**（`dense`） | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`、`fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`、`Block-FP8`、`BF16`；融合 `bias`、`residual`、`gelu_erf` 及融合输出 MXFP8 量化（`linear_quantized`）；`K==0` 与非对齐残差安全 | `78` / `44` / `20`（**142**） | **sm_90a**：`TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K；**sm_100f**：`tcgen05` UMMA 单波/CLC Peak + 双缓冲 `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`；**sm_120a**：`QMMA.SF` Hybrid Stream-K + 单发射 `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
 | **3. 分组 MoE**（`moe`） | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`、`fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K 路由（`f32`/`bf16`）、compact/sorted/slot-tile 调度、`-1` 填充桶与 EP=2 远端专家跳过、融合 FC1+SwiGLU+Quant、7-Warp 融合 FC1+FC2（`sm_100f`）、融合 FC2+Combine、`MXFP4A8`（`format="mxfp4"`, `sm_100f`）、`FSO_BATCH_INVARIANT=1`（`sm_90a`） | `31` / `28` / `30`（**89**） | **sm_90a**：5 族 WGMMA（`Cluster 2×1×1` Split-Gate/Up、2-WG SwiGLU、masked）；**sm_100f**：8-CTA DSMEM 聚类路由、7-Warp Fused FC1+FC2、Slot Decode、`128×{128,192,256}` Prefill（MXFP8 + MXFP4A8）；**sm_120a**：零 SMEM `reg256` Top-K、8-CTA 聚类路由、WS 3D-TMA decode/prefill/masked/compact |
 | **4. MXFP8 Flash Attention**（`attention`） | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_*, quantize_*}` | `D ∈ {32, 64, 128, 256}`、因果/非因果、大比例 GQA（`Hq/Hkv > 16`）、变长分页 Prefill 与分页 KV Decode（Split-KV）、展开式 Softmax、`0x7F` KV 尾槽 V 清理、`softmax_scale==0.0` 安全；非 `sm_120` 自动 SDPA 回退或明确拒绝 | `0` / `0` / `12`（**12**） | 连续 Prefill（`D=32..256`）、变长分页 Prefill（`D=32..256`）、分页 Decode（`D=32..256`，含 Fat-CTA 与 Split-KV） |
 | **5. PCIe Gen5 P2P 通信**（`comm`，惰性） | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 双卡 PCIe Gen5 P2P（同 PHB、兼容 `Exclusive_Process` 与 CUDA Graph）、零原子操作 push/pull、可选融合 `residual + RMSNorm`、融合 `moe_combine + P2P all_reduce`（双卡逐位一致） | `0` / `0` / `5`（**5**） | `p2p_selftest`、`p2p_allreduce[_rmsnorm]`、`moe_combine_p2p[_rmsnorm]` |
@@ -210,13 +210,18 @@ yq, sy = fso.dense.linear_quantized(x, dw, bias=bias, activation="gelu_erf")  # 
 
 # 2. 分组 MoE 层
 experts = fso.moe.prepare_experts(w13, w2, format="mxfp8")  # sm_90 请使用 format="bsfp8"
-topk_ids, topk_w = fso.moe.router_topk(logits, topk=8, renormalize=True)
+topk_ids, topk_w, _ = fso.compat.moe_topk_from_logits(logits, topk=8, renormalize=True)
 out = fso.moe.layer(x_moe, experts, topk_ids, topk_w)
 
 # 3. MXFP8 Flash Attention 与双卡 PCIe Gen5 P2P 集合通信 (sm_120a)
-attn_out = fso.attention.mxfp8_fwd(q, k, v, causal=True)
+q_fp8, q_s = fso.attention.pre_quantize_q(q)
+k_fp8, k_s = fso.attention.pre_quantize_k(k)
+v_fp8, v_s = fso.attention.pre_quantize_v(v)
+attn_out = fso.attention.mxfp8_fwd(q_fp8, q_s, k_fp8, k_s, v_fp8, v_s, causal=True)
+
 comm = fso.comm.prepare(world_size=2, rank=rank, max_tokens=4096, hidden=2048)
-ar_out = fso.comm.all_reduce(x_ar, comm, residual=res, norm_weight=gamma)
+comm.connect(peer_handles)  # 双卡交换 [comm0.export_handle(), comm1.export_handle()]
+ar_out, res_out = fso.comm.all_reduce(x_ar, comm, residual=res, norm_weight=gamma)
 
 # 4. 流式 GDN Decode 与因果 Conv1D (sm_100f / sm_103a)
 gdn_out = fso.gdn.decode_step(
@@ -238,4 +243,4 @@ gdn_out = fso.gdn.decode_step(
 
 ## 开源协议
 
-本项目基于 **Apache License 2.0** 协议发布（见 `python/pyproject.toml`）。`kernels/sm100/_vendor/flashinfer_sm100_blockscaled/` 下的 SM100 基础模板保留上游 Apache-2.0 `LICENSE` 与 `TRIM.diff`。
+本项目基于 **Apache License 2.0** 协议发布（见根目录 [LICENSE](LICENSE) 与 `python/pyproject.toml`）。`kernels/sm100/_vendor/flashinfer_sm100_blockscaled/` 下的 SM100 基础模板归属 NVIDIA CORPORATION & AFFILIATES 版权所有，遵循上游 **BSD-3-Clause** 协议（完整版权声明与免责条款已收录于根目录 [LICENSE](LICENSE) 并随二进制分发包一并打包）及 `TRIM.diff`。

@@ -47,7 +47,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   ├── moe_glue_sm100.py                #     8-CTA DSMEM cluster routing, slot-tile builder, zero-SMEM combine
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2 (224-thread mSched reset), Slot Decode, 128×{128,192,256} Prefill (MXFP8 + MXFP4A8)
 │   │   ├── gdn.py                           #     Streaming GDN decode (FP32/BF16 state, 4-CTA DSMEM Gated-RMSNorm) & warp Conv1D
-│   │   └── _vendor/flashinfer_sm100_blockscaled/  # Apache-2.0 vendored SM100 base templates + TRIM.diff
+│   │   └── _vendor/flashinfer_sm100_blockscaled/  # NVIDIA BSD-3-Clause vendored SM100 base templates + TRIM.diff
 │   └── sm120/                               #   RTX 5090 sm_120a (77 kernels)
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 quantizers & UE8M0 repacking
 │       ├── dense_{mxfp8,bsfp8,smallm}.py    #     QMMA.SF Hybrid Stream-K, 2-CTA/SM m16_rt1 Small-M, single-launch 32×64, Split-K, BSFP8/BF16 GEMMs
@@ -79,7 +79,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   └── include/fso/activation_contract.h    #   Auto-generated C header of activation enum codes (from spec/quant_contract.py)
 │
 ├── tuned/                                   # [Layer 2 - Policy Config] Schema-validated offline routing tables (sm90a/sm100/sm120a.json)
-├── spec/                                    # Single-source op schemas, quantization/activation contract & tuning JSON schema
+├── spec/                                    # Single-source quantization/activation contract & tuning JSON schema
 ├── contracts/0.3.0/                         # Frozen 0.3.0 API snapshots (59 schemas, 85 sigs, arch matrices) & 31 contract tests
 ├── tests/                                   # Hardened modular pytest suite (conftest, utils/, cpu/, gpu/, quant/, dense/, moe/, attention/, comm/)
 ├── bench/                                   # Cold-L2 MBU & Dual-Clock MFU benchmark scripts + README{,_zh}.md + BENCHMARK_SUMMARY.md
@@ -115,7 +115,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 | Family | Public API Surface | Supported Formats & Fusions | Arch Counts (`sm_90a` / `sm_100f` / `sm_120a`) | Pareto Kernel Specializations |
 |---|---|---|---|---|
 | **1. Quantization** (`quant`) | `fso.dense.quantize_activation`, `fso.compat.{quantize_1x32*, quantize_1x128*, quantize_128x128*, silu_chunk_mul_quantize*, repack_fp8_*_scales}` | `1×32` MXFP8 (UE8M0), `1×128` & `128×128` Block-FP8, fused SwiGLU quant, MoE grouped/sorted gather-quant, `128×4` atom / per-row scale repack | `8` / `14` / `10` (**32**) | Vectorized packed / narrow / wide / grouped / sorted quantizers (`q128×128` `4.63×` on 5090, `9.10×` on B300) |
-| **2. Dense GEMM** (`dense`) | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`, `fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`, `Block-FP8`, `BF16`; fused `bias`, `residual`, `gelu_erf`, `silu`, fused MXFP8 output quant (`linear_quantized`); `K==0` & misaligned-residual safe | `78` / `44` / `20` (**142**) | **sm_90a**: `TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K; **sm_100f**: `tcgen05` UMMA 1-wave/CLC Peak + double-buffered `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`; **sm_120a**: `QMMA.SF` Hybrid Stream-K + single-launch `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
+| **2. Dense GEMM** (`dense`) | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`, `fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`, `Block-FP8`, `BF16`; fused `bias`, `residual`, `gelu_erf`, fused MXFP8 output quant (`linear_quantized`); `K==0` & misaligned-residual safe | `78` / `44` / `20` (**142**) | **sm_90a**: `TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K; **sm_100f**: `tcgen05` UMMA 1-wave/CLC Peak + double-buffered `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`; **sm_120a**: `QMMA.SF` Hybrid Stream-K + single-launch `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
 | **3. Grouped MoE** (`moe`) | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`, `fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K routing (`f32`/`bf16`), compact/sorted/slot-tile dispatch, `-1` padded bucket & EP=2 remote-expert skipping, fused FC1+SwiGLU+Quant, fused FC1+FC2 (`sm_100f`), fused FC2+Combine, `MXFP4A8` (`format="mxfp4"`, `sm_100f`), `FSO_BATCH_INVARIANT=1` (`sm_90a`) | `31` / `28` / `30` (**89**) | **sm_90a**: 5 WGMMA families (`Cluster 2×1×1` Split-Gate/Up, 2-WG SwiGLU, masked); **sm_100f**: 8-CTA DSMEM cluster routing, 7-Warp Fused FC1+FC2, Slot Decode, `128×{128,192,256}` Prefill (MXFP8 + MXFP4A8); **sm_120a**: zero-SMEM `reg256` topk, 8-CTA cluster routing, WS 3D-TMA decode/prefill/masked/compact |
 | **4. MXFP8 Flash Attention** (`attention`) | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_*, quantize_*}` | `D ∈ {32, 64, 128, 256}`, causal/non-causal, GQA (`Hq/Hkv > 16`), ragged paged prefill & paged KV decode (Split-KV), unfolded softmax, `0x7F` KV-tail V sanitizer, `softmax_scale==0.0` safe; clean SDPA/refusal on non-`sm_120` | `0` / `0` / `12` (**12**) | Contiguous prefill (`D=32..256`), ragged paged prefill (`D=32..256`), paged decode (`D=32..256`, Fat-CTA & Split-KV) |
 | **5. PCIe Gen5 P2P Comm** (`comm`, lazy) | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 2-GPU PCIe Gen5 P2P (`PHB`, `Exclusive_Process` & CUDA Graph safe), zero-atomic push/pull, optional fused `residual + RMSNorm`, fused `moe_combine + P2P all_reduce` (bit-exact across ranks) | `0` / `0` / `5` (**5**) | `p2p_selftest`, `p2p_allreduce[_rmsnorm]`, `moe_combine_p2p[_rmsnorm]` |
@@ -211,13 +211,18 @@ yq, sy = fso.dense.linear_quantized(x, dw, bias=bias, activation="gelu_erf")  # 
 
 # 2. Grouped MoE Layer
 experts = fso.moe.prepare_experts(w13, w2, format="mxfp8")  # format="bsfp8" on sm_90
-topk_ids, topk_w = fso.moe.router_topk(logits, topk=8, renormalize=True)
+topk_ids, topk_w, _ = fso.compat.moe_topk_from_logits(logits, topk=8, renormalize=True)
 out = fso.moe.layer(x_moe, experts, topk_ids, topk_w)
 
 # 3. MXFP8 Flash Attention & 2-GPU PCIe Gen5 P2P Collectives (sm_120a)
-attn_out = fso.attention.mxfp8_fwd(q, k, v, causal=True)
+q_fp8, q_s = fso.attention.pre_quantize_q(q)
+k_fp8, k_s = fso.attention.pre_quantize_k(k)
+v_fp8, v_s = fso.attention.pre_quantize_v(v)
+attn_out = fso.attention.mxfp8_fwd(q_fp8, q_s, k_fp8, k_s, v_fp8, v_s, causal=True)
+
 comm = fso.comm.prepare(world_size=2, rank=rank, max_tokens=4096, hidden=2048)
-ar_out = fso.comm.all_reduce(x_ar, comm, residual=res, norm_weight=gamma)
+comm.connect(peer_handles)  # gathered [comm0.export_handle(), comm1.export_handle()]
+ar_out, res_out = fso.comm.all_reduce(x_ar, comm, residual=res, norm_weight=gamma)
 
 # 4. Streaming GDN Decode & Causal Conv1D (sm_100f / sm_103a)
 gdn_out = fso.gdn.decode_step(
@@ -239,4 +244,4 @@ gdn_out = fso.gdn.decode_step(
 
 ## License
 
-Licensed under the **Apache License 2.0** (see `python/pyproject.toml`). Vendored SM100 base templates under `kernels/sm100/_vendor/flashinfer_sm100_blockscaled/` retain their upstream Apache-2.0 `LICENSE` and `TRIM.diff`.
+Licensed under the **Apache License 2.0** (see root [LICENSE](LICENSE) and `python/pyproject.toml`). Vendored SM100 base templates under `kernels/sm100/_vendor/flashinfer_sm100_blockscaled/` are Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES and retain their upstream **BSD-3-Clause** `LICENSE` (reproduced in root [LICENSE](LICENSE) and bundled into binary distributions) and `TRIM.diff`.

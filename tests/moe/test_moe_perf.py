@@ -22,6 +22,7 @@ pytestmark = [pytest.mark.perf]
 
 def _bench_v2_moe(fso_v2, payload):
     import dataclasses as dc
+    import math
 
     from tests.utils.bench import (
         clone_preserve_layout,
@@ -85,12 +86,20 @@ def _bench_v2_moe(fso_v2, payload):
         free_bytes, _ = torch.cuda.mem_get_info(dev)
         vram_budget = int(0.55 * free_bytes)
 
+        hidden = torch.randn((m, h), device=dev, dtype=torch.bfloat16)
+        ids = torch.rand((m, e), device=dev).topk(topk, dim=1).indices.to(torch.int32)
+        wts = torch.softmax(torch.rand((m, topk), device=dev), dim=1).float().contiguous()
+        # Capture active_experts BEFORE time_cudagraph's post-timing mutate_verify_fn overwrites `ids`!
+        active_experts = float(torch.unique(ids).numel())
+        per_expert_bytes = bank_bytes / float(e)
+        active_w_bytes = max(1, int(math.ceil(max(1.0, active_experts) * per_expert_bytes)))
+
         rot = compute_cold_rotations(
-            bank_bytes,
+            active_w_bytes,
             spec.l2_bytes,
             target_mult=2.5 if is_mem_bound else 2.0,
             min_mult=2.0,
-            max_r=4,
+            max_r=16,
             full_copy_bytes=bank_bytes,
             vram_budget_bytes=vram_budget,
         )
@@ -105,9 +114,6 @@ def _bench_v2_moe(fso_v2, payload):
             for _ in range(rot - 1)
         ]
 
-        hidden = torch.randn((m, h), device=dev, dtype=torch.bfloat16)
-        ids = torch.rand((m, e), device=dev).topk(topk, dim=1).indices.to(torch.int32)
-        wts = torch.softmax(torch.rand((m, topk), device=dev), dim=1).float().contiguous()
         fns = [lambda ex=ex_i: fso_v2.moe.layer(hidden, ex, ids, wts) for ex_i in exs]
 
         def _mut(hb=hidden, idb=ids, m_v=m, e_v=e, k_v=topk) -> None:
@@ -122,13 +128,11 @@ def _bench_v2_moe(fso_v2, payload):
             iters=iters,
             rounds=3,
             mutate_verify_fn=_mut,
-            cold_bytes=rot * bank_bytes,
+            cold_bytes=rot * active_w_bytes,
             l2_bytes=spec.l2_bytes,
             device=dev,
         )
 
-        active_experts = float(torch.unique(ids).numel())
-        per_expert_bytes = bank_bytes / float(e)
         nbytes = active_experts * per_expert_bytes + 2.0 * m * h * 2.0
         flops = 2.0 * m * topk * (2.0 * inter * h + h * inter)
         wl = f"{family_tag}_E{e}_H{h}_I{inter}_M{m}"

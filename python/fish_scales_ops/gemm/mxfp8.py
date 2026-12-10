@@ -1184,19 +1184,22 @@ def moe_block_mxfp8_sm120(
     if shared_gate_in_router:
         shared_gate = gate
     join = None
-    if has_shared_weights and m > 0:
-        overlap = _moe_block_overlap_enabled() if overlap_shared is None else bool(overlap_shared)
-        if overlap:
-            current = torch.cuda.current_stream(device=x.device)
-            side = current_device_ctx(x.device).get_side_stream()
-            side.wait_stream(current)
-            x.record_stream(side)
-            with torch.cuda.stream(side):
+    if has_shared_weights:
+        if m > 0:
+            overlap = _moe_block_overlap_enabled() if overlap_shared is None else bool(overlap_shared)
+            if overlap:
+                current = torch.cuda.current_stream(device=x.device)
+                side = current_device_ctx(x.device).get_side_stream()
+                side.wait_stream(current)
+                x.record_stream(side)
+                with torch.cuda.stream(side):
+                    shared_out = _shared_expert_mxfp8_sm120(x, shared_w13_fp8, shared_sw13, shared_w2_fp8, shared_sw2)
+                shared_out.record_stream(current)
+                join = lambda: current.wait_stream(side)  # noqa: E731
+            else:
                 shared_out = _shared_expert_mxfp8_sm120(x, shared_w13_fp8, shared_sw13, shared_w2_fp8, shared_sw2)
-            shared_out.record_stream(current)
-            join = lambda: current.wait_stream(side)  # noqa: E731
         else:
-            shared_out = _shared_expert_mxfp8_sm120(x, shared_w13_fp8, shared_sw13, shared_w2_fp8, shared_sw2)
+            shared_out = x.new_empty((0, int(shared_w2_fp8.shape[0])))
     if shared_out is None and shared_gate is not None:
         raise ValueError("shared_gate needs a shared expert output to scale")
 

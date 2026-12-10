@@ -90,12 +90,31 @@ def _load_runtime_library() -> None:
         ) from exc
 
 
+def _resolve_sm100_artifact(spec: dict[str, str], key: str) -> pathlib.Path:
+    """Prefer dedicated sm_103a build artifacts on B300 when present; fall back to sm_100f."""
+    default_path = _LIB_DIR / spec[key]
+    if key not in ("so", "meta"):
+        return default_path
+    alt_name = "libfso_kernels_sm103a.so" if key == "so" else "kernels_meta_sm103a.json"
+    alt_path = _LIB_DIR / alt_name
+    if not alt_path.exists():
+        return default_path
+    try:
+        from .._arch import sm_version
+
+        if sm_version() == (10, 3):
+            return alt_path
+    except Exception:
+        pass
+    return default_path
+
+
 def get_kernels_meta(arch_major: Optional[int] = None) -> dict[str, Any]:
     maj = _resolve_arch_major(arch_major)
     meta = _METAS.get(maj)
     if meta is None:
         spec = _arch_spec(maj)
-        meta_path = _LIB_DIR / spec["meta"]
+        meta_path = _resolve_sm100_artifact(spec, "meta") if maj == 10 else (_LIB_DIR / spec["meta"])
         if not meta_path.exists():
             raise RuntimeError(
                 f"fish_scales_ops: AOT metadata {meta_path} is missing. "
@@ -111,11 +130,11 @@ def get_tuning_table(arch_major: Optional[int] = None) -> dict[str, Any]:
     tuning = _TUNINGS.get(maj)
     if tuning is None:
         spec = _arch_spec(maj)
-        packaged = _LIB_DIR / spec["tuned_pkg"]
         repo_path = _REPO_TUNED_DIR / spec["tuned_repo"]
-        path = packaged if packaged.exists() else repo_path
+        packaged = _LIB_DIR / spec["tuned_pkg"]
+        path = repo_path if repo_path.exists() else packaged
         if not path.exists():
-            raise RuntimeError(f"fish_scales_ops: tuning table not found at {packaged} or {repo_path}")
+            raise RuntimeError(f"fish_scales_ops: tuning table not found at {repo_path} or {packaged}")
         tuning = json.loads(path.read_text(encoding="utf-8"))
         _TUNINGS[maj] = tuning
     return tuning
@@ -126,7 +145,7 @@ def _ensure_module(arch_major: int) -> Any:
     if mod is not None:
         return mod
     spec = _arch_spec(arch_major)
-    so_path = _LIB_DIR / spec["so"]
+    so_path = _resolve_sm100_artifact(spec, "so") if arch_major == 10 else (_LIB_DIR / spec["so"])
     if not so_path.exists():
         raise RuntimeError(
             f"fish_scales_ops: AOT kernel library {so_path} is missing. "
@@ -159,4 +178,7 @@ def get_kernel(name: str, arch_major: Optional[int] = None) -> Callable[..., Any
 def has_aot_library(arch_major: Optional[int] = None) -> bool:
     maj = _resolve_arch_major(arch_major)
     spec = _ARCH_FILES.get(maj)
-    return spec is not None and (_LIB_DIR / spec["so"]).exists()
+    if spec is None:
+        return False
+    so_path = _resolve_sm100_artifact(spec, "so") if maj == 10 else (_LIB_DIR / spec["so"])
+    return so_path.exists()
