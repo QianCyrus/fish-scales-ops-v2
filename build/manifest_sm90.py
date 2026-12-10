@@ -10,7 +10,8 @@ Stage H1:
     masked routing (single/multi-CTA), sorted routing (shared/private), combine.
 
 Stage H2:
-  - SM90_DENSE_SPECS (78 kernels): Normal persistent warp-specialized WGMMA,
+  - SM90_DENSE_SPECS (87 kernels): Normal persistent warp-specialized WGMMA
+    (including 128x32 narrow-N and _noepi hot-prefill I-cache variants),
     Swap-AB persistent non-split-K, 1-WG & 2-WG in-cluster DSMEM split-K.
 
 Stage H3:
@@ -682,26 +683,49 @@ _SM90_DENSE_NORMAL_LIST: tuple[tuple[str, int], ...] = (
     ("dense_bsfp8_gemm_64x32_c1x1_s16_2s_sm90", 255),
     ("dense_bsfp8_gemm_64x48_c1x1_s15_2s_sm90", 255),
     ("dense_bsfp8_gemm_64x64_c1x1_s13_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x64_c1x1_s13_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x80_c1x1_s11_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x80_c1x1_s11_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x96_c1x1_s10_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x96_c1x1_s10_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x128_c1x1_s8_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x128_c1x1_s8_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x128_c2x1_s8_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x128_c2x1_s8_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x128_c1x2_s8_2s_sm90", 255),
     ("dense_bsfp8_gemm_64x160_c1x1_s7_sm90", 255),
     ("dense_bsfp8_gemm_64x192_c1x1_s6_sm90", 255),
+    ("dense_bsfp8_gemm_128x32_c1x1_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x32_c1x1_s8_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x64_c1x1_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c1x1_s8_noepi_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c2x1_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c2x1_s8_noepi_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c1x2_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c1x2_s8_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x80_c1x1_s7_sm90", 168),
+    ("dense_bsfp8_gemm_128x80_c1x1_s7_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x96_c1x1_s7_sm90", 168),
+    ("dense_bsfp8_gemm_128x96_c1x1_s7_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c1x1_s5_noepi_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c1x1_s5_bgelu_sm90", 168),
     ("dense_bsfp8_gemm_128x128_c2x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c2x1_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x128_c1x2_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c1x2_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x160_c1x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x160_c1x1_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x160_c2x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x160_c2x1_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x160_c1x2_s5_sm90", 168),
     ("dense_bsfp8_gemm_128x192_c1x1_s4_sm90", 168),
+    ("dense_bsfp8_gemm_128x192_c1x1_s4_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x192_c2x1_s4_sm90", 168),
+    ("dense_bsfp8_gemm_128x192_c2x1_s4_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x192_c1x2_s4_sm90", 168),
     ("dense_bsfp8_gemm_256x128_c1x2_s3_sm90", 168),
+    ("dense_bsfp8_gemm_256x128_c1x2_s3_noepi_sm90", 168),
 )
 
 _SM90_DENSE_SWAPAB_LIST: tuple[tuple[str, int], ...] = (

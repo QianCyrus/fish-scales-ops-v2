@@ -112,7 +112,10 @@ _NORMAL_TILES: tuple[tuple[str, int, int, int, int, int, bool], ...] = (
     ("dense_bsfp8_gemm_64x128_c1x2_s8_2s_sm90", 64, 128, 1, 2, 8, True),
     ("dense_bsfp8_gemm_64x160_c1x1_s7_sm90", 64, 160, 1, 1, 7, False),
     ("dense_bsfp8_gemm_64x192_c1x1_s6_sm90", 64, 192, 1, 1, 6, False),
+    ("dense_bsfp8_gemm_128x32_c1x1_s8_sm90", 128, 32, 1, 1, 8, False),
     ("dense_bsfp8_gemm_128x64_c1x1_s8_sm90", 128, 64, 1, 1, 8, False),
+    ("dense_bsfp8_gemm_128x64_c2x1_s8_sm90", 128, 64, 2, 1, 8, False),
+    ("dense_bsfp8_gemm_128x64_c1x2_s8_sm90", 128, 64, 1, 2, 8, False),
     ("dense_bsfp8_gemm_128x80_c1x1_s7_sm90", 128, 80, 1, 1, 7, False),
     ("dense_bsfp8_gemm_128x96_c1x1_s7_sm90", 128, 96, 1, 1, 7, False),
     ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 128, 128, 1, 1, 5, False),
@@ -126,6 +129,32 @@ _NORMAL_TILES: tuple[tuple[str, int, int, int, int, int, bool], ...] = (
     ("dense_bsfp8_gemm_128x192_c1x2_s4_sm90", 128, 192, 1, 2, 4, False),
     ("dense_bsfp8_gemm_256x128_c1x2_s3_sm90", 256, 128, 1, 2, 3, False),
 )
+
+_NOEPI_MAP: dict[str, str] = {
+    "dense_bsfp8_gemm_64x64_c1x1_s13_2s_sm90": "dense_bsfp8_gemm_64x64_c1x1_s13_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x80_c1x1_s11_2s_sm90": "dense_bsfp8_gemm_64x80_c1x1_s11_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x96_c1x1_s10_2s_sm90": "dense_bsfp8_gemm_64x96_c1x1_s10_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x128_c1x1_s8_2s_sm90": "dense_bsfp8_gemm_64x128_c1x1_s8_2s_noepi_sm90",
+    "dense_bsfp8_gemm_64x128_c2x1_s8_2s_sm90": "dense_bsfp8_gemm_64x128_c2x1_s8_2s_noepi_sm90",
+    "dense_bsfp8_gemm_128x32_c1x1_s8_sm90": "dense_bsfp8_gemm_128x32_c1x1_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x64_c1x1_s8_sm90": "dense_bsfp8_gemm_128x64_c1x1_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x64_c2x1_s8_sm90": "dense_bsfp8_gemm_128x64_c2x1_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x64_c1x2_s8_sm90": "dense_bsfp8_gemm_128x64_c1x2_s8_noepi_sm90",
+    "dense_bsfp8_gemm_128x80_c1x1_s7_sm90": "dense_bsfp8_gemm_128x80_c1x1_s7_noepi_sm90",
+    "dense_bsfp8_gemm_128x96_c1x1_s7_sm90": "dense_bsfp8_gemm_128x96_c1x1_s7_noepi_sm90",
+    "dense_bsfp8_gemm_128x128_c1x1_s5_sm90": "dense_bsfp8_gemm_128x128_c1x1_s5_noepi_sm90",
+    "dense_bsfp8_gemm_128x128_c2x1_s5_sm90": "dense_bsfp8_gemm_128x128_c2x1_s5_noepi_sm90",
+    "dense_bsfp8_gemm_128x128_c1x2_s5_sm90": "dense_bsfp8_gemm_128x128_c1x2_s5_noepi_sm90",
+    "dense_bsfp8_gemm_128x160_c1x1_s5_sm90": "dense_bsfp8_gemm_128x160_c1x1_s5_noepi_sm90",
+    "dense_bsfp8_gemm_128x160_c2x1_s5_sm90": "dense_bsfp8_gemm_128x160_c2x1_s5_noepi_sm90",
+    "dense_bsfp8_gemm_128x192_c1x1_s4_sm90": "dense_bsfp8_gemm_128x192_c1x1_s4_noepi_sm90",
+    "dense_bsfp8_gemm_128x192_c2x1_s4_sm90": "dense_bsfp8_gemm_128x192_c2x1_s4_noepi_sm90",
+    "dense_bsfp8_gemm_256x128_c1x2_s3_sm90": "dense_bsfp8_gemm_256x128_c1x2_s3_noepi_sm90",
+}
+
+_BGELU_MAP: dict[str, str] = {
+    "dense_bsfp8_gemm_128x128_c1x1_s5_sm90": "dense_bsfp8_gemm_128x128_c1x1_s5_bgelu_sm90",
+}
 
 _SPLITK1_MAP: dict[tuple[int, int, bool], str] = {
     # (BLOCK_T, C, two_cta) -> kernel name
@@ -415,12 +444,18 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
     """DeepGEMM v2 L1/L2 + wave-efficiency cost model evaluated over compiled sm_90a tiles."""
     l2_bw = min(64 * sms, int(8e6 / 1.3e3))
     l1_bw = 128 * sms
-    best_cycles = 1 << 62
-    best = ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 128, 128, 1, 1)
+    blocks_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
+
+    candidates: list[tuple[str, int, int, int, int, bool, int, int, float, bool]] = []
+    min_2wg_waves = 1 << 30
+    has_full_2wg_1wave = False
 
     for kname, bm, bn, cm, cn, _stages, two_sets in _NORMAL_TILES:
         # Narrow-M tiles (BM < 64) require M <= BM (single M tile, tm == 0)
         if bm < 64 and M > bm:
+            continue
+        # 2-WG 128x32 targets M >= 256 narrow-N where 128x64 under-fills >= 75% of 1 wave
+        if bm == 128 and bn == 32 and (M < 256 or 4 * blocks_128x64 >= 3 * sms):
             continue
         csize = cm * cn
         if csize > 1 and (sms % csize) != 0:
@@ -432,24 +467,59 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         num_blocks = tm * tn
         num_waves = (num_blocks + sms - 1) // sms
 
-        # Never cluster a 1-wave launch except the proven 64x128 c2x1 narrow-N mid-M rule
-        if csize > 1 and num_waves <= 1:
-            if not (bm == 64 and bn == 128 and cm == 2 and 256 < M <= 384 and K >= 4096 and 4 * num_blocks >= 3 * sms):
-                continue
+        # Never cluster a 1-wave launch except:
+        # 1) proven 64x128 c2x1 narrow-N mid-M rule (256 < M <= 384, K >= 4096)
+        # 2) 0.3.0 jit_utils.cuh:427 128x64 c1x2 (multicast on A) at M >= 1024
+        proven_c2x1_midm = (
+            bm == 64 and bn == 128 and cm == 2 and 256 < M <= 384 and K >= 4096 and 4 * num_blocks >= 3 * sms
+        )
+        proven_1wave_128x64_c1x2 = (
+            bm == 128
+            and bn == 64
+            and cn == 2
+            and M >= 1024
+            and tm == tm_raw
+            and tn == tn_raw
+            and 4 * num_blocks >= 3 * sms
+        )
+        if csize > 1 and num_waves <= 1 and not (proven_c2x1_midm or proven_1wave_128x64_c1x2):
+            continue
 
-        # On short K (<= 1280, <= 10 k-blocks), cluster launch/barrier overhead outweighs TMA multicast
-        if csize > 1 and K <= 1280:
+        # On ultra-short K (< 1024, <= 7 k-blocks), multi-wave cluster DSMEM barrier & non-uniform wide-BN
+        # epilogue overhead outweigh multicast/wide-N savings; unclustered UNIFORM_SB (128x128_c1x1_s5) wins.
+        if K < 1024 and (csize > 1 or (bm >= 128 and (128 % bn) != 0 and (N % 128) == 0)):
+            continue
+        # On short K (<= 1280, <= 10 k-blocks) below M=1024, cluster launch/barrier overhead outweighs TMA multicast
+        if csize > 1 and K <= 1280 and M < 1024:
             continue
         # At M > 512, 1-WG wide-N tiles (64x160/192) lose to 2-WG 128x* tiles (2x TC throughput/SM)
         if bm == 64 and bn >= 160 and M > 512:
             continue
 
-        # 256x128 c1x2 matches 0.3.0 dg2 from M >= 1024 on (2+ waves, halves L2 weight traffic)
-        if bm == 256 and M < 1024:
+        wave_eff = float(num_blocks) / float(num_waves * sms)
+        # Gate 256x128_c1x2_s3 on M >= 1024 and high wave fill (wave_eff >= 0.85) or K >= 3072
+        # so short-K mid-fill shapes stay on 5-stage 128x* tiles.
+        if bm == 256 and (M < 1024 or (wave_eff < 0.85 and K < 3072)):
             continue
 
         if bm == 128 and M <= 64 and bn >= 160:
             # 16/32/64x160/192 avoids wasting WG1 on empty rows and gives 7-10 pipeline stages
+            continue
+
+        if bm >= 128:
+            if num_waves < min_2wg_waves:
+                min_2wg_waves = num_waves
+            if num_waves == 1 and 4 * num_blocks >= 3 * sms:
+                has_full_2wg_1wave = True
+        candidates.append((kname, bm, bn, cm, cn, two_sets, num_blocks, num_waves, wave_eff, proven_c2x1_midm))
+
+    best_key = (1 << 62, 1)
+    best = ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 128, 128, 1, 1)
+
+    for kname, bm, bn, cm, cn, two_sets, num_blocks, num_waves, wave_eff, proven_c2x1_midm in candidates:
+        # At M >= 256, when a 2-WG (bm >= 128) tile fills >= 75% of SMs in 1 wave (>= 1.5x active WGs vs 1-WG),
+        # prefer 2-WG over 1-WG (bm == 64) tiles that leave half of each SM's Tensor Cores idle.
+        if M >= 256 and bm == 64 and has_full_2wg_1wave and not proven_c2x1_midm:
             continue
 
         l2_ab = K * (bm // cn + bn // cm)
@@ -458,18 +528,26 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         cd = bm * bn * 2
         l2_cycles = (l2_ab + cd) * num_blocks // l2_bw
         l1_cycles = (l1_ab + l1_tc + cd) * num_blocks // l1_bw
-        wave_eff = float(num_blocks) / float(num_waves * sms)
         cycles = int(float(max(l1_cycles, l2_cycles)) / wave_eff)
 
         if bm < 64 and num_waves == 1:
             # Exact 0.3.0 dg2_one_wave_tile priority: 16x160_s10 / 32x160_s8 for wide-N M<=32
             cycles = int(cycles * 0.85)
-        elif two_sets and M <= 512:
+        elif bm == 64 and two_sets and M < 512:
             cycles = int(cycles * 0.94)
 
-        if cycles < best_cycles:
-            best_cycles = cycles
+        # Prefer 2-WG (bm >= 128) over 1-WG (bm == 64) on equal-cycle / equal-wave ties
+        key = (cycles, 0 if bm >= 128 else 1)
+        if key < best_key:
+            best_key = key
             best = (kname, bm, bn, cm, cn)
+
+    # At 1024 <= M <= 2048 on 128x160 s5 (8-16 M-tiles giving full L2 weight swizzle reuse),
+    # unclustered c1x1 avoids 2-wave cross-CTA DSMEM empty-barrier skew & GPC cluster jitter
+    # while preserving c2x1 GPC co-scheduling behind PDL activation quantize at M < 1024.
+    _, bm_b, bn_b, cm_b, cn_b = best
+    if bm_b == 128 and bn_b == 160 and (cm_b * cn_b) > 1 and 1024 <= M <= 2048:
+        best = ("dense_bsfp8_gemm_128x160_c1x1_s5_sm90", 128, 160, 1, 1)
 
     return best
 
@@ -565,6 +643,10 @@ def launch_sm90_dense_fp8(
 
     # 4) Normal persistent warp-specialized WGMMA
     kname, bm, bn, cm, cn = _pick_normal_cached(M, N, K, sms)
+    if (has_bias | has_res | act_code) == 0:
+        kname = _NOEPI_MAP.get(kname, kname)
+    elif has_res == 0 and act_code != 0:
+        kname = _BGELU_MAP.get(kname, kname)
     csize = cm * cn
     tiles_m_raw = (M + bm - 1) // bm
     tiles_n_raw = (N + bn - 1) // bn
@@ -595,6 +677,8 @@ def launch_sm90_dense_fp8(
             c_div = cm
         cand_blocks = 8 if u8 <= u16 else 16
         swz_w = max(1, cand_blocks // c_div)
+        if primary < swz_w and (primary & (primary - 1)) == 0:
+            swz_w = primary
         swz_log2 = swz_w.bit_length() - 1
     grp_tiles = swz_w * secondary
     last_w = (primary % swz_w) or swz_w
