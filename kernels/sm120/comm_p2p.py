@@ -47,7 +47,7 @@ from kernels.common.quant_math import (
     shfl_bfly_f32,
     unpack_bf16x2_to_f32_pair,
 )
-from kernels.common.sync import pdl_launch_dependents_fence, pdl_wait_fence
+from kernels.common.sync import pdl_launch_dependents_fence, pdl_wait_fence, sync_warp
 
 _BLOCK_THREADS = 256
 _HALF_THREADS = 128
@@ -366,16 +366,11 @@ def _p2p_signal_peer_full(
     sync_mode: cutlass.Int32,
 ):
     """Order posted PCIe writes across all 256 threads and signal peer flag."""
-    if sync_mode == cutlass.Int32(0):
-        _fence_acq_rel_sys()
-        cute.arch.barrier()
-        if tidx == cutlass.Int32(0):
-            _st_relaxed_sys_u32(peer_flag_addr, ep)
-    else:
-        # Standard PTX 8.5 cumulativity: bar.sync (acq_rel.cta) -> T0 st.release.sys
-        cute.arch.barrier()
-        if tidx == cutlass.Int32(0):
-            _st_release_sys_u32(peer_flag_addr, ep)
+    _ = sync_mode
+    # Standard PTX 8.5 cumulativity: bar.sync (acq_rel.cta) -> T0 st.release.sys
+    cute.arch.barrier()
+    if tidx == cutlass.Int32(0):
+        _st_release_sys_u32(peer_flag_addr, ep)
 
 
 @cute.jit
@@ -386,15 +381,10 @@ def _p2p_signal_peer_producers(
     sync_mode: cutlass.Int32,
 ):
     """Order posted PCIe writes across the 128 Producer threads (Warps 0..3) and signal peer."""
-    if sync_mode == cutlass.Int32(0):
-        _fence_acq_rel_sys()
-        _bar_sync_named(1, _HALF_THREADS)
-        if tidx == cutlass.Int32(0):
-            _st_relaxed_sys_u32(peer_flag_addr, ep)
-    else:
-        _bar_sync_named(1, _HALF_THREADS)
-        if tidx == cutlass.Int32(0):
-            _st_release_sys_u32(peer_flag_addr, ep)
+    _ = sync_mode
+    _bar_sync_named(1, _HALF_THREADS)
+    if tidx == cutlass.Int32(0):
+        _st_release_sys_u32(peer_flag_addr, ep)
 
 
 @cute.jit
@@ -571,6 +561,7 @@ def _norm_pair_bf16x2(
 
 @cute.jit
 def _warp_sum_f32(val: cutlass.Float32) -> cutlass.Float32:
+    sync_warp()
     v = val + shfl_bfly_f32(val, cutlass.Int32(16))
     v = v + shfl_bfly_f32(v, cutlass.Int32(8))
     v = v + shfl_bfly_f32(v, cutlass.Int32(4))
@@ -973,7 +964,8 @@ def _p2p_allreduce_core_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
     if pdl == cutlass.Int32(2):
         if tidx == cutlass.Int32(0):
             pdl_launch_dependents_fence()
@@ -1199,19 +1191,34 @@ def p2p_allreduce_sm120(
     max_spin_i64: cutlass.Int64,
     stream: cuda.CUstream,
 ):
-    _p2p_allreduce_core_kernel(
-        x_i64, out_i64, out_i64, out_i64, out_i64,
-        local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
-        cutlass.Float32(1e-6), cutlass.Float32(0.0),
-        pdl, sync_mode, max_spin_i64,
-        0,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_BLOCK_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _p2p_allreduce_core_kernel(
+            x_i64, out_i64, out_i64, out_i64, out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            cutlass.Float32(1e-6), cutlass.Float32(0.0),
+            pdl, sync_mode, max_spin_i64,
+            0,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _p2p_allreduce_core_kernel(
+            x_i64, out_i64, out_i64, out_i64, out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            cutlass.Float32(1e-6), cutlass.Float32(0.0),
+            pdl, sync_mode, max_spin_i64,
+            0,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 @cute.jit
@@ -1243,19 +1250,34 @@ def p2p_allreduce_rmsnorm_sm120(
     max_spin_i64: cutlass.Int64,
     stream: cuda.CUstream,
 ):
-    _p2p_allreduce_core_kernel(
-        x_i64, norm_out_i64, res_in_i64, norm_w_i64, res_out_i64,
-        local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
-        norm_eps, norm_weight_offset,
-        pdl, sync_mode, max_spin_i64,
-        1,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_BLOCK_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _p2p_allreduce_core_kernel(
+            x_i64, norm_out_i64, res_in_i64, norm_w_i64, res_out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            norm_eps, norm_weight_offset,
+            pdl, sync_mode, max_spin_i64,
+            1,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _p2p_allreduce_core_kernel(
+            x_i64, norm_out_i64, res_in_i64, norm_w_i64, res_out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, H, slot_hidden, stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            norm_eps, norm_weight_offset,
+            pdl, sync_mode, max_spin_i64,
+            1,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -1302,7 +1324,8 @@ def _moe_combine_p2p_core_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
     if pdl == cutlass.Int32(2):
         if tidx == cutlass.Int32(0):
             pdl_launch_dependents_fence()
@@ -1587,21 +1610,38 @@ def moe_combine_p2p_sm120(
     max_spin_i64: cutlass.Int64,
     stream: cuda.CUstream,
 ):
-    _moe_combine_p2p_core_kernel(
-        dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
-        out_i64, out_i64, out_i64,
-        local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
-        stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
-        cutlass.Float32(1e-6), cutlass.Float32(0.0),
-        pdl, sync_mode, max_spin_i64,
-        0,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_BLOCK_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _moe_combine_p2p_core_kernel(
+            dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
+            out_i64, out_i64, out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
+            stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            cutlass.Float32(1e-6), cutlass.Float32(0.0),
+            pdl, sync_mode, max_spin_i64,
+            0,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_combine_p2p_core_kernel(
+            dn_i64, slot_of_flat, topk_w, out_i64, bias_i64, bias_scale,
+            out_i64, out_i64, out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
+            stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            cutlass.Float32(1e-6), cutlass.Float32(0.0),
+            pdl, sync_mode, max_spin_i64,
+            0,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 @cute.jit
@@ -1641,18 +1681,35 @@ def moe_combine_p2p_rmsnorm_sm120(
     max_spin_i64: cutlass.Int64,
     stream: cuda.CUstream,
 ):
-    _moe_combine_p2p_core_kernel(
-        dn_i64, slot_of_flat, topk_w, norm_out_i64, bias_i64, bias_scale,
-        res_in_i64, norm_w_i64, res_out_i64,
-        local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
-        M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
-        stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
-        norm_eps, norm_weight_offset,
-        pdl, sync_mode, max_spin_i64,
-        1,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_BLOCK_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _moe_combine_p2p_core_kernel(
+            dn_i64, slot_of_flat, topk_w, norm_out_i64, bias_i64, bias_scale,
+            res_in_i64, norm_w_i64, res_out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
+            stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            norm_eps, norm_weight_offset,
+            pdl, sync_mode, max_spin_i64,
+            1,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_combine_p2p_core_kernel(
+            dn_i64, slot_of_flat, topk_w, norm_out_i64, bias_i64, bias_scale,
+            res_in_i64, norm_w_i64, res_out_i64,
+            local_buf_i64, peer_buf_i64, local_flags_i64, peer_flags_i64, local_epochs_i64,
+            M, topk, H, slot_hidden, has_bias, has_bias_scale, bias_after_reduce,
+            stage_rows, slot_rows_per_cta, slot_mask, flag_stride, rank, reduce_mode,
+            norm_eps, norm_weight_offset,
+            pdl, sync_mode, max_spin_i64,
+            1,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_BLOCK_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )

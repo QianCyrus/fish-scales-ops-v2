@@ -58,8 +58,8 @@ from kernels.common.quant_math import (
 from kernels.common.sync import (
     fence_proxy_async_cta,
     pdl_launch_dependents_fence,
-    pdl_prologue,
     pdl_wait_fence,
+    sync_warp,
 )
 
 _MAX_GROUPS = 1024
@@ -100,7 +100,7 @@ def _shfl_bfly_u32(val: cutlass.Uint32, offset: cutlass.Int32, *, loc=None, ip=N
         ],
         "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -119,7 +119,7 @@ def _shfl_up_i32_g(val: cutlass.Int32, offset: cutlass.Int32, *, loc=None, ip=No
         ],
         "shfl.sync.up.b32 $0, $1, $2, 0, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -138,7 +138,7 @@ def _shfl_idx_i32_g(val: cutlass.Int32, src_lane: cutlass.Int32, *, loc=None, ip
         ],
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -175,6 +175,7 @@ def _transpose_4x4_bf16x2_u32(
             cutlass.Int32(tid).ir_value(loc=loc, ip=ip),
         ],
         "{\n"
+        "  bar.warp.sync 0xffffffff;\n"
         "  .reg .u32 sA, sB, rA, rB, a0, a1, b0, b1, t0, t1, u0, u1, m1, m2;\n"
         "  .reg .pred p_odd, p_hi;\n"
         "  and.b32 m1, $8, 1;\n"
@@ -199,7 +200,7 @@ def _transpose_4x4_bf16x2_u32(
         "  selp.b32 $3, b1, u1, p_hi;\n"
         "}",
         "=r,=r,=r,=r,r,r,r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -293,7 +294,7 @@ def _vote_any_nz_i32(val: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Int32:
         "  selp.s32 $0, 1, 0, p1;\n"
         "}",
         "=r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -323,6 +324,7 @@ def _transpose_2x4_bf16x2_u32(
             cutlass.Int32(tid).ir_value(loc=loc, ip=ip),
         ],
         "{\n"
+        "  bar.warp.sync 0xffffffff;\n"
         "  .reg .u32 sA, rA, m1;\n"
         "  .reg .pred p_odd;\n"
         "  and.b32 m1, $4, 1;\n"
@@ -333,7 +335,7 @@ def _transpose_2x4_bf16x2_u32(
         "  selp.b32 $1, $3, rA, p_odd;\n"
         "}",
         "=r,=r,r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -691,11 +693,13 @@ def _build_tile_prefix(
 
             own0 = mt0 + mt1 + mt2 + mt3
             incl0 = own0
+            sync_warp()
             for sh in cutlass.range_constexpr(5):
                 d = 1 << sh
                 u = _shfl_up_i32_g(incl0, cutlass.Int32(d))
                 if lane >= cutlass.Int32(d):
                     incl0 = incl0 + u
+                sync_warp()
 
             base0 = incl0 - own0
             if idx0 < num_groups:
@@ -717,6 +721,7 @@ def _build_tile_prefix(
             if mt3 > cutlass.Int32(1):
                 gt1 = cutlass.Int32(1)
 
+            sync_warp()
             sum0 = _shfl_idx_i32_g(incl0, cutlass.Int32(31))
             total_sum = sum0
             mt4 = cutlass.Int32(0)
@@ -780,11 +785,13 @@ def _build_tile_prefix(
 
                 own1 = mt4 + mt5 + mt6 + mt7
                 incl1 = own1
+                sync_warp()
                 for sh in cutlass.range_constexpr(5):
                     d = 1 << sh
                     u = _shfl_up_i32_g(incl1, cutlass.Int32(d))
                     if lane >= cutlass.Int32(d):
                         incl1 = incl1 + u
+                    sync_warp()
 
                 base1 = sum0 + incl1 - own1
                 if j0 < num_groups:
@@ -804,8 +811,10 @@ def _build_tile_prefix(
                     gt1 = cutlass.Int32(1)
                 if mt7 > cutlass.Int32(1):
                     gt1 = cutlass.Int32(1)
+                sync_warp()
                 total_sum = sum0 + _shfl_idx_i32_g(incl1, cutlass.Int32(31))
 
+            sync_warp()
             any_gt1 = _vote_any_nz_i32(gt1)
             if any_gt1 == cutlass.Int32(0):
                 if mt0 != cutlass.Int32(0):
@@ -868,13 +877,16 @@ def _build_tile_prefix(
                 if idx < num_groups:
                     v = s_tile_off[idx]
                 incl = v
+                sync_warp()
                 for sh in cutlass.range_constexpr(5):
                     d = 1 << sh
                     u = _shfl_up_i32_g(incl, cutlass.Int32(d))
                     if lane >= cutlass.Int32(d):
                         incl = incl + u
+                    sync_warp()
                 if idx < num_groups:
                     s_tile_off[idx] = base + incl - v
+                sync_warp()
                 base = base + _shfl_idx_i32_g(incl, cutlass.Int32(31))
                 chunk = chunk + cutlass.Int32(32)
             if lane == cutlass.Int32(0):
@@ -979,6 +991,7 @@ def _swiglu_quant_store_row_bn128(
     tid: cutlass.Int32,
 ):
     """Bit-exact quantize & coalesced store of 16 INTER cols (half of 32-col MXFP8 block)."""
+    sync_warp()
     amax = fmax_f32(fmax_f32(ax_self, partner_ax), cutlass.Float32(1e-10))
     qs, byte_v, _ = e8m0_from_amax_ue8m0(amax)
     q_pack = fp8x4_from_scaled_f32(h0, h1, h2, h3, qs)
@@ -1082,6 +1095,7 @@ def _swiglu_bn128_2mi_epilogue(
         if tid == cutlass.Int32(0):
             sts_f32(s_amax_base + cutlass.Uint32(((wn << cutlass.Int32(AMAX_SHIFT)) + r_loc0) << cutlass.Int32(2)), ax_a)
             sts_f32(s_amax_base + cutlass.Uint32(((wn << cutlass.Int32(AMAX_SHIFT)) + r_loc1) << cutlass.Int32(2)), ax_b)
+        sync_warp()
 
     # Sync only the math warps; TMA producer warp is never blocked!
     named_barrier_sync(1, MATH_THREADS)
@@ -1205,6 +1219,7 @@ def _swiglu_bn256_store_row(
     tid: cutlass.Int32,
 ):
     """Zero-SMEM, zero-barrier in-warp 32-col MXFP8 SwiGLU quantize + store (BN=256)."""
+    sync_warp()
     ax_lo = fmax_f32(fmax_f32(fabs_f32(h0), fabs_f32(h1)), fmax_f32(fabs_f32(h2), fabs_f32(h3)))
     ax_hi = fmax_f32(fmax_f32(fabs_f32(h4), fabs_f32(h5)), fmax_f32(fabs_f32(h6), fabs_f32(h7)))
     ax = fmax_f32(ax_lo, ax_hi)
@@ -1634,6 +1649,9 @@ def _moe_grouped_prefill_body(
     if cutlass.const_expr(COMPACT == 1):
         max_rows = act_rows
 
+    if pdl == cutlass.Int32(1):
+        pdl_wait_fence()
+
     _build_tile_prefix(s_tile_off, masked_m, num_groups, max_rows, perm_stride, tidx, 288, 7, 127)
 
     total_m_tiles = s_tile_off[num_groups]
@@ -1725,7 +1743,8 @@ def _moe_grouped_prefill_body(
                         cute.copy(tma_b, tBgB1, tBsB1, tma_bar_ptr=s_mbar.iterator + 1, cache_policy=cp_b0)
                         gSB_p0 = gSB_p0 + gSB_step
 
-                pdl_wait_fence()
+                if pdl == cutlass.Int32(2):
+                    pdl_wait_fence()
 
                 stage = cutlass.Int32(0)
                 empty_parity = cutlass.Int32(1)
@@ -1978,7 +1997,8 @@ def _moe_grouped_prefill_body(
                 else:
                     row_base = cutlass.Int64(g) * cutlass.Int64(m_cap)
 
-            pdl_prologue(pdl, tidx, cutlass.Int32(0))
+            if pdl == cutlass.Int32(2):
+                pdl_wait_fence()
             if bidx >= total_tiles:
                 if pdl != cutlass.Int32(0):
                     if tidx == cutlass.Int32(0):
@@ -2112,6 +2132,7 @@ def _moe_grouped_prefill_body(
                             v0, v1 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(acc[mi, ni, 0], acc[mi, ni, 1]))
                             p0, p1 = mul_rn_f32x2(w0, w0, v0, v1)
                             lo0 = f32x2_to_bf16x2(p0, p1)
+                            sync_warp()
                             hi0 = _shfl_bfly_u32(lo0, cutlass.Int32(1))
                             if is_even_tid:
                                 if r_in0 < rows_valid:
@@ -2121,6 +2142,7 @@ def _moe_grouped_prefill_body(
                             v2, v3 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(acc[mi, ni, 2], acc[mi, ni, 3]))
                             p2, p3 = mul_rn_f32x2(w1, w1, v2, v3)
                             lo1 = f32x2_to_bf16x2(p2, p3)
+                            sync_warp()
                             hi1 = _shfl_bfly_u32(lo1, cutlass.Int32(1))
                             if is_even_tid:
                                 if r_in1 < rows_valid:
@@ -2139,7 +2161,11 @@ def _moe_grouped_prefill_body(
                     else:
                         row_base = cutlass.Int64(g) * cutlass.Int64(m_cap)
     else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
+        if pdl == cutlass.Int32(2):
+            pdl_wait_fence()
+        if pdl != cutlass.Int32(0):
+            if tidx == cutlass.Int32(0):
+                pdl_launch_dependents_fence()
 
 
 # =============================================================================
@@ -2734,6 +2760,9 @@ def _moe_grouped_tma_ws_body(
     if is_compact != cutlass.Int32(0):
         max_rows = act_rows
 
+    if pdl == cutlass.Int32(1):
+        pdl_wait_fence()
+
     _build_tile_prefix(s_tile_off, masked_m, num_groups, max_rows, perm_stride, tidx, BDIM, BM_SHIFT, BM_MASK)
 
     total_m_tiles = s_tile_off[num_groups]
@@ -2822,7 +2851,8 @@ def _moe_grouped_tma_ws_body(
                             cute.copy(tma_b, tBgB, tBsB, tma_bar_ptr=s_mbar.iterator + st, cache_policy=cp_b0)
                             gSB_p0 = gSB_p0 + gSB_step
 
-                pdl_wait_fence()
+                if pdl == cutlass.Int32(2):
+                    pdl_wait_fence()
 
                 stage = cutlass.Int32(0)
                 empty_parity = cutlass.Int32(1)
@@ -3174,7 +3204,8 @@ def _moe_grouped_tma_ws_body(
                 if is_compact != cutlass.Int32(0):
                     row_base = cutlass.Int64(blk0[g]) << cutlass.Int64(7)
 
-            pdl_prologue(pdl, tidx, cutlass.Int32(0))
+            if pdl == cutlass.Int32(2):
+                pdl_wait_fence()
             if bidx >= total_tiles:
                 if pdl != cutlass.Int32(0):
                     if tidx == cutlass.Int32(0):
@@ -3470,6 +3501,7 @@ def _moe_grouped_tma_ws_body(
                                 D_u32[dq_off0 + cutlass.Int64(1)] = w_hi0
 
                         q1_pack = fp8x4_from_scaled_f32(h1_a, h1_b, cutlass.Float32(0.0), cutlass.Float32(0.0), qs1)
+                        sync_warp()
                         y0 = shfl_idx_u32(q1_pack, base_lane)
                         y1 = shfl_idx_u32(q1_pack, base_lane + cutlass.Int32(1))
                         y2 = shfl_idx_u32(q1_pack, base_lane + cutlass.Int32(2))
@@ -3541,6 +3573,7 @@ def _moe_grouped_tma_ws_body(
                             v0, v1 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(acc[mi, ni, 0], acc[mi, ni, 1]))
                             p0, p1 = mul_rn_f32x2(w0, w0, v0, v1)
                             lo0 = f32x2_to_bf16x2(p0, p1)
+                            sync_warp()
                             hi0 = _shfl_bfly_u32(lo0, cutlass.Int32(1))
                             if is_even_tid:
                                 if r_in0 < rows_valid:
@@ -3550,6 +3583,7 @@ def _moe_grouped_tma_ws_body(
                             v2, v3 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(acc[mi, ni, 2], acc[mi, ni, 3]))
                             p2, p3 = mul_rn_f32x2(w1, w1, v2, v3)
                             lo1 = f32x2_to_bf16x2(p2, p3)
+                            sync_warp()
                             hi1 = _shfl_bfly_u32(lo1, cutlass.Int32(1))
                             if is_even_tid:
                                 if r_in1 < rows_valid:
@@ -3567,7 +3601,11 @@ def _moe_grouped_tma_ws_body(
                     if is_compact != cutlass.Int32(0):
                         row_base = cutlass.Int64(blk0[g]) << cutlass.Int64(7)
     else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
+        if pdl == cutlass.Int32(2):
+            pdl_wait_fence()
+        if pdl != cutlass.Int32(0):
+            if tidx == cutlass.Int32(0):
+                pdl_launch_dependents_fence()
 
 
 # =============================================================================
@@ -3632,19 +3670,34 @@ def moe_grouped_masked_bf16_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, s_atom, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, s_atom, (128, 128))
-    moe_grouped_masked_bf16_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
-        SA_u32, SW_u32, masked_m, D_u32,
-        num_groups, m_cap, N, K, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_masked_bf16_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, D_u32,
+            num_groups, m_cap, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_masked_bf16_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, D_u32,
+            num_groups, m_cap, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -3690,19 +3743,34 @@ def moe_grouped_masked_swiglu_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, s_atom, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, s_atom, (128, 128))
-    moe_grouped_masked_swiglu_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
-        SA_u32, SW_u32, masked_m, DQ_u32, SD_u8,
-        num_groups, m_cap, N, K, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_masked_swiglu_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, DQ_u32, SD_u8,
+            num_groups, m_cap, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_masked_swiglu_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, DQ_u32, SD_u8,
+            num_groups, m_cap, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -3749,19 +3817,34 @@ def moe_grouped_masked_combine_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, s_atom, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, s_atom, (128, 128))
-    moe_grouped_masked_combine_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
-        SA_u32, SW_u32, masked_m, row_map, weight_of_slot, out_u16,
-        num_groups, m_cap, N, K, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_masked_combine_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_masked_combine_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- Prefill Compact (BM=128, BN=128, BK=128, STAGES=2, 288 threads) ---
@@ -3810,19 +3893,34 @@ def moe_grouped_compact_bf16_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, s_atom, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, s_atom, (128, 128))
-    moe_grouped_compact_bf16_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_compact_bf16_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_compact_bf16_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -3870,19 +3968,34 @@ def moe_grouped_compact_swiglu_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, s_atom, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, s_atom, (128, 128))
-    moe_grouped_compact_swiglu_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
-        SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
-        num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_compact_swiglu_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_compact_swiglu_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -3932,19 +4045,34 @@ def moe_grouped_compact_combine_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, s_atom, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, s_atom, (128, 128))
-    moe_grouped_compact_combine_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
-        SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
-        num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_compact_combine_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_compact_combine_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, s_staged, s_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- Decode Warp-Specialized 3D TMA (BM=16, BN=64, STAGES=4, masked+compact, 160 thr, 2 CTAs/SM) ---
@@ -3996,19 +4124,34 @@ def moe_grouped_bf16_decode_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (64, 128))
-    moe_grouped_bf16_decode_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_decode_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_decode_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4059,19 +4202,34 @@ def moe_grouped_swiglu_decode_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (64, 128))
-    moe_grouped_swiglu_decode_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_swiglu_decode_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_swiglu_decode_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4124,19 +4282,34 @@ def moe_grouped_combine_decode_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (64, 128))
-    moe_grouped_combine_decode_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_combine_decode_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_combine_decode_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- Decode Wide-N Solo-CTA 3D TMA (BM=16, BN=128, BK=128, 160 thr) ---
@@ -4188,19 +4361,34 @@ def moe_grouped_bf16_dec16x128_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_bf16_dec16x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_dec16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_dec16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4250,19 +4438,34 @@ def moe_grouped_bf16_dec16x128s4_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_bf16_dec16x128s4_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_dec16x128s4_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_dec16x128s4_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4313,19 +4516,34 @@ def moe_grouped_swiglu_dec16x128_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_swiglu_dec16x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_swiglu_dec16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_swiglu_dec16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- Mid-M Warp-Specialized 3D TMA (BM=32, BN=128, BK=128, 160 thr) ---
@@ -4379,19 +4597,34 @@ def moe_grouped_bf16_mid32_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (32, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_bf16_mid32_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_mid32_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_mid32_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4441,19 +4674,34 @@ def moe_grouped_bf16_mid32x64s3_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (32, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (64, 128))
-    moe_grouped_bf16_mid32x64s3_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_mid32x64s3_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_mid32x64s3_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4504,19 +4752,34 @@ def moe_grouped_swiglu_mid32_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (32, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_swiglu_mid32_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_swiglu_mid32_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_swiglu_mid32_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4569,19 +4832,34 @@ def moe_grouped_combine_mid32_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (32, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_combine_mid32_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[160, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_combine_mid32_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_combine_mid32_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[160, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- Prefill-64 Warp-Specialized 3D TMA (BM=64, BN=128, BK=128, STAGES=3, 288 thr, 1 CTA/SM) ---
@@ -4634,19 +4912,34 @@ def moe_grouped_bf16_pf64_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_bf16_pf64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_pf64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_pf64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4697,19 +4990,34 @@ def moe_grouped_swiglu_pf64_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_swiglu_pf64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_swiglu_pf64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_swiglu_pf64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4762,19 +5070,34 @@ def moe_grouped_combine_pf64_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (128, 128))
-    moe_grouped_combine_pf64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_combine_pf64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_combine_pf64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, row_map, weight_of_slot, out_u16,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- Prefill-64x256 2-Stage 3D TMA (BM=64, BN=256, BK=128, STAGES=2, 288 thr, N%256==0) ---
@@ -4827,19 +5150,34 @@ def moe_grouped_bf16_pf64x256_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (256, 128))
-    moe_grouped_bf16_pf64x256_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, D_u32,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_bf16_pf64x256_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_bf16_pf64x256_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, D_u32,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4890,16 +5228,31 @@ def moe_grouped_swiglu_pf64x256_sm120(
     W_nkg = cute.make_tensor(W_u8.iterator, cute.select(W_u8.layout, mode=[1, 2, 0]))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_mkg, sA_atom, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), W_nkg, sB_atom, (256, 128))
-    moe_grouped_swiglu_pf64x256_kernel(
-        tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
-        SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
-        num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[288, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        moe_grouped_swiglu_pf64x256_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        moe_grouped_swiglu_pf64x256_kernel(
+            tma_a, mA_tma, tma_b, mB_tma, sA_staged, sB_staged,
+            SA_u32, SW_u32, masked_m, blk0, DQ_u32, SD_u8,
+            num_groups, m_cap, act_rows, N, K, is_compact, perm_stride, group_block, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[288, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )

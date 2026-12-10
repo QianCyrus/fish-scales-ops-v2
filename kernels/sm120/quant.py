@@ -32,7 +32,7 @@ from kernels.common.quant_math import (
     silu2_mul_bf16x2,
     u32_as_float,
 )
-from kernels.common.sync import pdl_prologue
+from kernels.common.sync import pdl_prologue_gated, sync_warp
 
 _THREADS = 256
 _WARPS = _THREADS // 32
@@ -49,7 +49,7 @@ def _ldg64_nc(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32)>"),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v2.u32 {$0, $1}, [$2];",
-        "=r,=r,l",
+        "=r,=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -299,7 +299,7 @@ def _quantize_1x32_fp32_kernel(
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule (CHANGELOG.md): standalone SM120 quantizers
     # wait for predecessors but do NOT early-release dependents before weight/scale writes finish.
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     x_base = cutlass.Uint64(x_u16.iterator.toint())
@@ -340,6 +340,7 @@ def _quantize_1x32_fp32_kernel(
                 if (lane & cutlass.Int32(3)) == cutlass.Int32(0):
                     kb = (kg << cutlass.Int32(3)) + (lane >> cutlass.Int32(2))
                     out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = ds
+            sync_warp()
             w_u = w_u + n_warps_u
     else:
         total_u = m_pad_u * cutlass.Uint32(K >> cutlass.Int32(5))
@@ -361,6 +362,7 @@ def _quantize_1x32_fp32_kernel(
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = ds
                 out_u8[elem_idx] = fp8_from_float(mul_rn_f32(xv, qs))
+            sync_warp()
             w_u = w_u + n_warps_u
 
 
@@ -377,12 +379,20 @@ def quantize_1x32_fp32_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x32_fp32_kernel(x_u16, out_u8, out_sf, M, K, m_pad, use_ue8m0, pdl).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _quantize_1x32_fp32_kernel(x_u16, out_u8, out_sf, M, K, m_pad, use_ue8m0, pdl).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _quantize_1x32_fp32_kernel(x_u16, out_u8, out_sf, M, K, m_pad, use_ue8m0, pdl).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -405,7 +415,7 @@ def _quantize_1x32_packed_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule: do NOT early-release dependents (safe for prepare_weight & raw quant->gemm).
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
@@ -450,6 +460,7 @@ def _quantize_1x32_packed_kernel(
                 if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                     kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                     out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(packed_w)
+            sync_warp()
             w_u = w_u + n_warps_u
     else:
         # Flat 1-kp-per-iter fallback (handles odd K/128 and unaligned pointers without nested unroll)
@@ -474,6 +485,7 @@ def _quantize_1x32_packed_kernel(
                 packed_w = pack_4bytes_from_lanes(byte_v)
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = packed_w
+            sync_warp()
             w_u = w_u + n_warps_u
 
 
@@ -491,12 +503,20 @@ def quantize_1x32_packed_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x32_packed_kernel(x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, iters, pdl).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _quantize_1x32_packed_kernel(x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, iters, pdl).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _quantize_1x32_packed_kernel(x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, iters, pdl).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -518,7 +538,7 @@ def _silu_chunk_mul_quantize_1x32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = inter >> cutlass.Int32(7)
@@ -569,6 +589,7 @@ def _silu_chunk_mul_quantize_1x32_kernel(
                 if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                     kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                     out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(packed_w)
+            sync_warp()
             w_u = w_u + n_warps_u
     else:
         total_u = m_pad_u * cutlass.Uint32(num_kp)
@@ -597,6 +618,7 @@ def _silu_chunk_mul_quantize_1x32_kernel(
                 packed_w = pack_4bytes_from_lanes(byte_v)
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = packed_w
+            sync_warp()
             w_u = w_u + n_warps_u
 
 
@@ -614,14 +636,24 @@ def silu_chunk_mul_quantize_1x32_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _silu_chunk_mul_quantize_1x32_kernel(
-        gu_i64, out_i32, out_sf, M, inter, m_pad, use_ue8m0, iters, pdl
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _silu_chunk_mul_quantize_1x32_kernel(
+            gu_i64, out_i32, out_sf, M, inter, m_pad, use_ue8m0, iters, pdl
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _silu_chunk_mul_quantize_1x32_kernel(
+            gu_i64, out_i32, out_sf, M, inter, m_pad, use_ue8m0, iters, pdl
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -645,7 +677,7 @@ def _quantize_1x128_fp32_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks = K >> cutlass.Int32(7)
@@ -695,6 +727,7 @@ def _quantize_1x128_fp32_kernel(
                 if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                     kb = (kp << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                     out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = ds
+            sync_warp()
             w_u = w_u + n_warps_u
     else:
         total_u = rows_u * cutlass.Uint32(k_blocks)
@@ -717,6 +750,7 @@ def _quantize_1x128_fp32_kernel(
                 out_i32[idx] = cutlass.Int32(fp_word)
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = ds
+            sync_warp()
             w_u = w_u + n_warps_u
 
 
@@ -735,14 +769,24 @@ def quantize_1x128_fp32_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_fp32_kernel(
-        x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_fp32_kernel(
+            x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _quantize_1x128_fp32_kernel(
+            x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -765,7 +809,7 @@ def _quantize_1x128_packed_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks_in = K >> cutlass.Int32(7)
@@ -829,6 +873,7 @@ def _quantize_1x128_packed_kernel(
 
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = cutlass.Int32(packed)
+            sync_warp()
             w_u = w_u + n_warps_u
     else:
         k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
@@ -857,6 +902,7 @@ def _quantize_1x128_packed_kernel(
                             packed = packed | (byte_v << cutlass.Uint32(it * 8))
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = cutlass.Int32(packed)
+            sync_warp()
             w_u = w_u + n_warps_u
 
 
@@ -874,14 +920,24 @@ def quantize_1x128_packed_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_packed_kernel(
-        x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, bf16_floor, pdl
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_packed_kernel(
+            x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, bf16_floor, pdl
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _quantize_1x128_packed_kernel(
+            x_i64, out_i32, out_sf, M, K, m_pad, use_ue8m0, bf16_floor, pdl
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -933,6 +989,7 @@ def _quantize_128x128_kernel(
                         my_max = fmax_f32(my_max, fabs_f32(fv))
             ri = ri + cutlass.Int32(4)
 
+        sync_warp()
         w_max = reduce_max_32lanes(my_max)
         if lane == cutlass.Int32(0):
             s_buf[warp_id] = w_max
@@ -1126,7 +1183,7 @@ def _shfl_idx_i32_gg(val: cutlass.Int32, src_lane: cutlass.Int32, *, loc=None, i
         ],
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1146,7 +1203,7 @@ def _ballot_sync_gg(pred: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Uint32
         "  vote.sync.ballot.b32 $0, p, 0xffffffff;\n"
         "}",
         "=r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -1217,7 +1274,7 @@ def _quantize_1x32_grouped_gather_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
@@ -1258,6 +1315,7 @@ def _quantize_1x32_grouped_gather_kernel(
                     valid_pred = cutlass.Int32(0)
                     if my_slot >= cutlass.Int32(0):
                         valid_pred = cutlass.Int32(1)
+                    sync_warp()
                     rem_mask = _ballot_sync_gg(valid_pred)
                     if rem_mask != cutlass.Uint32(0):
                         x_elem = cutlass.Int64(src) * cutlass.Int64(K) + col_elem
@@ -1275,6 +1333,7 @@ def _quantize_1x32_grouped_gather_kernel(
                             stg64_u32(out_base + cutlass.Uint64(dst_elem), c0, c1)
                             if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                                 out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp_lane)] = cutlass.Int32(packed_w)
+                            sync_warp()
                 else:
                     x_elem = cutlass.Int64(src) * cutlass.Int64(K) + col_elem
                     w0, w1, w2, w3 = ldg128_nc(x_base + cutlass.Uint64(x_elem << cutlass.Int64(1)))
@@ -1291,7 +1350,9 @@ def _quantize_1x32_grouped_gather_kernel(
                             stg64_u32(out_base + cutlass.Uint64(dst_elem), c0, c1)
                             if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                                 out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp_lane)] = cutlass.Int32(packed_w)
+                            sync_warp()
                         t = t + cutlass.Int32(1)
+                sync_warp()
                 w_u = w_u + n_warps_u
         else:
             kp_dim_u = cutlass.Uint32(num_kp)
@@ -1311,6 +1372,7 @@ def _quantize_1x32_grouped_gather_kernel(
                     valid_pred = cutlass.Int32(0)
                     if my_slot >= cutlass.Int32(0):
                         valid_pred = cutlass.Int32(1)
+                    sync_warp()
                     rem_mask = _ballot_sync_gg(valid_pred)
                     if rem_mask != cutlass.Uint32(0):
                         src_idx = cutlass.Int64(src) * k_i64 + col_i64
@@ -1327,6 +1389,7 @@ def _quantize_1x32_grouped_gather_kernel(
                             out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = fp_word
                             if lane == cutlass.Int32(0):
                                 out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp)] = packed_w
+                            sync_warp()
                 else:
                     src_idx = cutlass.Int64(src) * k_i64 + col_i64
                     lo32, hi32 = _ldg64_nc(x_base + cutlass.Uint64(src_idx << cutlass.Int64(3)))
@@ -1342,7 +1405,9 @@ def _quantize_1x32_grouped_gather_kernel(
                             out_i32[cutlass.Int64(slot) * k_i64 + col_i64] = fp_word
                             if lane == cutlass.Int32(0):
                                 out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp)] = packed_w
+                            sync_warp()
                         t = t + cutlass.Int32(1)
+                sync_warp()
                 w_u = w_u + n_warps_u
     else:
         topk_u = cutlass.Uint32(topk)
@@ -1383,6 +1448,7 @@ def _quantize_1x32_grouped_gather_kernel(
                     if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                         kp_lane = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                         out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp_lane)] = cutlass.Int32(packed_w)
+                sync_warp()
                 w_u = w_u + n_warps_u
         else:
             kp_dim_u = cutlass.Uint32(num_kp)
@@ -1409,6 +1475,7 @@ def _quantize_1x32_grouped_gather_kernel(
                     packed_w = pack_4bytes_from_lanes(byte_v)
                     if lane == cutlass.Int32(0):
                         out_sf[_sf_idx_gg(slot, m_cap, m_cap_u, num_kp, kp)] = packed_w
+                sync_warp()
                 w_u = w_u + n_warps_u
 
 
@@ -1430,26 +1497,48 @@ def quantize_1x32_grouped_gather_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x32_grouped_gather_kernel(
-        x_i64,
-        slot_of_flat,
-        out_i32,
-        out_sf,
-        n_pairs,
-        num_tokens,
-        topk,
-        m_cap,
-        K,
-        use_ue8m0,
-        iters,
-        scatter_mode,
-        pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _quantize_1x32_grouped_gather_kernel(
+            x_i64,
+            slot_of_flat,
+            out_i32,
+            out_sf,
+            n_pairs,
+            num_tokens,
+            topk,
+            m_cap,
+            K,
+            use_ue8m0,
+            iters,
+            scatter_mode,
+            pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _quantize_1x32_grouped_gather_kernel(
+            x_i64,
+            slot_of_flat,
+            out_i32,
+            out_sf,
+            n_pairs,
+            num_tokens,
+            topk,
+            m_cap,
+            K,
+            use_ue8m0,
+            iters,
+            scatter_mode,
+            pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -1473,7 +1562,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = inter >> cutlass.Int32(7)
@@ -1539,6 +1628,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
                             + cutlass.Int64(m_in)
                         )
                         out_sf[sf_idx] = cutlass.Int32(packed_w)
+                sync_warp()
                 w_u = w_u + n_warps_u
         else:
             while w_u < total_u:
@@ -1571,6 +1661,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
                             + cutlass.Int64(m_in)
                         )
                         out_sf[sf_idx] = cutlass.Int32(packed_w)
+                sync_warp()
                 w_u = w_u + n_warps_u
     else:
         kp_dim_u = cutlass.Uint32(num_kp)
@@ -1618,6 +1709,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
                         + cutlass.Int64(m_in)
                     )
                     out_sf[sf_idx] = packed_w
+            sync_warp()
             w_u = w_u + n_warps_u
 
 
@@ -1637,21 +1729,41 @@ def silu_chunk_mul_quantize_1x32_grouped_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _silu_chunk_mul_quantize_1x32_grouped_kernel(
-        gu_i64,
-        slot_of_flat,
-        out_i32,
-        out_sf,
-        n_pairs,
-        m_cap,
-        inter,
-        use_ue8m0,
-        pairwise,
-        iters,
-        pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _silu_chunk_mul_quantize_1x32_grouped_kernel(
+            gu_i64,
+            slot_of_flat,
+            out_i32,
+            out_sf,
+            n_pairs,
+            m_cap,
+            inter,
+            use_ue8m0,
+            pairwise,
+            iters,
+            pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _silu_chunk_mul_quantize_1x32_grouped_kernel(
+            gu_i64,
+            slot_of_flat,
+            out_i32,
+            out_sf,
+            n_pairs,
+            m_cap,
+            inter,
+            use_ue8m0,
+            pairwise,
+            iters,
+            pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )

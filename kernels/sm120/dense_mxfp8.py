@@ -64,7 +64,7 @@ from kernels.common.quant_math import (
     u32_as_float,
     unpack_bf16x2_to_f32_pair,
 )
-from kernels.common.sync import fence_proxy_async_cta, pdl_prologue
+from kernels.common.sync import fence_proxy_async_cta, pdl_prologue_gated, sync_warp
 
 _THREADS = 256
 _THREADS_WS9 = 288   # 8 math warps + 1 TMA warp (BM=128/96/160, BN=128 or BN=64)
@@ -132,6 +132,7 @@ def _transpose_4x4_bf16x2_u32(
             cutlass.Int32(tid).ir_value(loc=loc, ip=ip),
         ],
         "{\n"
+        "  bar.warp.sync 0xffffffff;\n"
         "  .reg .u32 sA, sB, rA, rB, a0, a1, b0, b1, t0, t1, u0, u1, m1, m2;\n"
         "  .reg .pred p_odd, p_hi;\n"
         "  and.b32 m1, $8, 1;\n"
@@ -170,6 +171,25 @@ def _transpose_4x4_bf16x2_u32(
     )
 
 
+@dsl_user_op
+def _stg64_f32_pair(gmem_addr: cutlass.Uint64, v0: cutlass.Float32, v1: cutlass.Float32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v2.f32 [$0], {$1, $2};",
+        "l,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _store_splitk_partials_bf16_32cols_mi(
     acc: cute.Tensor,
@@ -183,33 +203,49 @@ def _store_splitk_partials_bf16_32cols_mi(
     group: cutlass.Int32,
     tid: cutlass.Int32,
 ):
-    """Zero-SMEM coalesced STG.128 BF16 split-K partial store (8 BF16 = 16B/thread, 64B/quad!)."""
-    lane_byte = cutlass.Uint64(tid << cutlass.Int32(4))
+    """Zero-SMEM coalesced STG.64 FP32 split-K partial store (32B/quad, single-rounding FP32 exactness!)."""
+    lane_byte = cutlass.Uint64(tid << cutlass.Int32(3))
     n64 = cutlass.Int64(N)
     for mi in cutlass.range_constexpr(MI):
         if m_base + cutlass.Int32(mi * 16) < M:
             rA = m_base + cutlass.Int32(mi * 16) + group
             rB = rA + cutlass.Int32(8)
-            o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
-                f32x2_to_bf16x2(acc[mi, 0, 0], acc[mi, 0, 1]),
-                f32x2_to_bf16x2(acc[mi, 1, 0], acc[mi, 1, 1]),
-                f32x2_to_bf16x2(acc[mi, 2, 0], acc[mi, 2, 1]),
-                f32x2_to_bf16x2(acc[mi, 3, 0], acc[mi, 3, 1]),
-                tid,
-            )
             if rA < M:
-                offA = (slice_base + cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
-                stg128_u32(gP_base + cutlass.Uint64(offA) + lane_byte, o0, o1, o2, o3)
-            o0, o1, o2, o3 = _transpose_4x4_bf16x2_u32(
-                f32x2_to_bf16x2(acc[mi, 0, 2], acc[mi, 0, 3]),
-                f32x2_to_bf16x2(acc[mi, 1, 2], acc[mi, 1, 3]),
-                f32x2_to_bf16x2(acc[mi, 2, 2], acc[mi, 2, 3]),
-                f32x2_to_bf16x2(acc[mi, 3, 2], acc[mi, 3, 3]),
-                tid,
-            )
+                baseA = gP_base + cutlass.Uint64((slice_base + cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(2)) + lane_byte
+                for ni in cutlass.range_constexpr(4):
+                    _stg64_f32_pair(baseA + cutlass.Uint64(ni * 32), acc[mi, ni, 0], acc[mi, ni, 1])
             if rB < M:
-                offB = (slice_base + cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(1)
-                stg128_u32(gP_base + cutlass.Uint64(offB) + lane_byte, o0, o1, o2, o3)
+                baseB = gP_base + cutlass.Uint64((slice_base + cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(2)) + lane_byte
+                for ni in cutlass.range_constexpr(4):
+                    _stg64_f32_pair(baseB + cutlass.Uint64(ni * 32), acc[mi, ni, 2], acc[mi, ni, 3])
+
+
+@cute.jit
+def _store_splitk_partials_bf16_32x64(
+    acc: cute.Tensor,
+    gP_base: cutlass.Uint64,
+    slice_base: cutlass.Int64,
+    m_base: cutlass.Int32,
+    col_w: cutlass.Int32,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    group: cutlass.Int32,
+    tid: cutlass.Int32,
+):
+    """Zero-SMEM coalesced STG.64 FP32 split-K partial store for 16x32/warp 2D acc[4, 4]."""
+    if m_base < M:
+        lane_byte = cutlass.Uint64(tid << cutlass.Int32(3))
+        n64 = cutlass.Int64(N)
+        rA = m_base + group
+        rB = rA + cutlass.Int32(8)
+        if rA < M:
+            baseA = gP_base + cutlass.Uint64((slice_base + cutlass.Int64(rA) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(2)) + lane_byte
+            for ni in cutlass.range_constexpr(4):
+                _stg64_f32_pair(baseA + cutlass.Uint64(ni * 32), acc[ni, 0], acc[ni, 1])
+        if rB < M:
+            baseB = gP_base + cutlass.Uint64((slice_base + cutlass.Int64(rB) * n64 + cutlass.Int64(col_w)) << cutlass.Int64(2)) + lane_byte
+            for ni in cutlass.range_constexpr(4):
+                _stg64_f32_pair(baseB + cutlass.Uint64(ni * 32), acc[ni, 2], acc[ni, 3])
 
 
 @dsl_user_op
@@ -2149,7 +2185,7 @@ def _dense_mxfp8_bf16_64x64_kernel(
         mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(6)
@@ -2218,19 +2254,34 @@ def dense_mxfp8_bf16_64x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, s_layout, (64, 64),
     )
-    _dense_mxfp8_bf16_64x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_64x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_64x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -2306,7 +2357,7 @@ def _dense_mxfp8_quant_64x64_kernel(
         mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(6)
@@ -2376,19 +2427,34 @@ def dense_mxfp8_quant_64x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, s_layout, (64, 64),
     )
-    _dense_mxfp8_quant_64x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_64x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_64x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2490,7 +2556,7 @@ def _dense_mxfp8_bf16_32x64_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
     tiles_n = N >> cutlass.Int32(6)
@@ -2562,19 +2628,34 @@ def dense_mxfp8_bf16_32x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 64),
     )
-    _dense_mxfp8_bf16_32x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_32x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_32x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -2671,7 +2752,7 @@ def _dense_mxfp8_quant_32x64_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
     tiles_n = N >> cutlass.Int32(6)
@@ -2744,23 +2825,39 @@ def dense_mxfp8_quant_32x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 64),
     )
-    _dense_mxfp8_quant_32x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_32x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_32x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
-# 5. dense_mxfp8_splitk_sm120 (4-stage WS 2D TMA 64x64x64 + 1D TMA scales -> FP32)
+# 5. dense_mxfp8_splitk_sm120 (4-stage WS 2D TMA 64x64x64 -> BF16 partials)
+#    & dense_mxfp8_splitk_32x64_sm120 (3-stage WS 2D TMA 32x64x128 -> BF16 partials)
 # =============================================================================
 
 @cute.kernel
@@ -2771,7 +2868,7 @@ def _dense_mxfp8_splitk_kernel(
     mB_tma: cute.Tensor,
     SA_i32: cute.Tensor,
     SB_i32: cute.Tensor,
-    partials_f32: cute.Tensor,
+    partials_u16: cute.Tensor,
     M: cutlass.Int32,
     N: cutlass.Int32,
     K: cutlass.Int32,
@@ -2833,7 +2930,7 @@ def _dense_mxfp8_splitk_kernel(
         mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(6)
@@ -2869,18 +2966,13 @@ def _dense_mxfp8_splitk_kernel(
         group = lane >> cutlass.Int32(2)
         tid = lane & cutlass.Int32(3)
         slice_base = cutlass.Int64(bidy) * cutlass.Int64(M) * cutlass.Int64(N)
-        gP_base = cutlass.Uint64(partials_f32.iterator.toint())
-        for mi in cutlass.range_constexpr(2):
-            rA = m0 + (warp_m << cutlass.Int32(5)) + cutlass.Int32(mi * 16) + group
-            rB = rA + cutlass.Int32(8)
-            for ni in cutlass.range_constexpr(4):
-                c0 = n0 + (warp_n << cutlass.Int32(5)) + cutlass.Int32(ni * 8) + (tid << cutlass.Int32(1))
-                if rA < M:
-                    idxA = slice_base + cutlass.Int64(rA) * cutlass.Int64(N) + cutlass.Int64(c0)
-                    stg64_f32(gP_base + cutlass.Uint64(idxA << cutlass.Int64(2)), acc[mi, ni, 0], acc[mi, ni, 1])
-                if rB < M:
-                    idxB = slice_base + cutlass.Int64(rB) * cutlass.Int64(N) + cutlass.Int64(c0)
-                    stg64_f32(gP_base + cutlass.Uint64(idxB << cutlass.Int64(2)), acc[mi, ni, 2], acc[mi, ni, 3])
+        gP_base = cutlass.Uint64(partials_u16.iterator.toint())
+        _store_splitk_partials_bf16_32cols_mi(
+            acc, 2, gP_base, slice_base,
+            m0 + (warp_m << cutlass.Int32(5)),
+            n0 + (warp_n << cutlass.Int32(5)),
+            M, N, group, tid,
+        )
 
 
 @cute.jit
@@ -2889,7 +2981,7 @@ def dense_mxfp8_splitk_sm120(
     B_u8: cute.Tensor,
     SA_i32: cute.Tensor,
     SB_i32: cute.Tensor,
-    partials_f32: cute.Tensor,
+    partials_u16: cute.Tensor,
     M: cutlass.Int32,
     N: cutlass.Int32,
     K: cutlass.Int32,
@@ -2909,19 +3001,252 @@ def dense_mxfp8_splitk_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, s_layout, (64, 64),
     )
-    _dense_mxfp8_splitk_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, partials_f32,
-        M, N, K, m_pad, split_k, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, split_k, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_splitk_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_splitk_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+
+
+@cute.kernel
+def _dense_mxfp8_splitk_32x64_kernel(
+    tma_a: cute.CopyAtom,
+    mA_tma: cute.Tensor,
+    tma_b: cute.CopyAtom,
+    mB_tma: cute.Tensor,
+    SA_i32: cute.Tensor,
+    SB_i32: cute.Tensor,
+    partials_u16: cute.Tensor,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    split_k: cutlass.Int32,
+    swizzle_log2: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    """3-stage WS 2D TMA 32x64x128 (38.1 KiB, 160 thr 2x2+1, 2 CTAs/SM) -> BF16 STG.128 partials."""
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, bidy, _ = cute.arch.block_idx()
+
+    sA_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((32, 128), stride=(128, 1)),
     )
+    sB_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)),
+    )
+    smem = cutlass.utils.SmemAllocator()
+    sA0 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB0 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA1 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB1 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    sA2 = smem.allocate_tensor(cutlass.Uint8, sA_layout, byte_alignment=128)
+    sB2 = smem.allocate_tensor(cutlass.Uint8, sB_layout, byte_alignment=128)
+    s_sf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((1152,)), byte_alignment=128)
+    s_mbar_f0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=128)
+    s_mbar_f1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_f2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e0 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e1 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+    s_mbar_e2 = smem.allocate_tensor(cutlass.Int64, cute.make_layout((1,)), byte_alignment=8)
+
+    sf_base = cutlass.Uint32(s_sf.iterator.toint())
+    smem_base = sf_base - cutlass.Uint32(36864)
+    mbar_full_0 = cutlass.Uint32(s_mbar_f0.iterator.toint())
+    mbar_full_1 = cutlass.Uint32(s_mbar_f1.iterator.toint())
+    mbar_full_2 = cutlass.Uint32(s_mbar_f2.iterator.toint())
+    mbar_empty_0 = cutlass.Uint32(s_mbar_e0.iterator.toint())
+    mbar_empty_1 = cutlass.Uint32(s_mbar_e1.iterator.toint())
+    mbar_empty_2 = cutlass.Uint32(s_mbar_e2.iterator.toint())
+
+    if tidx == cutlass.Int32(0):
+        cpasync.prefetch_descriptor(tma_a)
+        cpasync.prefetch_descriptor(tma_b)
+        mbarrier_init_u32(mbar_full_0, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_1, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_full_2, cutlass.Int32(1))
+        mbarrier_init_u32(mbar_empty_0, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_1, cutlass.Int32(128))
+        mbarrier_init_u32(mbar_empty_2, cutlass.Int32(128))
+        fence_mbarrier_init_release()
+    cute.arch.barrier()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+
+    tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
+    tiles_n = N >> cutlass.Int32(6)
+    tm, tn = swizzle_tile_mn(bidx, tiles_m, tiles_n, swizzle_log2)
+    m0 = tm << cutlass.Int32(5)
+    n0 = tn << cutlass.Int32(6)
+
+    total_kp = K >> cutlass.Int32(7)
+    kp_start = (bidy * total_kp) // split_k
+    kp_end = ((bidy + cutlass.Int32(1)) * total_kp) // split_k
+
+    warp_id = tidx >> cutlass.Int32(5)
+    lane = tidx & cutlass.Int32(31)
+
+    if warp_id == cutlass.Int32(4):
+        if lane == cutlass.Int32(0):
+            gA_tile = cute.local_tile(mA_tma, (32, 128), (tm, None))
+            gB_tile = cute.local_tile(mB_tma, (64, 128), (tn, None))
+            tAsA0, tAgA = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA0, 0, 2), cute.group_modes(gA_tile, 0, 2))
+            tAsA1, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA1, 0, 2), cute.group_modes(gA_tile, 0, 2))
+            tAsA2, _ = cpasync.tma_partition(tma_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA2, 0, 2), cute.group_modes(gA_tile, 0, 2))
+            tBsB0, tBgB = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB0, 0, 2), cute.group_modes(gB_tile, 0, 2))
+            tBsB1, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB1, 0, 2), cute.group_modes(gB_tile, 0, 2))
+            tBsB2, _ = cpasync.tma_partition(tma_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB2, 0, 2), cute.group_modes(gB_tile, 0, 2))
+
+            sa_rows = min_i32(cutlass.Int32(32), m_pad - m0)
+            sa_bytes = cutlass.Uint32(sa_rows << cutlass.Int32(2))
+            tx_bytes = cutlass.Uint32(12288 + 256) + sa_bytes
+
+            gSA_p = cutlass.Uint64(SA_i32.iterator.toint()) + cutlass.Uint64((cutlass.Int64(kp_start) * cutlass.Int64(m_pad) + cutlass.Int64(m0)) << cutlass.Int64(2))
+            gSA_step = cutlass.Uint64(cutlass.Int64(m_pad) << cutlass.Int64(2))
+            gSB_p = cutlass.Uint64(SB_i32.iterator.toint()) + cutlass.Uint64((cutlass.Int64(kp_start) * cutlass.Int64(N) + cutlass.Int64(n0)) << cutlass.Int64(2))
+            gSB_step = cutlass.Uint64(cutlass.Int64(N) << cutlass.Int64(2))
+
+            empty_parity = cutlass.Int32(1)
+            kp = kp_start
+            while kp + cutlass.Int32(2) < kp_end:
+                _mxfp8_prod_16x64_step(tma_a, tAgA, tAsA0, tma_b, tBgB, tBsB0, sf_base, sf_base + cutlass.Uint32(128), gSA_p, gSB_p, sa_bytes, tx_bytes, s_mbar_f0.iterator, mbar_full_0, mbar_empty_0, empty_parity, kp)
+                gSA_p, gSB_p = gSA_p + gSA_step, gSB_p + gSB_step
+                _mxfp8_prod_16x64_step(tma_a, tAgA, tAsA1, tma_b, tBgB, tBsB1, sf_base + cutlass.Uint32(384), sf_base + cutlass.Uint32(512), gSA_p, gSB_p, sa_bytes, tx_bytes, s_mbar_f1.iterator, mbar_full_1, mbar_empty_1, empty_parity, kp + cutlass.Int32(1))
+                gSA_p, gSB_p = gSA_p + gSA_step, gSB_p + gSB_step
+                _mxfp8_prod_16x64_step(tma_a, tAgA, tAsA2, tma_b, tBgB, tBsB2, sf_base + cutlass.Uint32(768), sf_base + cutlass.Uint32(896), gSA_p, gSB_p, sa_bytes, tx_bytes, s_mbar_f2.iterator, mbar_full_2, mbar_empty_2, empty_parity, kp + cutlass.Int32(2))
+                gSA_p, gSB_p = gSA_p + gSA_step, gSB_p + gSB_step
+                empty_parity = empty_parity ^ cutlass.Int32(1)
+                kp = kp + cutlass.Int32(3)
+            if kp < kp_end:
+                _mxfp8_prod_16x64_step(tma_a, tAgA, tAsA0, tma_b, tBgB, tBsB0, sf_base, sf_base + cutlass.Uint32(128), gSA_p, gSB_p, sa_bytes, tx_bytes, s_mbar_f0.iterator, mbar_full_0, mbar_empty_0, empty_parity, kp)
+                gSA_p, gSB_p, kp = gSA_p + gSA_step, gSB_p + gSB_step, kp + cutlass.Int32(1)
+            if kp < kp_end:
+                _mxfp8_prod_16x64_step(tma_a, tAgA, tAsA1, tma_b, tBgB, tBsB1, sf_base + cutlass.Uint32(384), sf_base + cutlass.Uint32(512), gSA_p, gSB_p, sa_bytes, tx_bytes, s_mbar_f1.iterator, mbar_full_1, mbar_empty_1, empty_parity, kp)
+    else:
+        warp_m = warp_id >> cutlass.Int32(1)
+        warp_n = warp_id & cutlass.Int32(1)
+        group = lane >> cutlass.Int32(2)
+        tid = lane & cutlass.Int32(3)
+
+        acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
+        acc.fill(0.0)
+
+        la_row = (warp_m << cutlass.Int32(4)) + group + ((lane & cutlass.Int32(1)) << cutlass.Int32(3))
+        lb_row = (warp_n << cutlass.Int32(5)) + group
+        sf_a = sf_base + cutlass.Uint32(la_row << cutlass.Int32(2))
+        sf_b = sf_base + cutlass.Uint32(128 + (lb_row << cutlass.Int32(2)))
+
+        a_row0 = (warp_m << cutlass.Int32(4)) + (lane & cutlass.Int32(15))
+        a_c0 = (lane >> cutlass.Int32(4)) ^ (a_row0 & cutlass.Int32(7))
+        ldA_off0 = cutlass.Uint32((a_row0 << cutlass.Int32(7)) + (a_c0 << cutlass.Int32(4)))
+
+        b_row0 = (warp_n << cutlass.Int32(5)) + (lane & cutlass.Int32(7)) + ((lane >> cutlass.Int32(4)) << cutlass.Int32(3))
+        b_c0 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ (b_row0 & cutlass.Int32(7))
+        ldB_off0 = cutlass.Uint32(4096 + (b_row0 << cutlass.Int32(7)) + (b_c0 << cutlass.Int32(4)))
+
+        full_parity = cutlass.Int32(0)
+        kp = kp_start
+        while kp + cutlass.Int32(2) < kp_end:
+            _mxfp8_cons_16x64_step(smem_base, sf_a, sf_b, ldA_off0, ldB_off0, mbar_full_0, mbar_empty_0, full_parity, acc)
+            _mxfp8_cons_16x64_step(smem_base + cutlass.Uint32(12288), sf_a + cutlass.Uint32(384), sf_b + cutlass.Uint32(384), ldA_off0, ldB_off0, mbar_full_1, mbar_empty_1, full_parity, acc)
+            _mxfp8_cons_16x64_step(smem_base + cutlass.Uint32(24576), sf_a + cutlass.Uint32(768), sf_b + cutlass.Uint32(768), ldA_off0, ldB_off0, mbar_full_2, mbar_empty_2, full_parity, acc)
+            full_parity = full_parity ^ cutlass.Int32(1)
+            kp = kp + cutlass.Int32(3)
+        if kp < kp_end:
+            _mxfp8_cons_16x64_step(smem_base, sf_a, sf_b, ldA_off0, ldB_off0, mbar_full_0, mbar_empty_0, full_parity, acc)
+            kp = kp + cutlass.Int32(1)
+        if kp < kp_end:
+            _mxfp8_cons_16x64_step(smem_base + cutlass.Uint32(12288), sf_a + cutlass.Uint32(384), sf_b + cutlass.Uint32(384), ldA_off0, ldB_off0, mbar_full_1, mbar_empty_1, full_parity, acc)
+
+        slice_base = cutlass.Int64(bidy) * cutlass.Int64(M) * cutlass.Int64(N)
+        gP_base = cutlass.Uint64(partials_u16.iterator.toint())
+        _store_splitk_partials_bf16_32x64(
+            acc, gP_base, slice_base,
+            m0 + (warp_m << cutlass.Int32(4)),
+            n0 + (warp_n << cutlass.Int32(5)),
+            M, N, group, tid,
+        )
+
+
+@cute.jit
+def dense_mxfp8_splitk_32x64_sm120(
+    A_u8: cute.Tensor,
+    B_u8: cute.Tensor,
+    SA_i32: cute.Tensor,
+    SB_i32: cute.Tensor,
+    partials_u16: cute.Tensor,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    split_k: cutlass.Int32,
+    swizzle_log2: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    sA_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((32, 128), stride=(128, 1)),
+    )
+    sB_layout = cute.make_composed_layout(
+        cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)),
+    )
+    tma_a, mA_tma = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (32, 128),
+    )
+    tma_b, mB_tma = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128),
+    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_splitk_32x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_splitk_32x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2945,7 +3270,7 @@ def _dense_splitk_reduce_bf16_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     mn = cutlass.Int64(M) * cutlass.Int64(N)
     stride = cutlass.Int64(gdim) * cutlass.Int64(_THREADS)
@@ -3099,15 +3424,26 @@ def dense_splitk_reduce_bf16_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_splitk_reduce_bf16_kernel(
-        partials_f32, bias_u16, res_u16, D_u16,
-        M, N, split_k, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_splitk_reduce_bf16_kernel(
+            partials_f32, bias_u16, res_u16, D_u16,
+            M, N, split_k, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _dense_splitk_reduce_bf16_kernel(
+            partials_f32, bias_u16, res_u16, D_u16,
+            M, N, split_k, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -3131,7 +3467,7 @@ def _dense_splitk_reduce_quant_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     mn = cutlass.Int64(M) * cutlass.Int64(N)
@@ -3141,57 +3477,77 @@ def _dense_splitk_reduce_quant_kernel(
     gP_base = cutlass.Uint64(partials_f32.iterator.toint())
     gQ_base = cutlass.Uint64(out_q_u8.iterator.toint())
     has_epi = has_bias | act_code
-    t = cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx)
+    t_base = cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx & ~cutlass.Int32(31))
 
-    while t < total_chunks:
+    while t_base < total_chunks:
+        t = t_base + cutlass.Int64(lane)
+        in_range = t < total_chunks
         e = t << cutlass.Int64(3)
-        m = cutlass.Int32(e // cutlass.Int64(N))
-        n = cutlass.Int32(e - cutlass.Int64(m) * cutlass.Int64(N))
+        m = cutlass.Int32(0)
+        n = cutlass.Int32(0)
+        if in_range:
+            m = cutlass.Int32(e // cutlass.Int64(N))
+            n = cutlass.Int32(e - cutlass.Int64(m) * cutlass.Int64(N))
 
-        f = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
-        f.fill(0.0)
+        f0 = cutlass.Float32(0.0)
+        f1 = cutlass.Float32(0.0)
+        f2 = cutlass.Float32(0.0)
+        f3 = cutlass.Float32(0.0)
+        f4 = cutlass.Float32(0.0)
+        f5 = cutlass.Float32(0.0)
+        f6 = cutlass.Float32(0.0)
+        f7 = cutlass.Float32(0.0)
 
-        if m < M:
+        if in_range and m < M:
             p_ptr = gP_base + cutlass.Uint64(e << cutlass.Int64(2))
             s = cutlass.Int32(0)
             while s < split_k:
                 u0, u1, u2, u3 = ldg128_nc(p_ptr)
                 u4, u5, u6, u7 = ldg128_nc(p_ptr + cutlass.Uint64(16))
-                f[0], f[1] = add_rn_f32x2(f[0], f[1], u32_as_float(u0), u32_as_float(u1))
-                f[2], f[3] = add_rn_f32x2(f[2], f[3], u32_as_float(u2), u32_as_float(u3))
-                f[4], f[5] = add_rn_f32x2(f[4], f[5], u32_as_float(u4), u32_as_float(u5))
-                f[6], f[7] = add_rn_f32x2(f[6], f[7], u32_as_float(u6), u32_as_float(u7))
+                f0, f1 = add_rn_f32x2(f0, f1, u32_as_float(u0), u32_as_float(u1))
+                f2, f3 = add_rn_f32x2(f2, f3, u32_as_float(u2), u32_as_float(u3))
+                f4, f5 = add_rn_f32x2(f4, f5, u32_as_float(u4), u32_as_float(u5))
+                f6, f7 = add_rn_f32x2(f6, f7, u32_as_float(u6), u32_as_float(u7))
                 p_ptr = p_ptr + mn_bytes
                 s = s + cutlass.Int32(1)
-            for j in cutlass.range_constexpr(4):
-                v0 = f[2 * j]
-                v1 = f[2 * j + 1]
-                if has_epi != cutlass.Int32(0):
-                    b0 = cutlass.Float32(0.0)
-                    b1 = cutlass.Float32(0.0)
-                    if has_bias != cutlass.Int32(0):
-                        b0 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(2 * j)])
-                        b1 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(2 * j + 1)])
-                    v0, v1 = apply_dense_epilogue_pair(
-                        v0, v1, has_bias, b0, b1,
-                        cutlass.Int32(0), cutlass.Float32(0.0), cutlass.Float32(0.0),
-                        act_code,
-                    )
-                r0, r1 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(v0, v1))
-                f[2 * j] = r0
-                f[2 * j + 1] = r1
+            if has_epi != cutlass.Int32(0):
+                b0, b1 = cutlass.Float32(0.0), cutlass.Float32(0.0)
+                b2, b3 = cutlass.Float32(0.0), cutlass.Float32(0.0)
+                b4, b5 = cutlass.Float32(0.0), cutlass.Float32(0.0)
+                b6, b7 = cutlass.Float32(0.0), cutlass.Float32(0.0)
+                if has_bias != cutlass.Int32(0):
+                    b0 = bf16_u16_to_f32(bias_u16[n])
+                    b1 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(1)])
+                    b2 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(2)])
+                    b3 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(3)])
+                    b4 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(4)])
+                    b5 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(5)])
+                    b6 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(6)])
+                    b7 = bf16_u16_to_f32(bias_u16[n + cutlass.Int32(7)])
+                z0 = cutlass.Float32(0.0)
+                zi = cutlass.Int32(0)
+                f0, f1 = apply_dense_epilogue_pair(f0, f1, has_bias, b0, b1, zi, z0, z0, act_code)
+                f2, f3 = apply_dense_epilogue_pair(f2, f3, has_bias, b2, b3, zi, z0, z0, act_code)
+                f4, f5 = apply_dense_epilogue_pair(f4, f5, has_bias, b4, b5, zi, z0, z0, act_code)
+                f6, f7 = apply_dense_epilogue_pair(f6, f7, has_bias, b6, b7, zi, z0, z0, act_code)
+            f0, f1 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(f0, f1))
+            f2, f3 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(f2, f3))
+            f4, f5 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(f4, f5))
+            f6, f7 = unpack_bf16x2_to_f32_pair(f32x2_to_bf16x2(f6, f7))
 
-        c0, c1, byte_v = quantize_8f32_to_fp8x8(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])
-        if m < M:
+        sync_warp()
+        c0, c1, byte_v = quantize_8f32_to_fp8x8(f0, f1, f2, f3, f4, f5, f6, f7)
+        if in_range and m < M:
             stg64_u32(gQ_base + cutlass.Uint64(e), c0, c1)
+        sync_warp()
         word = gather_scale_word_16lanes(byte_v)
-        if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+        if in_range and (lane & cutlass.Int32(15)) == cutlass.Int32(0):
             kp = cutlass.Int64(n >> cutlass.Int32(7))
             sf_val = cutlass.Int32(0)
             if m < M:
                 sf_val = cutlass.Int32(word)
             out_sf_i32[kp * cutlass.Int64(m_pad) + cutlass.Int64(m)] = sf_val
-        t = t + stride
+        t_base = t_base + stride
 
 
 @cute.jit
@@ -3210,15 +3566,26 @@ def dense_splitk_reduce_quant_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_splitk_reduce_quant_kernel(
-        partials_f32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, m_pad, split_k, has_bias, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_splitk_reduce_quant_kernel(
+            partials_f32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, m_pad, split_k, has_bias, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _dense_splitk_reduce_quant_kernel(
+            partials_f32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, m_pad, split_k, has_bias, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 # =============================================================================
@@ -3549,7 +3916,7 @@ def _dense_mxfp8_bf16_128x64_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
     tiles_n = N >> cutlass.Int32(6)
@@ -3621,19 +3988,34 @@ def dense_mxfp8_bf16_128x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128),
     )
-    _dense_mxfp8_bf16_128x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_128x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_128x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -3694,7 +4076,7 @@ def _dense_mxfp8_quant_128x64_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
     tiles_n = N >> cutlass.Int32(6)
@@ -3767,19 +4149,34 @@ def dense_mxfp8_quant_128x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128),
     )
-    _dense_mxfp8_quant_128x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_128x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_128x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -4237,10 +4634,7 @@ def _dense_mxfp8_bf16_kernel(
         mbarrier_init_u32(mbar_e1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    rel_pdl = cutlass.Int32(1)
-    if sk_tiles > cutlass.Int32(0):
-        rel_pdl = cutlass.Int32(0)
-    pdl_prologue(pdl, tidx, rel_pdl)
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
     tiles_n = N >> cutlass.Int32(7)
@@ -4415,19 +4809,34 @@ def dense_mxfp8_bf16_sm120(
     )
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, s_layout, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, s_layout, (128, 128))
-    _dense_mxfp8_bf16_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -4487,10 +4896,7 @@ def _dense_mxfp8_quant_kernel(
         mbarrier_init_u32(mbar_e1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    rel_pdl = cutlass.Int32(1)
-    if sk_tiles > cutlass.Int32(0):
-        rel_pdl = cutlass.Int32(0)
-    pdl_prologue(pdl, tidx, rel_pdl)
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
     tiles_n = N >> cutlass.Int32(7)
@@ -4665,19 +5071,34 @@ def dense_mxfp8_quant_sm120(
     )
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, s_layout, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, s_layout, (128, 128))
-    _dense_mxfp8_quant_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32, partials_f32, flags_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32, partials_f32, flags_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32, partials_f32, flags_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # --- 2. dense_mxfp8_bf16_256x128_sm120: 8-Warp Persistent Hybrid Stream-K 256x128x64 3-Stage (1D TMA Scales) ---
@@ -5006,10 +5427,7 @@ def _dense_mxfp8_bf16_256x128_kernel(
         sts32(pstate_i + cutlass.Uint32(104), cutlass.Uint32(extra))
         sts32(pstate_i + cutlass.Uint32(108), cutlass.Uint32(iter_end))
     cute.arch.barrier()
-    rel_pdl = cutlass.Int32(1)
-    if sk_tiles > cutlass.Int32(0):
-        rel_pdl = cutlass.Int32(0)
-    pdl_prologue(pdl, tidx, rel_pdl)
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     warp_id = tidx >> cutlass.Int32(5)
     lane = tidx & cutlass.Int32(31)
@@ -5213,19 +5631,34 @@ def dense_mxfp8_bf16_256x128_sm120(
     )
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (256, 64))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
-    _dense_mxfp8_bf16_256x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[256, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_256x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_256x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -5293,7 +5726,7 @@ def _dense_mxfp8_splitk_128x64_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
     tiles_n = N >> cutlass.Int32(6)
@@ -5367,19 +5800,34 @@ def dense_mxfp8_splitk_128x64_sm120(
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128),
     )
-    _dense_mxfp8_splitk_128x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, partials_u16,
-        M, N, K, m_pad, split_k, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, split_k, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_splitk_128x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_splitk_128x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -5709,7 +6157,7 @@ def _dense_mxfp8_bf16_16x128_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(7)
@@ -5762,19 +6210,34 @@ def dense_mxfp8_bf16_16x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 64))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
-    _dense_mxfp8_bf16_16x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -5851,7 +6314,7 @@ def _dense_mxfp8_quant_16x128_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(7)
@@ -5906,19 +6369,34 @@ def dense_mxfp8_quant_16x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 64))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
-    _dense_mxfp8_quant_16x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS5, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_16x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS5, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -6251,7 +6729,7 @@ def _dense_mxfp8_bf16_32x128_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
     tiles_n = N >> cutlass.Int32(7)
@@ -6305,19 +6783,34 @@ def dense_mxfp8_bf16_32x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (32, 64))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
-    _dense_mxfp8_bf16_32x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_32x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_32x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -6394,7 +6887,7 @@ def _dense_mxfp8_quant_32x128_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
     tiles_n = N >> cutlass.Int32(7)
@@ -6450,19 +6943,34 @@ def dense_mxfp8_quant_32x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (32, 64))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 64))
-    _dense_mxfp8_quant_32x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_32x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_32x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -6716,7 +7224,7 @@ def _dense_mxfp8_bf16_64x128_kernel(
         mbarrier_init_u32(mbar_empty_2, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(7)
@@ -6769,19 +7277,34 @@ def dense_mxfp8_bf16_64x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_bf16_64x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_64x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_64x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -6834,7 +7357,7 @@ def _dense_mxfp8_quant_64x128_kernel(
         mbarrier_init_u32(mbar_empty_2, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(7)
@@ -6889,19 +7412,34 @@ def dense_mxfp8_quant_64x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (64, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_quant_64x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_64x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_64x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -7187,7 +7725,7 @@ def _dense_mxfp8_bf16_96x128_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(95)) // cutlass.Int32(96)
     tiles_n = N >> cutlass.Int32(7)
@@ -7237,19 +7775,34 @@ def dense_mxfp8_bf16_96x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (96, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_bf16_96x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_96x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_96x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -7294,7 +7847,7 @@ def _dense_mxfp8_quant_96x128_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(95)) // cutlass.Int32(96)
     tiles_n = N >> cutlass.Int32(7)
@@ -7346,19 +7899,34 @@ def dense_mxfp8_quant_96x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (96, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_quant_96x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_96x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_96x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -7668,7 +8236,7 @@ def _dense_mxfp8_bf16_160x128_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(159)) // cutlass.Int32(160)
     tiles_n = N >> cutlass.Int32(7)
@@ -7718,19 +8286,34 @@ def dense_mxfp8_bf16_160x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (160, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_bf16_160x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_160x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_160x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -7775,7 +8358,7 @@ def _dense_mxfp8_quant_160x128_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(159)) // cutlass.Int32(160)
     tiles_n = N >> cutlass.Int32(7)
@@ -7827,19 +8410,34 @@ def dense_mxfp8_quant_160x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (160, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_quant_160x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_160x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_160x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -8166,7 +8764,7 @@ def _dense_mxfp8_bf16_16x64_kernel(
         mbarrier_init_u32(mbar_e7, cutlass.Int32(64))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(6)
@@ -8219,19 +8817,34 @@ def dense_mxfp8_bf16_16x64_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128))
-    _dense_mxfp8_bf16_16x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS3, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_bf16_16x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS3, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_bf16_16x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS3, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -8302,7 +8915,7 @@ def _dense_mxfp8_quant_16x64_kernel(
         mbarrier_init_u32(mbar_e7, cutlass.Int32(64))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(6)
@@ -8357,19 +8970,34 @@ def dense_mxfp8_quant_16x64_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (64, 128))
-    _dense_mxfp8_quant_16x64_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
-        M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_WS3, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_quant_16x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS3, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_quant_16x64_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_WS3, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -8413,7 +9041,7 @@ def _dense_mxfp8_splitk_96x128_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(95)) // cutlass.Int32(96)
     tiles_n = N >> cutlass.Int32(7)
@@ -8572,19 +9200,34 @@ def dense_mxfp8_splitk_96x128_sm120(
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (96, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, sB_layout, (128, 128))
-    _dense_mxfp8_splitk_96x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, partials_u16,
-        M, N, K, m_pad, split_k, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, split_k, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_splitk_96x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_splitk_96x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -8627,7 +9270,7 @@ def _dense_mxfp8_splitk_128x128_kernel(
         mbarrier_init_u32(mbar_empty_1, cutlass.Int32(256))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     tiles_m = (M + cutlass.Int32(127)) >> cutlass.Int32(7)
     tiles_n = N >> cutlass.Int32(7)
@@ -8788,19 +9431,34 @@ def dense_mxfp8_splitk_128x128_sm120(
     s_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, s_layout, (128, 128))
     tma_b, mB_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), B_u8, s_layout, (128, 128))
-    _dense_mxfp8_splitk_128x128_kernel(
-        tma_a, mA_tma, tma_b, mB_tma,
-        SA_i32, SB_i32, partials_u16,
-        M, N, K, m_pad, split_k, swizzle_log2, pdl,
-    ).launch(
-        grid=[grid_x, split_k, 1],
-        block=[_THREADS_WS9, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_mxfp8_splitk_128x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_mxfp8_splitk_128x128_kernel(
+            tma_a, mA_tma, tma_b, mB_tma,
+            SA_i32, SB_i32, partials_u16,
+            M, N, K, m_pad, split_k, swizzle_log2, pdl,
+        ).launch(
+            grid=[grid_x, split_k, 1],
+            block=[_THREADS_WS9, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.kernel
@@ -8821,7 +9479,7 @@ def _dense_splitk_reduce_bf16p_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     mn = cutlass.Int64(M) * cutlass.Int64(N)
     mn_octs = mn >> cutlass.Int64(3)
@@ -8977,15 +9635,26 @@ def dense_splitk_reduce_bf16p_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_splitk_reduce_bf16p_kernel(
-        partials_u16, bias_u16, res_u16, D_u16,
-        M, N, split_k, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_splitk_reduce_bf16p_kernel(
+            partials_u16, bias_u16, res_u16, D_u16,
+            M, N, split_k, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _dense_splitk_reduce_bf16p_kernel(
+            partials_u16, bias_u16, res_u16, D_u16,
+            M, N, split_k, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 @cute.kernel
@@ -9005,7 +9674,7 @@ def _dense_splitk_reduce_quant_bf16p_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     mn = cutlass.Int64(M) * cutlass.Int64(N)
@@ -9015,17 +9684,22 @@ def _dense_splitk_reduce_quant_bf16p_kernel(
     gP_base = cutlass.Uint64(partials_u16.iterator.toint())
     gQ_base = cutlass.Uint64(out_q_u8.iterator.toint())
     has_epi = has_bias | act_code
-    t = cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx)
+    t_base = cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx & ~cutlass.Int32(31))
 
-    while t < total_chunks:
+    while t_base < total_chunks:
+        t = t_base + cutlass.Int64(lane)
+        in_range = t < total_chunks
         e = t << cutlass.Int64(3)
-        m = cutlass.Int32(e // cutlass.Int64(N))
-        n = cutlass.Int32(e - cutlass.Int64(m) * cutlass.Int64(N))
+        m = cutlass.Int32(0)
+        n = cutlass.Int32(0)
+        if in_range:
+            m = cutlass.Int32(e // cutlass.Int64(N))
+            n = cutlass.Int32(e - cutlass.Int64(m) * cutlass.Int64(N))
 
         f = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
         f.fill(0.0)
 
-        if m < M:
+        if in_range and m < M:
             p_ptr = gP_base + cutlass.Uint64(e << cutlass.Int64(1))
             s = cutlass.Int32(0)
             while s < split_k:
@@ -9058,17 +9732,19 @@ def _dense_splitk_reduce_quant_bf16p_kernel(
                 f[2 * j] = r0
                 f[2 * j + 1] = r1
 
+        sync_warp()
         c0, c1, byte_v = quantize_8f32_to_fp8x8(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])
-        if m < M:
+        if in_range and m < M:
             stg64_u32(gQ_base + cutlass.Uint64(e), c0, c1)
+        sync_warp()
         word = gather_scale_word_16lanes(byte_v)
-        if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+        if in_range and (lane & cutlass.Int32(15)) == cutlass.Int32(0):
             kp = cutlass.Int64(n >> cutlass.Int32(7))
             sf_val = cutlass.Int32(0)
             if m < M:
                 sf_val = cutlass.Int32(word)
             out_sf_i32[kp * cutlass.Int64(m_pad) + cutlass.Int64(m)] = sf_val
-        t = t + stride
+        t_base = t_base + stride
 
 
 @cute.jit
@@ -9087,12 +9763,23 @@ def dense_splitk_reduce_quant_bf16p_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_splitk_reduce_quant_bf16p_kernel(
-        partials_u16, bias_u16, out_q_u8, out_sf_i32,
-        M, N, m_pad, split_k, has_bias, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-        use_pdl=True,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_splitk_reduce_quant_bf16p_kernel(
+            partials_u16, bias_u16, out_q_u8, out_sf_i32,
+            M, N, m_pad, split_k, has_bias, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _dense_splitk_reduce_quant_bf16p_kernel(
+            partials_u16, bias_u16, out_q_u8, out_sf_i32,
+            M, N, m_pad, split_k, has_bias, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )

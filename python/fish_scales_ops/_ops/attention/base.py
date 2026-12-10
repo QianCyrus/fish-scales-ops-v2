@@ -170,6 +170,15 @@ class PrefillBase:
             raise RuntimeError(
                 f"mxfp8_attn_fwd launch failed: invalid Sq={Sq} or Sk={Sk} for D={D} (Br=64, Bc={bc})"
             )
+        exp_qs = B * (Sq // 16) * H_q * (D // 32)
+        exp_ks = B * (Sk // bc) * H_kv * (D // 32)
+        exp_vs = B * H_kv * (Sk // bc) * (bc // 32)
+        if q_scales.numel() < exp_qs:
+            raise RuntimeError(f"mxfp8_attn_fwd: q_scales numel {q_scales.numel()} < expected {exp_qs}")
+        if k_scales.numel() < exp_ks:
+            raise RuntimeError(f"mxfp8_attn_fwd: k_scales numel {k_scales.numel()} < expected {exp_ks}")
+        if v_scales.numel() < exp_vs:
+            raise RuntimeError(f"mxfp8_attn_fwd: v_scales numel {v_scales.numel()} < expected {exp_vs}")
 
         o, needs_copy = _alloc_out((B, Sq, H_q, D), dev, out)
         total_work = B * H_q * (Sq // 64)
@@ -446,6 +455,10 @@ class PagedPrefillBase:
         tw = int(total_work)
         if tw <= 0 or total_q == 0:
             return out if out is not None else torch.empty((total_q, H_q, D), dtype=torch.bfloat16, device=dev)
+        if work_units.device != dev or work_units.dtype != torch.int32 or work_units.numel() < tw * 3:
+            raise RuntimeError(
+                f"{self._op_name}: work_units must be int32 on {dev} with >= {tw * 3} entries, got {work_units.numel()}"
+            )
 
         o, o_ptr, needs_copy = _alloc_out_ptr((total_q, H_q, D), dev, out)
 
@@ -701,6 +714,12 @@ class DecodeBase:
 
         if ns > 1:
             if (
+                m_partial.dtype != torch.float32
+                or l_partial.dtype != torch.float32
+                or o_partial.dtype != torch.float32
+            ):
+                raise RuntimeError("mxfp8_decode_paged: partial buffers must be float32")
+            if (
                 m_partial.numel() < B * H_q * ns
                 or l_partial.numel() < B * H_q * ns
                 or o_partial.numel() < B * H_q * ns * D
@@ -711,6 +730,8 @@ class DecodeBase:
             if m_partial.device != dev or l_partial.device != dev or o_partial.device != dev:
                 raise RuntimeError(f"mxfp8_decode_paged: partial buffers must be on {dev}")
             if sync_counter.numel() > 0:
+                if sync_counter.dtype != torch.int32:
+                    raise RuntimeError("mxfp8_decode_paged: sync_counter must be int32")
                 if sync_counter.device != dev or sync_counter.numel() < B * H_q:
                     raise RuntimeError(
                         "mxfp8_decode_paged: sync_counter must be on same device with >= B * H_q entries"
@@ -853,7 +874,8 @@ class DecodeBase:
         op_copy_back = False
         mp_c = lp_c = op_c = sc_c = None
         if ns > 1:
-            assert m_partial is not None and l_partial is not None and o_partial is not None
+            if m_partial is None or l_partial is None or o_partial is None:
+                raise RuntimeError("mxfp8_decode_paged: m_partial, l_partial, and o_partial are required when num_splits > 1")
             mp_c = m_partial if pre_contig else _contig(m_partial)
             lp_c = l_partial if pre_contig else _contig(l_partial)
             op_c = o_partial if pre_contig else _contig(o_partial)
@@ -913,8 +935,15 @@ class DecodeBase:
             dev,
         )
         if ns > 1 and has_sync == 0:
-            assert o_partial is not None and m_partial is not None and l_partial is not None
-            assert op_c is not None and mp_c is not None and lp_c is not None
+            if (
+                o_partial is None
+                or m_partial is None
+                or l_partial is None
+                or op_c is None
+                or mp_c is None
+                or lp_c is None
+            ):
+                raise RuntimeError("mxfp8_decode_paged: missing partial buffers for split-K copy-back")
             if op_copy_back or op_ptr != o_partial.data_ptr():
                 o_partial.copy_(op_c.view_as(o_partial))
             if mp_ptr != m_partial.data_ptr():

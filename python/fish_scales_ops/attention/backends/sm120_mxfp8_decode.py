@@ -180,10 +180,11 @@ def _raise_decode_non_contiguous(
         ("v_cache_fp8", v_cache_fp8), ("v_chan_scale", v_chan_scale),
         ("block_table", block_table), ("seq_lens", seq_lens),
     ):
-        assert _t.is_contiguous(), (
-            f"DecodePagedPlan.run: {_name} must be contiguous; "
-            f"call .contiguous() before run() or use mxfp8_decode_paged_fwd"
-        )
+        if not _t.is_contiguous():
+            raise ValueError(
+                f"DecodePagedPlan.run: {_name} must be contiguous; "
+                f"call .contiguous() before run() or use mxfp8_decode_paged_fwd"
+            )
 
 
 def mxfp8_decode_paged_fwd(
@@ -324,7 +325,8 @@ class DecodePagedPlan:
         _require_sm120("DecodePagedPlan", dev)
         if D not in _SUPPORTED_D:
             raise NotImplementedError(f"head_dim must be in {_SUPPORTED_D}; got D={D}")
-        assert H_q % H_kv == 0
+        if H_kv <= 0 or H_q % H_kv != 0:
+            raise ValueError(f"H_q={H_q} must be a positive multiple of H_kv={H_kv}")
         gqa_group = H_q // H_kv
         if gqa_group > 64:
             raise NotImplementedError(f"gqa_group={gqa_group} > 64 exceeds kernel M-row capacity (kBr=64)")
@@ -332,6 +334,8 @@ class DecodePagedPlan:
             kv_split_k = _auto_kv_split(B, H_kv, device=dev, max_blocks=max_blocks, D=D)
 
         ns = int(kv_split_k)
+        if ns < 1:
+            raise ValueError(f"kv_split_k must be >= 1, got {ns}")
         self.B = int(B)
         self.H_q = int(H_q)
         self.H_kv = int(H_kv)
@@ -398,8 +402,29 @@ class DecodePagedPlan:
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         dev = self._device
-        if q_fp8.device != dev:
-            raise RuntimeError(f"DecodePagedPlan.run: q_fp8 must be on {dev}, got {q_fp8.device}")
+        if not (
+            q_fp8.device == dev
+            and q_scales.device == dev
+            and k_cache_fp8.device == dev
+            and k_chan_scale.device == dev
+            and v_cache_fp8.device == dev
+            and v_chan_scale.device == dev
+            and block_table.device == dev
+            and seq_lens.device == dev
+        ):
+            raise RuntimeError(f"DecodePagedPlan.run: all input tensors must be on {dev}")
+
+        if not (
+            q_fp8.dtype == torch.float8_e4m3fn
+            and k_cache_fp8.dtype == torch.float8_e4m3fn
+            and v_cache_fp8.dtype == torch.float8_e4m3fn
+            and q_scales.dtype == torch.uint8
+            and k_chan_scale.dtype == torch.uint8
+            and v_chan_scale.dtype == torch.float32
+            and block_table.dtype == torch.int32
+            and seq_lens.dtype == torch.int32
+        ):
+            raise ValueError("DecodePagedPlan.run: invalid input dtype")
 
         if not (
             q_fp8.is_contiguous()
@@ -418,13 +443,27 @@ class DecodePagedPlan:
 
         scale_log2 = self._default_scale_log2 if softmax_scale is None else float(softmax_scale) * _LOG2E
         k_shape = k_cache_fp8.shape
-        page_size = int(k_shape[1])
+        if len(k_shape) != 4:
+            raise ValueError(f"DecodePagedPlan.run: k_cache_fp8 must be 4D, got {tuple(k_shape)}")
+        num_pages, page_size, k_hkv, k_d = int(k_shape[0]), int(k_shape[1]), int(k_shape[2]), int(k_shape[3])
         if page_size <= 0 or (page_size & (_MIN_PAGE_SIZE - 1)) != 0:
             raise NotImplementedError(
                 f"page_size={page_size} must be a positive multiple of {_MIN_PAGE_SIZE} (MXFP8 sf_vec_size)."
             )
 
         out_shape = self._out_shape
+        if (
+            q_fp8.shape != out_shape
+            or k_hkv != self.H_kv
+            or k_d != self.D
+            or v_cache_fp8.shape != (num_pages, self.D, self.H_kv, page_size)
+            or k_chan_scale.shape != (self.H_kv, self.D >> 5)
+            or v_chan_scale.shape != (self.H_kv, self.D)
+            or q_scales.numel() != self.B * self.H_kv * (self.D >> 5)
+            or block_table.shape != (self.B, self.max_blocks)
+            or seq_lens.shape != (self.B,)
+        ):
+            raise ValueError("DecodePagedPlan.run: input tensor shapes do not match planned dimensions")
         if out is None:
             o = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
             o_ptr = o.data_ptr()
@@ -493,6 +532,7 @@ class DecodePagedPlan:
 
         dev_idx = self._dev_idx
         stream_handle = _get_raw_stream(dev_idx)
+        pdl = int(getattr(self._op, "_pdl", self._pdl))
         if torch.cuda.current_device() != dev_idx:
             with device_guard(dev):
                 fn(
@@ -500,7 +540,7 @@ class DecodePagedPlan:
                     o_ptr, self._mp_ptr, self._lp_ptr, self._op_ptr, self._sc_ptr,
                     self.B, self.H_q, self.H_kv, self.max_blocks,
                     self._ns, self._tc, self._has_sync, page_size,
-                    scale_log2, self._grid_x, self._pdl, stream_handle,
+                    scale_log2, self._grid_x, pdl, stream_handle,
                 )
         else:
             fn(
@@ -508,7 +548,7 @@ class DecodePagedPlan:
                 o_ptr, self._mp_ptr, self._lp_ptr, self._op_ptr, self._sc_ptr,
                 self.B, self.H_q, self.H_kv, self.max_blocks,
                 self._ns, self._tc, self._has_sync, page_size,
-                scale_log2, self._grid_x, self._pdl, stream_handle,
+                scale_log2, self._grid_x, pdl, stream_handle,
             )
 
         if needs_copy and out is not None:
@@ -538,15 +578,20 @@ def _ue8m0_pack(log2_scale: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_q_grouped(q_bf16: torch.Tensor, n_kv_heads: int, block: int = 32):
+    if q_bf16.dim() != 3:
+        raise ValueError(f"quantize_q_grouped expects 3D [B, H_q, D], got {tuple(q_bf16.shape)}")
     B, H_q, D = q_bf16.shape
-    assert H_q % n_kv_heads == 0
+    if n_kv_heads <= 0 or H_q % n_kv_heads != 0:
+        raise ValueError(f"H_q={H_q} must be a positive multiple of n_kv_heads={n_kv_heads}")
+    if block <= 0 or D % block != 0:
+        raise ValueError(f"D={D} must be a positive multiple of block={block}")
     gqa = H_q // n_kv_heads
     n_kblk = D // block
     q3 = q_bf16.float().reshape(B, n_kv_heads, gqa, n_kblk, block)
     amax = q3.abs().amax(dim=(2, 4)).clamp_min(1e-30)
     log2_s = torch.ceil(torch.log2(amax / FP8_E4M3_MAX))
     sb = _ue8m0_pack(log2_s)
-    sf = torch.pow(torch.tensor(2.0, device=q_bf16.device), log2_s.to(torch.float32))
+    sf = torch.pow(2.0, log2_s.to(torch.float32))
     sc = sf.unsqueeze(2).unsqueeze(-1)
     qf = (q3 / sc).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn).reshape(B, H_q, D)
     return qf, sb
@@ -578,9 +623,15 @@ def quantize_kv_to_paged(
     k_chan_scale: Optional[torch.Tensor] = None,
     v_chan_scale: Optional[torch.Tensor] = None,
 ):
+    if k_bf16.dim() != 4:
+        raise ValueError(f"quantize_kv_to_paged expects 4D [B, S, H_kv, D], got {tuple(k_bf16.shape)}")
     B, S, H_kv, D = k_bf16.shape
-    assert v_bf16.shape == (B, S, H_kv, D)
-    assert S % page_size == 0, f"S={S} must be a multiple of page_size={page_size}"
+    if v_bf16.shape != (B, S, H_kv, D):
+        raise ValueError(f"v_bf16 shape {tuple(v_bf16.shape)} != expected {(B, S, H_kv, D)}")
+    if page_size <= 0 or S % page_size != 0:
+        raise ValueError(f"S={S} must be a multiple of page_size={page_size}")
+    if block <= 0 or D % block != 0:
+        raise ValueError(f"D={D} must be a multiple of block={block}")
     n_pages = S // page_size
 
     if k_chan_scale is None:
@@ -589,7 +640,7 @@ def quantize_kv_to_paged(
         v_chan_scale = compute_v_chan_scale(v_bf16)
 
     log2_k = k_chan_scale.to(torch.int32) - 127
-    sfk = torch.pow(torch.tensor(2.0, device=k_bf16.device), log2_k.to(torch.float32))
+    sfk = torch.pow(2.0, log2_k.to(torch.float32))
     scale_k = sfk.unsqueeze(0).unsqueeze(0).unsqueeze(-1)
     Kq = (k_bf16.float().reshape(B, S, H_kv, D // block, block) / scale_k).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
     K_cache = Kq.reshape(B, n_pages, page_size, H_kv, D)

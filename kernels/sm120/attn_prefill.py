@@ -49,6 +49,7 @@ from kernels.common.quant_math import (
     fma_rn_f32x2,
     fmax_f32,
     fp8x4_from_floats,
+    mul_rn_f32,
     mul_rn_f32x2,
     shfl_bfly_f32,
     u32_as_float,
@@ -111,7 +112,7 @@ def _lds64_f32(smem_addr: cutlass.Uint32, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
         [cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,r",
+        "=f,=f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -283,7 +284,7 @@ def _ldg_nc_u8(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint3
         "  ld.global.nc.u8 t, [$1];\n"
         "  cvt.u32.u16 $0, t;\n"
         "}",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -304,7 +305,7 @@ def _ldg_nc_u16(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint
         "  ld.global.nc.u16 t, [$1];\n"
         "  cvt.u32.u16 $0, t;\n"
         "}",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -476,27 +477,24 @@ def _softmax_pair_to_fp8_ord(
         ],
         "{\n"
         "  .reg .pred pz, pm;\n"
-        "  .reg .f32 e0, e1, p0, p1, p2, p3;\n"
+        "  .reg .f32 me, e0, e1, p0, p1, p2, p3;\n"
         "  .reg .b16 lo, hi;\n"
         "  setp.eq.f32 pz, $8, 0f00000000;\n"
-        "  sub.rn.f32 e0, $3, $7;\n"
-        "  sub.rn.f32 e1, $4, $7;\n"
+        "  selp.f32 me, 0f00000000, $7, pz;\n"
+        "  sub.rn.f32 e0, $3, me;\n"
+        "  sub.rn.f32 e1, $4, me;\n"
         "  fma.rn.f32 e0, e0, $8, 0f41000000;\n"
         "  fma.rn.f32 e1, e1, $8, 0f41000000;\n"
-        "  selp.f32 e0, 0f41000000, e0, pz;\n"
-        "  selp.f32 e1, 0f41000000, e1, pz;\n"
         "  setp.eq.f32 pm, $3, 0fFF800000;\n"
         "  selp.f32 e0, 0fFF800000, e0, pm;\n"
         "  setp.eq.f32 pm, $4, 0fFF800000;\n"
         "  selp.f32 e1, 0fFF800000, e1, pm;\n"
         "  ex2.approx.ftz.f32 p0, e0;\n"
         "  ex2.approx.ftz.f32 p1, e1;\n"
-        "  sub.rn.f32 e0, $5, $7;\n"
-        "  sub.rn.f32 e1, $6, $7;\n"
+        "  sub.rn.f32 e0, $5, me;\n"
+        "  sub.rn.f32 e1, $6, me;\n"
         "  fma.rn.f32 e0, e0, $8, 0f41000000;\n"
         "  fma.rn.f32 e1, e1, $8, 0f41000000;\n"
-        "  selp.f32 e0, 0f41000000, e0, pz;\n"
-        "  selp.f32 e1, 0f41000000, e1, pz;\n"
         "  setp.eq.f32 pm, $5, 0fFF800000;\n"
         "  selp.f32 e0, 0fFF800000, e0, pm;\n"
         "  setp.eq.f32 pm, $6, 0fFF800000;\n"
@@ -512,7 +510,7 @@ def _softmax_pair_to_fp8_ord(
         "  mov.b32 $0, {lo, hi};\n"
         "}",
         "=r,=f,=f,f,f,f,f,f,f,f,f",
-        has_side_effects=True,
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -523,6 +521,69 @@ def _softmax_pair_to_fp8_ord(
         cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
         cutlass.Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
     )
+
+
+@dsl_user_op
+def _inv_l_p256_f32(l_val: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
+    """Branchless 256.0f / l_val when l_val > 0.0f or isnan(l_val), else 0.0f."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Float32(l_val).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  .reg .f32 q;\n"
+        "  setp.gtu.f32 p, $1, 0f00000000;\n"
+        "  div.rn.f32 q, 0f43800000, $1;\n"
+        "  selp.f32 $0, q, 0f00000000, p;\n"
+        "}",
+        "=f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _wg_merge_alpha_f32(
+    l_val: cutlass.Float32,
+    m_old: cutlass.Float32,
+    m_new: cutlass.Float32,
+    scale: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Float32:
+    """Branchless WG merge rescale factor preserving NaN and zeroing l_val <= 0 rows."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Float32(l_val).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(m_old).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(m_new).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(scale).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .pred pl, pm;\n"
+        "  .reg .f32 d, e;\n"
+        "  setp.gtu.f32 pl, $1, 0f00000000;\n"
+        "  setp.lt.f32 pm, $2, $3;\n"
+        "  sub.rn.f32 d, $2, $3;\n"
+        "  mul.rn.f32 d, d, $4;\n"
+        "  ex2.approx.ftz.f32 e, d;\n"
+        "  selp.f32 e, e, 0f3f800000, pm;\n"
+        "  selp.f32 $0, e, 0f00000000, pl;\n"
+        "}",
+        "=f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
 
 
 @dsl_user_op
@@ -666,7 +727,8 @@ def _mxfp8_attn_fwd_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
 
     n_kblk = head_dim // 32
     n_v_kblk = bc // 32
@@ -1087,7 +1149,7 @@ def _mxfp8_attn_fwd_kernel(
                     for nt in cutlass.range_constexpr(n_qk_tiles):
                         for j in cutlass.range_constexpr(4):
                             if s_frag[nt, j] != neg_inf:
-                                s_frag[nt, j] = cutlass.Float32(0.0)
+                                s_frag[nt, j] = mul_rn_f32(s_frag[nt, j], cutlass.Float32(0.0))
 
             # Vectorized L1/L2-cached V scales (overlapped with softmax: ~200+ cycles before PV!)
             vs_word = cutlass.Uint32(0)
@@ -1441,12 +1503,8 @@ def _mxfp8_attn_fwd_kernel(
                 cute.arch.cp_async_wait_group(0)
 
         # Epilogue: l_lo/l_hi hold 256*l while pv_acc already applied p_sf=2^-8 -> inv_l = 256 / l256
-        inv_l_lo = cutlass.Float32(0.0)
-        if l_lo > cutlass.Float32(0.0):
-            inv_l_lo = div_rn_f32(cutlass.Float32(_P_SCALE_F32), l_lo)
-        inv_l_hi = cutlass.Float32(0.0)
-        if l_hi > cutlass.Float32(0.0):
-            inv_l_hi = div_rn_f32(cutlass.Float32(_P_SCALE_F32), l_hi)
+        inv_l_lo = _inv_l_p256_f32(l_lo)
+        inv_l_hi = _inv_l_p256_f32(l_hi)
 
         if cutlass.const_expr(head_dim == 128):
             # Coalesced 128-bit streaming O store: 4 warps x 2 KiB swizzled slice of dead s_K
@@ -1525,20 +1583,36 @@ def mxfp8_attn_fwd_d32_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_attn_fwd_kernel(
-        Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
-        batch, num_q_heads, num_kv_heads, seq_q, seq_k,
-        softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
-        32, 128, 3,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=3,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_fwd_kernel(
+            Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+            32, 128, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_fwd_kernel(
+            Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+            32, 128, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
@@ -1563,20 +1637,36 @@ def mxfp8_attn_fwd_d64_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_attn_fwd_kernel(
-        Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
-        batch, num_q_heads, num_kv_heads, seq_q, seq_k,
-        softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
-        64, 64, 3,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=4,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_fwd_kernel(
+            Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+            64, 64, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_fwd_kernel(
+            Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+            64, 64, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
@@ -1601,20 +1691,36 @@ def mxfp8_attn_fwd_d128_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_attn_fwd_kernel(
-        Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
-        batch, num_q_heads, num_kv_heads, seq_q, seq_k,
-        softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
-        128, 64, 3,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_fwd_kernel(
+            Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+            128, 64, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_fwd_kernel(
+            Q_u32, Qs_u8, K_u8, Ks_u8, V_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+            128, 64, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
@@ -1714,7 +1820,8 @@ def _mxfp8_attn_fwd_d256_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
 
     wg = tidx >> cutlass.Int32(7)
     wg_tid = tidx & cutlass.Int32(127)
@@ -1771,12 +1878,9 @@ def _mxfp8_attn_fwd_d256_kernel(
     v_c16 = ((lane >> cutlass.Int32(3)) & cutlass.Int32(1)) ^ ((b_r16 >> cutlass.Int32(1)) & cutlass.Int32(3))
     v_base0 = (b_r16 << cutlass.Int32(6)) + (v_c16 << cutlass.Int32(4))
     q_ldm_row = (warp << cutlass.Int32(4)) + (lane & cutlass.Int32(15))
-    q_ldm_base0 = cutlass.Uint32(_swizzle_off(q_ldm_row, lane & cutlass.Int32(16), 256))
-
-    ks_tile32_stride = cutlass.Uint64(cutlass.Int64(num_kv_heads) << cutlass.Int64(3))
-    ks_wg_step = ks_tile32_stride << cutlass.Uint64(2)
-    vs_tile32_stride = cutlass.Uint64(num_kv_heads)
-    vs_wg_step = vs_tile32_stride << cutlass.Uint64(2)
+    q_ldm_addr = s_Q_base + cutlass.Uint32(_swizzle_off(q_ldm_row, lane & cutlass.Int32(16), 256))
+    k_ldm_addr = wg_k_base + cutlass.Uint32(k_base0)
+    v_ldm_addr = wg_v_base + cutlass.Uint32(v_base0)
 
     neg_inf = u32_as_float(cutlass.Uint32(0xFF800000))
     eff_scale_log2 = softmax_scale_log2
@@ -1869,26 +1973,26 @@ def _mxfp8_attn_fwd_d256_kernel(
             if n_eff32 < n_kv32:
                 n_kv32 = n_eff32
         n_kv64 = (n_kv32 + cutlass.Int32(1)) >> cutlass.Int32(1)
-        wg_tiles = cutlass.Int32(0)
-        if n_kv64 > wg:
-            wg_tiles = (n_kv64 + cutlass.Int32(1) - wg) >> cutlass.Int32(1)
 
         wg_t32_start = cutlass.Uint64(wg << cutlass.Int32(1))
+        hkv_s0 = _live_i32(num_kv_heads)
+        ks_s0 = cutlass.Uint64(hkv_s0 << cutlass.Int32(3))
+        vs_s0 = cutlass.Uint64(hkv_s0)
         ks_ptr = cutlass.Uint64(Ks_u8.iterator.toint()) + cutlass.Uint64(
-            cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(num_kv_heads << cutlass.Int32(3))
+            cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(hkv_s0 << cutlass.Int32(3))
             + cutlass.Int64(h_kv << cutlass.Int32(3))
-        ) + wg_t32_start * ks_tile32_stride
+        ) + wg_t32_start * ks_s0
         vs_ptr = cutlass.Uint64(Vs_u8.iterator.toint()) + cutlass.Uint64(
-            cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(num_kv_heads)
+            cutlass.Int64(b) * cutlass.Int64(n_kv32_full) * cutlass.Int64(hkv_s0)
             + cutlass.Int64(h_kv)
-        ) + wg_t32_start * vs_tile32_stride
+        ) + wg_t32_start * vs_s0
 
         # Prologue 4D TMA for K[wg] + Ks[wg] scale preload (overlapped with s_Q load & pv_acc zeroing!)
         ks0_0 = cutlass.Uint32(0x7F7F7F7F)
         ks0_1 = cutlass.Uint32(0x7F7F7F7F)
         ks1_0 = cutlass.Uint32(0x7F7F7F7F)
         ks1_1 = cutlass.Uint32(0x7F7F7F7F)
-        if wg_tiles > cutlass.Int32(0):
+        if wg < n_kv64:
             if warp == cutlass.Int32(0):
                 if wg == cutlass.Int32(0):
                     _tma_load_k_d256(tma_k, mK_tma, s_K0_lo_g, s_K0_hi_g, s_mbar.iterator, mbar_k0_u32, wg, h_kv, b, lane)
@@ -1898,9 +2002,9 @@ def _mxfp8_attn_fwd_d256_kernel(
             ks0_0 = ldg32_nc(ks_ptr)
             ks0_1 = ldg32_nc(ks_ptr + cutlass.Uint64(4))
             if t32_0 + cutlass.Int32(1) < n_kv32:
-                ks1_0 = ldg32_nc(ks_ptr + ks_tile32_stride)
-                ks1_1 = ldg32_nc(ks_ptr + ks_tile32_stride + cutlass.Uint64(4))
-            ks_ptr = ks_ptr + ks_wg_step
+                ks1_0 = ldg32_nc(ks_ptr + ks_s0)
+                ks1_1 = ldg32_nc(ks_ptr + ks_s0 + cutlass.Uint64(4))
+            ks_ptr = ks_ptr + (ks_s0 << cutlass.Uint64(2))
 
         m_lo = neg_inf
         m_hi = neg_inf
@@ -1914,7 +2018,7 @@ def _mxfp8_attn_fwd_d256_kernel(
 
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier()
-        if wg_tiles > cutlass.Int32(0):
+        if wg < n_kv64:
             mbarrier_wait_u32(my_mbar_k, cutlass.Int32(0))
 
         # One-shot half-tile ping-pong stagger: WG1 starts QK right as WG0 enters Softmax!
@@ -1924,9 +2028,8 @@ def _mxfp8_attn_fwd_d256_kernel(
 
         k_phase = cutlass.Int32(1)
         v_phase = cutlass.Int32(0)
-        my_it = cutlass.Int32(0)
         t64 = wg
-        while my_it < wg_tiles:
+        while t64 < n_kv64:
             t32 = t64 << cutlass.Int32(1)
             has_sub1 = cutlass.Int32(0)
             if t32 + cutlass.Int32(1) < n_kv32:
@@ -1940,8 +2043,8 @@ def _mxfp8_attn_fwd_d256_kernel(
                     _tma_load_v_d256(tma_v, mV_tma, s_V1_lo_g, s_V1_hi_g, s_mbar.iterator + 3, mbar_v1_u32, t64, h_kv, b, lane)
 
             # 2. QK (OUTER-kb, INNER-np=0..3: K in two 8 KiB Swizzle<3,4,3> slabs!)
-            q_cur = _live_u32(s_Q_base + q_ldm_base0)
-            k_cur = _live_u32(wg_k_base + cutlass.Uint32(k_base0))
+            q_cur = _live_u32(q_ldm_addr)
+            k_cur = _live_u32(k_ldm_addr)
             for kb in cutlass.range_constexpr(8):
                 q_off_kb = (q_cur ^ cutlass.Uint32((kb & 3) << 5)) + cutlass.Uint32((kb >> 2) * 128)
                 qa0, qa1, qa2, qa3 = ldmatrix_x4(q_off_kb)
@@ -1987,34 +2090,34 @@ def _mxfp8_attn_fwd_d256_kernel(
                         )
 
             # Release WG1 right as WG0 finishes iter-0 QK!
-            if my_it == cutlass.Int32(0):
-                if wg == cutlass.Int32(0):
-                    if n_kv64 >= cutlass.Int32(2):
-                        _bar_arrive_3_256()
+            if t64 == cutlass.Int32(0):
+                if n_kv64 >= cutlass.Int32(2):
+                    _bar_arrive_3_256()
 
             # 3. IMMEDIATELY release s_K (Issue #11 fence + WG barrier) and launch K[t64+2] TMA BEFORE Softmax!
             has_next = cutlass.Int32(0)
             next_has_sub1 = cutlass.Int32(0)
-            if my_it + cutlass.Int32(1) < wg_tiles:
+            t64_nxt = t64 + cutlass.Int32(2)
+            if t64_nxt < n_kv64:
                 has_next = cutlass.Int32(1)
                 if t32 + cutlass.Int32(5) < n_kv32:
                     next_has_sub1 = cutlass.Int32(1)
                 fence_proxy_async_cta()
                 _wg_barrier_128(wg_bar)
                 if warp == cutlass.Int32(0):
-                    t64_nxt = t64 + cutlass.Int32(2)
                     if wg == cutlass.Int32(0):
                         _tma_load_k_d256(tma_k, mK_tma, s_K0_lo_g, s_K0_hi_g, s_mbar.iterator, mbar_k0_u32, t64_nxt, h_kv, b, lane)
                     else:
                         _tma_load_k_d256(tma_k, mK_tma, s_K1_lo_g, s_K1_hi_g, s_mbar.iterator + 2, mbar_k1_u32, t64_nxt, h_kv, b, lane)
 
             # 4. Vectorized L1/L2-cached V scales
+            hkv_vs = cutlass.Uint64(_live_i32(num_kv_heads))
             vs0 = _ldg_nc_u8(vs_ptr)
             vs1 = cutlass.Uint32(127)
             if has_sub1 != cutlass.Int32(0):
-                vs1 = _ldg_nc_u8(vs_ptr + vs_tile32_stride)
+                vs1 = _ldg_nc_u8(vs_ptr + hkv_vs)
             vs_word = vs0 | (vs1 << cutlass.Uint32(8))
-            vs_ptr = vs_ptr + vs_wg_step
+            vs_ptr = vs_ptr + (hkv_vs << cutlass.Uint64(2))
 
             # 5. Masking: odd-Sk sub1 tail + WG-uniform causal diagonal branch skip
             if has_sub1 == cutlass.Int32(0):
@@ -2152,7 +2255,7 @@ def _mxfp8_attn_fwd_d256_kernel(
             u01_hi1 = cutlass.Uint32(0)
             u23_lo1 = cutlass.Uint32(0)
             u23_hi1 = cutlass.Uint32(0)
-            v_kb0 = wg_v_base + cutlass.Uint32(v_base0)
+            v_kb0 = _live_u32(v_ldm_addr)
             for np in cutlass.range_constexpr(16):
                 b00, b01, b10, b11 = ldmatrix_x4(v_kb0 + cutlass.Uint32(np * 1024))
                 p_nt0 = np * 2
@@ -2222,7 +2325,7 @@ def _mxfp8_attn_fwd_d256_kernel(
             a0, a1, a2, a3 = _pack_p_reg_to_a(u01_lo1, u01_hi1, u23_lo1, u23_hi1, lane)
             lsum_lo = lsum_lo0 + lsum_lo1
             lsum_hi = lsum_hi0 + lsum_hi1
-            v_kb1 = wg_v_base + cutlass.Uint32(v_base0 ^ cutlass.Int32(32))
+            v_kb1 = _live_u32(v_ldm_addr ^ cutlass.Uint32(32))
             for np in cutlass.range_constexpr(16):
                 b00, b01, b10, b11 = ldmatrix_x4(v_kb1 + cutlass.Uint32(np * 1024))
                 p_nt0 = np * 2
@@ -2251,15 +2354,16 @@ def _mxfp8_attn_fwd_d256_kernel(
                     l_hi = l_hi + lsum_hi
                 if cutlass.const_expr(np == 4):
                     if has_next != cutlass.Int32(0):
+                        ks_s1 = cutlass.Uint64(_live_i32(num_kv_heads) << cutlass.Int32(3))
                         ks0_0 = ldg32_nc(ks_ptr)
                         ks0_1 = ldg32_nc(ks_ptr + cutlass.Uint64(4))
                         if next_has_sub1 != cutlass.Int32(0):
-                            ks1_0 = ldg32_nc(ks_ptr + ks_tile32_stride)
-                            ks1_1 = ldg32_nc(ks_ptr + ks_tile32_stride + cutlass.Uint64(4))
+                            ks1_0 = ldg32_nc(ks_ptr + ks_s1)
+                            ks1_1 = ldg32_nc(ks_ptr + ks_s1 + cutlass.Uint64(4))
                         else:
                             ks1_0 = cutlass.Uint32(0x7F7F7F7F)
                             ks1_1 = cutlass.Uint32(0x7F7F7F7F)
-                        ks_ptr = ks_ptr + ks_wg_step
+                        ks_ptr = ks_ptr + (ks_s1 << cutlass.Uint64(2))
 
             # 11. Release s_V (Issue #11 fence + WG barrier) & wait for K[t64+2] TMA (out-of-line NANOSLEEP!)
             if has_next != cutlass.Int32(0):
@@ -2268,8 +2372,7 @@ def _mxfp8_attn_fwd_d256_kernel(
                 mbarrier_wait_u32(my_mbar_k, k_phase)
                 k_phase = k_phase ^ cutlass.Int32(1)
 
-            my_it = my_it + cutlass.Int32(1)
-            t64 = t64 + cutlass.Int32(2)
+            t64 = t64_nxt
 
         # 12. Parallel 2-WG epilogue merge + coalesced 128-bit streaming O store (aliases s_KV + s_Q, 1 CTA barrier!)
         cute.arch.barrier()
@@ -2315,38 +2418,18 @@ def _mxfp8_attn_fwd_d256_kernel(
         l_p_hi = lds_f32(peer_ml_base + cutlass.Uint32(256 + (row_hi_cta << cutlass.Int32(2))))
 
         m_new_lo = fmax_f32(m_lo, m_p_lo)
-        a_my_lo = cutlass.Float32(0.0)
-        if l_lo > cutlass.Float32(0.0):
-            a_my_lo = cutlass.Float32(1.0)
-            if m_lo < m_new_lo:
-                a_my_lo = ex2_approx_f32((m_lo - m_new_lo) * eff_scale_log2)
-        a_p_lo = cutlass.Float32(0.0)
-        if l_p_lo > cutlass.Float32(0.0):
-            a_p_lo = cutlass.Float32(1.0)
-            if m_p_lo < m_new_lo:
-                a_p_lo = ex2_approx_f32((m_p_lo - m_new_lo) * eff_scale_log2)
+        a_my_lo = _wg_merge_alpha_f32(l_lo, m_lo, m_new_lo, eff_scale_log2)
+        a_p_lo = _wg_merge_alpha_f32(l_p_lo, m_p_lo, m_new_lo, eff_scale_log2)
         l_tot_lo = l_lo * a_my_lo + l_p_lo * a_p_lo
-        inv_l_lo = cutlass.Float32(0.0)
-        if l_tot_lo > cutlass.Float32(0.0):
-            inv_l_lo = div_rn_f32(cutlass.Float32(_P_SCALE_F32), l_tot_lo)
+        inv_l_lo = _inv_l_p256_f32(l_tot_lo)
         w_my_lo = a_my_lo * inv_l_lo
         w_p_lo = a_p_lo * inv_l_lo
 
         m_new_hi = fmax_f32(m_hi, m_p_hi)
-        a_my_hi = cutlass.Float32(0.0)
-        if l_hi > cutlass.Float32(0.0):
-            a_my_hi = cutlass.Float32(1.0)
-            if m_hi < m_new_hi:
-                a_my_hi = ex2_approx_f32((m_hi - m_new_hi) * eff_scale_log2)
-        a_p_hi = cutlass.Float32(0.0)
-        if l_p_hi > cutlass.Float32(0.0):
-            a_p_hi = cutlass.Float32(1.0)
-            if m_p_hi < m_new_hi:
-                a_p_hi = ex2_approx_f32((m_p_hi - m_new_hi) * eff_scale_log2)
+        a_my_hi = _wg_merge_alpha_f32(l_hi, m_hi, m_new_hi, eff_scale_log2)
+        a_p_hi = _wg_merge_alpha_f32(l_p_hi, m_p_hi, m_new_hi, eff_scale_log2)
         l_tot_hi = l_hi * a_my_hi + l_p_hi * a_p_hi
-        inv_l_hi = cutlass.Float32(0.0)
-        if l_tot_hi > cutlass.Float32(0.0):
-            inv_l_hi = div_rn_f32(cutlass.Float32(_P_SCALE_F32), l_tot_hi)
+        inv_l_hi = _inv_l_p256_f32(l_tot_hi)
         w_my_hi = a_my_hi * inv_l_hi
         w_p_hi = a_p_hi * inv_l_hi
 
@@ -2473,17 +2556,33 @@ def mxfp8_attn_fwd_d256_sm120(
     tma_v, mV_tma = cpasync.make_tiled_tma_atom(
         cpasync.CopyBulkTensorTileG2SOp(), V_4d, sV_atom, (128, 64),
     )
-    _mxfp8_attn_fwd_d256_kernel(
-        tma_k, mK_tma, tma_v, mV_tma, sK_atom, sV_atom,
-        Q_u32, Qs_u8, Ks_u8, Vs_u8, O_u32,
-        batch, num_q_heads, num_kv_heads, seq_q, seq_k,
-        softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS_D256, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_fwd_d256_kernel(
+            tma_k, mK_tma, tma_v, mV_tma, sK_atom, sV_atom,
+            Q_u32, Qs_u8, Ks_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_D256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_fwd_d256_kernel(
+            tma_k, mK_tma, tma_v, mV_tma, sK_atom, sV_atom,
+            Q_u32, Qs_u8, Ks_u8, Vs_u8, O_u32,
+            batch, num_q_heads, num_kv_heads, seq_q, seq_k,
+            softmax_scale_log2, causal, total_work, prefill_tile_order, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS_D256, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
