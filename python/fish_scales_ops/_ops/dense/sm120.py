@@ -377,6 +377,28 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
     return 32, 64, 6, 2, 1, swizzle_log2, pdl
 
 
+# S1-D norm-epilogue route (spec ~/fso-work/opt/specs/S1-fused-norm-epilogue.md section 6.1): the projection Y = X W^T
+# followed by [residual += Y ->] RMSNorm -> 1x32 MXFP8 (and optionally BF16) of the normalized row runs as the split-K
+# GEMM plus dense_splitk_reduce_rmsnorm_sm120 (instead of split-K GEMM + reduce + a separate norm) exactly when:
+# - a residual is given and the quantized output is requested (a BF16-only consumer keeps today's path);
+# - N in {2048, 2560} (one CTA of N / 8 threads per row);
+# - the prequant route is not the small-M family and plan_mxfp8_dense picks split-K (the band where today's path is
+#   split-K GEMM + reduce kernel + norm). No new threshold: everything follows the existing plan.
+# keel's C++ port (kernels/fso/v2/fso_v2_sm120.cc) mirrors this function line by line.
+_NORM_ROUTE_N = (2048, 2560)
+
+
+def select_dense_norm_route_sm120(M: int, N: int, K: int, has_residual: bool, want_quant: bool,
+                                  ctx: DeviceContext) -> bool:
+    if not has_residual or not want_quant:
+        return False
+    if N not in _NORM_ROUTE_N or M <= 0 or K <= 0 or K % 128 != 0:
+        return False
+    if select_dense_family(M, N, K, bf16x=False, quantized=False, ctx=ctx) == "sm120.smallm":
+        return False
+    return plan_mxfp8_dense(M, N, K, ctx)[4] > 1
+
+
 def plan_bsfp8_tma_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, int, int, int]:
     """Parameterized SM120 WS-TMA Block-FP8 (1x128 x 128x128) tile & split-K planner reading tuned/sm120a.json.
 
@@ -1047,6 +1069,112 @@ class DenseSM120(DenseBase):
         x_q, sx = quantize_1x32_packed(x, True)
         return self.linear_mxfp8_raw(
             x_q, w_c, sx, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+        )
+
+    def linear_mxfp8_rmsnorm(
+        self,
+        x_fp8: torch.Tensor,
+        w_fp8: torch.Tensor,
+        sx_int32: torch.Tensor,
+        sw_int32: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        is_offset: int,
+        out_bf16: Optional[torch.Tensor],
+        out_xq: torch.Tensor,
+        out_sx: torch.Tensor,
+        M: int,
+        N: int,
+        K: int,
+    ) -> bool:
+        """S1-D: projection + [residual +=] RMSNorm + 1x32 MXFP8 [+ BF16] of the normalized row (internal entry, not
+        a torch op). Returns False without launching anything when select_dense_norm_route_sm120 does not take the
+        call (the caller then runs linear_mxfp8_raw and its own norm); otherwise launches the split-K GEMM and
+        dense_splitk_reduce_rmsnorm_sm120, updates `residual` in place, writes out_xq / out_sx [/ out_bf16] and
+        returns True. Bit-identical to linear_mxfp8_raw followed by keel's rmsnorm_quantize_kernel on the same row."""
+        if not select_dense_norm_route_sm120(M, N, K, residual is not None, out_xq is not None and out_sx is not None,
+                                             self.ctx):
+            return False
+        dev = x_fp8.device
+        sx_v, sw_int32 = _validate_mxfp8_scales(
+            "fish_scales_ops linear_mxfp8_rmsnorm", sx_int32, sw_int32, M, N, K
+        )
+        sx_int32 = sx_v if sx_v is not None else sx_int32
+        x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
+        w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        m_pad = (M + 3) & ~3
+        tm, tn, _, _, split_k, swizzle_log2, pdl = plan_mxfp8_dense(M, N, K, self.ctx)
+        tiles_m = (M + tm - 1) // tm
+        tiles_n = N // tn
+        grid_x = tiles_m * tiles_n
+        sk_kname = _MXFP8_SPLITK_KERNELS[(tm, tn)]
+        partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+        bf16_u16 = out_bf16.view(torch.uint16).view(-1) if out_bf16 is not None else dummy_u16(dev)
+        with device_guard(dev):
+            get_kernel(sk_kname, 12)(
+                x_c.view(torch.uint8).view(M, K),
+                w_c.view(torch.uint8).view(N, K),
+                raw_flat_i32(sx_int32),
+                raw_flat_i32(sw_int32),
+                partials,
+                M,
+                N,
+                K,
+                m_pad,
+                split_k,
+                swizzle_log2,
+                grid_x,
+                pdl,
+            )
+            get_kernel("dense_splitk_reduce_rmsnorm_sm120", 12)(
+                partials,
+                residual.view(torch.uint16).view(-1),
+                norm_weight.view(torch.uint16).view(-1),
+                bf16_u16,
+                out_xq.view(torch.uint8).view(-1),
+                raw_flat_i32(out_sx),
+                M,
+                N,
+                m_pad,
+                split_k,
+                1 if is_offset else 0,
+                1 if out_bf16 is not None else 0,
+                m_pad,
+                float(eps),
+                pdl,
+            )
+        return True
+
+    def linear_mxfp8_bf16x_rmsnorm(
+        self,
+        x: torch.Tensor,
+        w_fp8: torch.Tensor,
+        sw_int32: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        is_offset: int,
+        out_bf16: Optional[torch.Tensor],
+        out_xq: torch.Tensor,
+        out_sx: torch.Tensor,
+    ) -> bool:
+        """BF16-x form of linear_mxfp8_rmsnorm, following linear_mxfp8_bf16x: the small-M bf16x kernel (no split-K)
+        never takes the norm route; otherwise x is quantized (quantize_1x32_packed) and the prequant entry decides."""
+        M, K = int(x.shape[0]), int(x.shape[1])
+        N = int(w_fp8.shape[0])
+        if M == 0 or N == 0 or K == 0:
+            return False
+        x_vec16 = (x.data_ptr() % 16 == 0)
+        if x_vec16 and select_dense_family(M, N, K, bf16x=True, quantized=False, ctx=self.ctx) == "sm120.smallm":
+            return False
+        if not select_dense_norm_route_sm120(M, N, K, residual is not None, out_xq is not None and out_sx is not None,
+                                             self.ctx):
+            return False
+        x_q, sx = quantize_1x32_packed(x, True)
+        w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        return self.linear_mxfp8_rmsnorm(
+            x_q, w_c, sx, sw_int32, residual, norm_weight, eps, is_offset, out_bf16, out_xq, out_sx, M, N, K
         )
 
     def linear_mxfp8_quantized_raw(

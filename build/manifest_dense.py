@@ -166,6 +166,24 @@ def _dense_splitk_reduce_quant_bf16p_args(cute, cutlass):
     )
 
 
+def _dense_splitk_reduce_rmsnorm_args(cute, cutlass):
+    # S1-D: partials f32, residual u16 (in place), norm_w u16, bf16 out u16 (or a dummy), xq u8, sx i32;
+    # M, N, m_pad, split_k, is_offset, write_bf16, grid_x; eps (float); pdl.
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Float32, 16),
+        _fake_1d(cute, cutlass.Uint16, 16),
+        _fake_1d(cute, cutlass.Uint16, 16),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint8, 8),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32,
+        cutlass.Float32(0.0),
+        i32,
+        _env_stream(cute),
+    )
+
+
 def _dense_smallm_bf16x_m8_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
@@ -687,6 +705,17 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=96,
         make_fake_args=_dense_splitk_reduce_quant_args,
+    ),
+    # S1-D: split-K reduce + residual add + RMSNorm [+ BF16] + 1x32 MXFP8 quant, one CTA per row (keel norm epilogue).
+    KernelSpec(
+        name="dense_splitk_reduce_rmsnorm_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_splitk_reduce_rmsnorm_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("pdl_enabled",),
+        reg_cap=128,
+        make_fake_args=_dense_splitk_reduce_rmsnorm_args,
     ),
     # Decode-band small-M (M <= 64) SM120 MXFP8 kernels (G2 fused bf16x + G1 pre-quantized)
     KernelSpec(

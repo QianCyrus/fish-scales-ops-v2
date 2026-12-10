@@ -160,6 +160,109 @@ def linear_mxfp8_bf16x(
     return backend.linear_mxfp8_bf16x(x, w_fp8, sw_int32, bias, residual, act)
 
 
+def _check_norm_epilogue_args(op: str, M: int, N: int, dev, residual, norm_weight, out_bf16, out_xq, out_sx) -> None:
+    """Metadata-only checks of the S1-D norm-epilogue tensors (residual updated in place, outputs written)."""
+    def _need(cond: bool, msg: str) -> None:
+        if not cond:
+            raise ValueError(f"{op}: {msg}")
+
+    _need(residual.dtype == torch.bfloat16 and residual.dim() == 2 and tuple(residual.shape) == (M, N)
+          and residual.is_contiguous() and residual.device == dev, f"residual must be a contiguous bf16 [{M}, {N}] tensor on {dev}")
+    _need(norm_weight.dtype == torch.bfloat16 and norm_weight.numel() == N and norm_weight.is_contiguous()
+          and norm_weight.device == dev, f"norm_weight must be a contiguous bf16 [{N}] tensor on {dev}")
+    _need(out_xq.element_size() == 1 and out_xq.numel() >= M * N and out_xq.is_contiguous() and out_xq.device == dev,
+          f"out_xq must be a contiguous 1-byte tensor of >= {M * N} elements on {dev}")
+    m_pad = (M + 3) & ~3
+    _need(out_sx.dtype == torch.int32 and out_sx.numel() >= (N // 128) * m_pad and out_sx.is_contiguous()
+          and out_sx.device == dev, f"out_sx must be a contiguous int32 tensor of >= {(N // 128) * m_pad} words on {dev}")
+    if out_bf16 is not None:
+        _need(out_bf16.dtype == torch.bfloat16 and tuple(out_bf16.shape) == (M, N) and out_bf16.is_contiguous()
+              and out_bf16.device == dev, f"out_bf16 must be a contiguous bf16 [{M}, {N}] tensor on {dev}")
+    for name, t in (("residual", residual), ("norm_weight", norm_weight), ("out_xq", out_xq), ("out_sx", out_sx),
+                    ("out_bf16", out_bf16)):
+        if t is not None and t.numel() > 0:
+            _need(t.data_ptr() % 16 == 0, f"{name} must be 16-byte aligned")
+
+
+def linear_mxfp8_rmsnorm_raw(
+    x_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sx_int32: torch.Tensor,
+    sw_int32: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    is_offset: int,
+    out_bf16: Optional[torch.Tensor],
+    out_xq: torch.Tensor,
+    out_sx: torch.Tensor,
+) -> bool:
+    """S1-D internal entry (not a torch op, not public API; spec ~/fso-work/opt/specs/S1-fused-norm-epilogue.md):
+    Y = x_fp8 W^T with keel's norm epilogue fused. Returns False and launches nothing when the norm route does not
+    take the call (every architecture but sm_120 today; see select_dense_norm_route_sm120); then the caller runs
+    linear_mxfp8_raw and its own RMSNorm. When it returns True, `residual` holds RN_bf16(RN_bf16(Y) + residual),
+    out_xq / out_sx the 1x32 MXFP8 of the normalized row (and out_bf16 the normalized bf16 row when given)."""
+    op = "fish_scales_ops linear_mxfp8_rmsnorm_raw"
+    if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
+        raise RuntimeError(f"{op}: x_fp8 / w_fp8 must be float8_e4m3fn")
+    if sx_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
+        raise RuntimeError(f"{op}: sx / sw must be int32 (packed UE8M0)")
+    if x_fp8.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError(f"{op}: x_fp8 / w_fp8 must be 2D")
+    M, K = int(x_fp8.shape[0]), int(x_fp8.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K or K % 128 != 0 or N % 128 != 0:
+        raise RuntimeError(f"{op}: invalid shapes x [{M}, {K}], w [{N}, {int(w_fp8.shape[1])}]")
+    backend = DenseBase.for_device(x_fp8.device, op)
+    if backend.sm_major != 12 or M == 0:
+        return False
+    dev = x_fp8.device
+    require_tma_aligned(x_fp8, op, "x_fp8")
+    require_tma_aligned(sx_int32, op, "sx_int32")
+    require_tma_aligned(w_fp8, op, "w_fp8")
+    require_tma_aligned(sw_int32, op, "sw_int32")
+    _check_mxfp8_scale_bounds(op, backend.sm_major, M, N, K, sx_int32, sw_int32)
+    _check_norm_epilogue_args(op, M, N, dev, residual, norm_weight, out_bf16, out_xq, out_sx)
+    return backend.linear_mxfp8_rmsnorm(
+        x_fp8, w_fp8, sx_int32, sw_int32, residual, norm_weight, eps, is_offset, out_bf16, out_xq, out_sx, M, N, K
+    )
+
+
+def linear_mxfp8_bf16x_rmsnorm(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sw_int32: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    is_offset: int,
+    out_bf16: Optional[torch.Tensor],
+    out_xq: torch.Tensor,
+    out_sx: torch.Tensor,
+) -> bool:
+    """BF16-x form of linear_mxfp8_rmsnorm_raw (internal; follows linear_mxfp8_bf16x)."""
+    op = "fish_scales_ops linear_mxfp8_bf16x_rmsnorm"
+    if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous():
+        raise RuntimeError(f"{op}: x must be a contiguous 2D bf16 tensor")
+    if w_fp8.dtype != torch.float8_e4m3fn or sw_int32.dtype != torch.int32 or w_fp8.dim() != 2:
+        raise RuntimeError(f"{op}: w_fp8 must be 2D float8_e4m3fn and sw int32")
+    M, K = int(x.shape[0]), int(x.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K or K % 128 != 0 or N % 128 != 0:
+        raise RuntimeError(f"{op}: invalid shapes x [{M}, {K}], w [{N}, {int(w_fp8.shape[1])}]")
+    backend = DenseBase.for_device(x.device, op)
+    if backend.sm_major != 12 or M == 0:
+        return False
+    require_bf16_vector_aligned(x, M, K, 8, op, "x")
+    require_tma_aligned(w_fp8, op, "w_fp8")
+    require_tma_aligned(sw_int32, op, "sw_int32")
+    _check_mxfp8_scale_bounds(op, backend.sm_major, M, N, K, None, sw_int32)
+    _check_norm_epilogue_args(op, M, N, x.device, residual, norm_weight, out_bf16, out_xq, out_sx)
+    return backend.linear_mxfp8_bf16x_rmsnorm(
+        x, w_fp8, sw_int32, residual, norm_weight, eps, is_offset, out_bf16, out_xq, out_sx
+    )
+
+
 def linear_mxfp8_quantized_raw(
     x_fp8: torch.Tensor,
     w_fp8: torch.Tensor,

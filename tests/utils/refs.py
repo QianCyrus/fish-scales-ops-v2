@@ -376,3 +376,53 @@ __all__ = [
     "ref_all_reduce",
     "ref_reduce_scatter",
 ]
+
+
+def ref_rmsnorm_keel_tree(
+    y_bf16: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    is_offset: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp32 emulation of keel's rmsnorm_quantize_kernel (keel kernels/fso/fso_api.cu:718-814, M < 512 variant),
+    the norm keel's V2 backend runs after a projection today and the reference of the S1-D fused epilogue.
+
+    Returns (s, out): s = RN_bf16(RN_f32(y + r)) (the updated residual) and out = RN_bf16(RN(RN(s * inv) * g)), with
+    inv = rsqrt(div_rn(tot, N) + eps), g = RN(1 + w) when is_offset else w. tot follows the kernel's tree exactly:
+    thread t (N / 8 threads) sums its 8 columns as (((0 + t0) + t1) + t2) + t3 with t_p = RN(s_2p^2 + s_2p+1^2) (both
+    squares are exact in fp32 for bf16 s), then an xor butterfly 16, 8, 4, 2, 1 inside each warp, then the same
+    butterfly over the N / 256 warp sums (other lanes +0.0). Every step is one IEEE fp32 operation (torch elementwise
+    ops, no reductions), so the result is bit-exact except for rsqrt, which uses torch.rsqrt on the tensor's device
+    (the kernel uses rsqrt.approx.f32; the tests check that both agree)."""
+    M, N = int(y_bf16.shape[0]), int(y_bf16.shape[1])
+    if N % 256 != 0:
+        raise ValueError("N must be a multiple of 256")
+    s = (y_bf16.float() + residual.float()).to(torch.bfloat16)
+    x = s.float()
+    sq = x * x
+    t = sq[:, 0::2] + sq[:, 1::2]  # [M, N/2] = RN(s_2p^2 + s_2p+1^2)
+    t = t.reshape(M, N // 8, 4)
+    part = ((t[..., 0] + 0.0) + t[..., 1]) + t[..., 2]
+    part = part + t[..., 3]  # [M, N/8] per-thread partials, thread order = column order
+
+    def butterfly(v: torch.Tensor) -> torch.Tensor:  # v [M, W, 32] -> every lane holds the warp total
+        lanes = torch.arange(32, device=v.device)
+        for off in (16, 8, 4, 2, 1):
+            v = v + v[..., lanes ^ off]
+        return v
+
+    nthreads = N // 8
+    warp_tot = butterfly(part.reshape(M, nthreads // 32, 32))[..., 0]  # [M, nwarps]
+    lanes32 = torch.zeros((M, 1, 32), dtype=torch.float32, device=x.device)
+    lanes32[:, 0, : nthreads // 32] = warp_tot
+    tot = butterfly(lanes32)[:, 0, 0]  # [M]
+    # div.rn.f32(tot, N): torch divides by a Python scalar as a multiply by its reciprocal, so divide in float64 and
+    # round once (exact for N = 2048; for N = 2560 = 5 * 2^9 the float64 quotient is never within 2^-53 of a float32
+    # rounding boundary, so the double rounding equals div.rn.f32).
+    q = (tot.double() / float(N)).float()
+    inv = torch.rsqrt(q + eps)
+    w = norm_weight.float().reshape(1, N)
+    g = (1.0 + w) if is_offset else w
+    out = ((x * inv.reshape(M, 1)) * g).to(torch.bfloat16)
+    return s, out
