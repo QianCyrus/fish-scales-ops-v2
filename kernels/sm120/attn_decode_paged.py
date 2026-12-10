@@ -50,6 +50,7 @@ from kernels.common.quant_math import (
     div_rn_f32,
     fma_rn_f32x2,
     fmax_f32,
+    mul_rn_f32,
     mul_rn_f32x2,
     shfl_bfly_f32,
     u32_as_float,
@@ -93,7 +94,7 @@ def _ldg_nc_u8(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint3
         "  ld.global.nc.u8 t, [$1];\n"
         "  cvt.u32.u16 $0, t;\n"
         "}",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -113,7 +114,7 @@ def _ldg_nc_u16(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint
         "  ld.global.nc.u16 t, [$1];\n"
         "  cvt.u32.u16 $0, t;\n"
         "}",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -129,7 +130,7 @@ def _ldg_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Floa
         T.f32(),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.f32 $0, [$1];",
-        "=f,l",
+        "=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -145,7 +146,7 @@ def _ldg64_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,l",
+        "=f,=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -164,7 +165,7 @@ def _ldg128_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>"),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
+        "=f,=f,=f,=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -186,7 +187,7 @@ def _ldg_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Float32
         T.f32(),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.f32 $0, [$1];",
-        "=f,l",
+        "=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -203,7 +204,7 @@ def _ldg_noalloc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass
         T.f32(),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.L1::no_allocate.f32 $0, [$1];",
-        "=f,l",
+        "=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -220,7 +221,7 @@ def _ldg64_noalloc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.L1::no_allocate.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,l",
+        "=f,=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -240,7 +241,7 @@ def _ldg128_noalloc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>"),
         [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
         "ld.global.L1::no_allocate.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
+        "=f,=f,=f,=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -326,7 +327,7 @@ def _lds64_f32(smem_addr: cutlass.Uint32, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
         [cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,r",
+        "=f,=f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -504,6 +505,72 @@ def _shfl_idx_f32_sync(val: cutlass.Float32, src_lane: cutlass.Int32, *, loc=Non
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=f,f,r",
         has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _inv_l_gtu_f32(num: cutlass.Float32, l_val: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
+    """Branchless num / l_val when l_val > 0.0f or isnan(l_val), else 0.0f."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Float32(num).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(l_val).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  .reg .f32 q;\n"
+        "  setp.gtu.f32 p, $2, 0f00000000;\n"
+        "  div.rn.f32 q, $1, $2;\n"
+        "  selp.f32 $0, q, 0f00000000, p;\n"
+        "}",
+        "=f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _merge_alpha_gtu_f32(
+    l_val: cutlass.Float32,
+    m_old: cutlass.Float32,
+    m_new: cutlass.Float32,
+    scale: cutlass.Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Float32:
+    """Branchless rescale factor preserving NaN and zeroing l_val <= 0 rows."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Float32(l_val).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(m_old).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(m_new).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(scale).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .pred pl, pm;\n"
+        "  .reg .f32 d, e;\n"
+        "  setp.gtu.f32 pl, $1, 0f00000000;\n"
+        "  setp.lt.f32 pm, $2, $3;\n"
+        "  sub.rn.f32 d, $2, $3;\n"
+        "  mul.rn.f32 d, d, $4;\n"
+        "  ex2.approx.ftz.f32 e, d;\n"
+        "  selp.f32 e, e, 0f3f800000, pm;\n"
+        "  selp.f32 $0, e, 0f00000000, pl;\n"
+        "}",
+        "=f,f,f,f,f",
+        has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -824,7 +891,8 @@ def _mxfp8_decode_paged_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, bidy, _ = cute.arch.block_idx()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
 
     # D=256 uses 2-warp Split-D (each warp owns d_warp=128); D=32/64/128 use 2-warp strided Split-KV.
     split_d = head_dim == 256
@@ -1199,7 +1267,7 @@ def _mxfp8_decode_paged_kernel(
                 for nt in cutlass.range_constexpr(n_qk_tiles):
                     for j in cutlass.range_constexpr(4):
                         if s_frag[nt, j] != neg_inf:
-                            s_frag[nt, j] = s_frag[nt, j] * cutlass.Float32(0.0)
+                            s_frag[nt, j] = mul_rn_f32(s_frag[nt, j], cutlass.Float32(0.0))
 
             # Online softmax (warp-scoped) + true branch rescale skip
             lmax_lo = neg_inf
@@ -1332,30 +1400,14 @@ def _mxfp8_decode_paged_kernel(
                 l1_hi = lds_f32(s_K_base + cutlass.Uint32(64 + ((row + cutlass.Int32(8)) << cutlass.Int32(2))))
 
                 m_new_lo = fmax_f32(m_lo, m1_lo)
-                a0_lo = cutlass.Float32(0.0)
-                if l_lo > cutlass.Float32(0.0):
-                    a0_lo = cutlass.Float32(1.0)
-                    if m_lo < m_new_lo:
-                        a0_lo = ex2_approx_f32((m_lo - m_new_lo) * eff_scale_log2)
-                a1_lo = cutlass.Float32(0.0)
-                if l1_lo > cutlass.Float32(0.0):
-                    a1_lo = cutlass.Float32(1.0)
-                    if m1_lo < m_new_lo:
-                        a1_lo = ex2_approx_f32((m1_lo - m_new_lo) * eff_scale_log2)
+                a0_lo = _merge_alpha_gtu_f32(l_lo, m_lo, m_new_lo, eff_scale_log2)
+                a1_lo = _merge_alpha_gtu_f32(l1_lo, m1_lo, m_new_lo, eff_scale_log2)
                 m_lo = m_new_lo
                 l_lo = l_lo * a0_lo + l1_lo * a1_lo
 
                 m_new_hi = fmax_f32(m_hi, m1_hi)
-                a0_hi = cutlass.Float32(0.0)
-                if l_hi > cutlass.Float32(0.0):
-                    a0_hi = cutlass.Float32(1.0)
-                    if m_hi < m_new_hi:
-                        a0_hi = ex2_approx_f32((m_hi - m_new_hi) * eff_scale_log2)
-                a1_hi = cutlass.Float32(0.0)
-                if l1_hi > cutlass.Float32(0.0):
-                    a1_hi = cutlass.Float32(1.0)
-                    if m1_hi < m_new_hi:
-                        a1_hi = ex2_approx_f32((m1_hi - m_new_hi) * eff_scale_log2)
+                a0_hi = _merge_alpha_gtu_f32(l_hi, m_hi, m_new_hi, eff_scale_log2)
+                a1_hi = _merge_alpha_gtu_f32(l1_hi, m1_hi, m_new_hi, eff_scale_log2)
                 m_hi = m_new_hi
                 l_hi = l_hi * a0_hi + l1_hi * a1_hi
 
@@ -1385,12 +1437,8 @@ def _mxfp8_decode_paged_kernel(
                 if warp != cutlass.Int32(0):
                     do_write = cutlass.Int32(0)
             if do_write != cutlass.Int32(0):
-                inv_l_lo = cutlass.Float32(0.0)
-                if l_lo > cutlass.Float32(0.0):
-                    inv_l_lo = div_rn_f32(cutlass.Float32(1.0), l_lo)
-                inv_l_hi = cutlass.Float32(0.0)
-                if l_hi > cutlass.Float32(0.0):
-                    inv_l_hi = div_rn_f32(cutlass.Float32(1.0), l_hi)
+                inv_l_lo = _inv_l_gtu_f32(cutlass.Float32(1.0), l_lo)
+                inv_l_hi = _inv_l_gtu_f32(cutlass.Float32(1.0), l_hi)
 
                 o_lo_base = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_lo)) * cutlass.Int64(head_dim)
                 o_hi_base = (cutlass.Int64(b) * cutlass.Int64(num_q_heads) + cutlass.Int64(h_q_hi)) * cutlass.Int64(head_dim)
@@ -1526,6 +1574,7 @@ def _mxfp8_decode_paged_kernel(
                                 mk = _ldg_f32(m_row_addr + cutlass.Uint64(cutlass.Int64(sk) << cutlass.Int64(2)))
                                 m_lane = fmax_f32(m_lane, mk)
                             sk_base = sk_base + cutlass.Int32(32)
+                        sync_warp()
                         m_final = fmax_f32(m_lane, shfl_bfly_f32(m_lane, cutlass.Int32(16)))
                         m_final = fmax_f32(m_final, shfl_bfly_f32(m_final, cutlass.Int32(8)))
                         m_final = fmax_f32(m_final, shfl_bfly_f32(m_final, cutlass.Int32(4)))
@@ -1559,6 +1608,9 @@ def _mxfp8_decode_paged_kernel(
                                     alpha_lane = ex2_approx_f32((mk - m_final) * eff_scale_red)
                                     contrib_lane = alpha_lane * lk
                                     active_bit = cutlass.Int32(1)
+                                elif lk != lk:
+                                    contrib_lane = lk
+                            sync_warp()
                             lc = contrib_lane + shfl_bfly_f32(contrib_lane, cutlass.Int32(16))
                             lc = lc + shfl_bfly_f32(lc, cutlass.Int32(8))
                             lc = lc + shfl_bfly_f32(lc, cutlass.Int32(4))
@@ -1713,9 +1765,7 @@ def _mxfp8_decode_paged_kernel(
 
                             sk_base = sk_base + cutlass.Int32(32)
 
-                        inv_l = cutlass.Float32(0.0)
-                        if l_final > cutlass.Float32(0.0):
-                            inv_l = div_rn_f32(cutlass.Float32(_INV_P_SCALE_F32), l_final)
+                        inv_l = _inv_l_gtu_f32(cutlass.Float32(_INV_P_SCALE_F32), l_final)
 
                         o_out_addr = ou_gmem_base + cutlass.Uint64((bhq_idx * cutlass.Int64(head_dim)) << cutlass.Int64(1))
                         if cutlass.const_expr(head_dim == 256):
@@ -1765,21 +1815,35 @@ def _mxfp8_decode_paged_kernel(
             pdl_launch_dependents_fence()
 
 
+_MAX_1D_ELEMS = 1 << 40
+
+
+@dsl_user_op
+def _gmem_1d(ptr_i64: cutlass.Int64, dtype, align_bytes: int, *, loc=None, ip=None) -> cute.Tensor:
+    t = cute.make_tensor(
+        cute.make_ptr(dtype, ptr_i64, cute.AddressSpace.gmem, assumed_align=align_bytes, loc=loc, ip=ip),
+        cute.make_layout((_MAX_1D_ELEMS,), loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    return type(t)(t, dtype=dtype, loc=loc, ip=ip)
+
+
 @cute.jit
 def mxfp8_decode_paged_d32_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    block_table: cute.Tensor,
-    seq_lens: cute.Tensor,
-    O_u16: cute.Tensor,
-    M_partial: cute.Tensor,
-    L_partial: cute.Tensor,
-    O_partial: cute.Tensor,
-    sync_counter: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    bt_ptr: cutlass.Int64,
+    sl_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    mp_ptr: cutlass.Int64,
+    lp_ptr: cutlass.Int64,
+    op_ptr: cutlass.Int64,
+    sc_ptr: cutlass.Int64,
     batch: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1793,38 +1857,77 @@ def mxfp8_decode_paged_d32_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_decode_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        block_table, seq_lens, O_u16, M_partial, L_partial, O_partial, sync_counter,
-        batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
-        has_sync, page_size, softmax_scale_log2, pdl,
-        32, 2, 3,
-    ).launch(
-        grid=[grid_x, num_splits, 1],
-        block=[64, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=8,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            32, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            32, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
 def mxfp8_decode_paged_d64_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    block_table: cute.Tensor,
-    seq_lens: cute.Tensor,
-    O_u16: cute.Tensor,
-    M_partial: cute.Tensor,
-    L_partial: cute.Tensor,
-    O_partial: cute.Tensor,
-    sync_counter: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    bt_ptr: cutlass.Int64,
+    sl_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    mp_ptr: cutlass.Int64,
+    lp_ptr: cutlass.Int64,
+    op_ptr: cutlass.Int64,
+    sc_ptr: cutlass.Int64,
     batch: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1838,38 +1941,77 @@ def mxfp8_decode_paged_d64_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_decode_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        block_table, seq_lens, O_u16, M_partial, L_partial, O_partial, sync_counter,
-        batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
-        has_sync, page_size, softmax_scale_log2, pdl,
-        64, 2, 3,
-    ).launch(
-        grid=[grid_x, num_splits, 1],
-        block=[64, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=8,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            64, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            64, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=8,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
 def mxfp8_decode_paged_d128_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    block_table: cute.Tensor,
-    seq_lens: cute.Tensor,
-    O_u16: cute.Tensor,
-    M_partial: cute.Tensor,
-    L_partial: cute.Tensor,
-    O_partial: cute.Tensor,
-    sync_counter: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    bt_ptr: cutlass.Int64,
+    sl_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    mp_ptr: cutlass.Int64,
+    lp_ptr: cutlass.Int64,
+    op_ptr: cutlass.Int64,
+    sc_ptr: cutlass.Int64,
     batch: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1883,38 +2025,77 @@ def mxfp8_decode_paged_d128_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_decode_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        block_table, seq_lens, O_u16, M_partial, L_partial, O_partial, sync_counter,
-        batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
-        has_sync, page_size, softmax_scale_log2, pdl,
-        128, 2, 3,
-    ).launch(
-        grid=[grid_x, num_splits, 1],
-        block=[64, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=6,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            128, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=6,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            128, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=6,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
 def mxfp8_decode_paged_d256_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    block_table: cute.Tensor,
-    seq_lens: cute.Tensor,
-    O_u16: cute.Tensor,
-    M_partial: cute.Tensor,
-    L_partial: cute.Tensor,
-    O_partial: cute.Tensor,
-    sync_counter: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    bt_ptr: cutlass.Int64,
+    sl_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    mp_ptr: cutlass.Int64,
+    lp_ptr: cutlass.Int64,
+    op_ptr: cutlass.Int64,
+    sc_ptr: cutlass.Int64,
     batch: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1928,18 +2109,57 @@ def mxfp8_decode_paged_d256_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_decode_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        block_table, seq_lens, O_u16, M_partial, L_partial, O_partial, sync_counter,
-        batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
-        has_sync, page_size, softmax_scale_log2, pdl,
-        256, 2, 3,
-    ).launch(
-        grid=[grid_x, num_splits, 1],
-        block=[64, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=4,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            256, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=4,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_decode_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4),
+            _gmem_1d(bt_ptr, cutlass.Int32, 4),
+            _gmem_1d(sl_ptr, cutlass.Int32, 4),
+            _gmem_1d(o_ptr, cutlass.Uint16, 16),
+            _gmem_1d(mp_ptr, cutlass.Float32, 4),
+            _gmem_1d(lp_ptr, cutlass.Float32, 4),
+            _gmem_1d(op_ptr, cutlass.Float32, 4),
+            _gmem_1d(sc_ptr, cutlass.Int32, 4),
+            batch, num_q_heads, num_kv_heads, max_blocks, num_splits, target_counter,
+            has_sync, page_size, softmax_scale_log2, pdl,
+            256, 2, 3,
+        ).launch(
+            grid=[grid_x, num_splits, 1],
+            block=[64, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=4,
+            preferred_smem_carveout=100,
+        )

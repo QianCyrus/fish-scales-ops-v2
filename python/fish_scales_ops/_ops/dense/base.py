@@ -1,13 +1,14 @@
 """Shared DenseBase class, validation, split-K math, host queries, and lazy ArchDispatcher."""
 from __future__ import annotations
 
+import functools
 import math
 from typing import NamedTuple, Optional
 
 import torch
 
 from ..._core.config import get_config, log_stderr
-from ..._core.device_ctx import ArchDispatcher, DeviceContext, current_device_ctx
+from ..._core.device_ctx import ArchDispatcher, DeviceContext, current_device_ctx, device_guard
 from ..._core.loader import get_tuning_table, has_aot_library
 from ..._core.routing import resolve_force_and_bi
 from .._align import require_bf16_vector_aligned, require_tma_aligned
@@ -38,14 +39,45 @@ class SmallMLaunchPlan(NamedTuple):
 
 
 def raw_flat_i32(t: torch.Tensor) -> torch.Tensor:
-    """Zero-copy 1-D int32 view in exact underlying memory order starting at t.data_ptr()."""
+    """Zero-copy 1-D int32 view in exact underlying memory order starting at t.data_ptr().
+
+    Accepts either a contiguous tensor or a 2-D M/N-fastest tensor whose transpose is contiguous.
+    Refuses non-contiguous / row-sliced views where ``.contiguous()`` would silently transpose
+    and corrupt the block-scale memory layout.
+    """
     if t.is_contiguous():
         return t.view(-1)
     if t.dim() == 2:
         tt = t.t()
         if tt.is_contiguous():
             return tt.view(-1)
-    return t.contiguous().view(-1)
+    raise ValueError(
+        f"scale tensor with shape {list(t.shape)} and strides {tuple(t.stride())} is not a contiguous "
+        "or N/M-fastest 2-D block-scale buffer; calling .contiguous() on a strided or row-sliced view "
+        "would transpose/corrupt the packed scale layout"
+    )
+
+
+def zero_k_dense_bf16(
+    M: int,
+    N: int,
+    dev: torch.device,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    act_code: int,
+) -> torch.Tensor:
+    """Exact zero-GEMM result for K == 0 with optional bias / erf-GELU / residual."""
+    if bias is None and residual is None:
+        return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+    with device_guard(dev):
+        acc = torch.zeros((M, N), dtype=torch.float32, device=dev)
+        if bias is not None:
+            acc = acc + bias.to(torch.float32)
+        if act_code == 1:
+            acc = torch.nn.functional.gelu(acc, approximate="none")
+        if residual is not None:
+            acc = acc + residual.to(torch.float32)
+        return acc.to(torch.bfloat16)
 
 
 def dense_pdl_flag(fam_cfg: dict) -> int:
@@ -105,7 +137,10 @@ def compute_split_k(
     num_tiles = max(1, tiles_m * tiles_n)
 
     if k_blocks >= min_kb and num_tiles * ratio_den < sm_count * ratio_num:
-        target_s = (sm_count + num_tiles - 1) // num_tiles
+        if num_tiles >= 32:
+            target_s = sm_count // num_tiles
+        else:
+            target_s = (sm_count + num_tiles - 1) // num_tiles
         split_k = min(max_s, target_s, max(1, k_blocks // 2))
         split_k = max(1, split_k)
         if split_k > 1:
@@ -169,6 +204,7 @@ def _smallm_m16_tiled_ok(m: int, n: int, k: int, sms: int) -> bool:
     return 9 <= m <= _K_MAX_M and k <= 2048 and ntg <= sms and (ntg * m * k) <= 8_388_608
 
 
+@functools.lru_cache(maxsize=4096)
 def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLaunchPlan:
     """Single source of truth for SM120 small-M kernel variant, SMEM, and (grid_x, grid_y)."""
     sm = max(1, int(sm_count))
@@ -176,8 +212,9 @@ def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLa
     if M <= 8:
         if (N % 32 == 0) and (K <= 1024):
             ntg = max(1, N // 32)
-            grid_x = min(ntg, sm * 2)
-            return SmallMLaunchPlan("m8_rt2", 1, 2, 8, 0, 44288, grid_x, 1)
+            passes = (ntg + sm - 1) // sm
+            grid_x = (ntg + passes - 1) // passes
+            return SmallMLaunchPlan("m8_rt2", 1, 2, 8, 0, 52224, grid_x, 1)
         ntg = max(1, N // 16)
         passes = (ntg + sm - 1) // sm
         grid_x = (ntg + passes - 1) // passes
@@ -202,6 +239,7 @@ def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLa
     return SmallMLaunchPlan("m64", nc, 1, 8, cj, 89088, grid_x, grid_y)
 
 
+@functools.lru_cache(maxsize=4096)
 def _smallm_config(m: int, n: int, k: int, sms: int = 170) -> tuple[int, int, int, int, int]:
     """Return (nc, rt, wk, cj, smem) synchronized with _plan_smallm_launch."""
     plan = _plan_smallm_launch(m, n, k, sms)
@@ -217,13 +255,11 @@ def _smallm_rule_r1(m: int, n: int, k: int, sms: int) -> bool:
     if cj != 0 or nc > _K_R1_NC_MAX:
         return False
     ntg = n // (16 * rt)
-    # RT=1 runs balanced-wave up to 2.4x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M caps at 1 wave.
+    # RT=1 runs balanced-wave up to 2x sms for M<=8 (K<=4096) and M<=16 (K<=2048); larger M / RT=2 caps at 1 wave.
     if rt == 1 and ((m <= 8 and k <= 4096) or (m <= 16 and k <= 2048)):
-        max_tgs = (sms * 12) // 5
-    elif rt == 1:
-        max_tgs = sms
+        max_tgs = sms * 2
     else:
-        max_tgs = (sms * 6) // 5
+        max_tgs = sms
     if ntg > max_tgs:
         return False
     if ntg < _K_R1_DRAM_TGS:
@@ -259,28 +295,44 @@ def _smallm_shape_served(m: int, n: int, k: int) -> bool:
     return 1 <= m <= _K_MAX_M and k > 0 and k % 128 == 0 and n > 0 and n % 32 == 0
 
 
-def sm120_smallm_rules_impl(M: int, N: int, K: int, sms: int) -> list[int]:
-    if M < 0 or N < 0 or K < 0 or M > (1 << 30) or N > (1 << 30) or K > (1 << 30):
-        raise RuntimeError(f"sm120_smallm_rules: M, N, K must be in [0, 2^30], got {M}, {N}, {K}")
-    if sms < 1 or sms > (1 << 16):
-        raise RuntimeError(f"sm120_smallm_rules: sms must be in [1, 65536], got {sms}")
+@functools.lru_cache(maxsize=4096)
+def _sm120_smallm_rules_cached(
+    M: int,
+    N: int,
+    K: int,
+    sms: int,
+    has_cascade_force: bool,
+    smallm_route: str,
+) -> tuple[int, int, int, int, int, int, int, int, int]:
     if not _smallm_shape_served(M, N, K):
-        return [0] * 9
+        return (0, 0, 0, 0, 0, 0, 0, 0, 0)
     nc, rt, wk, cj, smem = _smallm_config(M, N, K, sms)
-    cfg = get_config()
     r1 = _smallm_rule_r1(M, N, K, sms)
     r2 = _smallm_rule_r2(M, N, K, sms)
     legal = smem <= _K_SMEM_MAX - _K_SMEM_MARGIN and (N % (16 * rt) == 0)
-    if not legal or cfg.has_cascade_force or cfg.smallm_route == "off":
+    if not legal or has_cascade_force or smallm_route == "off":
         takes_2b = False
         takes_bf16x = False
-    elif cfg.smallm_route == "on":
+    elif smallm_route == "on":
         takes_2b = True
         takes_bf16x = True
     else:
         takes_2b = r1
         takes_bf16x = r2
-    return [1 if takes_2b else 0, 1 if takes_bf16x else 0, 1 if r1 else 0, 1 if r2 else 0, nc, rt, wk, cj, smem]
+    return (1 if takes_2b else 0, 1 if takes_bf16x else 0, 1 if r1 else 0, 1 if r2 else 0, nc, rt, wk, cj, smem)
+
+
+def sm120_smallm_rules_impl(M: int, N: int, K: int, sms: int) -> list[int]:
+    if M < 0 or N < 0 or K < 0 or M > (1 << 30) or N > (1 << 30) or K > (1 << 30):
+        raise RuntimeError(f"sm120_smallm_rules: M, N, K must be in [0, 2^30], got {M}, {N}, {K}")
+    if sms < 1 or sms > (1 << 16):
+        raise RuntimeError(f"sm120_smallm_rules: sms must be in [1, 65536], got {sms}")
+    cfg = get_config()
+    return list(
+        _sm120_smallm_rules_cached(
+            int(M), int(N), int(K), int(sms), bool(cfg.has_cascade_force), str(cfg.smallm_route)
+        )
+    )
 
 
 def mxfp8_dense_smallm_route_sm120(M: int, N: int, K: int, bf16x: bool) -> list[int]:
@@ -395,6 +447,17 @@ class DenseBase:
         require_bf16_vector_aligned(x_bf16, M, K, 4, op, "x_bf16")
         if M > 0:
             require_tma_aligned(w_fp8, op, "w_fp8")
+        if M > 0 and N > 0 and K > 0:
+            n_blocks = (N + 127) // 128
+            k_blocks = K // 128
+            if sw.dim() != 2 or int(sw.shape[0]) < n_blocks or int(sw.shape[1]) != k_blocks:
+                raise RuntimeError(
+                    f"{op}: sw must be 2D with shape >= [{n_blocks}, {k_blocks}]; got {list(sw.shape)}"
+                )
+            if not sw.is_contiguous():
+                raise ValueError(
+                    f"{op}: sw with shape {list(sw.shape)} and strides {tuple(sw.stride())} must be contiguous"
+                )
 
         has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_bf16.device)
         return M, N, K, has_bias, has_res, act_code

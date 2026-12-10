@@ -469,7 +469,7 @@ def ldg128_nc_v4_u32(ptr: cute.Pointer, *, loc=None, ip=None):
         ret_ty,
         [addr],
         "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        "=r,=r,=r,=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -507,7 +507,7 @@ def stg128_v4_u32(
             cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
+        "l,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -525,7 +525,7 @@ def ldg64_nc_v2_u32(ptr: cute.Pointer, *, loc=None, ip=None):
         ret_ty,
         [addr],
         "ld.global.nc.v2.u32 {$0, $1}, [$2];",
-        "=r,=r,l",
+        "=r,=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -557,7 +557,7 @@ def stg64_v2_u32(
             cutlass.Uint32(w1).ir_value(loc=loc, ip=ip),
         ],
         "st.global.v2.u32 [$0], {$1, $2};",
-        "l,r,r",
+        "l,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -660,7 +660,7 @@ def shfl_idx_i32(val: cutlass.Int32, src_lane: cutlass.Int32, *, loc=None, ip=No
         ],
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -679,7 +679,7 @@ def shfl_idx_u32(val: cutlass.Uint32, src_lane: cutlass.Int32, *, loc=None, ip=N
         ],
         "shfl.sync.idx.b32 $0, $1, $2, 31, 0xffffffff;",
         "=r,r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -884,12 +884,21 @@ def fast_div_u32(
 
 @cute.jit
 def pdl_prologue(pdl: cutlass.Int32, tidx: cutlass.Int32, release_at_start: cutlass.Int32):
-    """Unconditional griddepcontrol.wait + optional thread-0 launch_dependents."""
-    pdl_wait_fence()
+    """Runtime-gated griddepcontrol.wait + optional thread-0 launch_dependents."""
     if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
         if release_at_start != cutlass.Int32(0):
             if tidx == cutlass.Int32(0):
                 pdl_launch_dependents_fence()
+
+
+@cute.jit
+def pdl_epilogue(pdl: cutlass.Int32, tidx: cutlass.Int32):
+    """CTA-wide barrier + runtime-gated thread-0 launch_dependents strictly after stores."""
+    if pdl != cutlass.Int32(0):
+        cute.arch.barrier()
+        if tidx == cutlass.Int32(0):
+            pdl_launch_dependents_fence()
 
 
 # =============================================================================
@@ -919,7 +928,7 @@ def ld_global_u16_coherent(ptr_u64: cutlass.Int64, *, loc=None, ip=None) -> cutl
         T.i16(),
         [cutlass.Int64(ptr_u64).ir_value(loc=loc, ip=ip)],
         "ld.global.u16 $0, [$1];",
-        "=h,l",
+        "=h,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -936,7 +945,7 @@ def ld_global_u32_coherent(ptr_u64: cutlass.Int64, *, loc=None, ip=None) -> cutl
         T.i32(),
         [cutlass.Int64(ptr_u64).ir_value(loc=loc, ip=ip)],
         "ld.global.u32 $0, [$1];",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -953,7 +962,7 @@ def ld_global_f32_coherent(ptr_u64: cutlass.Int64, *, loc=None, ip=None) -> cutl
         T.f32(),
         [cutlass.Int64(ptr_u64).ir_value(loc=loc, ip=ip)],
         "ld.global.f32 $0, [$1];",
-        "=f,l",
+        "=f,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -970,7 +979,7 @@ def prefetch_l1(ptr_u64: cutlass.Int64, *, loc=None, ip=None) -> None:
         None,
         [cutlass.Int64(ptr_u64).ir_value(loc=loc, ip=ip)],
         "prefetch.L1 [$0];",
-        "l",
+        "l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -986,7 +995,7 @@ def prefetch_l2(ptr_u64: cutlass.Int64, *, loc=None, ip=None) -> None:
         None,
         [cutlass.Int64(ptr_u64).ir_value(loc=loc, ip=ip)],
         "prefetch.L2 [$0];",
-        "l",
+        "l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1277,7 +1286,7 @@ def st_async_dsmem_v4_f32(
             cutlass.Uint32(remote_mbar).ir_value(loc=loc, ip=ip),
         ],
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [$0], {$1, $2, $3, $4}, [$5];",
-        "r,f,f,f,f,r",
+        "r,f,f,f,f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1292,7 +1301,7 @@ def lds_f32(addr: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Float32:
         T.f32(),
         [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.f32 $0, [$1];",
-        "=f,r",
+        "=f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1308,7 +1317,7 @@ def lds_v2_f32(addr: cutlass.Uint32, *, loc=None, ip=None):
         llvm.StructType.get_literal([T.f32(), T.f32()]),
         [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,r",
+        "=f,=f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1327,7 +1336,7 @@ def lds_v4_f32(addr: cutlass.Uint32, *, loc=None, ip=None):
         llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
         [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
+        "=f,=f,=f,=f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1358,7 +1367,7 @@ def sts_f32(
             cutlass.Float32(v0).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.f32 [$0], $1;",
-        "r,f",
+        "r,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1389,7 +1398,7 @@ def sts_v4_f32(
             cutlass.Float32(v3).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
-        "r,f,f,f,f",
+        "r,f,f,f,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1419,7 +1428,7 @@ def stmatrix_x4_trans_b16(
             cutlass.Uint32(r3).ir_value(loc=loc, ip=ip),
         ],
         "stmatrix.sync.aligned.x4.trans.m8n8.shared.b16 [$0], {$1, $2, $3, $4};",
-        "r,r,r,r,r",
+        "r,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1445,7 +1454,7 @@ def stmatrix_x2_trans_b16(
             cutlass.Uint32(r1).ir_value(loc=loc, ip=ip),
         ],
         "stmatrix.sync.aligned.x2.trans.m8n8.shared.b16 [$0], {$1, $2};",
-        "r,r,r",
+        "r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1506,15 +1515,26 @@ def mbar_arrive_expect_tx(mbar_u32: cutlass.Uint32, tx_bytes: cutlass.Int32, *, 
 
 
 @dsl_user_op
-def mbar_wait(mbar_u32: cutlass.Uint32, phase: cutlass.Int32, *, loc=None, ip=None):
+def cp_async_bulk_g2s(
+    smem_u32: cutlass.Uint32,
+    gmem_u64: cutlass.Int64,
+    size_bytes: cutlass.Int32,
+    mbar_u32: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """1D TMA bulk copy global -> shared::cluster completing tx bytes on mbar."""
     llvm.inline_asm(
         None,
         [
+            cutlass.Uint32(smem_u32).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(gmem_u64).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(size_bytes).ir_value(loc=loc, ip=ip),
             cutlass.Uint32(mbar_u32).ir_value(loc=loc, ip=ip),
-            cutlass.Int32(phase).ir_value(loc=loc, ip=ip),
         ],
-        "{ .reg .pred P1; LAB_WAIT: mbarrier.try_wait.parity.shared::cta.b64 P1, [$0], $1; @!P1 bra LAB_WAIT; }",
-        "r,r,~{memory}",
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
+        "r,l,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1571,7 +1591,7 @@ def sts_u16(addr: cutlass.Uint32, val: cutlass.Uint16, *, loc=None, ip=None) -> 
             cutlass.Uint16(val).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.u16 [$0], $1;",
-        "r,h",
+        "r,h,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1590,7 +1610,7 @@ def sts_u32(addr: cutlass.Uint32, val: cutlass.Uint32, *, loc=None, ip=None) -> 
             cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.u32 [$0], $1;",
-        "r,r",
+        "r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1606,7 +1626,7 @@ def lds_u32(addr: cutlass.Uint32, *, loc=None, ip=None) -> cutlass.Uint32:
         T.i32(),
         [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.u32 $0, [$1];",
-        "=r,r",
+        "=r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1634,7 +1654,7 @@ def sts_v2_f32(
             cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.v2.f32 [$0], {$1, $2};",
-        "r,f,f",
+        "r,f,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1665,7 +1685,7 @@ def sts_v4_u32(
             cutlass.Uint32(v3).ir_value(loc=loc, ip=ip),
         ],
         "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
-        "r,r,r,r,r",
+        "r,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1681,7 +1701,7 @@ def lds_v4_u32(addr: cutlass.Uint32, *, loc=None, ip=None):
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r",
+        "=r,=r,=r,=r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1828,7 +1848,7 @@ def stg_v2_f32(ptr: cute.Pointer, v0: cutlass.Float32, v1: cutlass.Float32, *, l
             cutlass.Float32(v1).ir_value(loc=loc, ip=ip),
         ],
         "st.global.v2.f32 [$0], {$1, $2};",
-        "l,f,f",
+        "l,f,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

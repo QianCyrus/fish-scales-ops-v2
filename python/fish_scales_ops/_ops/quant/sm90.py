@@ -1,11 +1,13 @@
 """Hopper sm_90 quantization & grouped FP8 gather backends."""
 from __future__ import annotations
 
+import math
+
 import torch
 
-from ..._core.device_ctx import device_guard
+from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
-from ..._core.loader import get_kernel
+from ..._core.loader import get_kernel, get_tuning_table
 from .._align import require_bf16_vector_aligned
 from .base import QuantBase, ceil_div, fast_grid
 
@@ -16,20 +18,31 @@ class QuantSM90(QuantBase):
     _CTAS_PER_SM: int = 8
     _ARCH_SUFFIX: str = "sm90"
 
+    def __init__(self, ctx: DeviceContext) -> None:
+        super().__init__(ctx)
+        q_cfg = get_tuning_table(9)["families"]["quant"]
+        self.force_route = int(q_cfg.get("force_route", -1))
+        self.scatter_min_waves = max(1, int(q_cfg.get("scatter_min_waves", 1)))
+
     def quantize_1x128(self, x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x.device
-        K = x.size(-1)
-        M = x.size(0) if x.dim() == 2 else (x.numel() // K)
+        K = int(x.size(-1))
+        M = int(x.size(0)) if x.dim() == 2 else int(math.prod(x.shape[:-1]))
         x2 = x.view(M, K)
         k512 = (K & 511) == 0
 
-        use_sm90_lanes = (not use_ue8m0) and ((K & 127) == 0) and ((x2.data_ptr() & 15) == 0)
+        use_sm90_lanes = (
+            (not use_ue8m0)
+            and ((K & 127) == 0)
+            and ((x2.data_ptr() & 15) == 0)
+            and (self.force_route != 1)
+        )
         vec_bytes = 16 if use_sm90_lanes else (8 if k512 else 4)
         require_bf16_vector_aligned(x2, M, K, vec_bytes, "fish_scales_ops::quantize_1x128", "x")
         m_pad = (M + 3) & ~3
         k_blocks = (K + 127) >> 7
         scales = torch.empty((m_pad, k_blocks), dtype=torch.float32, device=dev)
-        if M == 0:
+        if M == 0 or K == 0:
             return torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev), scales
 
         bf16_floor = 0 if k512 else 1
@@ -89,10 +102,10 @@ class QuantSM90(QuantBase):
         k_blocks = K // 128
         x_q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
         scales = torch.empty((m_pad, k_blocks), dtype=torch.float32, device=x.device)
-        if M == 0:
+        if M == 0 or K == 0:
             return x_q, scales
 
-        if use_lanes and ((x_q.data_ptr() & 15) == 0):
+        if use_lanes and ((x_q.data_ptr() & 15) == 0) and (self.force_route != 1):
             num_groups = m_pad * k_blocks
             max_ctas = self.sm_count * 6
             grid_x = max(1, min(ceil_div(num_groups, 32), max_ctas))
@@ -157,7 +170,7 @@ class QuantSM90(QuantBase):
         kb = K // 128
         x_q = torch.empty((G, mc, K), dtype=torch.float8_e4m3fn, device=dev)
         sfa = torch.empty((G, kb, mc), dtype=torch.float32, device=dev)
-        if n_pairs > 0 and tk > 0:
+        if n_pairs > 0 and tk > 0 and K > 0 and G > 0:
             grid_x = fast_grid(n_pairs * kb, self.flat_cap, self.stride_cap)
             kb_mul, kb_slo, kb_shi = fast_divmod_u32_params(kb)
             tk_mul, tk_slo, tk_shi = fast_divmod_u32_params(tk)
@@ -201,7 +214,9 @@ class QuantSM90(QuantBase):
         n_tokens: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x.device
-        if n_tokens < 32:
+        if R <= 0 or tk <= 0 or K <= 0 or P_max <= 0:
+            return xq_out, sa_out
+        if n_tokens < 32 * self.scatter_min_waves:
             grid_x = fast_grid(R * Kb, self.flat_cap, self.stride_cap)
             kb_mul, kb_slo, kb_shi = fast_divmod_u32_params(Kb)
             tk_mul, tk_slo, tk_shi = fast_divmod_u32_params(tk)
@@ -283,7 +298,7 @@ class QuantSM90(QuantBase):
         kb = inter // 128
         x_q = torch.empty((G, mc, inter), dtype=torch.float8_e4m3fn, device=dev)
         sfa = torch.empty((G, kb, mc), dtype=torch.float32, device=dev)
-        if n_pairs > 0:
+        if n_pairs > 0 and inter > 0 and G > 0 and mc > 0:
             grid_x = fast_grid(n_pairs * kb, self.flat_cap, self.stride_cap)
             kb_mul, kb_slo, kb_shi = fast_divmod_u32_params(kb)
             mc_mul, mc_slo, mc_shi = fast_divmod_u32_params(mc)
@@ -328,7 +343,7 @@ class QuantSM90(QuantBase):
         sfa_ld = ceil_div(P_max, 4) * 4
         x_q = torch.empty((P_max, inter), dtype=torch.float8_e4m3fn, device=dev)
         sfa = torch.empty((kb, sfa_ld), dtype=torch.float32, device=dev)
-        if R > 0:
+        if R > 0 and inter > 0 and P_max > 0:
             grid_x = fast_grid(R * kb, self.flat_cap, self.stride_cap)
             kb_mul, kb_slo, kb_shi = fast_divmod_u32_params(kb)
             with device_guard(dev):

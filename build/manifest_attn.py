@@ -22,50 +22,36 @@ def _attn_prefill_args(cute, cutlass):
     )
 
 
+def _raw_stream(cute):
+    return cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False)
+
+
 def _attn_paged_prefill_args(cute, cutlass):
+    i64 = cutlass.Int64(0)
     i32 = cutlass.Int32(0)
     f32 = cutlass.Float32(0.0)
     return (
-        _fake_1d(cute, cutlass.Uint32, 16),   # Q_u32
-        _fake_1d(cute, cutlass.Uint8, 1),     # Qs_u8
-        _fake_1d(cute, cutlass.Uint8, 16),    # K_pool_u8
-        _fake_1d(cute, cutlass.Uint8, 1),     # K_chan_scale_u8
-        _fake_1d(cute, cutlass.Uint8, 16),    # V_pool_u8
-        _fake_1d(cute, cutlass.Float32, 4),   # V_chan_scale_f32
-        _fake_1d(cute, cutlass.Int32, 4),     # qo_indptr
-        _fake_1d(cute, cutlass.Int32, 4),     # paged_kv_indices
-        _fake_1d(cute, cutlass.Int32, 4),     # paged_kv_indptr
-        _fake_1d(cute, cutlass.Int32, 4),     # paged_kv_last_page_len
-        _fake_1d(cute, cutlass.Int32, 4),     # work_units
-        _fake_1d(cute, cutlass.Uint32, 16),   # O_u32
-        i32, i32, i32, i32, i32,              # total_work, num_q_heads, num_kv_heads, page_size, causal
+        i64, i64, i64, i64, i64, i64,         # q, qs, k_pool, k_cs, v_pool, v_cs raw ptrs
+        i64, i64, i64, i64, i64, i64,         # qo_indptr, kv_indices, kv_indptr, kv_last_len, work_units, o raw ptrs
+        i32, i32, i32, i32, i32, i32,         # num_pages, total_work, num_q_heads, num_kv_heads, page_size, causal
         f32,                                  # softmax_scale_log2
         i32, i32,                             # grid_x, pdl
-        _env_stream(cute),
+        _raw_stream(cute),
     )
 
 
 def _attn_decode_paged_args(cute, cutlass):
+    i64 = cutlass.Int64(0)
     i32 = cutlass.Int32(0)
     f32 = cutlass.Float32(0.0)
     return (
-        _fake_1d(cute, cutlass.Uint32, 16),   # Q_u32
-        _fake_1d(cute, cutlass.Uint8, 1),     # Qs_u8
-        _fake_1d(cute, cutlass.Uint8, 16),    # K_pool_u8
-        _fake_1d(cute, cutlass.Uint8, 1),     # K_chan_scale_u8
-        _fake_1d(cute, cutlass.Uint8, 16),    # V_pool_u8
-        _fake_1d(cute, cutlass.Float32, 4),   # V_chan_scale_f32
-        _fake_1d(cute, cutlass.Int32, 4),     # block_table
-        _fake_1d(cute, cutlass.Int32, 4),     # seq_lens
-        _fake_1d(cute, cutlass.Uint16, 16),   # O_u16
-        _fake_1d(cute, cutlass.Float32, 4),   # M_partial
-        _fake_1d(cute, cutlass.Float32, 4),   # L_partial
-        _fake_1d(cute, cutlass.Float32, 4),   # O_partial
-        _fake_1d(cute, cutlass.Int32, 4),     # sync_counter
+        i64, i64, i64, i64, i64, i64,         # q, qs, k_pool, k_cs, v_pool, v_cs raw ptrs
+        i64, i64, i64,                        # block_table, seq_lens, o raw ptrs
+        i64, i64, i64, i64,                   # m_partial, l_partial, o_partial, sync_counter raw ptrs
         i32, i32, i32, i32, i32, i32, i32, i32,  # batch, H_q, H_kv, max_blocks, num_splits, target_counter, has_sync, page_size
         f32,                                  # softmax_scale_log2
         i32, i32,                             # grid_x, pdl
-        _env_stream(cute),
+        _raw_stream(cute),
     )
 
 
@@ -78,7 +64,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("prefill_tile_order", "pdl_enabled"),
-        reg_cap=192,
+        reg_cap=255,
         make_fake_args=_attn_prefill_args,
     ),
     KernelSpec(
@@ -88,7 +74,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("prefill_tile_order", "pdl_enabled"),
-        reg_cap=168,
+        reg_cap=255,
         make_fake_args=_attn_prefill_args,
     ),
     KernelSpec(
@@ -98,7 +84,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("prefill_tile_order", "pdl_enabled"),
-        reg_cap=192,
+        reg_cap=255,
         make_fake_args=_attn_prefill_args,
     ),
     KernelSpec(
@@ -119,7 +105,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("pdl_enabled",),
-        reg_cap=128,
+        reg_cap=255,
         make_fake_args=_attn_paged_prefill_args,
     ),
     KernelSpec(
@@ -129,7 +115,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("pdl_enabled",),
-        reg_cap=168,
+        reg_cap=255,
         make_fake_args=_attn_paged_prefill_args,
     ),
     KernelSpec(
@@ -139,7 +125,7 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         family="attention",
         tuning_family="attention",
         route_fields=("pdl_enabled",),
-        reg_cap=192,
+        reg_cap=255,
         make_fake_args=_attn_paged_prefill_args,
     ),
     KernelSpec(

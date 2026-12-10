@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import re
+
 import pytest
 import torch
 
@@ -479,9 +481,11 @@ def test_dense_k0_and_sm100_linear_fp8_misaligned_residual() -> None:
             res = fn()
             torch.cuda.synchronize(dev)
         except RuntimeError as exc:
-            assert "K" in str(exc) or "k" in str(exc).lower() or "empty" in str(exc).lower(), (
-                f"{label}: unexpected RuntimeError message: {exc}"
-            )
+            assert re.search(
+                r"\bK\b|k\s*==?\s*0|multiple of 128|empty",
+                str(exc),
+                flags=re.IGNORECASE,
+            ), f"{label}: unexpected RuntimeError message: {exc}"
             continue
         except ValueError as exc:
             raise AssertionError(f"{label} crashed with TVM-FFI/stride ValueError instead of clean K=0 handling: {exc}") from exc

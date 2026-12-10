@@ -31,6 +31,8 @@ _BF16_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_bf16_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_bf16_dec16x128_sm120", 16, 128, 2),
     "dec16x128s4": ("moe_grouped_bf16_dec16x128s4_sm120", 16, 128, 1),
+    "mid32": ("moe_grouped_bf16_mid32_sm120", 32, 128, 1),
+    "mid32x64": ("moe_grouped_bf16_mid32x64s3_sm120", 32, 64, 2),
     "pf64": ("moe_grouped_bf16_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_bf16_pf64x256_sm120", 64, 256, 1),
 }
@@ -39,6 +41,8 @@ _SWIGLU_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_swiglu_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
     "dec16x128s4": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
+    "mid32": ("moe_grouped_swiglu_mid32_sm120", 32, 128, 2),
+    "mid32x64": ("moe_grouped_swiglu_mid32_sm120", 32, 128, 2),
     "pf64": ("moe_grouped_swiglu_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_swiglu_pf64x256_sm120", 64, 256, 1),
 }
@@ -47,6 +51,8 @@ _COMBINE_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
     "dec16x128s4": ("moe_grouped_combine_decode_sm120", 16, 64, 2),
+    "mid32": ("moe_grouped_combine_mid32_sm120", 32, 128, 1),
+    "mid32x64": ("moe_grouped_combine_mid32_sm120", 32, 128, 1),
     "pf64": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
 }
@@ -105,15 +111,17 @@ def _resolve_moe_grouped_route(
                 route = "dec16x128s4" if st >= 4 else "dec16x128"
             else:
                 route = "decode"
+        elif tm <= 32:
+            route = "mid32x64" if (tn > 0 and tn <= 64) else "mid32"
         elif tm <= 64:
             route = "pf64x256" if tn >= 256 else "pf64"
         else:
             route = "prefill"
     elif decode_m_gate > 0 and ((m_cap <= decode_m_gate) or (expected_m <= decode_m_gate)):
         route = "decode"
-    elif decode_m_gate > 0 and (expected_m <= decode_m_gate * 2):
+    elif decode_m_gate > 0 and (expected_m <= max(128, decode_m_gate * 2)):
         route = "pf64"
-    elif decode_m_gate > 0 and (expected_m <= decode_m_gate * 4):
+    elif decode_m_gate > 0 and (expected_m <= max(256, decode_m_gate * 4)):
         route = "pf64x256"
     else:
         route = "prefill"
@@ -315,12 +323,23 @@ class MoESM120(MoEBase):
         route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
             m_cap, expected_m, G, max_active_groups
         )
+        cfg = get_config()
         route = _pick_decode_wide(route, m_cap, N, max_active_groups, sm_count, is_swiglu=False)
-        if route == "prefill" and (N % 256 == 0) and get_config().force_tile is None:
+        if cfg.force_tile is None:
             m_cfg = get_tuning_table(12)["families"]["moe_grouped"]
             bi, force = resolve_force_and_bi(m_cfg, arch_major=12)
             if bi == 0 and force == -1:
-                route = "pf64x256"
+                if route == "prefill" and (N % 256 == 0):
+                    route = "pf64x256"
+                elif not is_compact and K > 512:
+                    g_gate = cfg.moe_decode_gate if cfg.moe_decode_gate >= 0 else int(m_cfg["decode_m_gate"])
+                    if g_gate > 0:
+                        if (g_gate // 4) < expected_m <= ((g_gate * 3) // 4):
+                            route = "mid32x64"
+                        elif ((g_gate * 3) // 4) < expected_m <= ((g_gate * 3) // 2):
+                            route = "pf64"
+                        elif ((g_gate * 3) // 2) < expected_m <= (g_gate * 3):
+                            route = "mid32x64"
         if route == "pf64x256" and (N % 256 != 0):
             route = "pf64"
         spec = _BF16_3D_ROUTES.get(route)
@@ -537,7 +556,10 @@ class MoESM120(MoEBase):
         )
         self._validate_masked_extras(op, G, slot_to_expert, problem_shapes)
         y = torch.empty((G, m_cap, N), dtype=torch.bfloat16, device=a_fp8.device)
-        if m_cap == 0:
+        if m_cap == 0 or N == 0:
+            return y
+        if K == 0:
+            y.zero_()
             return y
 
         self._launch_grouped_bf16(
@@ -576,7 +598,11 @@ class MoESM120(MoEBase):
 
         h = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
         sh = torch.empty((G, inter // 128, m_cap), dtype=torch.int32, device=a_fp8.device)
-        if m_cap == 0:
+        if m_cap == 0 or N == 0:
+            return h, sh
+        if K == 0:
+            h.zero_()
+            sh.fill_(0x55555555)
             return h, sh
 
         self._launch_grouped_swiglu(
@@ -618,7 +644,7 @@ class MoESM120(MoEBase):
             raise RuntimeError(f"{op}: every tensor must be on {dev}")
         require_tma_store_aligned(out, op, "out")
 
-        if m_cap == 0 or int(out.shape[0]) == 0:
+        if m_cap == 0 or int(out.shape[0]) == 0 or N == 0 or K == 0:
             return out
 
         self._launch_grouped_combine(
@@ -651,6 +677,11 @@ class MoESM120(MoEBase):
         )
         _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
         require_tma_store_aligned(d, op, "d")
+        if N == 0:
+            return
+        if K == 0:
+            d.zero_()
+            return
 
         self._launch_grouped_bf16(
             a, b, sa, sb, masked_m, blk0, d,
@@ -682,6 +713,12 @@ class MoESM120(MoEBase):
         )
         _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
         require_tma_store_aligned(dq, op, "dq")
+        if N == 0:
+            return
+        if K == 0:
+            dq.zero_()
+            sd.fill_(0x55555555)
+            return
 
         self._launch_grouped_swiglu(
             a, b, sa, sb, masked_m, blk0, dq, sd,
@@ -723,7 +760,7 @@ class MoESM120(MoEBase):
             raise RuntimeError(f"{op}: every tensor must be on {dev}")
         require_tma_store_aligned(out, op, "out")
 
-        if int(out.shape[0]) == 0:
+        if int(out.shape[0]) == 0 or N == 0 or K == 0:
             return
 
         self._launch_grouped_combine(

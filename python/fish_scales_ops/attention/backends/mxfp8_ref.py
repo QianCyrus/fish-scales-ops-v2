@@ -47,8 +47,7 @@ def _ue8m0_pack(log2_scale: torch.Tensor) -> torch.Tensor:
 def _ue8m0_unpack(raw: torch.Tensor) -> torch.Tensor:
     """Decode UE8M0 raw byte into a fp32 scale = 2^(byte - 127)."""
     e = raw.to(torch.int32) - 127
-    return torch.pow(torch.tensor(2.0, device=raw.device, dtype=torch.float32),
-                      e.to(torch.float32))
+    return torch.pow(2.0, e.to(torch.float32))
 
 
 def quantize_mxfp8(x: torch.Tensor, block: int = DEFAULT_BLOCK) -> MxFp8Tensor:
@@ -58,7 +57,8 @@ def quantize_mxfp8(x: torch.Tensor, block: int = DEFAULT_BLOCK) -> MxFp8Tensor:
     a UE8M0 scale = 2^ceil(log2(amax / FP8_MAX)). Elements are divided by the
     scale and cast to E4M3.
     """
-    assert x.shape[-1] % block == 0, f"inner dim {x.shape[-1]} not multiple of {block}"
+    if block <= 0 or x.shape[-1] % block != 0:
+        raise ValueError(f"inner dim {x.shape[-1]} not multiple of {block}")
     orig_shape = x.shape
     x = x.reshape(-1, x.shape[-1] // block, block)
     amax = x.abs().amax(dim=-1).clamp_min(1e-30)                # [..., n_blocks]
@@ -78,7 +78,8 @@ def dequantize_mxfp8(t: MxFp8Tensor) -> torch.Tensor:
     """Decode MXFP8 back to FP32. Inverse of quantize_mxfp8."""
     block = t.block
     inner = t.data.shape[-1]
-    assert inner % block == 0
+    if block <= 0 or inner % block != 0:
+        raise ValueError(f"inner dim {inner} not multiple of {block}")
     data = t.data.reshape(*t.data.shape[:-1], inner // block, block).float()
     scale = _ue8m0_unpack(t.scales).unsqueeze(-1)
     return (data * scale).reshape(*t.data.shape)
@@ -94,8 +95,10 @@ def qk_mxfp8(q_mx: MxFp8Tensor, k_mx: MxFp8Tensor) -> torch.Tensor:
     Uses dequantize-then-matmul. A real hardware kernel would interleave
     the per-block dequantize with the inner-product accumulation.
     """
-    assert q_mx.block == k_mx.block, "Q and K must share the block size"
-    assert q_mx.data.shape[-1] == k_mx.data.shape[-1], "D mismatch"
+    if q_mx.block != k_mx.block:
+        raise ValueError("Q and K must share the block size")
+    if q_mx.data.shape[-1] != k_mx.data.shape[-1]:
+        raise ValueError("D mismatch")
     q_f = dequantize_mxfp8(q_mx)
     k_f = dequantize_mxfp8(k_mx)
     return torch.matmul(q_f, k_f.transpose(-1, -2))

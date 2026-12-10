@@ -39,7 +39,7 @@ class QuantSM120(QuantBase):
         m_pad = (M + 3) & ~3
         dev = inp.device
         packed_km = torch.empty((k_blocks_out, m_pad), dtype=torch.int32, device=dev)
-        if M > 0:
+        if M > 0 and k_blocks_out > 0:
             iters = 2 if ((k_blocks_out & 1) == 0) else 1
             grid_x = fast_grid(m_pad * (k_blocks_out // iters), self.flat_cap, self.stride_cap)
             with device_guard(dev):
@@ -95,14 +95,14 @@ class QuantSM120(QuantBase):
     def quantize_1x128_packed(self, x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x.device
         K = x.size(-1)
-        M = x.size(0) if x.dim() == 2 else (x.numel() // K)
+        M = x.size(0) if x.dim() == 2 else (x.numel() // K if K > 0 else int(x.shape[:-1].numel()))
         k_blocks_in = K >> 7
         k_words = (k_blocks_in + 3) >> 2
         x_q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev)
 
         m_pad = (M + 3) & ~3
         packed = torch.empty((m_pad, k_words), dtype=torch.int32, device=dev)
-        if M > 0:
+        if M > 0 and k_words > 0:
             x_use = x if ((x.data_ptr() & 7) == 0) else x.clone()
             bf16_floor = 0 if ((K & 511) == 0) else 1
             grid_x = fast_grid(m_pad * k_words, self.flat_cap, self.stride_cap)
@@ -132,12 +132,18 @@ class QuantSM120(QuantBase):
         k_blocks_out = ceil_div(k_blocks_in, 4)
         packed = torch.empty((m_pad, k_blocks_out), dtype=torch.int32, device=sx_f32.device)
         if m_pad > 0 and k_blocks_out > 0:
+            if sx_f32.is_contiguous():
+                sx_flat = sx_f32.reshape(-1)
+            elif k_blocks_in > 1 and sx_f32.stride(0) <= sx_f32.stride(1):
+                sx_flat = sx_f32.t().contiguous().reshape(-1)
+            else:
+                sx_flat = sx_f32.contiguous().reshape(-1)
             total = m_pad * k_blocks_out
             grid_x = min(ceil_div(total, 256), self.sm_count * 24)
             with device_guard(sx_f32.device):
                 get_kernel("repack_ue8m0_per_row_sm120", 12)(
                     packed.reshape(-1),
-                    sx_f32.contiguous().reshape(-1),
+                    sx_flat,
                     m_pad,
                     k_blocks_in,
                     k_blocks_out,

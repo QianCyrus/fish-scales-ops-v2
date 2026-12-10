@@ -255,21 +255,30 @@ class MoESM100(MoEBase):
         )
 
     # ------------------------------------------------------------------
-    # Glue paths (compact routing + combine)
+    # Glue paths (router top-k, compact routing + combine)
     # ------------------------------------------------------------------
+
+    def _topk_reg_suffix(self, num_experts: int) -> str:
+        if num_experts <= 128:
+            return "_reg128"
+        if num_experts <= 256:
+            return "_reg256"
+        return ""
 
     def _compact_sched_len(self, num_groups: int, num_blocks: int, with_tiles: bool) -> int:
         return 2 + 2 * num_groups + (int(num_blocks) if with_tiles else 0)
 
+    def _kernel(self, name: str):
+        if name == "moe_build_routing_compact_small_sm100" and not get_config().routing_compact_path:
+            name = "moe_build_routing_compact_small_pdl_sm100"
+        return super()._kernel(name)
+
     def _compact_kernel_name(self, pairs: int, num_groups: int, forced_path: str) -> str:
-        use_cluster8 = forced_path in ("cluster2", "cluster4", "cluster8") or (
-            forced_path == "" and pairs > 4096
-        )
-        return (
-            "moe_build_routing_compact_cluster8_sm100"
-            if use_cluster8
-            else "moe_build_routing_compact_sm100"
-        )
+        if forced_path in ("cluster2", "cluster4", "cluster8") or (forced_path == "" and pairs > 4096):
+            return "moe_build_routing_compact_cluster8_sm100"
+        if (forced_path == "" or forced_path == "cta256") and num_groups <= 256 and pairs <= 1024:
+            return "moe_build_routing_compact_t256_sm100"
+        return "moe_build_routing_compact_sm100"
 
     def build_routing_compact(
         self,
@@ -305,10 +314,10 @@ class MoESM100(MoEBase):
         has_bias_scale: bool,
         pdl: int,
     ) -> None:
-        ctas = M * _ceil_div(H // 8, 64)
-        grid_x = min(ctas, max(1, self.ctx.sm_count) * 32)
-        dn_u32 = dn.view(-1).view(torch.uint32)
+        ctas = M * _ceil_div(H // 8, 256)
+        grid_x = min(ctas, max(1, self.ctx.sm_count) * 8)
         out_u32 = out.view(-1).view(torch.uint32)
+        dn_u32 = dn.view(-1).view(torch.uint32) if dn.numel() > 0 else out_u32
         bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
         self._kernel("moe_combine_sm100")(
             dn_u32,
@@ -400,6 +409,7 @@ class MoESM100(MoEBase):
         mm = masked_m.reshape(-1)
         sf_m = _ceil_div(m_cap, 128)
         wsuf = "_fp4" if w_fp8.dtype == torch.uint8 else ""
+        pdl = self._pdl_flag()
         with device_guard(a_fp8.device):
             if dec == "slot":
                 use_slots = 1 if _given(slot_to_expert) else 0
@@ -418,7 +428,7 @@ class MoESM100(MoEBase):
                     mm,
                     mm,
                     N, K, G, m_cap, G, sf_m, m_cap, num_slots, 0,
-                    0, 0, use_slots, 0, grid_x,
+                    0, 0, use_slots, 0, grid_x, pdl,
                 )
             else:
                 tn = _sm100_prefill_tile_n(N, K, m_cap, int(expected_m))
@@ -433,7 +443,7 @@ class MoESM100(MoEBase):
                     mm[:1].view(torch.uint16),
                     mm,
                     mm,
-                    N, K, G, m_cap, G, sf_m, m_cap, 0, grid_x,
+                    N, K, G, m_cap, G, sf_m, m_cap, 0, grid_x, pdl,
                 )
         return y
 
@@ -475,6 +485,7 @@ class MoESM100(MoEBase):
             return h, sh
         mm = masked_m.reshape(-1)
         wsuf = "_fp4" if w13_fp8.dtype == torch.uint8 else ""
+        pdl = self._pdl_flag()
         with device_guard(a_fp8.device):
             if dec == "slot":
                 use_slots = 1 if _given(slot_to_expert) else 0
@@ -493,7 +504,7 @@ class MoESM100(MoEBase):
                     mm,
                     mm,
                     N, K, G, m_cap, G, sf_m, m_cap, num_slots, 0,
-                    0, 0, use_slots, 0, grid_x,
+                    0, 0, use_slots, 0, grid_x, pdl,
                 )
             else:
                 tn = _sm100_prefill_tile_n(N, K, m_cap, int(expected_m))
@@ -509,7 +520,7 @@ class MoESM100(MoEBase):
                     sh_view,
                     mm,
                     mm,
-                    N, K, G, m_cap, G, sf_m, m_cap, 0, grid_x,
+                    N, K, G, m_cap, G, sf_m, m_cap, 0, grid_x, pdl,
                 )
         return h, sh
 
@@ -551,6 +562,7 @@ class MoESM100(MoEBase):
         mm = masked_m.reshape(-1)
         b0 = blk0.reshape(-1)
         wsuf = "_fp4" if b_is_fp4 else ""
+        pdl = self._pdl_flag()
         with device_guard(a.device):
             if dec == "slot":
                 list_mode, tiles_t, tiles_cap, use_slots, use_sched, num_slots, grid_x = (
@@ -572,7 +584,7 @@ class MoESM100(MoEBase):
                     slot_sched.reshape(-1) if use_sched else mm,
                     tiles_t,
                     N, K, G, R, 1, b_alloc, int(m_cap), num_slots, tiles_cap,
-                    1, list_mode, use_slots, use_sched, grid_x,
+                    1, list_mode, use_slots, use_sched, grid_x, pdl,
                 )
             else:
                 tn = _sm100_prefill_tile_n(N, K, int(m_cap), int(expected_m))
@@ -586,7 +598,7 @@ class MoESM100(MoEBase):
                     mm[:1].view(torch.uint16),
                     mm,
                     b0,
-                    N, K, G, R, 1, b_alloc, int(m_cap), 1, grid_x,
+                    N, K, G, R, 1, b_alloc, int(m_cap), 1, grid_x, pdl,
                 )
 
     def linear_mxfp8_grouped_compact_swiglu(
@@ -628,6 +640,7 @@ class MoESM100(MoEBase):
         mm = masked_m.reshape(-1)
         b0 = blk0.reshape(-1)
         wsuf = "_fp4" if b_is_fp4 else ""
+        pdl = self._pdl_flag()
         with device_guard(a.device):
             if dec == "slot":
                 list_mode, tiles_t, tiles_cap, use_slots, use_sched, num_slots, grid_x = (
@@ -649,7 +662,7 @@ class MoESM100(MoEBase):
                     slot_sched.reshape(-1) if use_sched else mm,
                     tiles_t,
                     N, K, G, R, 1, b_alloc, int(m_cap), num_slots, tiles_cap,
-                    1, list_mode, use_slots, use_sched, grid_x,
+                    1, list_mode, use_slots, use_sched, grid_x, pdl,
                 )
             else:
                 tn = _sm100_prefill_tile_n(N, K, int(m_cap), int(expected_m))
@@ -664,7 +677,7 @@ class MoESM100(MoEBase):
                     sd_view,
                     mm,
                     b0,
-                    N, K, G, R, 1, b_alloc, int(m_cap), 1, grid_x,
+                    N, K, G, R, 1, b_alloc, int(m_cap), 1, grid_x, pdl,
                 )
 
     def linear_mxfp8_grouped_compact_fc1_fc2(
@@ -802,6 +815,7 @@ class MoESM100(MoEBase):
         grid_x = min(max(1, self.ctx.sm_count), max(1, item_bound * (t1 + t2)))
 
         wsuf = "_fp4" if w_is_fp4 else ""
+        pdl = self._pdl_flag()
         with device_guard(dev):
             self._kernel(f"sm100_moe_fused_fc1_fc2{wsuf}")(
                 a.view(-1),
@@ -816,5 +830,5 @@ class MoESM100(MoEBase):
                 blk0.reshape(-1),
                 slot_sched.reshape(-1),
                 tiles_t,
-                R, G, K1, inter, num_slots, tiles_cap, 1 if list_mode else 0, grid_x,
+                R, G, K1, inter, num_slots, tiles_cap, 1 if list_mode else 0, grid_x, pdl,
             )

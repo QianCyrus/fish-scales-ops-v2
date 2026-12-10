@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 
+import pytest
 import torch
 
 import fish_scales_ops as fso
@@ -16,6 +17,7 @@ from fish_scales_ops.attention.backends.sm120_mxfp8_decode import (
     quantize_kv_to_paged,
     quantize_q_grouped,
 )
+from tests.utils.arch import current_sm_major, is_exclusive_process_gpu
 
 
 def main() -> int:
@@ -90,6 +92,22 @@ def main() -> int:
     assert "cutlass" not in sys.modules, "cutlass leaked during cross-device execution"
     print("CROSS_DEVICE_2GPU_ALL4_EAGER_AND_GRAPH_OK")
     return 0
+
+
+@pytest.mark.sm120
+@pytest.mark.multi_gpu
+def test_cross_device_2gpu_eager_and_cudagraph() -> None:
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("Requires >= 2 CUDA GPUs")
+    if current_sm_major() != 12:
+        pytest.skip("Cross-device MXFP8 + SM120 decode test targets sm_120/sm_121")
+    for idx in (0, 1):
+        p = torch.cuda.get_device_properties(idx)
+        if p.major != 12:
+            pytest.skip(f"cuda:{idx} is sm_{p.major}{p.minor}, expected sm_120/sm_121")
+    if is_exclusive_process_gpu():
+        pytest.skip("Cross-device test skipped on Exclusive_Process GPUs")
+    assert main() == 0
 
 
 if __name__ == "__main__":

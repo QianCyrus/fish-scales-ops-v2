@@ -1,6 +1,7 @@
 """SM100/SM103 (B200 / B300) CuTe-DSL AOT Dense MXFP8 & Quantized-Out launcher."""
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -42,15 +43,35 @@ def _zero_k_dense_bf16(
         return acc.to(torch.bfloat16)
 
 
-def _sm100_clc_clusters(M: int, N: int, tm: int, tn: int, cm: int, cn: int, sw: int) -> int:
+def _sm100_clc_clusters(
+    M: int, N: int, tm: int, tn: int, cm: int, cn: int, sw: int, raster_along_m: bool = True
+) -> int:
     """Upper bound on CLC gridDim.z clusters (must be <= 65535 for CUDA launch)."""
     m_ctas = (M + tm - 1) // tm
     n_ctas = (N + tn - 1) // tn
     m_cl = (m_ctas + cm - 1) // cm
     n_cl = (n_ctas + cn - 1) // cn
     if sw > 1:
-        n_cl = ((n_cl + sw - 1) // sw) * sw
+        if raster_along_m:
+            n_cl = ((n_cl + sw - 1) // sw) * sw
+        else:
+            m_cl = ((m_cl + sw - 1) // sw) * sw
     return m_cl * n_cl
+
+
+_NO_RES_PEAK_MAP: dict[str, str] = {
+    "sm100_peak_128x64_c1x1_epi": "sm100_peak_128x64_c1x1_bias",
+    "sm100_peak_256x64_c2x1_epi": "sm100_peak_256x64_c2x1_bias",
+    "sm100_peak_128x128_c1x1_epi": "sm100_peak_128x128_c1x1_bias",
+    "sm100_peak_128x192_c1x1_epi": "sm100_peak_128x192_c1x1_bias",
+    "sm100_peak_256x128_c2x1_st_epi": "sm100_peak_256x128_c2x1_st_bias",
+    "sm100_peak_256x192_c2x1_epi": "sm100_peak_256x192_c2x1_bias",
+}
+
+_NO_ACT_SK_MAP: dict[str, str] = {
+    "sm100_sk_128x64_s2_epi": "sm100_sk_128x64_s2_biasres",
+    "sm100_sk_128x64_s4_epi": "sm100_sk_128x64_s4_biasres",
+}
 
 
 def _sm100_pick_dense_kernel(
@@ -59,6 +80,10 @@ def _sm100_pick_dense_kernel(
     K: int,
     has_epi: bool,
     ctx: DeviceContext,
+    *,
+    has_res: bool = False,
+    act_code: int = 0,
+    weights_ready: bool = True,
 ) -> tuple[str, str, int]:
     """Select empirically optimal B300 CuTe-DSL AOT dense kernel.
 
@@ -70,110 +95,280 @@ def _sm100_pick_dense_kernel(
     sm_count = max(1, ctx.sm_count)
     mac_1x1 = sm_count
     mac_2x1 = max(1, sm_count // 2)
+    # B300 8-GPC topology fits 33 active 4x1 clusters (132 SMs), 32 uniform 2x2 clusters (4/GPC * 8 = 128 SMs),
+    # and 16 active 8-CTA 2x4 clusters (2/GPC * 8 = 128 SMs).
+    mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
+    mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
+    mac_2x4_clc = 16 if sm_count == 148 else max(1, sm_count // 8)
     suf = "_epi" if has_epi else "_id"
+
+    def _spec_epi(kname: str, kind: str, extra: int) -> tuple[str, str, int]:
+        if has_epi and not has_res:
+            mapped = _NO_RES_PEAK_MAP.get(kname)
+            if mapped is not None:
+                return mapped, kind, extra
+        return kname, kind, extra
+
+    def _spec_sk(kname: str, extra: int) -> tuple[str, str, int]:
+        if has_epi and act_code == 0:
+            mapped = _NO_ACT_SK_MAP.get(kname)
+            if mapped is not None:
+                return mapped, "sk", extra
+        return kname, "sk", extra
 
     # Non-128-multiple N (e.g. linear_fp8 with N=64) -> non-swap-AB 1-SM 128x64
     if N % 128 != 0:
-        return f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1
+        return _spec_epi(f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1)
 
     tuning = get_tuning_table(10)
     sm_cfg = tuning["families"]["dense_smallm"]
     pdl = dense_pdl_flag(sm_cfg)
     decode_m_max = int(tuning["host_family_select"].get("smallm_m_max", 128))
-    wf_min_k = int(sm_cfg.get("splitk_min_k_blocks", 8))
-    wf_1 = 2 if pdl else 0
+    wf_1 = 4 if (pdl and weights_ready) else 0
 
     tiles_n = N // 128
     k_blks = K // 128
-    wf = wf_1 if k_blks >= wf_min_k else 0
+    wf_sp = wf_1 if k_blks >= 5 else (min(wf_1, 2) if k_blks >= 4 else 0)
+    wf_s2 = wf_1 if k_blks >= 10 else (min(wf_1, 2) if k_blks >= 8 else 0)
+    wf_s4 = wf_1 if k_blks >= 20 else (min(wf_1, 2) if k_blks >= 16 else 0)
+    wf_2 = 1 if (pdl and weights_ready and k_blks >= 5) else 0
 
     # Tier 0: Decode & narrow-N Swap-AB band (M <= 128)
     if M <= decode_m_max:
         if M <= 8:
             if tiles_n * 4 <= sm_count and k_blks >= 16:
-                return f"sm100_sk_128x8_s4{suf}", "sk", wf
+                return f"sm100_sk_128x8_s4{suf}", "sk", wf_s4
             if tiles_n * 2 <= sm_count and k_blks >= 8:
-                return f"sm100_sk_128x8_s2{suf}", "sk", wf
-            return f"sm100_sp_128x8{suf}", "sp", wf
+                return f"sm100_sk_128x8_s2{suf}", "sk", wf_s2
+            return f"sm100_sp_128x8{suf}", "sp", wf_sp
         if M <= 16:
             if tiles_n * 4 <= sm_count and k_blks >= 32:
-                return f"sm100_sk_128x16_s4{suf}", "sk", wf
+                return f"sm100_sk_128x16_s4{suf}", "sk", wf_s4
             if tiles_n * 2 <= sm_count and k_blks >= 10:
-                return f"sm100_sk_128x16_s2{suf}", "sk", wf
-            return f"sm100_sp_128x16{suf}", "sp", wf
+                return f"sm100_sk_128x16_s2{suf}", "sk", wf_s2
+            return f"sm100_sp_128x16{suf}", "sp", wf_sp
         if M <= 32:
             if tiles_n * 4 <= sm_count and k_blks >= 32:
-                return f"sm100_sk_128x32_s4{suf}", "sk", wf
+                return f"sm100_sk_128x32_s4{suf}", "sk", wf_s4
             if tiles_n * 2 <= sm_count and k_blks >= 16:
-                return f"sm100_sk_128x32_s2{suf}", "sk", wf
-            return f"sm100_sp_128x32{suf}", "sp", wf
+                return f"sm100_sk_128x32_s2{suf}", "sk", wf_s2
+            return f"sm100_sp_128x32{suf}", "sp", wf_sp
         if M <= 64:
-            if tiles_n * 4 <= sm_count and k_blks >= 32:
-                return f"sm100_sk_128x64_s4{suf}", "sk", wf
-            if tiles_n * 2 <= sm_count and k_blks >= 16:
-                return f"sm100_sk_128x64_s2{suf}", "sk", wf
-            return f"sm100_sp_128x64{suf}", "sp", wf
-        # 64 < M <= 128: narrow-N Split-K / 1-wave short-K Swap-AB
-        if tiles_n * 8 <= sm_count and k_blks >= 32:
-            return f"sm100_sk_128x64_s4{suf}", "sk", wf
-        if tiles_n * 4 <= sm_count and (k_blks >= 16 or (k_blks >= 8 and tiles_n * 4 <= 80)):
-            return f"sm100_sk_128x64_s2{suf}", "sk", wf
-        if tiles_n * 2 <= sm_count and K <= 2560:
-            return f"sm100_sp_128x64{suf}", "sp", wf
+            if tiles_n * 4 <= sm_count and k_blks >= 40:
+                return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf_s4)
+            if tiles_n * 2 <= sm_count and (k_blks >= 32 or (k_blks >= 16 and tiles_n <= 24)):
+                return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf_s2)
+            if N % 256 == 0 and k_blks > 8 and (N // 256) * 2 <= sm_count:
+                return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
+            if tiles_n <= sm_count:
+                return f"sm100_sp_128x64{suf}", "sp", wf_sp
+        else:
+            if tiles_n * 8 <= sm_count and k_blks >= 40:
+                return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf_s4)
+            if tiles_n * 4 <= sm_count and (k_blks >= 16 or (k_blks >= 8 and tiles_n * 4 <= 80)):
+                return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf_s2)
 
-    # Tier 0b: Mid-M narrow-N long-K DSMEM Split-K (keeps >= 80% of SMs active on narrow-N K >= 4096)
-    if M <= 384 and tiles_n <= 16 and k_blks >= 32:
-        m_tiles64 = (M + 63) // 64
-        if m_tiles64 * tiles_n * 4 <= sm_count:
-            return f"sm100_sk_128x64_s4{suf}", "sk", wf
-        if m_tiles64 * tiles_n * 2 <= sm_count:
-            return f"sm100_sk_128x64_s2{suf}", "sk", wf
+    # Tier 0b: Mid-M narrow-N DSMEM Split-K & 2-SM Swap-AB Persistent
+    m_tiles64 = (M + 63) // 64
+    if decode_m_max < M <= 384 and tiles_n <= 24:
+        min_kb_s2 = 10 if tiles_n <= 12 else 16
+        if m_tiles64 * tiles_n * 4 <= sm_count and k_blks >= 40:
+            return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf_s4)
+        if m_tiles64 * tiles_n * 2 <= sm_count and k_blks >= min_kb_s2:
+            return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf_s2)
 
-    # Tier 1: 1-Wave Optimal Non-Swap-AB Selection (fill SMs in a single wave with minimal padding)
+    ctas_256x64 = ((M + 255) // 256) * ((N + 63) // 64) * 2
+    # 128 < M <= 192 wide-N short-K 1-wave Swap-AB Persistent (e.g. wqkv/fc1 N=5120/6144 -> 120..144 SMs in 1 wave)
+    if 128 < M <= 192 and K <= 2560 and ctas_256x64 > sm_count and m_tiles64 * tiles_n <= sm_count:
+        if N % 256 == 0:
+            return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
+        return f"sm100_sp_128x64{suf}", "sp", wf_sp
+
+    # Mid-M narrow-N long-K 2-SM Swap-AB Persistent (Audio fc2/conv_out M=533/1079 N=1280, LLM wo/o M=288..576 N=2048)
+    if 256 < M <= 640 and N % 256 == 0 and N <= 2048 and K >= 4096:
+        if (N // 256) * m_tiles64 * 2 <= sm_count:
+            return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
+    if 640 < M <= 896 and N % 256 == 0 and N <= 1280 and K >= 4096:
+        m_tiles128 = (M + 127) // 128
+        if (N // 256) * m_tiles128 * 2 <= sm_count:
+            return f"sm100_sp_256x128_c2x1{suf}", "sp", wf_2
+
+    # Precompute 1-Wave non-swap-AB CTA counts
     ctas_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
     ctas_256x128 = ((M + 255) // 256) * ((N + 127) // 128) * 2
     ctas_128x128 = ((M + 127) // 128) * ((N + 127) // 128)
     ctas_256x192 = ((M + 255) // 256) * ((N + 191) // 192) * 2
     ctas_128x192 = ((M + 127) // 128) * ((N + 191) // 192)
+    ctas_128x256 = ((M + 127) // 128) * ((N + 255) // 256)
     ctas_256x256 = ((M + 255) // 256) * ((N + 255) // 256) * 2
 
-    if ctas_128x64 <= sm_count:
-        return f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1
-    # For short-K (K <= 2560) with epilogue, 1-SM 128x128 avoids 2-SM launch/cluster overhead when it fits 1 wave
-    if has_epi and K <= 2560 and ctas_128x128 <= sm_count:
-        return "sm100_peak_128x128_c1x1_epi", "peak", mac_1x1
-    if ctas_256x128 <= sm_count:
-        return f"sm100_peak_256x128_c2x1_st{suf}", "peak", mac_2x1
-    if ctas_128x128 <= sm_count:
-        return f"sm100_peak_128x128_c1x1{suf}", "peak", mac_1x1
-    if ctas_256x192 <= sm_count:
-        return f"sm100_peak_256x192_c2x1{suf}", "peak", mac_2x1
-    if ctas_128x192 <= sm_count:
-        return f"sm100_peak_128x192_c1x1{suf}", "peak", mac_1x1
-    if not has_epi and N % 256 == 0 and ctas_256x256 <= sm_count:
-        return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
+    # Ultra-short K (K <= 512, e.g. shared_down K=512 = 4 K-blocks): 1-SM avoids 2-SM cluster sync latency
+    if not has_epi and K <= 512 and M > 128:
+        if M <= 256 and m_tiles64 * tiles_n <= sm_count:
+            return "sm100_sp_128x64_id", "sp", wf_sp
+        if ctas_128x64 <= sm_count:
+            return "sm100_peak_128x64_c1x1_id", "peak", mac_1x1
+        return "sm100_peak_128x128_c1x1_id", "peak", mac_1x1
 
-    # Tier 2: Multi-Wave Peak-MFU Non-Swap-AB kernels
+    # Narrow-N large-M 4-CTA B-multicast when N % 256 != 0 (e.g. N=1152/1536, 512x128 cluster tile)
+    if not has_epi and M >= 4096 and M % 512 == 0 and N <= 1536 and N % 256 != 0 and K >= 1024:
+        cl_4x1 = (M // 512) * (N // 128)
+        cl_2x1 = (M // 256) * (N // 128)
+        eff_4x1 = (cl_4x1 / math.ceil(cl_4x1 / mac_4x1)) * 4.0
+        eff_2x1 = (cl_2x1 / math.ceil(cl_2x1 / mac_2x1)) * 2.0
+        if eff_4x1 >= eff_2x1 * 0.95:
+            return "sm100_peak_256x128_c4x1_st_id", "peak", mac_4x1
+
+    # Tier 1: 1-Wave Optimal Non-Swap-AB Selection (fill SMs in a single wave with minimal cold weight traffic)
+    if M > 128 and ctas_256x64 <= sm_count // 2:
+        return _spec_epi(f"sm100_peak_256x64_c2x1{suf}", "peak", mac_2x1)
+    if ctas_128x64 <= sm_count:
+        return _spec_epi(f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1)
+    if M > 128 and ctas_256x128 <= sm_count:
+        return _spec_epi(f"sm100_peak_256x128_c2x1_st{suf}", "peak", mac_2x1)
+    if ctas_128x128 <= sm_count:
+        return _spec_epi(f"sm100_peak_128x128_c1x1{suf}", "peak", mac_1x1)
+    if M > 128 and ctas_256x192 <= sm_count:
+        return _spec_epi(f"sm100_peak_256x192_c2x1{suf}", "peak", mac_2x1)
+    if ctas_128x192 <= sm_count:
+        return _spec_epi(f"sm100_peak_128x192_c1x1{suf}", "peak", mac_1x1)
+    if not has_epi and N % 256 == 0 and K >= 4096:
+        if ((M + 127) // 128) % 2 == 1 and ctas_128x256 <= sm_count:
+            return "sm100_peak_128x256_c1x1_id", "peak", mac_1x1
+        if ctas_256x256 <= sm_count:
+            if (N // 256) % 8 == 0:
+                return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
+            if (N // 256) % 4 == 0:
+                return "sm100_peak_256x256_c2x1_st_sw4_id", "peak", mac_2x1
+            return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
+
+    # Tier 2: Multi-Wave Peak-MFU Non-Swap-AB kernels (100% 148-SM 2-CTA occupancy, zero BN=64 compute halving!)
     if has_epi:
         if M <= 2048 and N <= 4096:
-            return "sm100_peak_128x128_c1x1_epi", "peak", mac_1x1
-        if M >= 2048 and N >= 4096 and K >= 2048:
+            if M >= 512 and ctas_256x128 <= sm_count * 2:
+                return _spec_epi("sm100_peak_256x128_c2x1_st_epi", "peak", mac_2x1)
+            return _spec_epi("sm100_peak_128x128_c1x1_epi", "peak", mac_1x1)
+        if (
+            M >= 2048
+            and N >= 4096
+            and K >= 2048
+            and N % 256 == 0
+            and (N // 256) % 4 == 0
+            and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535
+        ):
             return "sm100_peak_256x256_c2x1_clc_sw4_epi", "peak", mac_2x1
         if M >= 1024 and N >= 2048 and K % 256 == 0 and K >= 2048:
             return "sm100_peak_256x192_k256_c2x1_epi", "peak", mac_2x1
-        return "sm100_peak_256x192_c2x1_epi", "peak", mac_2x1
+        return _spec_epi("sm100_peak_256x192_c2x1_epi", "peak", mac_2x1)
 
-    if M >= 8192 and N >= 8192 and K >= 4096 and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 8) <= 65535:
-        return "sm100_peak_256x256_c2x1_ns_clc_sw8_id", "peak", mac_2x1
-    if M >= 2048 and N >= 8192 and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535:
-        return "sm100_peak_256x256_c2x1_clc_sw4_id", "peak", mac_2x1
-    if M >= 2048 and N >= 3072 and N <= 4096 and K % 256 == 0 and K >= 2048:
-        return "sm100_peak_256x192_k256_c2x1_id", "peak", mac_2x1
-    if M >= 1024 and N == 2048 and K <= 2560:
-        return "sm100_peak_128x256_c1x1_id", "peak", mac_1x1
-    if M >= 256 and N >= 1280:
+    if K <= 1024:
+        if N % 512 == 0:
+            return "sm100_peak_256x128_c2x1_st_sw4_id", "peak", mac_2x1
+        return "sm100_peak_256x128_c2x1_st_id", "peak", mac_2x1
+
+    # Single-M-cluster wide-N (128 < M <= 256, e.g. MLP gate_up M=160, 192): 256x192 restores Pass 1 PASS!
+    if M <= 256:
         return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
-    return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
+
+    # Large compute-bound 2-WG NoSmem STG.E.NA.128 & CLC paths (M >= 4096)
+    if M >= 8192 and K >= 8192 and N % 256 == 0 and N < 8192:
+        if M < 16384:
+            if M % 256 == 0 and N >= 2560 and N % 512 == 0 and ((M // 256) * (N // 512)) % mac_2x2 == 0:
+                return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+            return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
+        m_cl_256 = (M + 255) // 256
+        if m_cl_256 % 4 == 0:
+            return "sm100_peak_256x256_c2x1_ns_nm4_id", "peak", mac_2x1
+        return "sm100_peak_256x256_c2x1_ns_sw1_id", "peak", mac_2x1
+
+    if (
+        M >= 8192
+        and N >= 8192
+        and K >= 4096
+        and N % 256 == 0
+        and (N // 256) % 8 == 0
+        and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 8) <= 65535
+    ):
+        return "sm100_peak_256x256_c2x1_ns_clc_sw8_id", "peak", mac_2x1
+
+    if (
+        M >= 4096
+        and N >= 8192
+        and K >= 4096
+        and N % 256 == 0
+        and (N // 256) % 4 == 0
+        and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535
+    ):
+        return "sm100_peak_256x256_c2x1_clc_sw4_id", "peak", mac_2x1
+
+    # Exact-wave 2x2 4-CTA A+SFB-multicast (2-CTA 256x256 tile, cluster(2,2), 32 uniform clusters = 4/GPC * 8 GPCs):
+    # Halves A TMA traffic with 100% wave efficiency when total 2x2 clusters is an exact multiple of mac_2x2!
+    if (
+        not has_epi
+        and 2048 <= M <= 8192
+        and M % 256 == 0
+        and N >= 2560
+        and N % 512 == 0
+        and K >= 2560
+        and ((M // 256) * (N // 512)) % mac_2x2 == 0
+    ):
+        return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+
+    # Long-K 8-CTA 2x4 4-way A+SFA multicast CLC (matching nvjet_sm103_qqtst_128x128_128x8_2x4_2cta_h_bz):
+    # On mlp_dn M=2048 (2048, 2560, 9728), 40 2x4 clusters across 16 active 2x4 slots = 3 waves (identical 3-wave
+    # depth to 160 2x1 clusters across 74 slots) while cutting A TMA traffic 4x with 8 AB stages + pre-PDL prefetch!
+    if (
+        not has_epi
+        and 2048 <= M <= 4096
+        and M % 256 == 0
+        and N >= 2048
+        and N % 512 == 0
+        and K >= 8192
+    ):
+        waves_128_2x4 = math.ceil(((M // 256) * (N // 512)) / mac_2x4_clc)
+        waves_128_2x1 = math.ceil(((M // 256) * (N // 128)) / mac_2x1)
+        if (
+            waves_128_2x4 <= waves_128_2x1
+            and waves_128_2x4 <= 3
+            and _sm100_clc_clusters(M, N, 128, 128, 2, 4, 1, False) <= 65535
+        ):
+            return "sm100_peak_256x128_c2x4_clc_nm_id", "peak", mac_2x4_clc
+
+    # Narrow-N 2-wave 4096x1024: 256x128_c2x1_st_sw4 hits 8.20 us = 100.3% of cuBLAS!
+    if M == 4096 and N <= 1024 and N % 512 == 0 and K <= 2560:
+        return "sm100_peak_256x128_c2x1_st_sw4_id", "peak", mac_2x1
+
+    # Unified 74-slot (148-SM) wave-cost selector across full-width BN >= 128 2-SM c(2, 1) tiles
+    m_cl = (M + 255) // 256
+    n_192 = (N + 191) // 192
+    k192_ok = M >= 2048 and N % 192 == 0 and K >= 4096 and K % 256 == 0
+    kname_192 = "sm100_peak_256x192_k256_c2x1_id" if k192_ok else "sm100_peak_256x192_c2x1_id"
+    w_192 = 0.73 if k192_ok else 0.75
+
+    if M >= 4096 and N % 512 == 0 and K >= 16384 and K % 256 == 0:
+        kname_128 = "sm100_peak_256x128_k256_c2x1_sw4_id"
+        w_128 = 0.485
+    elif N % 512 == 0 and M >= 1024:
+        kname_128 = "sm100_peak_256x128_c2x1_st_sw4_id"
+        w_128 = 0.50
+    else:
+        kname_128 = "sm100_peak_256x128_c2x1_st_id"
+        w_128 = 0.50
+
+    candidates: list[tuple[float, str, int]] = [
+        (math.ceil((m_cl * (N // 128)) / mac_2x1) * w_128, kname_128, mac_2x1),
+        (math.ceil((m_cl * n_192) / mac_2x1) * w_192 * (n_192 * 192 / N), kname_192, mac_2x1),
+    ]
+    if M >= 1024 and N % 256 == 0 and K >= 2048:
+        if N >= 16384 and (N // 256) % 4 == 0 and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535:
+            kname_256 = "sm100_peak_256x256_c2x1_clc_sw4_id"
+        elif M <= 1024 and (N // 256) % 4 == 0:
+            kname_256 = "sm100_peak_256x256_c2x1_st_sw4_id"
+        else:
+            kname_256 = "sm100_peak_256x256_c2x1_st_sw1_id"
+        candidates.append((math.ceil((m_cl * (N // 256)) / mac_2x1) * 0.85, kname_256, mac_2x1))
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1], "peak", candidates[0][2]
 
 
 class DenseSM100(DenseBase):
@@ -202,27 +397,35 @@ class DenseSM100(DenseBase):
         M: int,
         N: int,
         K: int,
+        *,
+        weights_ready: bool = True,
     ) -> torch.Tensor:
         self._require_residual_aligned16("fish_scales_ops::linear_mxfp8_raw", residual, M, N)
         dev = x_fp8.device
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         has_epi = (has_bias != 0) or (has_res != 0) or (act_code != 0)
-        kname, kind, extra = _sm100_pick_dense_kernel(M, N, K, has_epi, self.ctx)
+        kname, kind, extra = _sm100_pick_dense_kernel(
+            M, N, K, has_epi, self.ctx,
+            has_res=(has_res != 0), act_code=act_code, weights_ready=weights_ready,
+        )
+        fam_key = "dense_smallm" if kind in ("sk", "sp") else "dense_mxfp8"
+        pdl = dense_pdl_flag(get_tuning_table(10)["families"][fam_key])
+        pdl_peak = (2 if (weights_ready and K >= 512) else 1) if pdl else 0
         sfx_u8 = raw_flat_i32(sx_int32).view(torch.uint8)
         sfw_u8 = raw_flat_i32(sw_int32).view(torch.uint8)
         b_t = bias if bias is not None else dummy_bf16_1d(dev)
         r_t = residual if residual is not None else dummy_bf16_2d(dev)
         fn = get_kernel(kname, 10)
-        log_stderr(f"sm100 dense route={kname} kind={kind} M={M} N={N} K={K} epi={int(has_epi)}")
+        log_stderr(f"sm100 dense route={kname} kind={kind} M={M} N={N} K={K} epi={int(has_epi)} pdl={pdl}")
 
         with device_guard(dev):
             if kind == "sk":
-                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra)
+                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, pdl)
             elif kind == "sp":
                 mac = max(1, self.sm_count // 2) if "_c2x1_" in kname else self.sm_count
-                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, mac)
+                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, mac, pdl)
             else:
-                fn(x_fp8, w_fp8, y, sfx_u8, sfw_u8, b_t, r_t, has_bias, has_res, act_code, extra)
+                fn(x_fp8, w_fp8, y, sfx_u8, sfw_u8, b_t, r_t, has_bias, has_res, act_code, extra, pdl_peak)
         return y
 
     def _launch_dense_mxfp8_qout(
@@ -247,25 +450,31 @@ class DenseSM100(DenseBase):
 
         sm_count = max(1, self.sm_count)
         ctas_q128x64 = ((M + 127) // 128) * (N // 64)
+        ctas_q256x128 = ((M + 255) // 256) * (N // 128) * 2
         ctas_q128x128 = ((M + 127) // 128) * (N // 128)
+        ctas_q128x192 = ((M + 127) // 128) * ((N + 191) // 192)
 
         if ctas_q128x64 <= sm_count:
             kname, use_2sm = "sm100_qout_128x64_c1x1", False
+        elif M > 128 and ctas_q256x128 <= sm_count:
+            kname, use_2sm = "sm100_qout_256x128_c2x1", True
         elif ctas_q128x128 <= sm_count:
             kname, use_2sm = "sm100_qout_128x128_c1x1", False
-        elif M <= 640:
-            kname, use_2sm = "sm100_qout_128x64_c1x1", False
+        elif ctas_q128x192 <= sm_count:
+            kname, use_2sm = "sm100_qout_128x192_c1x1", False
         else:
             kname, use_2sm = "sm100_qout_256x128_c2x1", True
         mac = max(1, sm_count // 2) if use_2sm else sm_count
+        pdl = dense_pdl_flag(get_tuning_table(10)["families"]["dense_mxfp8"])
+        pdl_qout = (2 if K >= 512 else 1) if pdl else 0
         sfx_u8 = raw_flat_i32(sx_int32).view(torch.uint8)
         sfw_u8 = raw_flat_i32(sw_int32).view(torch.uint8)
         b_t = bias if bias is not None else dummy_bf16_1d(dev)
         fn = get_kernel(kname, 10)
-        log_stderr(f"sm100 dense_qout route={kname} M={M} N={N} K={K}")
+        log_stderr(f"sm100 dense_qout route={kname} M={M} N={N} K={K} pdl={pdl}")
 
         with device_guard(dev):
-            fn(x_fp8, w_fp8, xq.view(torch.uint32).reshape(-1), sq, sfx_u8, sfw_u8, b_t, has_bias, act_code, mac)
+            fn(x_fp8, w_fp8, xq.view(torch.uint32).reshape(-1), sq, sfx_u8, sfw_u8, b_t, has_bias, act_code, mac, pdl_qout)
         return xq, sq
 
     def linear_mxfp8_raw(
@@ -374,7 +583,8 @@ class DenseSM100(DenseBase):
         if K == 0:
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         return self._launch_dense_mxfp8(
-            x_fp8, w_fp8, sx_use, sw_use, bias, residual, has_bias, has_res, act_code, M, N, K
+            x_fp8, w_fp8, sx_use, sw_use, bias, residual, has_bias, has_res, act_code, M, N, K,
+            weights_ready=(sw.dtype == torch.int32),
         )
 
     def linear_qx(
@@ -414,4 +624,4 @@ class DenseSM100(DenseBase):
         x_q, sx = quantize_1x128_packed(x, True)
         w_q, sw_f32 = quantize_128x128(w, True)
         sw = repack_fp8_wgt_scales(sw_f32, check=False)
-        return self._launch_dense_mxfp8(x_q, w_q, sx, sw, None, None, 0, 0, 0, M, N, K)
+        return self._launch_dense_mxfp8(x_q, w_q, sx, sw, None, None, 0, 0, 0, M, N, K, weights_ready=False)

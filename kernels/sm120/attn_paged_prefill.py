@@ -48,6 +48,7 @@ from kernels.common.quant_math import (
     fma_rn_f32x2,
     fmax_f32,
     fp8x4_from_floats,
+    mul_rn_f32,
     mul_rn_f32x2,
     shfl_bfly_f32,
     u32_as_float,
@@ -143,7 +144,7 @@ def _lds64_f32(smem_addr: cutlass.Uint32, *, loc=None, ip=None):
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
         [cutlass.Uint32(smem_addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v2.f32 {$0, $1}, [$2];",
-        "=f,=f,r",
+        "=f,=f,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -244,7 +245,7 @@ def _ldg_nc_u8(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint3
         "  ld.global.nc.u8 t, [$1];\n"
         "  cvt.u32.u16 $0, t;\n"
         "}",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -264,7 +265,7 @@ def _ldg_nc_u16(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint
         "  ld.global.nc.u16 t, [$1];\n"
         "  cvt.u32.u16 $0, t;\n"
         "}",
-        "=r,l",
+        "=r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -272,6 +273,39 @@ def _ldg_nc_u16(gmem_addr: cutlass.Uint64, *, loc=None, ip=None) -> cutlass.Uint
         ip=ip,
     )
     return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _ldg64_nc_f32(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, f32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.f32 {$0, $1}, [$2];",
+        "=f,=f,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+_MAX_1D_ELEMS = 1 << 40
+
+
+@dsl_user_op
+def _gmem_1d(ptr_i64: cutlass.Int64, dtype, align_bytes: int, ext_i64: cutlass.Int64, *, loc=None, ip=None) -> cute.Tensor:
+    t = cute.make_tensor(
+        cute.make_ptr(dtype, ptr_i64, cute.AddressSpace.gmem, assumed_align=align_bytes, loc=loc, ip=ip),
+        cute.make_layout((ext_i64,), stride=(1,), loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    return type(t)(t, dtype=dtype, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -548,7 +582,8 @@ def _mxfp8_attn_paged_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
 
     n_kblk = head_dim // 32
     n_qk_tiles = _BC // 8
@@ -997,7 +1032,7 @@ def _mxfp8_attn_paged_kernel(
                 for nt in cutlass.range_constexpr(n_qk_tiles):
                     for j in cutlass.range_constexpr(4):
                         if s_frag[nt, j] != neg_inf:
-                            s_frag[nt, j] = s_frag[nt, j] * cutlass.Float32(0.0)
+                            s_frag[nt, j] = mul_rn_f32(s_frag[nt, j], cutlass.Float32(0.0))
 
             # Online softmax: deferred scale + unfolded (s - m) * eff_scale_log2 + 8.0 + true branch rescale skip
             lmax_lo = neg_inf
@@ -1138,24 +1173,30 @@ def _mxfp8_attn_paged_kernel(
             if n_kv_tiles > cutlass.Int32(0):
                 cute.arch.cp_async_wait_group(0)
 
-        # Epilogue: both pv_acc (unscaled FP8 PV) and l_lo/l_hi carry factor 256 -> cancels cleanly (1.0 / l256)!
+        # Epilogue: preload V_chan_scale_f32 via vectorized 64-bit non-coherent loads ahead of MUFU divides & predicated O stores.
+        # Both pv_acc (unscaled FP8 PV) and l_lo/l_hi carry factor 256 -> cancels cleanly (1.0 / l256)!
+        vsc_frag = cute.make_rmem_tensor(cute.make_layout((n_pv_tiles, 2), stride=(2, 1)), cutlass.Float32)
+        vsc_gmem_base = cutlass.Uint64(V_chan_scale_f32.iterator.toint()) + cutlass.Uint64(
+            ((cutlass.Int64(h_kv) * cutlass.Int64(head_dim)) + cutlass.Int64(tid_g << cutlass.Int32(1))) << cutlass.Int64(2)
+        )
+        for nt in cutlass.range_constexpr(n_pv_tiles):
+            vsc_frag[nt, 0], vsc_frag[nt, 1] = _ldg64_nc_f32(vsc_gmem_base + cutlass.Uint64(nt * 32))
+
         inv_l_lo = cutlass.Float32(0.0)
-        if l_lo > cutlass.Float32(0.0):
+        if l_lo > cutlass.Float32(0.0) or l_lo != l_lo:
             inv_l_lo = div_rn_f32(cutlass.Float32(1.0), l_lo)
         inv_l_hi = cutlass.Float32(0.0)
-        if l_hi > cutlass.Float32(0.0):
+        if l_hi > cutlass.Float32(0.0) or l_hi != l_hi:
             inv_l_hi = div_rn_f32(cutlass.Float32(1.0), l_hi)
 
-        Vsc_base = cutlass.Int64(h_kv) * cutlass.Int64(head_dim)
         o_row_stride_u32 = cutlass.Int64(num_q_heads) * cutlass.Int64(head_dim // 2)
         O_base_u32 = cutlass.Int64(q_lo + q_row_base_b) * o_row_stride_u32 + cutlass.Int64(h * cutlass.Int32(head_dim // 2))
         o_r0_off = O_base_u32 + cutlass.Int64(row) * o_row_stride_u32
         o_r8_off = O_base_u32 + cutlass.Int64(row + cutlass.Int32(8)) * o_row_stride_u32
 
         for nt in cutlass.range_constexpr(n_pv_tiles):
-            n_col = cutlass.Int32(nt * 8) + (tid_g << cutlass.Int32(1))
-            vs0 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col)]
-            vs1 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col + cutlass.Int32(1))]
+            vs0 = vsc_frag[nt, 0]
+            vs1 = vsc_frag[nt, 1]
             n_u32 = cutlass.Int64(nt * 4) + cutlass.Int64(tid_g)
             if q_row_lo_b < q_seq_len:
                 s0, s1 = mul_rn_f32x2(inv_l_lo, inv_l_lo, vs0, vs1)
@@ -1177,18 +1218,19 @@ def _mxfp8_attn_paged_kernel(
 
 @cute.jit
 def mxfp8_attn_paged_d32_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    qo_indptr: cute.Tensor,
-    paged_kv_indices: cute.Tensor,
-    paged_kv_indptr: cute.Tensor,
-    paged_kv_last_page_len: cute.Tensor,
-    work_units: cute.Tensor,
-    O_u32: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    qo_ptr: cutlass.Int64,
+    kv_idx_ptr: cutlass.Int64,
+    kv_ind_ptr: cutlass.Int64,
+    kv_last_ptr: cutlass.Int64,
+    wu_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    num_pages: cutlass.Int32,
     total_work: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1199,37 +1241,75 @@ def mxfp8_attn_paged_d32_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_attn_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
-        work_units, O_u32,
-        total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
-        32, 3,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=4,
-        preferred_smem_carveout=100,
-    )
+    _ = num_pages
+    ext_i64 = cutlass.Int64(total_work) + cutlass.Int64(_MAX_1D_ELEMS)
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64),
+            _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64),
+            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+            32, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64),
+            _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64),
+            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+            32, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
 def mxfp8_attn_paged_d64_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    qo_indptr: cute.Tensor,
-    paged_kv_indices: cute.Tensor,
-    paged_kv_indptr: cute.Tensor,
-    paged_kv_last_page_len: cute.Tensor,
-    work_units: cute.Tensor,
-    O_u32: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    qo_ptr: cutlass.Int64,
+    kv_idx_ptr: cutlass.Int64,
+    kv_ind_ptr: cutlass.Int64,
+    kv_last_ptr: cutlass.Int64,
+    wu_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    num_pages: cutlass.Int32,
     total_work: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1240,37 +1320,75 @@ def mxfp8_attn_paged_d64_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_attn_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
-        work_units, O_u32,
-        total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
-        64, 3,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=4,
-        preferred_smem_carveout=100,
-    )
+    _ = num_pages
+    ext_i64 = cutlass.Int64(total_work) + cutlass.Int64(_MAX_1D_ELEMS)
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64),
+            _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64),
+            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+            64, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64),
+            _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64),
+            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+            64, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @cute.jit
 def mxfp8_attn_paged_d128_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    qo_indptr: cute.Tensor,
-    paged_kv_indices: cute.Tensor,
-    paged_kv_indptr: cute.Tensor,
-    paged_kv_last_page_len: cute.Tensor,
-    work_units: cute.Tensor,
-    O_u32: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    qo_ptr: cutlass.Int64,
+    kv_idx_ptr: cutlass.Int64,
+    kv_ind_ptr: cutlass.Int64,
+    kv_last_ptr: cutlass.Int64,
+    wu_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    num_pages: cutlass.Int32,
     total_work: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -1281,21 +1399,58 @@ def mxfp8_attn_paged_d128_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _mxfp8_attn_paged_kernel(
-        Q_u32, Qs_u8, K_pool_u8, K_chan_scale_u8, V_pool_u8, V_chan_scale_f32,
-        qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
-        work_units, O_u32,
-        total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
-        128, 3,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=3,
-        preferred_smem_carveout=100,
-    )
+    _ = num_pages
+    ext_i64 = cutlass.Int64(total_work) + cutlass.Int64(_MAX_1D_ELEMS)
+    if pdl != cutlass.Int32(0):
+        _mxfp8_attn_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64),
+            _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64),
+            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+            128, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _mxfp8_attn_paged_kernel(
+            _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64),
+            _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(k_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64),
+            _gmem_1d(v_ptr, cutlass.Uint8, 16, ext_i64),
+            _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64),
+            _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64),
+            _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64),
+            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+            128, 3,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 @dsl_user_op
@@ -1703,7 +1858,8 @@ def _mxfp8_attn_paged_d256_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    pdl_wait_fence()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
 
     wg = tidx >> cutlass.Int32(7)
     wg_tid = tidx & cutlass.Int32(127)
@@ -2178,7 +2334,7 @@ def _mxfp8_attn_paged_d256_kernel(
                 for nt in cutlass.range_constexpr(8):
                     for j in cutlass.range_constexpr(4):
                         if s_frag[nt, j] != neg_inf:
-                            s_frag[nt, j] = s_frag[nt, j] * cutlass.Float32(0.0)
+                            s_frag[nt, j] = mul_rn_f32(s_frag[nt, j], cutlass.Float32(0.0))
 
             # 4. Online softmax max reduction + alpha + warp-uniform pv_acc rescale skip
             lmax_lo = neg_inf
@@ -2466,41 +2622,43 @@ def _mxfp8_attn_paged_d256_kernel(
 
         m_new_lo = fmax_f32(m_lo, m_p_lo)
         a_my_lo = cutlass.Float32(0.0)
-        if l_lo > cutlass.Float32(0.0):
+        if l_lo > cutlass.Float32(0.0) or l_lo != l_lo:
             a_my_lo = cutlass.Float32(1.0)
             if m_lo < m_new_lo:
                 a_my_lo = ex2_approx_f32((m_lo - m_new_lo) * eff_scale_log2)
         a_p_lo = cutlass.Float32(0.0)
-        if l_p_lo > cutlass.Float32(0.0):
+        if l_p_lo > cutlass.Float32(0.0) or l_p_lo != l_p_lo:
             a_p_lo = cutlass.Float32(1.0)
             if m_p_lo < m_new_lo:
                 a_p_lo = ex2_approx_f32((m_p_lo - m_new_lo) * eff_scale_log2)
         l_tot_lo = l_lo * a_my_lo + l_p_lo * a_p_lo
         inv_l_lo = cutlass.Float32(0.0)
-        if l_tot_lo > cutlass.Float32(0.0):
+        if l_tot_lo > cutlass.Float32(0.0) or l_tot_lo != l_tot_lo:
             inv_l_lo = div_rn_f32(cutlass.Float32(1.0), l_tot_lo)
         w_my_lo = a_my_lo * inv_l_lo
         w_p_lo = a_p_lo * inv_l_lo
 
         m_new_hi = fmax_f32(m_hi, m_p_hi)
         a_my_hi = cutlass.Float32(0.0)
-        if l_hi > cutlass.Float32(0.0):
+        if l_hi > cutlass.Float32(0.0) or l_hi != l_hi:
             a_my_hi = cutlass.Float32(1.0)
             if m_hi < m_new_hi:
                 a_my_hi = ex2_approx_f32((m_hi - m_new_hi) * eff_scale_log2)
         a_p_hi = cutlass.Float32(0.0)
-        if l_p_hi > cutlass.Float32(0.0):
+        if l_p_hi > cutlass.Float32(0.0) or l_p_hi != l_p_hi:
             a_p_hi = cutlass.Float32(1.0)
             if m_p_hi < m_new_hi:
                 a_p_hi = ex2_approx_f32((m_p_hi - m_new_hi) * eff_scale_log2)
         l_tot_hi = l_hi * a_my_hi + l_p_hi * a_p_hi
         inv_l_hi = cutlass.Float32(0.0)
-        if l_tot_hi > cutlass.Float32(0.0):
+        if l_tot_hi > cutlass.Float32(0.0) or l_tot_hi != l_tot_hi:
             inv_l_hi = div_rn_f32(cutlass.Float32(1.0), l_tot_hi)
         w_my_hi = a_my_hi * inv_l_hi
         w_p_hi = a_p_hi * inv_l_hi
 
-        Vsc_base = cutlass.Int64(h_kv) * cutlass.Int64(256)
+        vsc_gmem_base = cutlass.Uint64(V_chan_scale_f32.iterator.toint()) + cutlass.Uint64(
+            ((cutlass.Int64(h_kv) * cutlass.Int64(256)) + cutlass.Int64(ep_tid_g << cutlass.Int32(1))) << cutlass.Int64(2)
+        )
         o_row_stride_u8 = cutlass.Int64(num_q_heads) * cutlass.Int64(512)
         O_warp_u8 = cutlass.Uint64(O_u32.iterator.toint()) + cutlass.Uint64(
             cutlass.Int64(q_lo + q_row_base_b) * o_row_stride_u8 + cutlass.Int64(h << cutlass.Int32(9))
@@ -2518,9 +2676,7 @@ def _mxfp8_attn_paged_d256_kernel(
                     off = ep_rd + cutlass.Uint32(idx << 11)
                     po0, po1 = _lds64_f32(off)
                     po2, po3 = _lds64_f32(off + cutlass.Uint32(256))
-                    n_col = cutlass.Int32(idx * 8) + (ep_tid_g << cutlass.Int32(1))
-                    vs0 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col)]
-                    vs1 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col + cutlass.Int32(1))]
+                    vs0, vs1 = _ldg64_nc_f32(vsc_gmem_base + cutlass.Uint64(idx * 32))
                     t0, t1 = mul_rn_f32x2(pv_acc[idx, 0], pv_acc[idx, 1], w_my_lo, w_my_lo)
                     t2, t3 = mul_rn_f32x2(pv_acc[idx, 2], pv_acc[idx, 3], w_my_hi, w_my_hi)
                     m0, m1 = fma_rn_f32x2(po0, po1, w_p_lo, w_p_lo, t0, t1)
@@ -2549,9 +2705,7 @@ def _mxfp8_attn_paged_d256_kernel(
                     off = ep_rd + cutlass.Uint32(idx << 11)
                     po0, po1 = _lds64_f32(off)
                     po2, po3 = _lds64_f32(off + cutlass.Uint32(256))
-                    n_col = cutlass.Int32((idx + 16) * 8) + (ep_tid_g << cutlass.Int32(1))
-                    vs0 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col)]
-                    vs1 = V_chan_scale_f32[Vsc_base + cutlass.Int64(n_col + cutlass.Int32(1))]
+                    vs0, vs1 = _ldg64_nc_f32(vsc_gmem_base + cutlass.Uint64((16 + idx) * 32))
                     t0, t1 = mul_rn_f32x2(pv_acc[idx + 16, 0], pv_acc[idx + 16, 1], w_my_lo, w_my_lo)
                     t2, t3 = mul_rn_f32x2(pv_acc[idx + 16, 2], pv_acc[idx + 16, 3], w_my_hi, w_my_hi)
                     m0, m1 = fma_rn_f32x2(po0, po1, w_p_lo, w_p_lo, t0, t1)
@@ -2584,18 +2738,19 @@ def _mxfp8_attn_paged_d256_kernel(
 
 @cute.jit
 def mxfp8_attn_paged_d256_sm120(
-    Q_u32: cute.Tensor,
-    Qs_u8: cute.Tensor,
-    K_pool_u8: cute.Tensor,
-    K_chan_scale_u8: cute.Tensor,
-    V_pool_u8: cute.Tensor,
-    V_chan_scale_f32: cute.Tensor,
-    qo_indptr: cute.Tensor,
-    paged_kv_indices: cute.Tensor,
-    paged_kv_indptr: cute.Tensor,
-    paged_kv_last_page_len: cute.Tensor,
-    work_units: cute.Tensor,
-    O_u32: cute.Tensor,
+    q_ptr: cutlass.Int64,
+    qs_ptr: cutlass.Int64,
+    k_ptr: cutlass.Int64,
+    ks_ptr: cutlass.Int64,
+    v_ptr: cutlass.Int64,
+    vs_ptr: cutlass.Int64,
+    qo_ptr: cutlass.Int64,
+    kv_idx_ptr: cutlass.Int64,
+    kv_ind_ptr: cutlass.Int64,
+    kv_last_ptr: cutlass.Int64,
+    wu_ptr: cutlass.Int64,
+    o_ptr: cutlass.Int64,
+    num_pages: cutlass.Int32,
     total_work: cutlass.Int32,
     num_q_heads: cutlass.Int32,
     num_kv_heads: cutlass.Int32,
@@ -2606,6 +2761,22 @@ def mxfp8_attn_paged_d256_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    ext_i64 = cutlass.Int64(total_work) + cutlass.Int64(_MAX_1D_ELEMS)
+    Q_u32 = _gmem_1d(q_ptr, cutlass.Uint32, 16, ext_i64)
+    Qs_u8 = _gmem_1d(qs_ptr, cutlass.Uint8, 1, ext_i64)
+    K_chan_scale_u8 = _gmem_1d(ks_ptr, cutlass.Uint8, 1, ext_i64)
+    V_chan_scale_f32 = _gmem_1d(vs_ptr, cutlass.Float32, 4, ext_i64)
+    qo_indptr = _gmem_1d(qo_ptr, cutlass.Int32, 4, ext_i64)
+    paged_kv_indices = _gmem_1d(kv_idx_ptr, cutlass.Int32, 4, ext_i64)
+    paged_kv_indptr = _gmem_1d(kv_ind_ptr, cutlass.Int32, 4, ext_i64)
+    paged_kv_last_page_len = _gmem_1d(kv_last_ptr, cutlass.Int32, 4, ext_i64)
+    work_units = _gmem_1d(wu_ptr, cutlass.Int32, 4, ext_i64)
+    O_u32 = _gmem_1d(o_ptr, cutlass.Uint32, 16, ext_i64)
+    k_gptr = cute.make_ptr(cutlass.Uint8, k_ptr, cute.AddressSpace.gmem, assumed_align=16)
+    v_gptr = cute.make_ptr(cutlass.Uint8, v_ptr, cute.AddressSpace.gmem, assumed_align=16)
+    np_safe = num_pages
+    if np_safe < cutlass.Int32(1):
+        np_safe = cutlass.Int32(1)
     sK_atom = cute.make_composed_layout(
         cute.make_swizzle(3, 4, 3), 0, cute.make_layout((32, 128), stride=(128, 1)),
     )
@@ -2613,16 +2784,13 @@ def mxfp8_attn_paged_d256_sm120(
         sV_atom_f = cute.make_composed_layout(
             cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)),
         )
-        num_pages_f = cutlass.Int32(cutlass.Int64(K_pool_u8.shape[0]) >> cutlass.Int64(13))
-        if num_pages_f < cutlass.Int32(1):
-            num_pages_f = cutlass.Int32(1)
         K_3d = cute.make_tensor(
-            K_pool_u8.iterator,
-            cute.make_layout((32, 256, num_pages_f), stride=(256, 1, 8192)),
+            k_gptr,
+            cute.make_layout((32, 256, np_safe), stride=(256, 1, 8192)),
         )
         V_3d = cute.make_tensor(
-            V_pool_u8.iterator,
-            cute.make_layout((64, 128, num_pages_f), stride=(128, 1, 8192)),
+            v_gptr,
+            cute.make_layout((64, 128, np_safe), stride=(128, 1, 8192)),
         )
         tma_k_f, mK_tma_f = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(), K_3d, sK_atom, (32, 128),
@@ -2630,43 +2798,58 @@ def mxfp8_attn_paged_d256_sm120(
         tma_v_f, mV_tma_f = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(), V_3d, sV_atom_f, (64, 128),
         )
-        _mxfp8_attn_paged_d256_kernel(
-            tma_k_f, mK_tma_f, tma_v_f, mV_tma_f, sK_atom, sV_atom_f,
-            Q_u32, Qs_u8, K_chan_scale_u8, V_chan_scale_f32,
-            qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
-            work_units, O_u32,
-            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
-            1,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[_THREADS_D256, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=True,
-            min_blocks_per_mp=1,
-            preferred_smem_carveout=100,
-        )
+        if pdl != cutlass.Int32(0):
+            _mxfp8_attn_paged_d256_kernel(
+                tma_k_f, mK_tma_f, tma_v_f, mV_tma_f, sK_atom, sV_atom_f,
+                Q_u32, Qs_u8, K_chan_scale_u8, V_chan_scale_f32,
+                qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
+                work_units, O_u32,
+                total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+                1,
+            ).launch(
+                grid=[grid_x, 1, 1],
+                block=[_THREADS_D256, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=True,
+                min_blocks_per_mp=1,
+                preferred_smem_carveout=100,
+            )
+        else:
+            _mxfp8_attn_paged_d256_kernel(
+                tma_k_f, mK_tma_f, tma_v_f, mV_tma_f, sK_atom, sV_atom_f,
+                Q_u32, Qs_u8, K_chan_scale_u8, V_chan_scale_f32,
+                qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
+                work_units, O_u32,
+                total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+                1,
+            ).launch(
+                grid=[grid_x, 1, 1],
+                block=[_THREADS_D256, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=False,
+                min_blocks_per_mp=1,
+                preferred_smem_carveout=100,
+            )
     else:
         sV_atom = cute.make_composed_layout(
             cute.make_swizzle(1, 4, 3), 0, cute.make_layout((128, 32), stride=(32, 1)),
         )
         k_row_stride = cutlass.Int64(num_kv_heads) * cutlass.Int64(256)
         page_bytes = cutlass.Int64(page_size) * k_row_stride
-        num_pages = cutlass.Int32(cutlass.Int64(K_pool_u8.shape[0]) // page_bytes)
-        if num_pages < cutlass.Int32(1):
-            num_pages = cutlass.Int32(1)
         K_4d = cute.make_tensor(
-            K_pool_u8.iterator,
+            k_gptr,
             cute.make_layout(
-                (page_size, 256, num_kv_heads, num_pages),
+                (page_size, 256, num_kv_heads, np_safe),
                 stride=(k_row_stride, 1, 256, page_bytes),
             ),
         )
         v_row_stride = cutlass.Int64(num_kv_heads) * cutlass.Int64(page_size)
         V_4d = cute.make_tensor(
-            V_pool_u8.iterator,
+            v_gptr,
             cute.make_layout(
-                (256, page_size, num_kv_heads, num_pages),
+                (256, page_size, num_kv_heads, np_safe),
                 stride=(v_row_stride, 1, cutlass.Int64(page_size), page_bytes),
             ),
         )
@@ -2676,19 +2859,37 @@ def mxfp8_attn_paged_d256_sm120(
         tma_v, mV_tma = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(), V_4d, sV_atom, (128, 32),
         )
-        _mxfp8_attn_paged_d256_kernel(
-            tma_k, mK_tma, tma_v, mV_tma, sK_atom, sV_atom,
-            Q_u32, Qs_u8, K_chan_scale_u8, V_chan_scale_f32,
-            qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
-            work_units, O_u32,
-            total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
-            0,
-        ).launch(
-            grid=[grid_x, 1, 1],
-            block=[_THREADS_D256, 1, 1],
-            cluster=[1, 1, 1],
-            stream=stream,
-            use_pdl=True,
-            min_blocks_per_mp=1,
-            preferred_smem_carveout=100,
-        )
+        if pdl != cutlass.Int32(0):
+            _mxfp8_attn_paged_d256_kernel(
+                tma_k, mK_tma, tma_v, mV_tma, sK_atom, sV_atom,
+                Q_u32, Qs_u8, K_chan_scale_u8, V_chan_scale_f32,
+                qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
+                work_units, O_u32,
+                total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+                0,
+            ).launch(
+                grid=[grid_x, 1, 1],
+                block=[_THREADS_D256, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=True,
+                min_blocks_per_mp=1,
+                preferred_smem_carveout=100,
+            )
+        else:
+            _mxfp8_attn_paged_d256_kernel(
+                tma_k, mK_tma, tma_v, mV_tma, sK_atom, sV_atom,
+                Q_u32, Qs_u8, K_chan_scale_u8, V_chan_scale_f32,
+                qo_indptr, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
+                work_units, O_u32,
+                total_work, num_q_heads, num_kv_heads, page_size, causal, softmax_scale_log2, pdl,
+                0,
+            ).launch(
+                grid=[grid_x, 1, 1],
+                block=[_THREADS_D256, 1, 1],
+                cluster=[1, 1, 1],
+                stream=stream,
+                use_pdl=False,
+                min_blocks_per_mp=1,
+                preferred_smem_carveout=100,
+            )

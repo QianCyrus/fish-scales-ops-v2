@@ -15,7 +15,7 @@ import torch
 from ..._core.buffers import dummy_f32
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
-from ..._core.loader import get_kernel
+from ..._core.loader import get_kernel, get_tuning_table
 from .._align import require_tma_aligned, require_tma_store_aligned
 from .base import MoEBase, _ceil_div
 
@@ -54,13 +54,16 @@ def _align_up4(x: int) -> int:
     return (x + 3) // 4 * 4
 
 
-def _swizzle_n16_params(num_major: int, num_minor: int) -> tuple[int, int, int, int, int, int, int, int]:
-    """Host fast-divmod parameters for DeepGEMM kNumNBlocksPerGroup = 16 rasterization."""
-    swz = min(16, num_minor)
+def _swizzle_n16_params(
+    num_major: int, num_minor: int, group_block: int = 16
+) -> tuple[int, int, int, int, int, int, int, int]:
+    """Host fast-divmod parameters for DeepGEMM kNumNBlocksPerGroup rasterization."""
+    gb = max(1, int(group_block))
+    swz = min(gb, num_minor)
     grp_blocks = num_major * swz
     grp_mul, grp_sh1, grp_sh2 = fast_divmod_u32_params(grp_blocks)
-    rem = num_minor % 16
-    last_n = rem if rem != 0 else 16
+    rem = num_minor % gb
+    last_n = rem if rem != 0 else gb
     last_mul, last_sh1, last_sh2 = fast_divmod_u32_params(last_n)
     return grp_blocks, grp_mul, grp_sh1, grp_sh2, last_n, last_mul, last_sh1, last_sh2
 
@@ -117,28 +120,50 @@ def _require_sm90_grouped_tma_operands(a_fp8: torch.Tensor, sa: torch.Tensor, w_
     require_tma_aligned(w_fp8, op, "w_fp8")
 
 
+_SWAPAB_CTAS_RESOLVED: Optional[int] = None
+_SWAPAB_SPLIT_RESOLVED: Optional[int] = None
+_SWAPAB_EVICT_FIRST_RESOLVED: Optional[int] = None
+
+
 def _env_swapab_ctas() -> int:
+    global _SWAPAB_CTAS_RESOLVED
+    if _SWAPAB_CTAS_RESOLVED is not None:
+        return _SWAPAB_CTAS_RESOLVED
     raw = os.environ.get("FSO_SWAPAB_CTAS_PER_SM")
     if not raw:
+        _SWAPAB_CTAS_RESOLVED = 0
         return 0
     try:
         v = int(raw)
     except ValueError:
+        _SWAPAB_CTAS_RESOLVED = 0
         return 0
-    return v if v in (1, 2) else 0
+    _SWAPAB_CTAS_RESOLVED = v if v in (1, 2) else 0
+    return _SWAPAB_CTAS_RESOLVED
 
 
 def _env_swapab_split() -> int:
+    global _SWAPAB_SPLIT_RESOLVED
+    if _SWAPAB_SPLIT_RESOLVED is not None:
+        return _SWAPAB_SPLIT_RESOLVED
     raw = os.environ.get("FSO_SWAPAB_SPLIT")
     if not raw:
-        return -1
-    return 0 if raw[0] == "0" else 1
+        _SWAPAB_SPLIT_RESOLVED = -1
+    else:
+        _SWAPAB_SPLIT_RESOLVED = 0 if raw[0] == "0" else 1
+    return _SWAPAB_SPLIT_RESOLVED
 
 
 def _swapab_weight_cache_policy(block_n: int) -> int:
-    raw = os.environ.get("FSO_SWAPAB_EVICT_FIRST")
-    if raw:
-        evict_first = raw[0] != "0"
+    global _SWAPAB_EVICT_FIRST_RESOLVED
+    if _SWAPAB_EVICT_FIRST_RESOLVED is None:
+        raw = os.environ.get("FSO_SWAPAB_EVICT_FIRST")
+        if raw:
+            _SWAPAB_EVICT_FIRST_RESOLVED = 1 if raw[0] != "0" else 0
+        else:
+            _SWAPAB_EVICT_FIRST_RESOLVED = -1
+    if _SWAPAB_EVICT_FIRST_RESOLVED >= 0:
+        evict_first = _SWAPAB_EVICT_FIRST_RESOLVED != 0
     else:
         evict_first = block_n <= 32
     return _EVICT_FIRST if evict_first else _EVICT_NORMAL
@@ -279,6 +304,9 @@ class MoESM90(MoEBase):
             pdl,
         )
 
+    def _moe_tuning(self) -> dict:
+        return get_tuning_table(9)["families"]["moe_grouped"]
+
     def _launch_combine(
         self,
         dn: torch.Tensor,
@@ -295,6 +323,8 @@ class MoESM90(MoEBase):
         has_bias_scale: bool,
         pdl: int,
     ) -> None:
+        if total_items <= 0 or M <= 0 or H <= 0:
+            return
         ctas = _ceil_div(total_items, 128)
         wave = max(1, self.ctx.sm_count) * 8
         grid_x = ctas if ctas <= wave * 16 else min(ctas, wave * 4)
@@ -377,7 +407,12 @@ class MoESM90(MoEBase):
             y.zero_()
             return y
 
-        use_bm64 = int(expected_m) <= 64
+        m_cfg = self._moe_tuning()
+        decode_m_gate = int(m_cfg.get("decode_m_gate", 64))
+        group_block = int(m_cfg.get("group_block", 16))
+        pdl = self._pdl_flag()
+
+        use_bm64 = int(expected_m) <= decode_m_gate
         bm = 64 if use_bm64 else 128
         bn = 128
         kname = "moe_grouped_masked_64x128_s8_sm90" if use_bm64 else "moe_grouped_masked_128x128_s5_sm90"
@@ -385,7 +420,7 @@ class MoESM90(MoEBase):
         tiles_n = N // bn
         max_blocks = G * tiles_m * tiles_n
         grid_x = max(1, min(self.ctx.sm_count, max_blocks))
-        swz = _swizzle_n16_params(tiles_m, tiles_n)
+        swz = _swizzle_n16_params(tiles_m, tiles_n, group_block)
 
         with device_guard(a_fp8.device):
             self._kernel(kname)(
@@ -397,6 +432,7 @@ class MoESM90(MoEBase):
                 y.permute(1, 2, 0),
                 G, m_cap, N, K, grid_x,
                 *swz,
+                pdl,
             )
         return y
 
@@ -425,6 +461,8 @@ class MoESM90(MoEBase):
             y.zero_()
             return y
 
+        m_cfg = self._moe_tuning()
+        pdl = self._pdl_flag()
         sfa_ld = _align_up4(P_max)
         kb = K // 128
         sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
@@ -433,7 +471,7 @@ class MoESM90(MoEBase):
         tiles_n = N // bn
         total_blocks = tiles_m * tiles_n
         grid_x = max(1, min(self.ctx.sm_count, total_blocks))
-        swz = _swizzle_n16_params(tiles_m, tiles_n)
+        swz = _swizzle_n16_params(tiles_m, tiles_n, int(m_cfg.get("group_block", 16)))
 
         with device_guard(a_fp8.device):
             self._kernel("moe_grouped_contig_64x128_s8_sm90")(
@@ -445,6 +483,7 @@ class MoESM90(MoEBase):
                 y,
                 G, P_max, N, K, grid_x,
                 *swz,
+                pdl,
             )
         return y
 
@@ -470,6 +509,8 @@ class MoESM90(MoEBase):
             y.zero_()
             return y
 
+        m_cfg = self._moe_tuning()
+        pdl = self._pdl_flag()
         inter = N // 2
         sfa_ld = _align_up4(P_max)
         kb = K // 128
@@ -478,7 +519,7 @@ class MoESM90(MoEBase):
         n_blocks = inter // 128
         total_blocks = tiles_m * n_blocks
         grid_x = max(1, min(self.ctx.sm_count, total_blocks))
-        swz = _swizzle_n16_params(tiles_m, n_blocks)
+        swz = _swizzle_n16_params(tiles_m, n_blocks, int(m_cfg.get("group_block", 16)))
 
         with device_guard(a_fp8.device):
             self._kernel("moe_contig_2wg_64x128_s4_sm90")(
@@ -491,6 +532,7 @@ class MoESM90(MoEBase):
                 dummy_f32(a_fp8.device),
                 P_max, inter, K, sfa_ld, grid_x,
                 *swz,
+                pdl,
             )
         return y
 
@@ -524,12 +566,14 @@ class MoESM90(MoEBase):
             sd.fill_(1e-10 / 448.0)
             return dq, sd
 
+        m_cfg = self._moe_tuning()
+        pdl = self._pdl_flag()
         sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
         tiles_m = _ceil_div(P_max, 64)
         n_blocks = inter // 128
         total_blocks = tiles_m * n_blocks
         grid_x = max(1, min(self.ctx.sm_count, total_blocks))
-        swz = _swizzle_n16_params(tiles_m, n_blocks)
+        swz = _swizzle_n16_params(tiles_m, n_blocks, int(m_cfg.get("group_block", 16)))
 
         with device_guard(a_fp8.device):
             self._kernel("moe_contig_2wg_swiglu_64x128_s5_sm90")(
@@ -542,6 +586,7 @@ class MoESM90(MoEBase):
                 sd.view(-1),
                 P_max, inter, K, sfa_ld, grid_x,
                 *swz,
+                pdl,
             )
         return dq, sd
 
@@ -585,9 +630,11 @@ class MoESM90(MoEBase):
         else:
             ctas = 2 if ((bn, 2) in _SWAPAB_KERNELS and total_blocks > 2 * self.ctx.sm_count) else 1
 
+        m_cfg = self._moe_tuning()
+        pdl = self._pdl_flag()
         kname = _SWAPAB_KERNELS[(bn, ctas)]
         grid_x = max(1, min(self.ctx.sm_count * ctas, total_blocks))
-        swz = _swizzle_n16_params(tiles_n, tiles_m)
+        swz = _swizzle_n16_params(tiles_n, tiles_m, int(m_cfg.get("group_block", 16)))
         w_policy = _swapab_weight_cache_policy(bn)
 
         with device_guard(a_fp8.device):
@@ -601,6 +648,7 @@ class MoESM90(MoEBase):
                 P_max, N, K, grid_x,
                 *swz,
                 w_policy,
+                pdl,
             )
         return y
 
@@ -626,6 +674,8 @@ class MoESM90(MoEBase):
             y.zero_()
             return y
 
+        m_cfg = self._moe_tuning()
+        pdl = self._pdl_flag()
         inter = N // 2
         sfa_ld = _align_up4(P_max)
         kb = K // 128
@@ -634,7 +684,7 @@ class MoESM90(MoEBase):
         n_blocks = inter // 128
         total_blocks = tiles_n * n_blocks
         grid_x = max(1, min(self.ctx.sm_count, total_blocks))
-        swz = _swizzle_n16_params(tiles_n, n_blocks)
+        swz = _swizzle_n16_params(tiles_n, n_blocks, int(m_cfg.get("group_block", 16)))
         w_policy = _swapab_weight_cache_policy(bn)
 
         with device_guard(a_fp8.device):
@@ -649,6 +699,7 @@ class MoESM90(MoEBase):
                 P_max, inter, K, sfa_ld, grid_x,
                 *swz,
                 w_policy,
+                pdl,
             )
         return y
 
@@ -682,11 +733,13 @@ class MoESM90(MoEBase):
             sd.fill_(1e-10 / 448.0)
             return dq, sd
 
+        m_cfg = self._moe_tuning()
+        pdl = self._pdl_flag()
         sa_col = _sm90_sa_col(sa, sfa_ld, kb, op)
         tiles_n = P_max // bn
         n_blocks = inter // 128
         total_blocks = tiles_n * n_blocks
-        swz = _swizzle_n16_params(tiles_n, n_blocks)
+        swz = _swizzle_n16_params(tiles_n, n_blocks, int(m_cfg.get("group_block", 16)))
         w_policy = _swapab_weight_cache_policy(bn)
 
         if _use_swapab_split(P_max, inter, bn, self.ctx.sm_count):
@@ -711,6 +764,7 @@ class MoESM90(MoEBase):
                 P_max, inter, K, sfa_ld, grid_x,
                 *swz,
                 w_policy,
+                pdl,
             )
         return dq, sd
 

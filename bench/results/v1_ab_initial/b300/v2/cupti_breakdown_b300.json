@@ -1,0 +1,2407 @@
+{
+  "meta": {
+    "machine": "b300",
+    "llm_tp": 1,
+    "pdl_modes": [
+      "pdl_on",
+      "pdl_off"
+    ],
+    "timestamp_utc": "2026-12-09T12:30:28+00:00",
+    "methodology_note": "DD-931 CUPTI torch.profiler accounting: pdl_on captures production wall-clock graph_us with PDL enabled (where per-kernel CUPTI durations include griddepcontrol.wait time and overlapping kernels can make cupti_sum_us > graph_us); pdl_off (FSO_DISABLE_PDL=1) isolates pure per-kernel compute time without PDL wait time.",
+    "device": "NVIDIA B300 SXM6 AC",
+    "sm": 103,
+    "l2_bytes": 132644864,
+    "vram_bytes": 287421038592,
+    "torch": "2.13.0+cu130",
+    "fso_version": "0.4.0",
+    "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops"
+  },
+  "audio_tower_32l": [
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1687.048,
+      "graph_ms": 1.687,
+      "graph_rounds_us": [
+        1693.286,
+        1687.048,
+        1686.915
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2000.144,
+      "cupti_union_us": 1759.485,
+      "pdl_overlap_us": 240.66,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 899.474,
+        "Quant": 378.998,
+        "Epilogue_Torch": 721.673,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 44.97,
+        "Quant": 18.95,
+        "Epilogue_Torch": 36.08,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 163.0,
+          "total_us_per_pass": 748.895,
+          "avg_us": 4.594
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 567.06,
+          "avg_us": 2.923
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 378.998,
+          "avg_us": 1.944
+        },
+        {
+          "name": "kernel_cutlass_kernel_persistent_kernelssm100smallm_gemmSm100SwapABPersistentGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 150.579,
+          "avg_us": 4.706
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 93.076,
+          "avg_us": 1.454
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 61.536,
+          "avg_us": 1.865
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1810.334,
+      "graph_ms": 1.8103,
+      "graph_rounds_us": [
+        1815.814,
+        1810.114,
+        1810.334
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1984.923,
+      "cupti_union_us": 1890.25,
+      "pdl_overlap_us": 94.673,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 896.417,
+        "Quant": 362.826,
+        "Epilogue_Torch": 725.68,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 45.16,
+        "Quant": 18.28,
+        "Epilogue_Torch": 36.56,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 163.0,
+          "total_us_per_pass": 745.089,
+          "avg_us": 4.571
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 572.072,
+          "avg_us": 2.949
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 362.826,
+          "avg_us": 1.861
+        },
+        {
+          "name": "kernel_cutlass_kernel_persistent_kernelssm100smallm_gemmSm100SwapABPersistentGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 151.328,
+          "avg_us": 4.729
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 92.789,
+          "avg_us": 1.45
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 60.819,
+          "avg_us": 1.843
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1118.546,
+      "graph_ms": 1.1185,
+      "graph_rounds_us": [
+        1122.797,
+        1118.546,
+        1118.446
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1446.579,
+      "cupti_union_us": 1122.692,
+      "pdl_overlap_us": 323.887,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1045.565,
+        "Quant": 401.014,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 72.28,
+        "Quant": 27.72,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 163.0,
+          "total_us_per_pass": 852.543,
+          "avg_us": 5.23
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 401.014,
+          "avg_us": 2.056
+        },
+        {
+          "name": "kernel_cutlass_kernel_persistent_kernelssm100smallm_gemmSm100SwapABPersistentGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 193.022,
+          "avg_us": 6.032
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1235.234,
+      "graph_ms": 1.2352,
+      "graph_rounds_us": [
+        1241.341,
+        1234.886,
+        1235.234
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1455.074,
+      "cupti_union_us": 1271.89,
+      "pdl_overlap_us": 183.185,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1059.883,
+        "Quant": 395.191,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 72.84,
+        "Quant": 27.16,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 163.0,
+          "total_us_per_pass": 863.704,
+          "avg_us": 5.299
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 395.191,
+          "avg_us": 2.027
+        },
+        {
+          "name": "kernel_cutlass_kernel_persistent_kernelssm100smallm_gemmSm100SwapABPersistentGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 196.179,
+          "avg_us": 6.131
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1093.493,
+      "graph_ms": 1.0935,
+      "graph_rounds_us": [
+        1095.912,
+        1093.493,
+        1093.07
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1340.43,
+      "cupti_union_us": 1118.011,
+      "pdl_overlap_us": 222.419,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1135.342,
+        "Quant": 205.088,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 84.7,
+        "Quant": 15.3,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 98.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 913.531,
+          "avg_us": 5.639
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 221.811,
+          "avg_us": 6.722
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 205.088,
+          "avg_us": 2.093
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 78,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1161.965,
+      "graph_ms": 1.162,
+      "graph_rounds_us": [
+        1163.722,
+        1161.965,
+        1160.979
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1346.325,
+      "cupti_union_us": 1196.697,
+      "pdl_overlap_us": 149.628,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1142.865,
+        "Quant": 203.461,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 84.89,
+        "Quant": 15.11,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 98.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 924.51,
+          "avg_us": 5.707
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 218.355,
+          "avg_us": 6.617
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 203.461,
+          "avg_us": 2.076
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 2319.859,
+      "graph_ms": 2.3199,
+      "graph_rounds_us": [
+        2319.859,
+        2319.026,
+        2320.066
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2631.133,
+      "cupti_union_us": 2423.533,
+      "pdl_overlap_us": 207.6,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 1103.098,
+        "Quant": 482.261,
+        "Epilogue_Torch": 1045.773,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 41.92,
+        "Quant": 18.33,
+        "Epilogue_Torch": 39.75,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 870.956,
+          "avg_us": 5.376
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 800.058,
+          "avg_us": 4.124
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 482.261,
+          "avg_us": 2.473
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12819232_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 226.869,
+          "avg_us": 7.09
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 139.904,
+          "avg_us": 4.24
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 105.811,
+          "avg_us": 1.653
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 5.274,
+          "avg_us": 5.274
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 2441.602,
+      "graph_ms": 2.4416,
+      "graph_rounds_us": [
+        2443.781,
+        2441.602,
+        2441.469
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2611.121,
+      "cupti_union_us": 2521.862,
+      "pdl_overlap_us": 89.26,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 1086.709,
+        "Quant": 484.039,
+        "Epilogue_Torch": 1040.374,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 41.62,
+        "Quant": 18.54,
+        "Epilogue_Torch": 39.84,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 859.618,
+          "avg_us": 5.306
+        },
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 795.323,
+          "avg_us": 4.1
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 484.039,
+          "avg_us": 2.482
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12819232_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 221.939,
+          "avg_us": 6.936
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 139.873,
+          "avg_us": 4.239
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 105.178,
+          "avg_us": 1.643
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 5.152,
+          "avg_us": 5.152
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1479.338,
+      "graph_ms": 1.4793,
+      "graph_rounds_us": [
+        1480.179,
+        1478.838,
+        1479.338
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1833.06,
+      "cupti_union_us": 1510.815,
+      "pdl_overlap_us": 322.245,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1369.106,
+        "Quant": 463.954,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 74.69,
+        "Quant": 25.31,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 1011.256,
+          "avg_us": 6.242
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 463.954,
+          "avg_us": 2.379
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12819232_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 350.906,
+          "avg_us": 10.966
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 6.944,
+          "avg_us": 6.944
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1560.886,
+      "graph_ms": 1.5609,
+      "graph_rounds_us": [
+        1562.784,
+        1560.877,
+        1560.886
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1782.417,
+      "cupti_union_us": 1594.674,
+      "pdl_overlap_us": 187.743,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1321.554,
+        "Quant": 460.863,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 74.14,
+        "Quant": 25.86,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 982.475,
+          "avg_us": 6.065
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 460.863,
+          "avg_us": 2.363
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12819232_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 332.436,
+          "avg_us": 10.389
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 6.643,
+          "avg_us": 6.643
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1330.333,
+      "graph_ms": 1.3303,
+      "graph_rounds_us": [
+        1330.952,
+        1330.246,
+        1330.333
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1589.185,
+      "cupti_union_us": 1360.348,
+      "pdl_overlap_us": 228.837,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1371.175,
+        "Quant": 218.01,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 86.28,
+        "Quant": 13.72,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 98.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "GEMM",
+          "calls_per_pass": 161.0,
+          "total_us_per_pass": 987.163,
+          "avg_us": 6.131
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 377.273,
+          "avg_us": 11.433
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 218.01,
+          "avg_us": 2.225
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 6.739,
+          "avg_us": 6.739
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 533,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1379.363,
+      "graph_ms": 1.3794,
+      "graph_rounds_us": [
+        1380.558,
+        1379.363,
+        1379.334
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1562.104,
+      "cupti_union_us": 1411.376,
+      "pdl_overlap_us": 150.728,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1344.662,
+        "Quant": 217.443,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 86.08,
+        "Quant": 13.92,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 98.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "GEMM",
+          "calls_per_pass": 161.0,
+          "total_us_per_pass": 969.152,
+          "avg_us": 6.02
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 368.79,
+          "avg_us": 11.175
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 217.443,
+          "avg_us": 2.219
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 6.72,
+          "avg_us": 6.72
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 3093.611,
+      "graph_ms": 3.0936,
+      "graph_rounds_us": [
+        3095.281,
+        3093.468,
+        3093.611
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 3475.259,
+      "cupti_union_us": 3236.357,
+      "pdl_overlap_us": 238.902,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 1318.111,
+        "Quant": 566.416,
+        "Epilogue_Torch": 1590.733,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 37.93,
+        "Quant": 16.3,
+        "Epilogue_Torch": 45.77,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 1226.187,
+          "avg_us": 6.321
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 1026.513,
+          "avg_us": 6.336
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 566.416,
+          "avg_us": 2.905
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 285.972,
+          "avg_us": 8.937
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 229.582,
+          "avg_us": 6.957
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 134.964,
+          "avg_us": 2.109
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 5.626,
+          "avg_us": 5.626
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_today",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 3227.569,
+      "graph_ms": 3.2276,
+      "graph_rounds_us": [
+        3227.804,
+        3226.81,
+        3227.569
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 3443.636,
+      "cupti_union_us": 3350.903,
+      "pdl_overlap_us": 92.733,
+      "total_kernels_per_pass": 681.0,
+      "categories_us": {
+        "GEMM": 1296.114,
+        "Quant": 564.663,
+        "Epilogue_Torch": 1582.859,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 37.64,
+        "Quant": 16.4,
+        "Epilogue_Torch": 45.96,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 291.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<c10::BFloat16> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<c10::BFloat16> const&):",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 194.0,
+          "total_us_per_pass": 1217.732,
+          "avg_us": 6.277
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 162.0,
+          "total_us_per_pass": 1007.934,
+          "avg_us": 6.222
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 564.663,
+          "avg_us": 2.896
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 282.657,
+          "avg_us": 8.833
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::GeluCUDAKernelImpl(at::TensorIteratorBase&, at::native::GeluType)::{lambda()#2}::operator()() const::{lambda()#4}::operator()() const::{la",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 229.474,
+          "avg_us": 6.954
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Epilogue_Torch",
+          "calls_per_pass": 64.0,
+          "total_us_per_pass": 135.653,
+          "avg_us": 2.12
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 5.523,
+          "avg_us": 5.523
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 1987.552,
+      "graph_ms": 1.9876,
+      "graph_rounds_us": [
+        1989.246,
+        1987.552,
+        1986.487
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2362.05,
+      "cupti_union_us": 2015.533,
+      "pdl_overlap_us": 346.518,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1794.713,
+        "Quant": 567.337,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 75.98,
+        "Quant": 24.02,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 130.0,
+          "total_us_per_pass": 892.603,
+          "avg_us": 6.866
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 567.337,
+          "avg_us": 2.909
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 496.803,
+          "avg_us": 15.525
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 405.307,
+          "avg_us": 12.282
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_epi",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": null,
+      "graph_us": 2081.67,
+      "graph_ms": 2.0817,
+      "graph_rounds_us": [
+        2081.67,
+        2081.813,
+        2081.423
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2317.757,
+      "cupti_union_us": 2122.831,
+      "pdl_overlap_us": 194.926,
+      "total_kernels_per_pass": 390.0,
+      "categories_us": {
+        "GEMM": 1753.865,
+        "Quant": 563.892,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 75.67,
+        "Quant": 24.33,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 195.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 130.0,
+          "total_us_per_pass": 854.017,
+          "avg_us": 6.569
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 195.0,
+          "total_us_per_pass": 563.892,
+          "avg_us": 2.892
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 493.973,
+          "avg_us": 15.437
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 405.875,
+          "avg_us": 12.299
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1741.875,
+      "graph_ms": 1.7419,
+      "graph_rounds_us": [
+        1742.007,
+        1740.181,
+        1741.875
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2002.543,
+      "cupti_union_us": 1772.655,
+      "pdl_overlap_us": 229.888,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1757.193,
+        "Quant": 245.35,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 87.75,
+        "Quant": 12.25,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 98.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 129.0,
+          "total_us_per_pass": 849.287,
+          "avg_us": 6.584
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA212832128125_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 494.497,
+          "avg_us": 15.453
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 404.846,
+          "avg_us": 12.268
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 245.35,
+          "avg_us": 2.504
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 8.563,
+          "avg_us": 8.563
+        }
+      ]
+    },
+    {
+      "workload": "audio_tower_32l",
+      "M": 1079,
+      "mode": "fso_best_fsoquant",
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 32,
+      "linear_quantized_used": true,
+      "graph_us": 1796.585,
+      "graph_ms": 1.7966,
+      "graph_rounds_us": [
+        1798.575,
+        1796.181,
+        1796.585
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 1984.473,
+      "cupti_union_us": 1831.721,
+      "pdl_overlap_us": 152.752,
+      "total_kernels_per_pass": 293.0,
+      "categories_us": {
+        "GEMM": 1739.409,
+        "Quant": 245.064,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "GEMM": 87.65,
+        "Quant": 12.35,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "GEMM": 195.0,
+        "Quant": 98.0,
+        "Epilogue_Torch": 0.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA1128321281128_TVLayoutB11_0",
+          "category": "GEMM",
+          "calls_per_pass": 129.0,
+          "total_us_per_pass": 825.756,
+          "avg_us": 6.401
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA212832128125_0",
+          "category": "GEMM",
+          "calls_per_pass": 32.0,
+          "total_us_per_pass": 500.5,
+          "avg_us": 15.641
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "GEMM",
+          "calls_per_pass": 33.0,
+          "total_us_per_pass": 404.994,
+          "avg_us": 12.273
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 98.0,
+          "total_us_per_pass": 245.064,
+          "avg_us": 2.501
+        },
+        {
+          "name": "kernel_cutlass_kernel_quant_out_kernelssm100bs_gemmSm100QuantizedOutGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12812832_TVLayoutA112832128112_0",
+          "category": "GEMM",
+          "calls_per_pass": 1.0,
+          "total_us_per_pass": 8.16,
+          "avg_us": 8.16
+        }
+      ]
+    }
+  ],
+  "qwen35_35a3_40l": [
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M1",
+      "M": 1,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 11,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 1545.046,
+      "graph_ms": 1.545,
+      "per_layer_us": 38.626,
+      "graph_rounds_us": [
+        1547.173,
+        1543.958,
+        1545.046
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2064.474,
+      "cupti_union_us": 1586.258,
+      "pdl_overlap_us": 478.216,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 817.949,
+        "MoE_GEMM": 530.552,
+        "MoE_Routing_Combine": 249.954,
+        "Quant": 466.019,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 39.62,
+        "MoE_GEMM": 25.7,
+        "MoE_Routing_Combine": 12.11,
+        "Quant": 22.57,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 40.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_fused_kernelssm100moeSm100MoEFusedFc1Fc2Gemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLay_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 530.552,
+          "avg_us": 13.264
+        },
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK128832_TVLayoutA1128321281128_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 90.0,
+          "total_us_per_pass": 420.156,
+          "avg_us": 4.668
+        },
+        {
+          "name": "kernel_cutlass_kernel_persistent_kernelssm100smallm_gemmSm100SwapABPersistentGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK128832_TVLayoutA11283_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 70.0,
+          "total_us_per_pass": 344.545,
+          "avg_us": 4.922
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 284.501,
+          "avg_us": 2.371
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 174.966,
+          "avg_us": 4.374
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 99.147,
+          "avg_us": 2.479
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 82.371,
+          "avg_us": 2.059
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_small_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641__0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 74.988,
+          "avg_us": 1.875
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 53.248,
+          "avg_us": 1.331
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M1",
+      "M": 1,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 11,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 1701.883,
+      "graph_ms": 1.7019,
+      "per_layer_us": 42.547,
+      "graph_rounds_us": [
+        1704.85,
+        1701.883,
+        1701.789
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2019.531,
+      "cupti_union_us": 1761.783,
+      "pdl_overlap_us": 257.747,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 837.644,
+        "MoE_GEMM": 530.262,
+        "MoE_Routing_Combine": 250.359,
+        "Quant": 401.265,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 41.48,
+        "MoE_GEMM": 26.26,
+        "MoE_Routing_Combine": 12.4,
+        "Quant": 19.87,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 40.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_fused_kernelssm100moeSm100MoEFusedFc1Fc2Gemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLay_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 530.262,
+          "avg_us": 13.257
+        },
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK128832_TVLayoutA1128321281128_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 90.0,
+          "total_us_per_pass": 437.707,
+          "avg_us": 4.863
+        },
+        {
+          "name": "kernel_cutlass_kernel_persistent_kernelssm100smallm_gemmSm100SwapABPersistentGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK128832_TVLayoutA11283_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 70.0,
+          "total_us_per_pass": 347.125,
+          "avg_us": 4.959
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 225.135,
+          "avg_us": 1.876
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 173.75,
+          "avg_us": 4.344
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 93.248,
+          "avg_us": 2.331
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 82.882,
+          "avg_us": 2.072
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_small_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641__0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 76.609,
+          "avg_us": 1.915
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 52.811,
+          "avg_us": 1.32
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M256",
+      "M": 256,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 6728.333,
+      "graph_ms": 6.7283,
+      "per_layer_us": 168.208,
+      "graph_rounds_us": [
+        6723.422,
+        6728.487,
+        6728.333
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 7440.629,
+      "cupti_union_us": 6761.02,
+      "pdl_overlap_us": 679.609,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 1141.282,
+        "MoE_GEMM": 5135.517,
+        "MoE_Routing_Combine": 395.926,
+        "Quant": 767.904,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 15.34,
+        "MoE_GEMM": 69.02,
+        "MoE_Routing_Combine": 5.32,
+        "Quant": 10.32,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 40.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_fused_kernelssm100moeSm100MoEFusedFc1Fc2Gemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLay_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 5135.517,
+          "avg_us": 128.388
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 388.107,
+          "avg_us": 4.851
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 355.465,
+          "avg_us": 2.962
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 317.932,
+          "avg_us": 7.948
+        },
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 300.661,
+          "avg_us": 7.517
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 300.598,
+          "avg_us": 10.02
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 204.895,
+          "avg_us": 5.122
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_cta_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_te_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 191.031,
+          "avg_us": 4.776
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 94.507,
+          "avg_us": 2.363
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 84.247,
+          "avg_us": 8.425
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 67.668,
+          "avg_us": 1.692
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M256",
+      "M": 256,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 6896.313,
+      "graph_ms": 6.8963,
+      "per_layer_us": 172.408,
+      "graph_rounds_us": [
+        6898.259,
+        6894.449,
+        6896.313
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 7220.147,
+      "cupti_union_us": 6946.637,
+      "pdl_overlap_us": 273.51,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 1107.214,
+        "MoE_GEMM": 5129.341,
+        "MoE_Routing_Combine": 393.899,
+        "Quant": 589.693,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 15.34,
+        "MoE_GEMM": 71.04,
+        "MoE_Routing_Combine": 5.46,
+        "Quant": 8.17,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 40.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_fused_kernelssm100moeSm100MoEFusedFc1Fc2Gemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLay_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 5129.341,
+          "avg_us": 128.234
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 370.86,
+          "avg_us": 4.636
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 297.746,
+          "avg_us": 2.481
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 295.766,
+          "avg_us": 9.859
+        },
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 289.1,
+          "avg_us": 7.227
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 204.129,
+          "avg_us": 5.103
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 200.843,
+          "avg_us": 5.021
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_cta_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_te_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 189.771,
+          "avg_us": 4.744
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 91.104,
+          "avg_us": 2.278
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 83.894,
+          "avg_us": 8.389
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 67.594,
+          "avg_us": 1.69
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M4096",
+      "M": 4096,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 17525.772,
+      "graph_ms": 17.5258,
+      "per_layer_us": 438.144,
+      "graph_rounds_us": [
+        15959.604,
+        17650.502,
+        17525.772
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 18061.755,
+      "cupti_union_us": 16617.233,
+      "pdl_overlap_us": 1444.522,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 5564.015,
+        "MoE_GEMM": 8287.076,
+        "MoE_Routing_Combine": 1549.799,
+        "Quant": 2660.865,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 30.81,
+        "MoE_GEMM": 45.88,
+        "MoE_Routing_Combine": 8.58,
+        "Quant": 14.73,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 80.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_prefill_kernelssm100moeSm100MoEPrefillGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12825632_TVLayoutA1128321281128_TVLayo_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 8287.076,
+          "avg_us": 103.588
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25625632_TVLayoutA2128321281256_TVLayoutB21_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 3608.571,
+          "avg_us": 45.107
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 1668.623,
+          "avg_us": 13.905
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1304.291,
+          "avg_us": 32.607
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1302.069,
+          "avg_us": 32.552
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 831.135,
+          "avg_us": 20.778
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12825632_TVLayoutA1128321281128_TVLayoutB12_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 374.097,
+          "avg_us": 9.352
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 277.057,
+          "avg_us": 6.926
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_cluster8_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi6_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 247.73,
+          "avg_us": 6.193
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 161.107,
+          "avg_us": 4.028
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "M4096",
+      "M": 4096,
+      "routing": "uniform",
+      "live": null,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 2,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 17672.505,
+      "graph_ms": 17.6725,
+      "per_layer_us": 441.813,
+      "graph_rounds_us": [
+        16387.193,
+        17672.505,
+        17723.462
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 17094.052,
+      "cupti_union_us": 16622.626,
+      "pdl_overlap_us": 471.425,
+      "total_kernels_per_pass": 560.0,
+      "categories_us": {
+        "Dense_GEMM": 5374.303,
+        "MoE_GEMM": 8165.687,
+        "MoE_Routing_Combine": 1534.84,
+        "Quant": 2019.221,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 31.44,
+        "MoE_GEMM": 47.77,
+        "MoE_Routing_Combine": 8.98,
+        "Quant": 11.81,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 80.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_prefill_kernelssm100moeSm100MoEPrefillGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12825632_TVLayoutA1128321281128_TVLayo_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 8165.687,
+          "avg_us": 102.071
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25625632_TVLayoutA2128321281256_TVLayoutB21_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 3511.945,
+          "avg_us": 43.899
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1291.046,
+          "avg_us": 32.276
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 1261.956,
+          "avg_us": 31.549
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 1203.956,
+          "avg_us": 10.033
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 657.266,
+          "avg_us": 16.432
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK12825632_TVLayoutA1128321281128_TVLayoutB12_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 327.313,
+          "avg_us": 8.183
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 273.089,
+          "avg_us": 6.827
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_cluster8_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi6_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 243.794,
+          "avg_us": 6.095
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 157.998,
+          "avg_us": 3.95
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "padded_256_1",
+      "M": 256,
+      "routing": "padded",
+      "live": 1,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 11,
+      "pdl_mode": "pdl_on",
+      "pdl_disabled": false,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 2082.453,
+      "graph_ms": 2.0825,
+      "per_layer_us": 52.061,
+      "graph_rounds_us": [
+        2083.501,
+        2082.453,
+        2080.544
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2716.017,
+      "cupti_union_us": 2119.102,
+      "pdl_overlap_us": 596.915,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 1115.696,
+        "MoE_GEMM": 559.331,
+        "MoE_Routing_Combine": 381.825,
+        "Quant": 659.165,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 41.08,
+        "MoE_GEMM": 20.59,
+        "MoE_Routing_Combine": 14.06,
+        "Quant": 24.27,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 40.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_fused_kernelssm100moeSm100MoEFusedFc1Fc2Gemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLay_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 559.331,
+          "avg_us": 13.983
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 378.134,
+          "avg_us": 4.727
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 316.445,
+          "avg_us": 2.637
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 296.419,
+          "avg_us": 9.881
+        },
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 289.367,
+          "avg_us": 7.234
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 246.615,
+          "avg_us": 6.165
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 198.794,
+          "avg_us": 4.97
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_cta_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_te_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 183.031,
+          "avg_us": 4.576
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 96.105,
+          "avg_us": 2.403
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 83.093,
+          "avg_us": 8.309
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 68.684,
+          "avg_us": 1.717
+        }
+      ]
+    },
+    {
+      "workload": "qwen35_35a3_40l",
+      "case_id": "padded_256_1",
+      "M": 256,
+      "routing": "padded",
+      "live": 1,
+      "llm_tp": 1,
+      "E_local": 256,
+      "R_moe_copies": 11,
+      "pdl_mode": "pdl_off",
+      "pdl_disabled": true,
+      "format": "mxfp8",
+      "layers": 40,
+      "graph_us": 2205.079,
+      "graph_ms": 2.2051,
+      "per_layer_us": 55.127,
+      "graph_rounds_us": [
+        2209.833,
+        2204.725,
+        2205.079
+      ],
+      "cupti_source": "graph",
+      "fso_version": "0.4.0",
+      "fso_file": "/home/aniya/fish-scales-ops-v2/python/fish_scales_ops",
+      "cupti_sum_us": 2552.812,
+      "cupti_union_us": 2267.611,
+      "pdl_overlap_us": 285.201,
+      "total_kernels_per_pass": 520.0,
+      "categories_us": {
+        "Dense_GEMM": 1099.769,
+        "MoE_GEMM": 559.256,
+        "MoE_Routing_Combine": 384.323,
+        "Quant": 509.464,
+        "Other": 0.0
+      },
+      "categories_pct": {
+        "Dense_GEMM": 43.08,
+        "MoE_GEMM": 21.91,
+        "MoE_Routing_Combine": 15.05,
+        "Quant": 19.96,
+        "Other": 0.0
+      },
+      "categories_calls": {
+        "Dense_GEMM": 200.0,
+        "MoE_GEMM": 40.0,
+        "MoE_Routing_Combine": 80.0,
+        "Quant": 200.0,
+        "Other": 0.0
+      },
+      "top_kernels": [
+        {
+          "name": "kernel_cutlass_kernel_fused_kernelssm100moeSm100MoEFusedFc1Fc2Gemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLay_0",
+          "category": "MoE_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 559.256,
+          "avg_us": 13.981
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA1128321281128_TVLayoutB164_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 80.0,
+          "total_us_per_pass": 369.399,
+          "avg_us": 4.617
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25619232_TVLayoutA2128321281256_TVLayoutB29_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 30.0,
+          "total_us_per_pass": 292.981,
+          "avg_us": 9.766
+        },
+        {
+          "name": "kernel_cutlass_kernel_splitk_kernelssm100smallm_gemmSm100SwapABSplitKGemm_object_at__TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____MMAAtom_ThrID10_ShapeMNK1286432_TVLayoutA112832128112_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 286.048,
+          "avg_us": 7.151
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_packed_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 120.0,
+          "total_us_per_pass": 283.64,
+          "avg_us": 2.364
+        },
+        {
+          "name": "kernel_cutlass__moe_combine_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptrf32gme_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 201.687,
+          "avg_us": 5.042
+        },
+        {
+          "name": "kernel_cutlass__moe_routing_compact_cta_sm100_kernel_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_te_0",
+          "category": "MoE_Routing_Combine",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 182.636,
+          "avg_us": 4.566
+        },
+        {
+          "name": "kernel_cutlass__quantize_1x32_grouped_gather_wide_sm100_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641_________0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 132.695,
+          "avg_us": 3.317
+        },
+        {
+          "name": "kernel_cutlass__silu_chunk_mul_quantize_1x32_wide_kernel_tensorptri32gmemalign16oi641_tensorptri32gmemalign16oi641_tensorptri32gmemoi641______0",
+          "category": "Quant",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 93.13,
+          "avg_us": 2.328
+        },
+        {
+          "name": "kernel_cutlass_kernel_peak_kernelssm100bs_gemmSm100PeakGemm_object_at__TiledMMA_ThrLayoutVMNK21111000_PermutationMNK____MMAAtom_ThrID21_ShapeMNK25612832_TVLayoutA2128321281256_TVLayoutB26_0",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 10.0,
+          "total_us_per_pass": 82.988,
+          "avg_us": 8.299
+        },
+        {
+          "name": "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul>)",
+          "category": "Dense_GEMM",
+          "calls_per_pass": 40.0,
+          "total_us_per_pass": 68.352,
+          "avg_us": 1.709
+        }
+      ]
+    }
+  ]
+}

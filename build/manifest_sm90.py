@@ -10,7 +10,8 @@ Stage H1:
     masked routing (single/multi-CTA), sorted routing (shared/private), combine.
 
 Stage H2:
-  - SM90_DENSE_SPECS (78 kernels): Normal persistent warp-specialized WGMMA,
+  - SM90_DENSE_SPECS (87 kernels): Normal persistent warp-specialized WGMMA
+    (including 128x32 narrow-N and _noepi hot-prefill I-cache variants),
     Swap-AB persistent non-split-K, 1-WG & 2-WG in-cluster DSMEM split-K.
 
 Stage H3:
@@ -58,7 +59,7 @@ def _moe_normal_masked_args(cute, cutlass):
         _fake_3d_compact_mkg(cute, cutlass.BFloat16, sm, sn, sg, 16),
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i32, i32, i32, i32,
+        i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -80,7 +81,7 @@ def _moe_normal_contig_args(cute, cutlass):
         _fake_2d_compact(cute, cutlass.BFloat16, sp, sn, (1, 0), 16),
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i32, i32, i32, i32,
+        i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -103,7 +104,7 @@ def _moe_2wg_args(cute, cutlass):
         _fake_1d(cute, cutlass.Float32, 4),
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i32, i32, i32, i32,
+        i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -126,7 +127,7 @@ def _moe_2wg_swiglu_args(cute, cutlass):
         _fake_1d(cute, cutlass.Float32, 4),
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i32, i32, i32, i32,
+        i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -150,7 +151,7 @@ def _moe_swapab_args(cute, cutlass):
         i32, i32, i32, i32,
         i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i64,
+        i64, i32,
         _env_stream(cute),
     )
 
@@ -175,7 +176,7 @@ def _moe_swapab_pair_args(cute, cutlass):
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i64,
+        i64, i32,
         _env_stream(cute),
     )
 
@@ -200,7 +201,7 @@ def _moe_swapab_swiglu_args(cute, cutlass):
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i64,
+        i64, i32,
         _env_stream(cute),
     )
 
@@ -223,27 +224,29 @@ def _dense_normal_args(cute, cutlass):
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i32, i32, i32,
+        i32, i32, i32, i32,
         _env_stream(cute),
     )
 
 
 def _dense_swapab_args(cute, cutlass):
     sm = cute.sym_int(divisibility=1)
+    smp = cute.sym_int(divisibility=4)
     sn = cute.sym_int(divisibility=8)
     sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
     i32 = cutlass.Int32(0)
     return (
         _fake_2d_compact(cute, cutlass.Float8E4M3FN, sn, sk, (1, 0), 16),
         _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, sk, (1, 0), 16),
         _fake_1d(cute, cutlass.Float32, 4),
-        _fake_1d(cute, cutlass.Float32, 16),
+        _fake_2d_compact(cute, cutlass.Float32, smp, skb, (0, 1), 16),
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_2d_compact(cute, cutlass.BFloat16, sm, sn, (1, 0), 16),
         i32, i32, i32, i32, i32,
         i32, i32, i32, i32,
-        i32, i32, i32,
+        i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -682,26 +685,49 @@ _SM90_DENSE_NORMAL_LIST: tuple[tuple[str, int], ...] = (
     ("dense_bsfp8_gemm_64x32_c1x1_s16_2s_sm90", 255),
     ("dense_bsfp8_gemm_64x48_c1x1_s15_2s_sm90", 255),
     ("dense_bsfp8_gemm_64x64_c1x1_s13_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x64_c1x1_s13_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x80_c1x1_s11_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x80_c1x1_s11_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x96_c1x1_s10_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x96_c1x1_s10_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x128_c1x1_s8_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x128_c1x1_s8_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x128_c2x1_s8_2s_sm90", 255),
+    ("dense_bsfp8_gemm_64x128_c2x1_s8_2s_noepi_sm90", 255),
     ("dense_bsfp8_gemm_64x128_c1x2_s8_2s_sm90", 255),
     ("dense_bsfp8_gemm_64x160_c1x1_s7_sm90", 255),
     ("dense_bsfp8_gemm_64x192_c1x1_s6_sm90", 255),
+    ("dense_bsfp8_gemm_128x32_c1x1_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x32_c1x1_s8_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x64_c1x1_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c1x1_s8_noepi_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c2x1_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c2x1_s8_noepi_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c1x2_s8_sm90", 168),
+    ("dense_bsfp8_gemm_128x64_c1x2_s8_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x80_c1x1_s7_sm90", 168),
+    ("dense_bsfp8_gemm_128x80_c1x1_s7_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x96_c1x1_s7_sm90", 168),
+    ("dense_bsfp8_gemm_128x96_c1x1_s7_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c1x1_s5_noepi_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c1x1_s5_bgelu_sm90", 168),
     ("dense_bsfp8_gemm_128x128_c2x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c2x1_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x128_c1x2_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x128_c1x2_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x160_c1x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x160_c1x1_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x160_c2x1_s5_sm90", 168),
+    ("dense_bsfp8_gemm_128x160_c2x1_s5_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x160_c1x2_s5_sm90", 168),
     ("dense_bsfp8_gemm_128x192_c1x1_s4_sm90", 168),
+    ("dense_bsfp8_gemm_128x192_c1x1_s4_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x192_c2x1_s4_sm90", 168),
+    ("dense_bsfp8_gemm_128x192_c2x1_s4_noepi_sm90", 168),
     ("dense_bsfp8_gemm_128x192_c1x2_s4_sm90", 168),
     ("dense_bsfp8_gemm_256x128_c1x2_s3_sm90", 168),
+    ("dense_bsfp8_gemm_256x128_c1x2_s3_noepi_sm90", 168),
 )
 
 _SM90_DENSE_SWAPAB_LIST: tuple[tuple[str, int], ...] = (
@@ -709,6 +735,7 @@ _SM90_DENSE_SWAPAB_LIST: tuple[tuple[str, int], ...] = (
     ("dense_bsfp8_gemm_swapab_64x16_s9_sm90", 168),
     ("dense_bsfp8_gemm_swapab_64x24_s8_sm90", 168),
     ("dense_bsfp8_gemm_swapab_64x32_s8_sm90", 168),
+    ("dense_bsfp8_gemm_swapab_64x40_s8_sm90", 224),
     ("dense_bsfp8_gemm_swapab_64x48_s6_sm90", 224),
     ("dense_bsfp8_gemm_swapab_64x64_s6_sm90", 224),
     ("dense_bsfp8_gemm_swapab_128x32_s6_sm90", 224),
@@ -749,12 +776,12 @@ _SM90_DENSE_SWAPAB_LIST: tuple[tuple[str, int], ...] = (
     ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c5_s8_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c5_s8_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90", 224),
-    ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s6_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90", 224),
-    ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s6_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90", 224),
     # Weight halves (BLOCK_W=128)
     ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90", 224),
     ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90", 224),

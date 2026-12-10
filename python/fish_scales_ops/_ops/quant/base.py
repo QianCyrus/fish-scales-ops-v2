@@ -1,6 +1,7 @@
 """Shared QuantBase class, validation, output allocation, and lazy ArchDispatcher."""
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -39,6 +40,18 @@ def check_scales_are_ue8m0(s_f32: torch.Tensor, what: str) -> None:
             )
 
 
+def _leading_rows(x: torch.Tensor) -> int:
+    return int(x.size(0)) if x.dim() == 2 else math.prod(int(d) for d in x.shape[:-1])
+
+
+def require_contiguous_scale_2d(t: torch.Tensor, op_name: str, arg_name: str) -> None:
+    if t.numel() > 0 and not t.is_contiguous():
+        raise ValueError(
+            f"{op_name}: {arg_name} with shape {list(t.shape)} and strides {tuple(t.stride())} is not contiguous; "
+            "calling .contiguous() on a transposed or sliced scale tensor would corrupt the block-scale layout"
+        )
+
+
 def fast_grid(total_warps: int, flat_cap: int, stride_cap: int) -> int:
     ctas = (total_warps + 7) >> 3
     if ctas < 1:
@@ -67,7 +80,10 @@ class QuantBase:
         wave = self.sm_count * self._CTAS_PER_SM
         self.flat_cap = wave * int(q_cfg["flat_max_waves"])
         self.stride_cap = wave * int(q_cfg["stride_waves"])
-        self.pdl = quant_pdl_flag(ctx.sm_major)
+
+    @property
+    def pdl(self) -> int:
+        return quant_pdl_flag(self.sm_major)
 
     @classmethod
     def for_device(cls, device: torch.device, op: str) -> "QuantBase":
@@ -95,16 +111,15 @@ class QuantBase:
     def quantize_1x32(self, x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         self._require_blackwell("fish_scales_ops::quantize_1x32")
         dev = x.device
-        ndim = x.dim()
-        K = x.size(-1)
+        K = int(x.size(-1))
         x_c = x if x.is_contiguous() else x.contiguous()
-        M = x_c.size(0) if ndim == 2 else (x_c.numel() // K)
+        M = _leading_rows(x_c)
         m_pad = (M + 3) & ~3
         k_blocks = K >> 5
 
         x_q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev)
         scales = torch.empty((m_pad, k_blocks), dtype=torch.float32, device=dev)
-        if M > 0:
+        if M > 0 and K > 0:
             work_warps = self._quantize_1x32_work_warps(x_c, x_q, M, K, m_pad, k_blocks)
             grid_x = fast_grid(work_warps, self.flat_cap, self.stride_cap)
             with device_guard(dev):
@@ -163,20 +178,20 @@ class QuantBase:
 
     def quantize_1x128(self, x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x.device
-        K = x.size(-1)
-        M = x.size(0) if x.dim() == 2 else (x.numel() // K)
+        K = int(x.size(-1))
+        M = _leading_rows(x)
         x2 = x.view(M, K)
         k512 = (K & 511) == 0
 
         # Match 0.3.0 alignment contract: 16B for fp32 lanes when 16B aligned, 8B for K%512==0, 4B otherwise.
         vec_bytes = 8 if k512 else 4
-        if M > 0 and ((x2.data_ptr() & (vec_bytes - 1)) or (M > 1 and ((K << 1) & (vec_bytes - 1)))):
+        if M > 0 and K > 0 and ((x2.data_ptr() & (vec_bytes - 1)) or (M > 1 and ((K << 1) & (vec_bytes - 1)))):
             require_bf16_vector_aligned(x2, M, K, vec_bytes, "fish_scales_ops::quantize_1x128", "x")
 
         m_pad = (M + 3) & ~3
         k_blocks = (K + 127) >> 7
         scales = torch.empty((m_pad, k_blocks), dtype=torch.float32, device=dev)
-        if M == 0:
+        if M == 0 or K == 0:
             return torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=dev), scales
 
         k_aligned = k_blocks << 7
@@ -258,6 +273,7 @@ class QuantBase:
 
     def repack_mxfp8_scales(self, scales_f32: torch.Tensor) -> torch.Tensor:
         self._require_blackwell("fish_scales_ops::repack_mxfp8_scales")
+        require_contiguous_scale_2d(scales_f32, "fish_scales_ops::repack_mxfp8_scales", "scales_f32")
         m_pad = int(scales_f32.shape[0])
         k_blocks_in = int(scales_f32.shape[1])
         if m_pad % 4 != 0:
@@ -273,7 +289,7 @@ class QuantBase:
             with device_guard(scales_f32.device):
                 get_kernel(f"repack_ue8m0_per_row_{self._ARCH_SUFFIX}", self.sm_major)(
                     packed.t().reshape(-1),
-                    scales_f32.contiguous().reshape(-1),
+                    scales_f32.reshape(-1),
                     m_pad,
                     k_blocks_in,
                     k_blocks_out,
@@ -334,11 +350,23 @@ class QuantBase:
 
         require_bf16_vector_aligned(x, M, K, 8, op_name, "x")
         require_out_aligned(x_q, num_groups * m_cap, K, 4, op_name, "x_q")
-
-        if n_pairs == 0:
-            return
-
+        if int(x_q.numel()) < num_groups * m_cap * K:
+            raise ValueError(
+                f"{op_name}: x_q has {int(x_q.numel())} elements, below required {num_groups * m_cap * K}"
+            )
         num_kp = K >> 7
+        req_packed = (
+            num_groups * (((m_cap + 127) // 128) * 128) * num_kp
+            if self.sm_major == 10
+            else num_groups * num_kp * m_cap
+        )
+        if int(packed.numel()) < req_packed:
+            raise ValueError(
+                f"{op_name}: packed has {int(packed.numel())} int32 words, below required {req_packed}"
+            )
+
+        if n_pairs == 0 or K == 0 or num_groups == 0:
+            return
         if self._launch_grouped_gather_fast(
             x, slot_of_flat, n_pairs, M, topk, num_groups, m_cap, K, num_kp, use_ue8m0, x_q, packed
         ):
@@ -423,14 +451,18 @@ class QuantBase:
             raise RuntimeError("m_cap must be a multiple of 4")
 
         n_pairs = int(slot_of_flat.numel())
-        if n_pairs > 0:
+        num_kp = inter >> 7
+        if int(dq.numel()) < G * m_cap * inter:
+            raise ValueError(f"{op_name}: dq has {int(dq.numel())} elements, below required {G * m_cap * inter}")
+        req_sd = G * (((m_cap + 127) // 128) * 128) * num_kp if self.sm_major == 10 else G * num_kp * m_cap
+        if int(sd.numel()) < req_sd:
+            raise ValueError(f"{op_name}: sd has {int(sd.numel())} int32 words, below required {req_sd}")
+        if n_pairs > 0 and inter > 0:
             require_bf16_vector_aligned(gu, G * m_cap, two_inter, 16 if pairwise else 8, op_name, "gu")
             require_out_aligned(dq, G * m_cap, inter, 4, op_name, "dq")
 
-        if n_pairs == 0:
+        if n_pairs == 0 or inter == 0 or G == 0 or m_cap == 0:
             return
-
-        num_kp = inter >> 7
         iters = 2 if ((num_kp & 1) == 0) else 1
         k_groups = num_kp // iters
         grid_x = fast_grid(n_pairs * k_groups, self.flat_cap, self.stride_cap)
@@ -515,7 +547,7 @@ class QuantBase:
         else:
             sa_out = torch.empty((Kb, sfa_ld), dtype=torch.float32, device=dev)
 
-        if R <= 0 or tk <= 0 or M <= 0 or P_max <= 0:
+        if R <= 0 or tk <= 0 or M <= 0 or P_max <= 0 or K == 0:
             return xq_out, sa_out
 
         return self._launch_sorted_gather(x, flat_to_sorted, xq_out, sa_out, M, K, P_max, tk, R, Kb, sfa_ld, n_tokens)
@@ -539,13 +571,26 @@ class QuantBase:
         with device_guard(dev):
             tok_q, tok_s = self.quantize_1x128(x, use_ue8m0=False)
             dst = flat_to_sorted.reshape(-1).to(torch.int64)
-            tok_idx = torch.arange(R, device=dev, dtype=torch.int64) // tk
+            r_idx = torch.arange(R, device=dev, dtype=torch.int64)
+            tok_idx = r_idx // tk
             valid = (dst >= 0) & (dst < P_max) & (tok_idx < M)
-            dst_v = dst[valid]
-            tok_v = tok_idx[valid]
-            if dst_v.numel() > 0:
-                xq_out.view(torch.uint8).index_copy_(0, dst_v, tok_q.view(torch.uint8).index_select(0, tok_v))
-                sa_out.index_copy_(1, dst_v, tok_s[:M].index_select(0, tok_v).t())
+            safe_tok = torch.where(tok_idx < M, tok_idx, 0)
+            # Route each invalid entry to its own unique sentinel slot >= P_max / sfa_ld
+            # so index_copy_ has zero duplicate destination indices and zero host syncs.
+            safe_dst = torch.where(valid, dst, P_max + r_idx)
+
+            xq_pad = torch.empty((P_max + R, K), dtype=torch.uint8, device=dev)
+            xq_pad[:P_max].copy_(xq_out.view(torch.uint8))
+            xq_pad.index_copy_(0, safe_dst, tok_q.view(torch.uint8).index_select(0, safe_tok))
+            xq_out.view(torch.uint8).copy_(xq_pad[:P_max])
+
+            safe_dst_sa = torch.where(valid, dst, sfa_ld + r_idx)
+            m_pad = int(tok_s.shape[0])
+            tok_s_km = tok_s.view(Kb, m_pad)
+            sa_pad = torch.empty((Kb, sfa_ld + R), dtype=torch.float32, device=dev)
+            sa_pad[:, :sfa_ld].copy_(sa_out)
+            sa_pad.index_copy_(1, safe_dst_sa, tok_s_km[:, :M].index_select(1, safe_tok))
+            sa_out.copy_(sa_pad[:, :sfa_ld])
         return xq_out, sa_out
 
     def silu_chunk_mul_quantize_1x128_grouped_sm90(

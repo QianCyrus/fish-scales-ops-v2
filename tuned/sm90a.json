@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "provenance": {
-    "git_commit": "h200-h4-e2e",
+    "git_commit": "fix-sm90-audit-and-fulltable-perf",
     "arch": "sm_90a",
     "device": "NVIDIA H200 SXM5 (sm_90a, 132 SMs, 60 MiB L2, 4.8 TB/s HBM3e, 4.145 TB/s Copy-Floor)",
-    "measured_at": "2026-12-03T11:00:00Z",
-    "bench_cmd": "Stage H1-H4 complete H200 calibration (117 sm_90a cubins; 4-step dense + 9-step MoE pass2 -3.27% geomean vs 0.3.0)"
+    "measured_at": "2026-12-10T07:45:00Z",
+    "bench_cmd": "SM90 H200 full-table calibration (120 sm_90a cubins; Dense + Audio Tower + MoE + Quant)"
   },
   "host_family_select": {
     "smallm_m_max": 128,
@@ -30,18 +30,18 @@
       "pdl_enabled": 1
     },
     "dense_smallm": {
-      "splitk_min_k_blocks": 8,
-      "splitk_max_s": 5,
-      "splitk_tile_ratio_num": 1,
-      "splitk_tile_ratio_den": 1,
+      "splitk_min_k_blocks": 4,
+      "splitk_max_s": 4,
+      "splitk_tile_ratio_num": 3,
+      "splitk_tile_ratio_den": 4,
       "raster_swizzle_log2": 0,
       "batch_invariant": 0,
       "force_route": -1,
       "pdl_enabled": 1
     },
     "dense_bsfp8": {
-      "splitk_min_k_blocks": 16,
-      "splitk_max_s": 5,
+      "splitk_min_k_blocks": 32,
+      "splitk_max_s": 6,
       "splitk_tile_ratio_num": 1,
       "splitk_tile_ratio_den": 1,
       "raster_swizzle_log2": 3,
@@ -52,7 +52,7 @@
     "moe_grouped": {
       "decode_m_gate": 64,
       "group_order": 0,
-      "group_block": 1,
+      "group_block": 16,
       "batch_invariant": 0,
       "force_route": -1,
       "pdl_enabled": 1

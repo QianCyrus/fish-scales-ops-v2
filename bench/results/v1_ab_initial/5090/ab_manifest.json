@@ -1,0 +1,329 @@
+{
+  "machine": "5090",
+  "gpu_uuid": "GPU-0a650dbb-3964-10b0-58bf-fba5dd27aa95",
+  "fso_030_path": "/home/aniya/fso-030-kit/python",
+  "fso_v2_path": "/home/aniya/fish-scales-ops-v2/python",
+  "failed_count": 0,
+  "runs": [
+    {
+      "step": "dense_A",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 349.53,
+      "out": "/tmp/fso_v1_ab_results/5090/030/gemm_sm120_qwen3_4b.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_dense_A.log"
+    },
+    {
+      "step": "dense_A",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 355.68,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/gemm_sm120_qwen3_4b.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_dense_A.log"
+    },
+    {
+      "step": "dense_B",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 110.67,
+      "out": "/tmp/fso_v1_ab_results/5090/030/gemm_sm120_qwen3_30a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_dense_B.log"
+    },
+    {
+      "step": "dense_B",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 112.88,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/gemm_sm120_qwen3_30a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_dense_B.log"
+    },
+    {
+      "step": "dense_C",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 339.35,
+      "out": "/tmp/fso_v1_ab_results/5090/030/gemm_sm120_qwen3_35a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_dense_C.log"
+    },
+    {
+      "step": "dense_C",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 346.46,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/gemm_sm120_qwen3_35a3_dense.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_dense_C.log"
+    },
+    {
+      "step": "mlp_fwd",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 169.78,
+      "out": "/tmp/fso_v1_ab_results/5090/030/gemm_sm120_qwen3_4b_mlp_fwd.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_mlp_fwd.log"
+    },
+    {
+      "step": "mlp_fwd",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 179.81,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/gemm_sm120_qwen3_4b_mlp_fwd.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_mlp_fwd.log"
+    },
+    {
+      "step": "issue12_roles",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 538.29,
+      "out": "/tmp/fso_v1_ab_results/5090/030/issue12_roles_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_issue12_roles.log"
+    },
+    {
+      "step": "issue12_roles",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 571.88,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/issue12_roles_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_issue12_roles.log"
+    },
+    {
+      "step": "moe_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 169.92,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_30a3_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_30a3.log"
+    },
+    {
+      "step": "moe_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 172.09,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_30a3_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_30a3.log"
+    },
+    {
+      "step": "moe_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 175.04,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_35a3_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_35a3.log"
+    },
+    {
+      "step": "moe_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 175.99,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_35a3_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_35a3.log"
+    },
+    {
+      "step": "moe_35a3_shared",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 76.3,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_35a3_shared_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_35a3_shared.log"
+    },
+    {
+      "step": "moe_35a3_shared",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 78.08,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_35a3_shared_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_35a3_shared.log"
+    },
+    {
+      "step": "moe_skew_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 74.6,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_30a3_skew_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_skew_30a3.log"
+    },
+    {
+      "step": "moe_skew_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 75.31,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_30a3_skew_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_skew_30a3.log"
+    },
+    {
+      "step": "moe_skew_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 77.82,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_35a3_skew_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_skew_35a3.log"
+    },
+    {
+      "step": "moe_skew_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 79.23,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_35a3_skew_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_skew_35a3.log"
+    },
+    {
+      "step": "moe_padded_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 43.61,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_30a3_padded_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_padded_30a3.log"
+    },
+    {
+      "step": "moe_padded_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 44.67,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_30a3_padded_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_padded_30a3.log"
+    },
+    {
+      "step": "moe_padded_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 44.33,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_35a3_padded_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_padded_35a3.log"
+    },
+    {
+      "step": "moe_padded_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 46.77,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_35a3_padded_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_padded_35a3.log"
+    },
+    {
+      "step": "moe_ep2_30a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 74.59,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_30a3_ep2_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_ep2_30a3.log"
+    },
+    {
+      "step": "moe_ep2_30a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 75.04,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_30a3_ep2_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_ep2_30a3.log"
+    },
+    {
+      "step": "moe_ep2_35a3",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 73.54,
+      "out": "/tmp/fso_v1_ab_results/5090/030/perf_moe_qwen3_35a3_ep2_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_moe_ep2_35a3.log"
+    },
+    {
+      "step": "moe_ep2_35a3",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 76.83,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/perf_moe_qwen3_35a3_ep2_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_moe_ep2_35a3.log"
+    },
+    {
+      "step": "quant",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 168.41,
+      "out": "/tmp/fso_v1_ab_results/5090/030/quant_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_quant.log"
+    },
+    {
+      "step": "quant",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 172.04,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/quant_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_quant.log"
+    },
+    {
+      "step": "attn_causal_and_decode",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 276.59,
+      "out": "/tmp/fso_v1_ab_results/5090/030/attn_qwen3_llama3_causal_decode_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_attn_causal_and_decode.log"
+    },
+    {
+      "step": "attn_causal_and_decode",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 272.81,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/attn_qwen3_llama3_causal_decode_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_attn_causal_and_decode.log"
+    },
+    {
+      "step": "attn_noncausal_prefill",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 310.59,
+      "out": "/tmp/fso_v1_ab_results/5090/030/attn_qwen3_llama3_noncausal_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_attn_noncausal_prefill.log"
+    },
+    {
+      "step": "attn_noncausal_prefill",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 308.32,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/attn_qwen3_llama3_noncausal_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_attn_noncausal_prefill.log"
+    },
+    {
+      "step": "attn_extend_paged",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 3.53,
+      "out": "/tmp/fso_v1_ab_results/5090/030/attn_extend_paged_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_attn_extend_paged.log"
+    },
+    {
+      "step": "attn_extend_paged",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 3.21,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/attn_extend_paged_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_attn_extend_paged.log"
+    },
+    {
+      "step": "attn_decode_table_5090",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 55.45,
+      "out": "/tmp/fso_v1_ab_results/5090/030/attn_decode_table_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_attn_decode_table_5090.log"
+    },
+    {
+      "step": "attn_decode_table_5090",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 56.8,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/attn_decode_table_5090.jsonl",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_attn_decode_table_5090.log"
+    },
+    {
+      "step": "cupti_breakdown",
+      "arm": "030",
+      "rc": 0,
+      "elapsed_s": 115.94,
+      "out": "/tmp/fso_v1_ab_results/5090/030/cupti_breakdown_5090.json",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/030_cupti_breakdown.log"
+    },
+    {
+      "step": "cupti_breakdown",
+      "arm": "v2",
+      "rc": 0,
+      "elapsed_s": 121.01,
+      "out": "/tmp/fso_v1_ab_results/5090/v2/cupti_breakdown_5090.json",
+      "log": "/tmp/fso_v1_ab_results/5090/logs/v2_cupti_breakdown.log"
+    }
+  ]
+}

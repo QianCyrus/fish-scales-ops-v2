@@ -215,6 +215,60 @@ def _shfl_idx_i32(v: Int32, src_lane: Int32, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _shfl_xor_i32(v: Int32, mask: Int32, *, loc=None, ip=None) -> Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [Int32(v).ir_value(loc=loc, ip=ip), Int32(mask).ir_value(loc=loc, ip=ip)],
+        "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;",
+        "=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
+def _popc_ballot_ne_neg1(v: Int32, *, loc=None, ip=None) -> Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [Int32(v).ir_value(loc=loc, ip=ip)],
+        "{\n"
+        "  .reg .pred p;\n"
+        "  .reg .u32 m;\n"
+        "  setp.ne.s32 p, $1, -1;\n"
+        "  vote.sync.ballot.b32 m, p, 0xffffffff;\n"
+        "  popc.b32 $0, m;\n"
+        "}",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
+def _shfl_up_i32_moe(v: Int32, delta: Int32, *, loc=None, ip=None) -> Int32:
+    res = llvm.inline_asm(
+        T.i32(),
+        [Int32(v).ir_value(loc=loc, ip=ip), Int32(delta).ir_value(loc=loc, ip=ip)],
+        "shfl.sync.up.b32 $0, $1, $2, 0, 0xffffffff;",
+        "=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
 def _bf16x2_pack_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
     res = llvm.inline_asm(
         T.i32(),
@@ -259,6 +313,28 @@ def _st_global_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3:
             Uint32(w3).ir_value(loc=loc, ip=ip),
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4_u32(ptr: cute.Pointer, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None) -> None:
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [
+            addr,
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Uint32(w2).ir_value(loc=loc, ip=ip),
+            Uint32(w3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -385,6 +461,23 @@ def _ld_acquire_gpu_s32(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
+def _ld_relaxed_gpu_s32(ptr: cute.Pointer, *, loc=None, ip=None) -> Int32:
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    res = llvm.inline_asm(
+        T.i32(),
+        [addr],
+        "ld.relaxed.gpu.global.s32 $0, [$1];",
+        "=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
 def _st_release_gpu_s32(ptr: cute.Pointer, val: Int32, *, loc=None, ip=None) -> None:
     addr = ptr.toint(loc=loc, ip=ip).ir_value()
     llvm.inline_asm(
@@ -461,7 +554,45 @@ def _wait_fc1_done(
         if done_w != Int32(0):
             waiting = Int32(0)
         else:
-            _nanosleep(Int32(64))
+            _nanosleep(Int32(16))
+
+
+@cute.jit
+def _wait_deferred_draw_or_exhausted(
+    mSched: cute.Tensor,
+    sched_word_idx: Int32,
+    t1: Int32,
+    rem_tiles: Int32,
+    list_mode: Int32,
+    lane: Int32,
+) -> None:
+    """Hold Round-2 draw only while unclaimed Round-2 tiles remain AND FC1 is unready."""
+    waiting = Int32(1)
+    fc1_done = Int32(0)
+    while waiting != Int32(0):
+        stop_w = Int32(0)
+        exh_w = Int32(0)
+        if lane == Int32(0):
+            if _ld_relaxed_gpu_s32(mSched.iterator) >= rem_tiles:
+                stop_w = Int32(1)
+                exh_w = Int32(1)
+            elif list_mode != Int32(0):
+                w_val = _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx)
+                target = ((w_val >> Int32(20)) & Int32(3)) * t1
+                if (w_val & Int32(0xFFFFF)) >= target:
+                    stop_w = Int32(1)
+            else:
+                if _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx) >= t1:
+                    stop_w = Int32(1)
+        stop_w = cute.arch.make_warp_uniform(_shfl_idx_i32(stop_w, Int32(0)))
+        exh_w = cute.arch.make_warp_uniform(_shfl_idx_i32(exh_w, Int32(0)))
+        if stop_w != Int32(0):
+            waiting = Int32(0)
+            fc1_done = Int32(1) - exh_w
+        else:
+            _nanosleep(Int32(256))
+    if fc1_done != Int32(0):
+        _nanosleep(Int32(256))
 
 
 @cute.jit
@@ -605,6 +736,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         use_slots: Int32,           # 1 read mSlots[s], 0 direct expert s
         use_sched: Int32,           # 1 dynamic work-stealing via mSched[0..1], 0 static grid-stride
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW.element_type
@@ -746,32 +878,60 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
 
         self.shared_storage = SharedStorage
 
-        self.kernel_slot(
-            tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
-            tma_atom_a, tma_tensor_a,
-            tma_atom_b, tma_tensor_b,
-            tma_atom_b8, tma_tensor_b8,
-            tma_atom_b16, tma_tensor_b16,
-            tma_atom_b32, tma_tensor_b32,
-            tma_atom_sfa, tma_tensor_sfa,
-            tma_atom_sfb, tma_tensor_sfb,
-            c_tensor,
-            self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            self.epi_tile,
-            mOut0, mOut1, mMaskedM, mBlk0, mSlots, mSched, mTiles,
-            N_w, K, G, b_rows, m_cap, max_active, tiles_cap,
-            is_compact, list_mode, use_slots, use_sched,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
-            min_blocks_per_mp=1,
-            stream=stream,
-            use_pdl=self.enable_pdl,
-        )
+        if pdl != Int32(0):
+            self.kernel_slot(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_b8, tma_tensor_b8,
+                tma_atom_b16, tma_tensor_b16,
+                tma_atom_b32, tma_tensor_b32,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0, mSlots, mSched, mTiles,
+                N_w, K, G, b_rows, m_cap, max_active, tiles_cap,
+                is_compact, list_mode, use_slots, use_sched, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            self.kernel_slot(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_b8, tma_tensor_b8,
+                tma_atom_b16, tma_tensor_b16,
+                tma_atom_b32, tma_tensor_b32,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0, mSlots, mSched, mTiles,
+                N_w, K, G, b_rows, m_cap, max_active, tiles_cap,
+                is_compact, list_mode, use_slots, use_sched, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def kernel_slot(
@@ -821,6 +981,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         list_mode: Int32,
         use_slots: Int32,
         use_sched: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
@@ -869,7 +1030,6 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                     cute.arch.mbarrier_init(tq_empty_ptr + i, 1)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        griddepcontrol_wait()
 
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
@@ -943,6 +1103,9 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
 
         k_tile_cnt = cute.arch.make_warp_uniform(K >> Int32(7))
         num_w_tiles = cute.arch.make_warp_uniform(N_w >> Int32(7))
+
+        if pdl != Int32(0):
+            griddepcontrol_wait()
 
         # =====================================================================
         # TMA Load + Work-Stealing Warp
@@ -1090,8 +1253,6 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                 sTileQ[base_q + Int32(1)] = Int32(-1)
                 cute.arch.mbarrier_arrive(tq_full_ptr + q_idx)
 
-            ab_pipeline.producer_tail(ab_producer_state)
-
             # Reset work-stealing counter [0..1] to 0 on last finishing CTA (exact 0.3.0 contract)
             if use_sched != Int32(0):
                 if lane == Int32(0):
@@ -1100,7 +1261,10 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                         _st_release_gpu_s32(mSched.iterator, Int32(0))
                         _st_release_gpu_s32(mSched.iterator + Int32(1), Int32(0))
 
-            griddepcontrol_launch_dependents()
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
+
+            ab_pipeline.producer_tail(ab_producer_state)
 
         # =====================================================================
         # MMA Warp
@@ -1356,7 +1520,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
 
     MMA_INST_BITS_K = 256
     MMA_INST_TILE_K = 4
-    Q_STAGES = 4
+    Q_STAGES = 2
     META_STRIDE = 8  # (w_m_tile, expert, tok_tile_q, live_rows, is_fc2, sched_word_idx, fc1_ready/rel_inc, need_fence)
 
     def __init__(self, enable_pdl: bool = True, fp4_weights: bool = False):
@@ -1466,6 +1630,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tiles_cap: Int32,
         list_mode: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW13.element_type
@@ -1638,7 +1803,6 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             sq_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             sq_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.Q_STAGES]
             tmem_holding_buf: cutlass.Int32
-            sIsLast: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
             sSchedQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
             sTileQ: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.Q_STAGES * self.META_STRIDE], 16]
             sEpiMeta: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, self.num_acc_stage * self.META_STRIDE], 16]
@@ -1663,28 +1827,52 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
 
         self.shared_storage = SharedStorage
 
-        self.kernel_fused(
-            tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
-            tma_w13, tma_t_w13, tma_a1, tma_t_a1, tma_a1_8, tma_t_a1_8, tma_a1_16, tma_t_a1_16, tma_a1_32, tma_t_a1_32,
-            tma_sw13, tma_t_sw13, tma_sa1, tma_t_sa1,
-            tma_w2, tma_t_w2, tma_dq, tma_t_dq, tma_dq_8, tma_t_dq_8, tma_dq_16, tma_t_dq_16, tma_dq_32, tma_t_dq_32,
-            tma_sw2, tma_t_sw2, tma_sd, tma_t_sd,
-            c_tensor,
-            self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            self.epi_tile,
-            mDQ_u8, mSD_u8, mDN_u16, mBlk0, mSched, mTiles,
-            G, H, I, max_active, tiles_cap, list_mode,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
-            min_blocks_per_mp=1,
-            stream=stream,
-            use_pdl=self.enable_pdl,
-        )
+        if pdl != Int32(0):
+            self.kernel_fused(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_w13, tma_t_w13, tma_a1, tma_t_a1, tma_a1_8, tma_t_a1_8, tma_a1_16, tma_t_a1_16, tma_a1_32, tma_t_a1_32,
+                tma_sw13, tma_t_sw13, tma_sa1, tma_t_sa1,
+                tma_w2, tma_t_w2, tma_dq, tma_t_dq, tma_dq_8, tma_t_dq_8, tma_dq_16, tma_t_dq_16, tma_dq_32, tma_t_dq_32,
+                tma_sw2, tma_t_sw2, tma_sd, tma_t_sd,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mDQ_u8, mSD_u8, mDN_u16, mBlk0, mSched, mTiles,
+                G, H, I, max_active, tiles_cap, list_mode, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            self.kernel_fused(
+                tiled_mma, tiled_mma_sfb, tiled_mma_n8, tiled_mma_n16, tiled_mma_n32,
+                tma_w13, tma_t_w13, tma_a1, tma_t_a1, tma_a1_8, tma_t_a1_8, tma_a1_16, tma_t_a1_16, tma_a1_32, tma_t_a1_32,
+                tma_sw13, tma_t_sw13, tma_sa1, tma_t_sa1,
+                tma_w2, tma_t_w2, tma_dq, tma_t_dq, tma_dq_8, tma_t_dq_8, tma_dq_16, tma_t_dq_16, tma_dq_32, tma_t_dq_32,
+                tma_sw2, tma_t_sw2, tma_sd, tma_t_sd,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mDQ_u8, mSD_u8, mDN_u16, mBlk0, mSched, mTiles,
+                G, H, I, max_active, tiles_cap, list_mode, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def kernel_fused(
@@ -1728,28 +1916,13 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         max_active: Int32,
         tiles_cap: Int32,
         list_mode: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        bidx, _, _ = cute.arch.block_idx()
         gdimx, _, _ = cute.arch.grid_dim()
         tidx, _, _ = cute.arch.thread_idx()
         lane = Int32(tidx) & Int32(31)
-
-        # Overlap descriptor prefetch, SMEM mbar init & TMEM alloc with quantize_gather!
-        if warp_idx == self.tma_warp_id:
-            cpasync.prefetch_descriptor(tma_w13)
-            cpasync.prefetch_descriptor(tma_a1)
-            cpasync.prefetch_descriptor(tma_a1_8)
-            cpasync.prefetch_descriptor(tma_a1_16)
-            cpasync.prefetch_descriptor(tma_a1_32)
-            cpasync.prefetch_descriptor(tma_sw13)
-            cpasync.prefetch_descriptor(tma_sa1)
-            cpasync.prefetch_descriptor(tma_w2)
-            cpasync.prefetch_descriptor(tma_dq)
-            cpasync.prefetch_descriptor(tma_dq_8)
-            cpasync.prefetch_descriptor(tma_dq_16)
-            cpasync.prefetch_descriptor(tma_dq_32)
-            cpasync.prefetch_descriptor(tma_sw2)
-            cpasync.prefetch_descriptor(tma_sd)
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
@@ -1758,7 +1931,6 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         tq_empty_ptr = storage.tq_empty_mbar_ptr.data_ptr()
         sq_full_ptr = storage.sq_full_mbar_ptr.data_ptr()
         sq_empty_ptr = storage.sq_empty_mbar_ptr.data_ptr()
-        sIsLast = storage.sIsLast.get_tensor(cute.make_layout((4,)))
         sSchedQ = storage.sSchedQ.get_tensor(cute.make_layout((self.Q_STAGES * self.META_STRIDE,)))
         sTileQ = storage.sTileQ.get_tensor(cute.make_layout((self.Q_STAGES * self.META_STRIDE,)))
         sEpiMeta = storage.sEpiMeta.get_tensor(cute.make_layout((self.num_acc_stage * self.META_STRIDE,)))
@@ -1797,8 +1969,22 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                     cute.arch.mbarrier_init(sq_empty_ptr + i, 1)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        # All 7 warps wait for prior grid AFTER prefetch & mbarrier init!
-        griddepcontrol_wait()
+        # Overlap TMA descriptor prefetch AFTER cta_sync_bar_id (zero stall on Warps 0..4, 6!)
+        if warp_idx == self.tma_warp_id:
+            cpasync.prefetch_descriptor(tma_w13)
+            cpasync.prefetch_descriptor(tma_a1)
+            cpasync.prefetch_descriptor(tma_a1_8)
+            cpasync.prefetch_descriptor(tma_a1_16)
+            cpasync.prefetch_descriptor(tma_a1_32)
+            cpasync.prefetch_descriptor(tma_sw13)
+            cpasync.prefetch_descriptor(tma_sa1)
+            cpasync.prefetch_descriptor(tma_w2)
+            cpasync.prefetch_descriptor(tma_dq)
+            cpasync.prefetch_descriptor(tma_dq_8)
+            cpasync.prefetch_descriptor(tma_dq_16)
+            cpasync.prefetch_descriptor(tma_dq_32)
+            cpasync.prefetch_descriptor(tma_sw2)
+            cpasync.prefetch_descriptor(tma_sd)
 
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
@@ -1874,30 +2060,61 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         k1 = cute.arch.make_warp_uniform(H >> Int32(7))
         k2 = cute.arch.make_warp_uniform(I >> Int32(7))
 
+        # Wait for prior grid AFTER all 14 TMA partitions & tensor layouts are set up!
+        if pdl != Int32(0):
+            griddepcontrol_wait()
+
         # =====================================================================
-        # Dedicated Scheduler Warp (Warp 6): 2-4 tiles lookahead behind TMA!
-        #   - O(1) live_entries = mBlk0[G] in slot_mode (zero binary search!)
-        #   - Zero-div fast_divmod_pos for t1 in {8, 12}, t2 == 16
-        #   - 2-tile paired draws when d_total >= 14*gdimx (halves atomics,
-        #     ld.acquire.gpu L1 invalidations, and red.release.gpu handoffs!)
+        # Dedicated Scheduler Warp (Warp 6): 2-stage lookahead behind TMA!
+        #   - fso_resolve_first: deterministic 0-atomic Round-1 draw = bidx * step
+        #   - fso_wait_deferred_draw: holds Round-2 draw on unready Round-1 FC2 CTAs
+        #     so finishing FC1 CTAs immediately claim remaining FC2 tiles
+        #   - Zero mBlk0[expert] load in slot mode when blocks_total == live_entries
+        #   - Register tile cache (mTiles[0..7] + prev_item) & L2 panel-0 prefetch
         # =====================================================================
         if warp_idx == self.sched_warp_id:
             live_entries = Int32(0)
+            unit_blk = Int32(0)
+            tile_lane0 = Int32(-1)
+            tile_lane1 = Int32(-1)
+            tile_lane2 = Int32(0)
+            tile_lane3 = Int32(0)
+            tile_lane4 = Int32(0)
+            tile_lane5 = Int32(0)
+            tile_lane6 = Int32(0)
+            tile_lane7 = Int32(0)
+            tiles_cached = Boolean(0)
             if list_mode != Int32(0):
+                # Parallel 1-hop preload of mTiles[0..31] alongside mTiles[tiles_cap]!
+                if lane < tiles_cap:
+                    tile_lane0 = mTiles[lane]
                 live_entries = cute.arch.make_warp_uniform(mTiles[tiles_cap])
+                if live_entries <= Int32(32):
+                    tiles_cached = Boolean(1)
             else:
-                # active_total <= blocks_total = mBlk0[G] ALWAYS.
-                # O(1) check on cand-1 handles 100% of distinct-ID routing in 1 load;
-                # if duplicate IDs pushed blocks_total > active_total, binary-search exact active_total.
-                cand = cute.arch.make_warp_uniform(mBlk0[G])
-                if cand > max_active:
-                    cand = max_active
-                if cand > G:
-                    cand = G
+                # Parallel 1-hop preload of packed slot facts[0..63] alongside mBlk0[G]!
+                fact_cap = max_active if max_active < G else G
+                if lane < fact_cap:
+                    tile_lane0 = mSched[Int32(2) + G + lane]
+                if lane + Int32(32) < fact_cap:
+                    tile_lane1 = mSched[Int32(2) + G + lane + Int32(32)]
+                cand_raw = cute.arch.make_warp_uniform(mBlk0[G])
+                cand = cand_raw
+                if cand > fact_cap:
+                    cand = fact_cap
                 if cand <= Int32(0):
                     live_entries = Int32(0)
+                elif cand <= Int32(64):
+                    live_entries = cute.arch.make_warp_uniform(
+                        _popc_ballot_ne_neg1(tile_lane0) + _popc_ballot_ne_neg1(tile_lane1)
+                    )
+                    if cand_raw == live_entries:
+                        unit_blk = Int32(1)
+                    tiles_cached = Boolean(1)
                 elif cute.arch.make_warp_uniform(mSched[Int32(2) + G + cand - Int32(1)]) != Int32(-1):
                     live_entries = cand
+                    if cand_raw == cand:
+                        unit_blk = Int32(1)
                 else:
                     lo = Int32(0)
                     hi = cand - Int32(1)
@@ -1919,17 +2136,32 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             ):
                 use_pair = Int32(1)
             step = Int32(2) if use_pair != Int32(0) else Int32(1)
+            first_base = cute.arch.make_warp_uniform(Int32(gdimx) * step)
+            rem_tiles = cute.arch.make_warp_uniform(d_total - first_base)
+            hold_cap = d1 if d1 < first_base else first_base
 
             sq_idx = Int32(0)
             sq_phase = Int32(1)
             sq_pushed = Int32(0)
+            is_first_draw = Boolean(1)
+            prev_item_idx = Int32(-1)
+            prev_ent = Int32(0)
 
             keep_going = Boolean(1)
             while keep_going:
                 draw = Int32(0)
-                if lane == Int32(0):
-                    draw = _atom_add_relaxed_gpu_s32(mSched.iterator, step)
-                draw = cute.arch.make_warp_uniform(_shfl_idx_i32(draw, Int32(0)))
+                if is_first_draw:
+                    draw = cute.arch.make_warp_uniform(Int32(bidx) * step)
+                    is_first_draw = Boolean(0)
+                elif rem_tiles <= Int32(0):
+                    draw = d_total
+                else:
+                    if lane == Int32(0):
+                        if _ld_relaxed_gpu_s32(mSched.iterator) >= rem_tiles:
+                            draw = d_total
+                        else:
+                            draw = first_base + _atom_add_relaxed_gpu_s32(mSched.iterator, step)
+                    draw = cute.arch.make_warp_uniform(_shfl_idx_i32(draw, Int32(0)))
 
                 if draw >= d_total:
                     keep_going = Boolean(0)
@@ -1948,14 +2180,45 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                     sched_word_idx = Int32(0)
 
                     if list_mode != Int32(0):
-                        ent = cute.arch.make_warp_uniform(mTiles[item_idx])
+                        ent = Int32(0)
+                        if item_idx == prev_item_idx:
+                            ent = prev_ent
+                        elif not tiles_cached or item_idx >= Int32(256):
+                            ent = cute.arch.make_warp_uniform(mTiles[item_idx])
+                        else:
+                            sh_lane = item_idx & Int32(31)
+                            bank = item_idx >> Int32(5)
+                            reg_v = tile_lane0
+                            if bank == Int32(1):
+                                reg_v = tile_lane1
+                            elif bank == Int32(2):
+                                reg_v = tile_lane2
+                            elif bank == Int32(3):
+                                reg_v = tile_lane3
+                            elif bank == Int32(4):
+                                reg_v = tile_lane4
+                            elif bank == Int32(5):
+                                reg_v = tile_lane5
+                            elif bank == Int32(6):
+                                reg_v = tile_lane6
+                            elif bank == Int32(7):
+                                reg_v = tile_lane7
+                            ent = cute.arch.make_warp_uniform(_shfl_idx_i32(reg_v, sh_lane))
+                        prev_item_idx = item_idx
+                        prev_ent = ent
                         tok_tile_q = ent & Int32(0x3FFF)
                         expert = (ent >> Int32(14)) & Int32(0x3FF)
                         live_rows = ((ent >> Int32(24)) & Int32(0x3F)) + Int32(1)
                         blk = tok_tile_q >> Int32(1)
                         sched_word_idx = Int32(2) + (G << Int32(1)) + blk
                     else:
-                        fact = cute.arch.make_warp_uniform(mSched[Int32(2) + G + item_idx])
+                        fact = Int32(0)
+                        if tiles_cached and item_idx < Int32(64):
+                            sh_f = item_idx & Int32(31)
+                            reg_f = tile_lane0 if item_idx < Int32(32) else tile_lane1
+                            fact = cute.arch.make_warp_uniform(_shfl_idx_i32(reg_f, sh_f))
+                        else:
+                            fact = cute.arch.make_warp_uniform(mSched[Int32(2) + G + item_idx])
                         expert = fact & Int32(0xFFFF)
                         live_rows = (fact >> Int32(16)) & Int32(0xFFFF)
                         if fact == Int32(-1) or expert >= G:
@@ -1963,23 +2226,25 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                             live_rows = Int32(0)
                         elif live_rows > Int32(64):
                             live_rows = Int32(64)
-                        blk = cute.arch.make_warp_uniform(mBlk0[expert])
+                        blk = item_idx if unit_blk != Int32(0) else cute.arch.make_warp_uniform(mBlk0[expert])
                         tok_tile_q = blk << Int32(1)
                         sched_word_idx = Int32(2) + item_idx
 
                     fc1_ready = Int32(1)
                     if is_fc2 != Int32(0):
                         fc1_ready = Int32(0)
-                        if lane == Int32(0):
-                            if list_mode != Int32(0):
-                                w_val0 = _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx)
-                                target0 = ((w_val0 >> Int32(20)) & Int32(3)) * t1
-                                if (w_val0 & Int32(0xFFFFF)) >= target0:
-                                    fc1_ready = Int32(1)
-                            else:
-                                if _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx) >= t1:
-                                    fc1_ready = Int32(1)
-                        fc1_ready = cute.arch.make_warp_uniform(_shfl_idx_i32(fc1_ready, Int32(0)))
+                        # On Round 1 (sq_pushed == 0), FC1 just launched so fc1_ready is 0 without stalling on mSched!
+                        if sq_pushed > Int32(0):
+                            if lane == Int32(0):
+                                if list_mode != Int32(0):
+                                    w_val0 = _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx)
+                                    target0 = ((w_val0 >> Int32(20)) & Int32(3)) * t1
+                                    if (w_val0 & Int32(0xFFFFF)) >= target0:
+                                        fc1_ready = Int32(1)
+                                else:
+                                    if _ld_acquire_gpu_s32(mSched.iterator + sched_word_idx) >= t1:
+                                        fc1_ready = Int32(1)
+                            fc1_ready = cute.arch.make_warp_uniform(_shfl_idx_i32(fc1_ready, Int32(0)))
 
                     # Push tile 0 of single or pair
                     rel0 = Int32(0) if (use_pair != Int32(0) or is_fc2 != Int32(0)) else Int32(1)
@@ -2002,6 +2267,34 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                         sq_idx = Int32(0)
                         sq_phase = sq_phase ^ Int32(1)
 
+                    # Cache remaining mTiles[32..255] into Warp 6 registers BEHIND Round-1 push when live_entries > 32!
+                    if list_mode != Int32(0) and not tiles_cached:
+                        if lane + Int32(32) < live_entries:
+                            tile_lane1 = mTiles[lane + Int32(32)]
+                        if rem_tiles > Int32(0):
+                            if lane + Int32(64) < live_entries:
+                                tile_lane2 = mTiles[lane + Int32(64)]
+                            if lane + Int32(96) < live_entries:
+                                tile_lane3 = mTiles[lane + Int32(96)]
+                            if lane + Int32(128) < live_entries:
+                                tile_lane4 = mTiles[lane + Int32(128)]
+                            if lane + Int32(160) < live_entries:
+                                tile_lane5 = mTiles[lane + Int32(160)]
+                            if lane + Int32(192) < live_entries:
+                                tile_lane6 = mTiles[lane + Int32(192)]
+                            if lane + Int32(224) < live_entries:
+                                tile_lane7 = mTiles[lane + Int32(224)]
+                        tiles_cached = Boolean(1)
+
+                    # L2 panel-0 weight prefetch for Round-2+ tiles while Warp 5 streams prior tile
+                    if sq_pushed >= Int32(2):
+                        if is_fc2 == Int32(0):
+                            cute.prefetch(tma_w13, tAgW13[(None, w_m_tile, Int32(0), expert)])
+                            cute.prefetch(tma_sw13, tAgSW13[(None, w_m_tile, Int32(0), expert)])
+                        else:
+                            cute.prefetch(tma_w2, tAgW2[(None, w_m_tile, Int32(0), expert)])
+                            cute.prefetch(tma_sw2, tAgSW2[(None, w_m_tile, Int32(0), expert)])
+
                     if use_pair != Int32(0):
                         # Tile 1 of pair: adjacent panel, FC2 already ready+fenced by tile 0, FC1 releases +2!
                         rel1 = Int32(2) if is_fc2 == Int32(0) else Int32(0)
@@ -2023,6 +2316,18 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                         if sq_idx == Int32(self.Q_STAGES):
                             sq_idx = Int32(0)
                             sq_phase = sq_phase ^ Int32(1)
+                    elif (
+                        sq_pushed == Int32(1)
+                        and rem_tiles > Int32(0)
+                        and rem_tiles <= hold_cap
+                        and is_fc2 != Int32(0)
+                        and fc1_ready == Int32(0)
+                    ):
+                        # fso_wait_deferred_draw: hold Round-2 draw ONLY while unclaimed Round-2 tiles
+                        # remain AND FC1 is unready (early break saves 1.0-2.5 us/layer on M=1 & *_L1!).
+                        _wait_deferred_draw_or_exhausted(
+                            mSched, sched_word_idx, t1, rem_tiles, list_mode, lane
+                        )
 
             # Exit sentinel to TMA warp
             if sq_pushed >= Int32(self.Q_STAGES):
@@ -2164,9 +2469,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                 if wf_state.count < k2:
                                     peek_wf = ab_pipeline.producer_try_acquire(wf_state)
 
-                            _wait_fc1_done(mSched, sched_word_idx, t1, list_mode, lane)
-                            _fence_proxy_async_global()
-
+                            # Push sTileQ BEFORE _wait_fc1_done so MMA Warp 4 sets up TMEM/sEpiMeta during wait!
                             if q_pushed >= Int32(self.Q_STAGES):
                                 cute.arch.mbarrier_wait(tq_empty_ptr + q_idx, q_phase)
                             if lane == Int32(0):
@@ -2184,6 +2487,9 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                             if q_idx == Int32(self.Q_STAGES):
                                 q_idx = Int32(0)
                                 q_phase = q_phase ^ Int32(1)
+
+                            _wait_fc1_done(mSched, sched_word_idx, t1, list_mode, lane)
+                            _fence_proxy_async_global()
 
                             ab_producer_state.reset_count()
                             for _kb in cutlass.range(0, k2, 1, unroll=1):
@@ -2259,8 +2565,39 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                 sTileQ[base_q + Int32(1)] = Int32(-1)
                 cute.arch.mbarrier_arrive(tq_full_ptr + q_idx)
 
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
             ab_pipeline.producer_tail(ab_producer_state)
-            griddepcontrol_launch_dependents()
+
+            # All Warp 6s & Warp 5s and all FC1 epilogues have completed before all Warp 5s reach
+            # this point; reset mSched in Warp 5 in parallel with the last FC2 MMA & Epilogue!
+            done_prev = Int32(0)
+            if lane == Int32(0):
+                done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
+            done_prev = cute.arch.make_warp_uniform(_shfl_idx_i32(done_prev, Int32(0)))
+            if done_prev == Int32(gdimx) - Int32(1):
+                if list_mode != Int32(0):
+                    blk_base = Int32(2) + (G << Int32(1))
+                    num_blks = cute.arch.make_warp_uniform(mBlk0[G])
+                    b = lane
+                    while b < num_blks:
+                        w_idx = blk_base + b
+                        w_old = mSched[w_idx]
+                        mSched[w_idx] = (w_old >> Int32(20)) << Int32(20)
+                        b = b + Int32(32)
+                else:
+                    n_rst = cute.arch.make_warp_uniform(mBlk0[G])
+                    if n_rst > max_active:
+                        n_rst = max_active
+                    if n_rst > G:
+                        n_rst = G
+                    i = lane
+                    while i < n_rst:
+                        mSched[Int32(2) + i] = Int32(0)
+                        i = i + Int32(32)
+                if lane == Int32(0):
+                    mSched[Int32(0)] = Int32(0)
+                    mSched[Int32(1)] = Int32(0)
 
         # =====================================================================
         # MMA Warp (Warp 4)
@@ -2376,6 +2713,18 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.alloc_tmem(self.num_tmem_alloc_cols, tmem_holding_buf, is_two_cta=False)
             cute.arch.barrier(barrier_id=self.tmem_alloc_sync_bar_id, number_of_threads=self.threads_per_cta - 64)
+            # First-panel L2 TMA prefetch in large list_mode (M >= 128 where Warp 6 copies >64 list entries!)
+            if list_mode != Int32(0) and tiles_cap > Int32(512) and warp_idx == self.epilog_warp_id[0]:
+                first_slot, panel_pf = _fast_divmod_pos(Int32(bidx), t1)
+                if first_slot < tiles_cap:
+                    l_pf = cute.arch.make_warp_uniform(mTiles[tiles_cap])
+                    ent_pf = cute.arch.make_warp_uniform(mTiles[first_slot])
+                    if first_slot < l_pf and ent_pf != Int32(-1):
+                        exp_pf = (ent_pf >> Int32(14)) & Int32(0x3FF)
+                        if exp_pf < G and panel_pf < t1:
+                            for kb_pf in cutlass.range(0, k1, 1, unroll=1):
+                                cute.prefetch(tma_w13, tAgW13[(None, panel_pf, kb_pf, exp_pf)])
+                                cute.prefetch(tma_sw13, tAgSW13[(None, panel_pf, kb_pf, exp_pf)])
             acc_tmem_ptr = cute.arch.retrieve_tmem_ptr(
                 self.acc_dtype, alignment=16, ptr_to_buffer_holding_addr=tmem_holding_buf,
             )
@@ -2396,8 +2745,12 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             h_u32 = Int64(H >> Int32(1))
             i_u32 = Int64(I >> Int32(2))
             mDN_u32_ptr = cute.recast_ptr(mDN_u16.iterator, dtype=Uint32)
+            mDN_u32 = cute.make_tensor(mDN_u32_ptr, cute.make_layout((cute.size(mDN_u16) >> 1,)))
             mDQ_u32_ptr = cute.recast_ptr(mDQ_u8.iterator, dtype=Uint32)
+            mDQ_u32 = cute.make_tensor(mDQ_u32_ptr, cute.make_layout((cute.size(mDQ_u8) >> 2,)))
             dn_ok16 = (Int64(mDN_u16.iterator.toint()) & Int64(15)) == Int64(0)
+            dn_ok4 = (Int64(mDN_u16.iterator.toint()) & Int64(3)) == Int64(0)
+            dq_ok4 = (Int64(mDQ_u8.iterator.toint()) & Int64(3)) == Int64(0)
             is_gate = (epi_tidx & Int32(1)) == Int32(0)
             j_local = epi_tidx >> Int32(1)
             stores_sf = (epi_warp & Int32(1)) == Int32(0)
@@ -2440,7 +2793,24 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                 lim = live_rows - c0
                                 if lim > Int32(32):
                                     lim = Int32(32)
-                                if lim >= Int32(16) and dn_ok16:
+                                if lim == Int32(1):
+                                    if dn_ok16:
+                                        v_p0 = _bf16x2_pack_f32(tTR_rAcc[0], _shfl_xor_f32(tTR_rAcc[0], Int32(1)))
+                                        v_p1 = Uint32(_shfl_xor_i32(Int32(v_p0), Int32(2)))
+                                        v_p2 = Uint32(_shfl_xor_i32(Int32(v_p0), Int32(4)))
+                                        v_p3 = Uint32(_shfl_xor_i32(Int32(v_p0), Int32(6)))
+                                        if (epi_tidx & Int32(7)) == Int32(0):
+                                            _st_global_v4_u32(
+                                                mDN_u32_ptr + Int64(tok_row_base + c0) * h_u32 + Int64(w_row >> Int32(1)),
+                                                v_p0, v_p1, v_p2, v_p3,
+                                            )
+                                    elif dn_ok4:
+                                        v_pair = _bf16x2_pack_f32(tTR_rAcc[0], _shfl_xor_f32(tTR_rAcc[0], Int32(1)))
+                                        if is_gate:
+                                            mDN_u32[Int64(tok_row_base + c0) * h_u32 + Int64(w_row >> Int32(1))] = v_pair
+                                    else:
+                                        mDN_u16[Int64(tok_row_base + c0) * h_i64 + Int64(w_row)] = _bf16_u16_from_f32(tTR_rAcc[0])
+                                elif lim >= Int32(16) and dn_ok16:
                                     for blk8 in cutlass.range_constexpr(4):
                                         if Int32(blk8 * 8) < lim:
                                             for off in cutlass.range_constexpr(8):
@@ -2473,7 +2843,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                                     mDN_u16[dst_idx] = _bf16_u16_from_f32(tTR_rAcc[t])
                                                     dst_idx = dst_idx + h_i64
                         cute.arch.fence_view_async_tmem_load()
-                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                        if live_rows >= Int32(16) and dn_ok16:
+                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
                         with cute.arch.elect_one():
                             acc_pipeline.consumer_release(acc_consumer_state)
                         acc_consumer_state.advance()
@@ -2489,74 +2860,98 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                 lim = live_rows - c0
                                 if lim > Int32(32):
                                     lim = Int32(32)
-                                for blk8 in cutlass.range_constexpr(4):
-                                    if Int32(blk8 * 8) < lim:
-                                        for off in cutlass.range_constexpr(8):
-                                            t = blk8 * 8 + off
-                                            if Int32(t) < lim:
-                                                mine = tTR_rAcc[t]
-                                                other = _shfl_xor_f32(mine, Int32(1))
-                                                g_v = mine if is_gate else other
-                                                u_v = other if is_gate else mine
-                                                v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
-                                                tTR_rAcc[t] = v
-                                                a = _redux_max_nonneg_f32(fabs_f32(v))
-                                                if lane == Int32(0):
-                                                    sAmax[epi_warp * Int32(32) + Int32(t)] = a
-                                cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-
-                                ax = Float32(1.0)
-                                if lane < lim:
-                                    ax = fmax_f32(
-                                        sAmax[epi_warp * Int32(32) + lane],
-                                        sAmax[partner_warp * Int32(32) + lane],
-                                    )
-                                ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
-                                qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
-                                if stores_sf and lane < lim:
-                                    word = _sm100_atom_word_index(tok_row_base + c0 + lane, kp, num_kp_i)
-                                    mSD_u8[word * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte_u32))
-
-                                if lim >= Int32(16):
-                                    for blk8 in cutlass.range_constexpr(4):
-                                        if Int32(blk8 * 8) < lim:
-                                            for off in cutlass.range_constexpr(8):
-                                                t = blk8 * 8 + off
-                                                if Int32(t) < lim:
-                                                    qs = _shfl_idx_f32(qs_lane, Int32(t))
-                                                    if is_gate:
-                                                        sEpi_u8[Int32(t * 80) + j_local] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                if lim == Int32(1):
+                                    mine0 = tTR_rAcc[0]
+                                    other0 = _shfl_xor_f32(mine0, Int32(1))
+                                    g0 = mine0 if is_gate else other0
+                                    u0 = other0 if is_gate else mine0
+                                    v0 = mul_rn_f32(_silu_tanh_f32(g0), u0)
+                                    a0 = _redux_max_nonneg_f32(fabs_f32(v0))
+                                    if lane == Int32(0):
+                                        sAmax[epi_warp * Int32(32)] = a0
                                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                                    if fc1_rout < lim:
-                                        sb = fc1_rout * Int32(20) + (fc1_cv4 << Int32(2))
-                                        g_off = Int64(tok_row_base + c0 + fc1_rout) * i_u32 + Int64((w_m_tile << Int32(4)) + (fc1_cv4 << Int32(2)))
-                                        _st_global_v4_u32(
-                                            mDQ_u32_ptr + g_off,
-                                            sEpi_u32[sb],
-                                            sEpi_u32[sb + Int32(1)],
-                                            sEpi_u32[sb + Int32(2)],
-                                            sEpi_u32[sb + Int32(3)],
-                                        )
+                                    ax0 = fmax_f32(sAmax[epi_warp * Int32(32)], sAmax[partner_warp * Int32(32)])
+                                    ax0 = fmax_f32(ax0, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
+                                    qs0, byte0, _ = e8m0_from_amax(ax0, Int32(1))
+                                    if stores_sf and lane == Int32(0):
+                                        word0 = _sm100_atom_word_index(tok_row_base + c0, kp, num_kp_i)
+                                        mSD_u8[word0 * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte0))
+                                    if dq_ok4:
+                                        q_f0 = mul_rn_f32(v0, qs0)
+                                        q_f1 = _shfl_xor_f32(q_f0, Int32(2))
+                                        q_f2 = _shfl_xor_f32(q_f0, Int32(4))
+                                        q_f3 = _shfl_xor_f32(q_f0, Int32(6))
+                                        if (epi_tidx & Int32(7)) == Int32(0):
+                                            mDQ_u32[Int64(tok_row_base + c0) * i_u32 + Int64(j >> Int32(2))] = fp8x4_from_floats(
+                                                q_f0, q_f1, q_f2, q_f3
+                                            )
+                                    elif is_gate:
+                                        mDQ_u8[Int64(tok_row_base + c0) * i_i64 + Int64(j)] = _fp8_from_float(mul_rn_f32(v0, qs0))
                                 else:
-                                    dst_idx = Int64(tok_row_base + c0) * i_i64 + Int64(j)
                                     for blk8 in cutlass.range_constexpr(4):
                                         if Int32(blk8 * 8) < lim:
                                             for off in cutlass.range_constexpr(8):
                                                 t = blk8 * 8 + off
                                                 if Int32(t) < lim:
-                                                    qs = _shfl_idx_f32(qs_lane, Int32(t))
-                                                    if is_gate:
-                                                        mDQ_u8[dst_idx] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
-                                                    dst_idx = dst_idx + i_i64
+                                                    mine = tTR_rAcc[t]
+                                                    other = _shfl_xor_f32(mine, Int32(1))
+                                                    g_v = mine if is_gate else other
+                                                    u_v = other if is_gate else mine
+                                                    v = mul_rn_f32(_silu_tanh_f32(g_v), u_v)
+                                                    tTR_rAcc[t] = v
+                                                    a = _redux_max_nonneg_f32(fabs_f32(v))
+                                                    if lane == Int32(0):
+                                                        sAmax[epi_warp * Int32(32) + Int32(t)] = a
+                                    cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+
+                                    ax = Float32(1.0)
+                                    if lane < lim:
+                                        ax = fmax_f32(
+                                            sAmax[epi_warp * Int32(32) + lane],
+                                            sAmax[partner_warp * Int32(32) + lane],
+                                        )
+                                    ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
+                                    qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
+                                    if stores_sf and lane < lim:
+                                        word = _sm100_atom_word_index(tok_row_base + c0 + lane, kp, num_kp_i)
+                                        mSD_u8[word * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte_u32))
+
+                                    if lim >= Int32(16):
+                                        for blk8 in cutlass.range_constexpr(4):
+                                            if Int32(blk8 * 8) < lim:
+                                                for off in cutlass.range_constexpr(8):
+                                                    t = blk8 * 8 + off
+                                                    if Int32(t) < lim:
+                                                        qs = _shfl_idx_f32(qs_lane, Int32(t))
+                                                        if is_gate:
+                                                            sEpi_u8[Int32(t * 80) + j_local] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                                        if fc1_rout < lim:
+                                            sb = fc1_rout * Int32(20) + (fc1_cv4 << Int32(2))
+                                            g_off = Int64(tok_row_base + c0 + fc1_rout) * i_u32 + Int64((w_m_tile << Int32(4)) + (fc1_cv4 << Int32(2)))
+                                            _st_global_v4_u32(
+                                                mDQ_u32_ptr + g_off,
+                                                sEpi_u32[sb],
+                                                sEpi_u32[sb + Int32(1)],
+                                                sEpi_u32[sb + Int32(2)],
+                                                sEpi_u32[sb + Int32(3)],
+                                            )
+                                    else:
+                                        dst_idx = Int64(tok_row_base + c0) * i_i64 + Int64(j)
+                                        for blk8 in cutlass.range_constexpr(4):
+                                            if Int32(blk8 * 8) < lim:
+                                                for off in cutlass.range_constexpr(8):
+                                                    t = blk8 * 8 + off
+                                                    if Int32(t) < lim:
+                                                        qs = _shfl_idx_f32(qs_lane, Int32(t))
+                                                        if is_gate:
+                                                            mDQ_u8[dst_idx] = _fp8_from_float(mul_rn_f32(tTR_rAcc[t], qs))
+                                                        dst_idx = dst_idx + i_i64
 
                         cute.arch.fence_view_async_tmem_load()
-                        if rel_inc > Int32(0):
-                            _fence_proxy_async_global()
-                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
-                            if epi_tidx == Int32(0):
-                                _red_add_release_gpu_u32(mSched.iterator + sched_word_idx, rel_inc)
-                        else:
-                            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                        cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
+                        if rel_inc > Int32(0) and epi_tidx == Int32(0):
+                            _red_add_release_gpu_u32(mSched.iterator + sched_word_idx, rel_inc)
                         with cute.arch.elect_one():
                             acc_pipeline.consumer_release(acc_consumer_state)
                         acc_consumer_state.advance()
@@ -2568,47 +2963,6 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             cute.arch.barrier(barrier_id=self.tmem_dealloc_sync_bar_id, number_of_threads=epilog_threads)
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
-
-        # Wait for all warps in this CTA (sched draws, TMA _wait_fc1_done reads,
-        # MMA, and all epilogue FC1 _red_add_release_gpu_u32 / FC2 stores) before
-        # retiring the CTA so the last finishing CTA can safely reset mSched.
-        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        if Int32(tidx) == Int32(0):
-            done_prev = _atom_add_acq_rel_gpu_s32(mSched.iterator + Int32(1), Int32(1))
-            sIsLast[Int32(0)] = Int32(1) if done_prev == Int32(gdimx) - Int32(1) else Int32(0)
-        cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
-        is_last = cute.arch.make_warp_uniform(sIsLast[Int32(0)])
-        if is_last != Int32(0):
-            # All 224 threads perform coalesced plain stores (no per-word release stalls;
-            # kernel completion / PDL griddepcontrol_wait guarantees GPU-scope visibility
-            # before any subsequent kernel reads mSched):
-            #   - slot mode (list_mode == 0): zero mSched[2 .. 2 + n_rst), where
-            #     n_rst = min(mBlk0[G], max_active, G) bounds every slot touched in this launch
-            #     (mSched[2 + G .. 2 + 2*G) read-only slot facts stay intact)
-            #   - list mode (list_mode != 0): clear low 20 counter bits of
-            #     mSched[2 + 2*G .. 2 + 2*G + blocks_total), preserving immutable h << 20
-            if list_mode != Int32(0):
-                blk_base = Int32(2) + (G << Int32(1))
-                num_blks = cute.arch.make_warp_uniform(mBlk0[G])
-                b = Int32(tidx)
-                while b < num_blks:
-                    w_idx = blk_base + b
-                    w_old = mSched[w_idx]
-                    mSched[w_idx] = (w_old >> Int32(20)) << Int32(20)
-                    b = b + Int32(self.threads_per_cta)
-            else:
-                n_rst = cute.arch.make_warp_uniform(mBlk0[G])
-                if n_rst > max_active:
-                    n_rst = max_active
-                if n_rst > G:
-                    n_rst = G
-                i = Int32(tidx)
-                while i < n_rst:
-                    mSched[Int32(2) + i] = Int32(0)
-                    i = i + Int32(self.threads_per_cta)
-            if Int32(tidx) == Int32(0):
-                mSched[Int32(0)] = Int32(0)
-                mSched[Int32(1)] = Int32(0)
 
 
 # =============================================================================
@@ -2745,6 +3099,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         m_cap: Int32,               # row capacity (clamps masked_m in masked mode)
         is_compact: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         self.a_dtype = mAct.element_type
@@ -2792,6 +3147,30 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
             a_tensor, a_smem_one, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
         )
+        a16_one = cute.make_composed_layout(
+            self.a_smem_layout_staged.inner, 0,
+            cute.make_layout((16, 128), stride=(128, 1)),
+        )
+        a32_one = cute.make_composed_layout(
+            self.a_smem_layout_staged.inner, 0,
+            cute.make_layout((32, 128), stride=(128, 1)),
+        )
+        a64_one = cute.make_composed_layout(
+            self.a_smem_layout_staged.inner, 0,
+            cute.make_layout((64, 128), stride=(128, 1)),
+        )
+        tma_atom_a16, tma_tensor_a16 = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
+            a_tensor, a16_one, (16, 128), 1,
+        )
+        tma_atom_a32, tma_tensor_a32 = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
+            a_tensor, a32_one, (32, 128), 1,
+        )
+        tma_atom_a64, tma_tensor_a64 = cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
+            a_tensor, a64_one, (64, 128), 1,
+        )
         b_smem_one = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
             cpasync.CopyBulkTensorTileG2SOp(self.cta_group),
@@ -2831,7 +3210,8 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         b_bytes = cute.size_in_bytes(self.b_dtype, b_smem_one)
         sfa_bytes = cute.size_in_bytes(self.sf_dtype, sfa_smem_one)
         sfb_bytes = cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
-        self.num_tma_load_bytes = a_bytes + b_bytes + sfa_bytes + sfb_bytes
+        self.base_tma_bytes = b_bytes + sfa_bytes + sfb_bytes
+        self.num_tma_load_bytes = a_bytes + self.base_tma_bytes
         self.buffer_align_bytes = 1024
 
         @cute.struct
@@ -2842,6 +3222,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             acc_empty_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage]
             tmem_holding_buf: cutlass.Int32
             sBlk0: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1025], 16]
+            sCnt: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1024], 16]
             sEpi: cute.struct.Align[cute.struct.MemRange[Uint32, 4 * 32 * 16], 16]
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
@@ -2862,28 +3243,58 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
 
         self.shared_storage = SharedStorage
 
-        self.kernel_prefill(
-            tiled_mma, tiled_mma_sfb,
-            tma_atom_a, tma_tensor_a,
-            tma_atom_b, tma_tensor_b,
-            tma_atom_sfa, tma_tensor_sfa,
-            tma_atom_sfb, tma_tensor_sfb,
-            c_tensor,
-            self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            self.epi_tile,
-            mOut0, mOut1, mMaskedM, mBlk0,
-            N_w, K, G, a_rows, m_cap, is_compact,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(1, 1, 1),
-            smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
-            min_blocks_per_mp=1,
-            stream=stream,
-            use_pdl=self.enable_pdl,
-        )
+        if pdl != Int32(0):
+            self.kernel_prefill(
+                tiled_mma, tiled_mma_sfb,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_a16, tma_tensor_a16,
+                tma_atom_a32, tma_tensor_a32,
+                tma_atom_a64, tma_tensor_a64,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0,
+                N_w, K, G, a_rows, m_cap, is_compact, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=True,
+            )
+        else:
+            self.kernel_prefill(
+                tiled_mma, tiled_mma_sfb,
+                tma_atom_a, tma_tensor_a,
+                tma_atom_a16, tma_tensor_a16,
+                tma_atom_a32, tma_tensor_a32,
+                tma_atom_a64, tma_tensor_a64,
+                tma_atom_b, tma_tensor_b,
+                tma_atom_sfa, tma_tensor_sfa,
+                tma_atom_sfb, tma_tensor_sfb,
+                c_tensor,
+                self.cluster_layout_vmnk, self.cluster_layout_sfb_vmnk,
+                self.a_smem_layout_staged, self.b_smem_layout_staged,
+                self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
+                self.epi_tile,
+                mOut0, mOut1, mMaskedM, mBlk0,
+                N_w, K, G, a_rows, m_cap, is_compact, pdl,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=[self.threads_per_cta, 1, 1],
+                cluster=(1, 1, 1),
+                smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
+                min_blocks_per_mp=1,
+                stream=stream,
+                use_pdl=False,
+            )
 
     @cute.kernel
     def kernel_prefill(
@@ -2892,6 +3303,12 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         tiled_mma_sfb: cute.TiledMma,
         tma_atom_a: cute.CopyAtom,
         mA_mkl: cute.Tensor,
+        tma_atom_a16: cute.CopyAtom,
+        mA16_mkl: cute.Tensor,
+        tma_atom_a32: cute.CopyAtom,
+        mA32_mkl: cute.Tensor,
+        tma_atom_a64: cute.CopyAtom,
+        mA64_mkl: cute.Tensor,
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,
         tma_atom_sfa: cute.CopyAtom,
@@ -2916,6 +3333,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         a_rows: Int32,
         m_cap: Int32,
         is_compact: Int32,
+        pdl: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
@@ -2925,6 +3343,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         # Overlap descriptor prefetch & mbarrier init with prior kernel before PDL wait!
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
+            cpasync.prefetch_descriptor(tma_atom_a16)
+            cpasync.prefetch_descriptor(tma_atom_a32)
+            cpasync.prefetch_descriptor(tma_atom_a64)
             cpasync.prefetch_descriptor(tma_atom_b)
             cpasync.prefetch_descriptor(tma_atom_sfa)
             cpasync.prefetch_descriptor(tma_atom_sfb)
@@ -2933,6 +3354,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         storage = smem.allocate(self.shared_storage)
         tmem_holding_buf = storage.tmem_holding_buf.ptr
         sBlk0 = storage.sBlk0.get_tensor(cute.make_layout((1025,)))
+        sCnt = storage.sCnt.get_tensor(cute.make_layout((1024,)))
         sEpi = storage.sEpi.get_tensor(cute.make_layout((4 * 32 * 16,)))
 
         ab_pipeline = PipelineTmaUmma.create(
@@ -2952,36 +3374,78 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         )
         cute.arch.mbarrier_init_fence()
 
-        griddepcontrol_wait()
+        if pdl != Int32(0):
+            griddepcontrol_wait()
 
-        # Build / cache exclusive block-prefix sBlk0[0..G] in SMEM (works identically for compact & masked!)
-        # For compact: copy mBlk0[0..G]. For masked: prefix sum of ceil_div(min(mMaskedM[g], m_cap), 128).
+        # Build / cache exclusive block-prefix sBlk0[0..G] and clamped sCnt[0..G-1] in SMEM
+        # using parallel 32-lane coalesced warp loads + warp-shuffle scan (< 0.04 us vs 256 serial loads!).
         if is_compact != Int32(0):
             i = Int32(tidx)
-            while i <= G:
+            while i < G:
                 sBlk0[i] = mBlk0[i]
+                c_i = mMaskedM[i]
+                if c_i < Int32(0):
+                    c_i = Int32(0)
+                sCnt[i] = c_i
                 i = i + Int32(self.threads_per_cta)
+            if Int32(tidx) == Int32(0):
+                sBlk0[G] = mBlk0[G]
         else:
-            if tidx == Int32(0):
-                acc_b = Int32(0)
-                sBlk0[Int32(0)] = Int32(0)
-                for g in cutlass.range(0, G, 1, unroll=1):
-                    c = mMaskedM[g]
-                    if c > m_cap:
-                        c = m_cap
-                    if c < Int32(0):
-                        c = Int32(0)
-                    acc_b = acc_b + ((c + Int32(127)) >> Int32(7))
-                    sBlk0[g + Int32(1)] = acc_b
+            if warp_idx == Int32(0):
+                lane0 = Int32(tidx) & Int32(31)
+                if lane0 == Int32(0):
+                    sBlk0[Int32(0)] = Int32(0)
+                run_b = Int32(0)
+                g_base = Int32(0)
+                while g_base < G:
+                    g_idx = g_base + lane0
+                    c = Int32(0)
+                    if g_idx < G:
+                        c = mMaskedM[g_idx]
+                        if c > m_cap:
+                            c = m_cap
+                        if c < Int32(0):
+                            c = Int32(0)
+                        sCnt[g_idx] = c
+                    nb = (c + Int32(127)) >> Int32(7)
+                    incl = nb
+                    for sh in cutlass.range_constexpr(5):
+                        off = 1 << sh
+                        v_up = _shfl_up_i32_moe(incl, Int32(off))
+                        if lane0 >= Int32(off):
+                            incl = incl + v_up
+                    if g_idx < G:
+                        sBlk0[g_idx + Int32(1)] = run_b + incl
+                    run_b = run_b + _shfl_idx_i32(incl, Int32(31))
+                    g_base = g_base + Int32(32)
 
         cute.arch.barrier(barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta)
 
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
+        sA_16_all = storage.sA.get_tensor(
+            cute.make_layout((16, 128, 2, self.num_ab_stage), stride=(128, 1, 8192, 16384)),
+            swizzle=a_smem_layout_staged.inner,
+        )
+        sA_16 = cute.slice_(sA_16_all, (None, None, 0, None))
+        sA_16_hi = cute.slice_(sA_16_all, (None, None, 1, None))
+        sA_32_all = storage.sA.get_tensor(
+            cute.make_layout((32, 128, 2, self.num_ab_stage), stride=(128, 1, 8192, 16384)),
+            swizzle=a_smem_layout_staged.inner,
+        )
+        sA_32 = cute.slice_(sA_32_all, (None, None, 0, None))
+        sA_32_hi = cute.slice_(sA_32_all, (None, None, 1, None))
+        sA_64 = storage.sA.get_tensor(
+            cute.make_layout((64, 128, self.num_ab_stage), stride=(128, 1, 16384)),
+            swizzle=a_smem_layout_staged.inner,
+        )
         sB = storage.sB.get_tensor(b_smem_layout_staged.outer, swizzle=b_smem_layout_staged.inner)
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         sSFB = storage.sSFB.get_tensor(sfb_smem_layout_staged)
 
         gA = cute.local_tile(mA_mkl, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
+        gA_16 = cute.local_tile(mA16_mkl, (16, 128), (None, None, None))
+        gA_32 = cute.local_tile(mA32_mkl, (32, 128), (None, None, None))
+        gA_64 = cute.local_tile(mA64_mkl, (64, 128), (None, None, None))
         gB = cute.local_tile(mB_nkl, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None))
         gSFA = cute.local_tile(mSFA_mkl, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))
         gSFB = cute.local_tile(mSFB_nkl, cute.slice_(self.mma_tiler_sfb, (0, None, None)), (None, None, None))
@@ -3000,6 +3464,11 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         sfb_cta_layout = cute.make_layout(cute.slice_(cluster_layout_sfb_vmnk, (0, None, 0, 0)).shape)
 
         tAsA, tAgA = cpasync.tma_partition(tma_atom_a, 0, a_cta_layout, cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3))
+        tAsA16, tAgA16 = cpasync.tma_partition(tma_atom_a16, 0, a_cta_layout, cute.group_modes(sA_16, 0, 2), cute.group_modes(gA_16, 0, 2))
+        tAsA16_hi, _ = cpasync.tma_partition(tma_atom_a16, 0, a_cta_layout, cute.group_modes(sA_16_hi, 0, 2), cute.group_modes(gA_16, 0, 2))
+        tAsA32, tAgA32 = cpasync.tma_partition(tma_atom_a32, 0, a_cta_layout, cute.group_modes(sA_32, 0, 2), cute.group_modes(gA_32, 0, 2))
+        tAsA32_hi, _ = cpasync.tma_partition(tma_atom_a32, 0, a_cta_layout, cute.group_modes(sA_32_hi, 0, 2), cute.group_modes(gA_32, 0, 2))
+        tAsA64, tAgA64 = cpasync.tma_partition(tma_atom_a64, 0, a_cta_layout, cute.group_modes(sA_64, 0, 2), cute.group_modes(gA_64, 0, 2))
         tBsB, tBgB = cpasync.tma_partition(tma_atom_b, 0, b_cta_layout, cute.group_modes(sB, 0, 3), cute.group_modes(tCgB, 0, 3))
         tAsSFA, tAgSFA = cpasync.tma_partition(tma_atom_sfa, 0, a_cta_layout, cute.group_modes(sSFA, 0, 3), cute.group_modes(tCgSFA, 0, 3))
         tBsSFB, tBgSFB = cpasync.tma_partition(tma_atom_sfb, 0, sfb_cta_layout, cute.group_modes(sSFB, 0, 3), cute.group_modes(tCgSFB, 0, 3))
@@ -3040,27 +3509,54 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
-            a_pol = _tma_l2_evict_normal()
+            a_pol = _tma_l2_evict_last()
             tile_id = my_cta
             while tile_id < total_tiles:
                 blk = tile_id // num_n_tiles
                 n_tile = tile_id - blk * num_n_tiles
                 lo = Int32(0)
-                hi = G
-                while lo + Int32(1) < hi:
-                    mid = (lo + hi) >> Int32(1)
-                    if sBlk0[mid] <= blk:
-                        lo = mid
-                    else:
-                        hi = mid
+                if blk < G and sBlk0[blk] == blk and sBlk0[blk + Int32(1)] > blk:
+                    lo = blk
+                else:
+                    hi = G
+                    while lo + Int32(1) < hi:
+                        mid = (lo + hi) >> Int32(1)
+                        if sBlk0[mid] <= blk:
+                            lo = mid
+                        else:
+                            hi = mid
                 expert = cute.arch.make_warp_uniform(lo)
                 local_m = blk - sBlk0[expert]
                 exp_blks = sBlk0[expert + Int32(1)] - sBlk0[expert]
+                cnt = cute.arch.make_warp_uniform(sCnt[expert])
+                rem_rows = cnt - (local_m << Int32(7))
+                row_tier = Int32(5)
+                stage_tx = Int32(self.base_tma_bytes + 16384)
+                if rem_rows <= Int32(16):
+                    row_tier = Int32(0)
+                    stage_tx = Int32(self.base_tma_bytes + 2048)
+                elif rem_rows <= Int32(32):
+                    row_tier = Int32(1)
+                    stage_tx = Int32(self.base_tma_bytes + 4096)
+                elif rem_rows <= Int32(64):
+                    row_tier = Int32(2)
+                    stage_tx = Int32(self.base_tma_bytes + 8192)
+                elif rem_rows <= Int32(80):
+                    row_tier = Int32(3)
+                    stage_tx = Int32(self.base_tma_bytes + 10240)
+                elif rem_rows <= Int32(96):
+                    row_tier = Int32(4)
+                    stage_tx = Int32(self.base_tma_bytes + 12288)
                 b_pol = _tma_l2_evict_first() if (exp_blks <= Int32(1)) else _tma_l2_evict_normal()
                 a_m_coord = blk if is_compact != Int32(0) else local_m
                 a_l_coord = Int32(0) if is_compact != Int32(0) else expert
 
                 tAgA_s = tAgA[(None, a_m_coord, None, a_l_coord)]
+                tAgA16_s = tAgA16[(None, a_m_coord << Int32(3), None, a_l_coord)]
+                tAgA16_hi_s = tAgA16[(None, (a_m_coord << Int32(3)) + Int32(4), None, a_l_coord)]
+                tAgA32_s = tAgA32[(None, a_m_coord << Int32(2), None, a_l_coord)]
+                tAgA32_hi_s = tAgA32[(None, (a_m_coord << Int32(2)) + Int32(2), None, a_l_coord)]
+                tAgA64_s = tAgA64[(None, a_m_coord << Int32(1), None, a_l_coord)]
                 tBgB_s = tBgB[(None, n_tile, None, expert)]
                 tAgSFA_s = tAgSFA[(None, a_m_coord, None, a_l_coord)]
                 tBgSFB_s = tBgSFB[(None, n_tile, None, expert)]
@@ -3070,11 +3566,24 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 if ab_producer_state.count < k_tile_cnt:
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state)
                 for _kb in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    ab_pipeline.producer_acquire(ab_producer_state, peek)
+                    ab_pipeline.producer_acquire(ab_producer_state, peek, expected_tx=stage_tx)
                     kb = ab_producer_state.count
                     st = ab_producer_state.index
                     bar = ab_pipeline.producer_get_barrier(ab_producer_state)
-                    cute.copy(tma_atom_a, tAgA_s[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    if row_tier == Int32(0):
+                        cute.copy(tma_atom_a16, tAgA16_s[(None, kb)], tAsA16[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    elif row_tier == Int32(1):
+                        cute.copy(tma_atom_a32, tAgA32_s[(None, kb)], tAsA32[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    elif row_tier == Int32(2):
+                        cute.copy(tma_atom_a64, tAgA64_s[(None, kb)], tAsA64[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    elif row_tier == Int32(3):
+                        cute.copy(tma_atom_a64, tAgA64_s[(None, kb)], tAsA64[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                        cute.copy(tma_atom_a16, tAgA16_hi_s[(None, kb)], tAsA16_hi[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    elif row_tier == Int32(4):
+                        cute.copy(tma_atom_a64, tAgA64_s[(None, kb)], tAsA64[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                        cute.copy(tma_atom_a32, tAgA32_hi_s[(None, kb)], tAsA32_hi[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
+                    else:
+                        cute.copy(tma_atom_a, tAgA_s[(None, kb)], tAsA[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
                     cute.copy(tma_atom_b, tBgB_s[(None, kb)], tBsB[(None, st)], tma_bar_ptr=bar, cache_policy=b_pol)
                     cute.copy(tma_atom_sfa, tAgSFA_s[(None, kb)], tAsSFA[(None, st)], tma_bar_ptr=bar, cache_policy=a_pol)
                     cute.copy(tma_atom_sfb, tBgSFB_s[(None, kb)], tBsSFB[(None, st)], tma_bar_ptr=bar, cache_policy=b_pol)
@@ -3084,8 +3593,9 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                         peek = ab_pipeline.producer_try_acquire(ab_producer_state)
                 tile_id = tile_id + n_ctas
 
+            if pdl != Int32(0):
+                griddepcontrol_launch_dependents()
             ab_pipeline.producer_tail(ab_producer_state)
-            griddepcontrol_launch_dependents()
 
         # =====================================================================
         # MMA Warp
@@ -3214,19 +3724,20 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 blk = tile_id // num_n_tiles
                 n_tile = tile_id - blk * num_n_tiles
                 lo = Int32(0)
-                hi = G
-                while lo + Int32(1) < hi:
-                    mid = (lo + hi) >> Int32(1)
-                    if sBlk0[mid] <= blk:
-                        lo = mid
-                    else:
-                        hi = mid
+                if blk < G and sBlk0[blk] == blk and sBlk0[blk + Int32(1)] > blk:
+                    lo = blk
+                else:
+                    hi = G
+                    while lo + Int32(1) < hi:
+                        mid = (lo + hi) >> Int32(1)
+                        if sBlk0[mid] <= blk:
+                            lo = mid
+                        else:
+                            hi = mid
                 expert = cute.arch.make_warp_uniform(lo)
                 local_m = blk - sBlk0[expert]
                 row_in_expert = (local_m << Int32(7)) + epi_tidx
-                cnt = cute.arch.make_warp_uniform(mMaskedM[expert])
-                if is_compact == Int32(0) and cnt > m_cap:
-                    cnt = m_cap
+                cnt = cute.arch.make_warp_uniform(sCnt[expert])
                 is_live = row_in_expert < cnt
                 warp_row_base_in_exp = (local_m << Int32(7)) + (warp_idx << Int32(5))
                 warp_is_live = warp_row_base_in_exp < cnt
@@ -3251,10 +3762,10 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                 acc_pipeline.consumer_wait(acc_consumer_state)
 
                 if cutlass.const_expr(not self.fused_swiglu):
-                    # Plain BF16: 64B coalesced STG.128 (.wb keeps dn warm in L2 for moe_combine)
+                    # Plain BF16: 64B coalesced STG.128 (.wb keeps dn warm in L2 for moe_combine; .cs avoids L2 pollution on 1 GiB masked slab)
                     col_base_u32 = Int64((n_tile * Int32(self.tile_n)) >> Int32(1))
                     if warp_is_live:
-                        for sub_i in cutlass.range(0, num_subtiles, 1, unroll=1):
+                        for sub_i in cutlass.range(0, num_subtiles, 1, unroll=2):
                             sub = (Int32(num_subtiles - 1) - sub_i) if (cutlass.const_expr(self.overlapping_accum) and reverse_subtile) else sub_i
                             cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                             if cutlass.const_expr(self.overlapping_accum):
@@ -3273,13 +3784,22 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                                 sEpi[s_row_off + sw_q + Int32(3)] = _bf16x2_pack_f32(tTR_rAcc[i0 + 6], tTR_rAcc[i0 + 7])
                             cute.arch.sync_warp()
                             sub_col_u32 = col_base_u32 + Int64(sub * Int32(16)) + Int64(c_col << Int32(2))
-                            for r_it in cutlass.range_constexpr(4):
-                                r_in_w = Int32(r_it * 8) + c_row0
-                                if warp_row_base_in_exp + r_in_w < cnt:
-                                    r_xor = (r_in_w >> Int32(1)) & Int32(3)
-                                    sq = w_epi_base + (r_in_w << Int32(4)) + ((c_col ^ r_xor) << Int32(2))
-                                    dst_ptr = mOut0.iterator + (warp_out_row_base + Int64(r_in_w)) * out_row_u32 + sub_col_u32
-                                    _st_global_v4_u32(dst_ptr, sEpi[sq], sEpi[sq + Int32(1)], sEpi[sq + Int32(2)], sEpi[sq + Int32(3)])
+                            if is_compact != Int32(0):
+                                for r_it in cutlass.range_constexpr(4):
+                                    r_in_w = Int32(r_it * 8) + c_row0
+                                    if warp_row_base_in_exp + r_in_w < cnt:
+                                        r_xor = (r_in_w >> Int32(1)) & Int32(3)
+                                        sq = w_epi_base + (r_in_w << Int32(4)) + ((c_col ^ r_xor) << Int32(2))
+                                        dst_ptr = mOut0.iterator + (warp_out_row_base + Int64(r_in_w)) * out_row_u32 + sub_col_u32
+                                        _st_global_v4_u32(dst_ptr, sEpi[sq], sEpi[sq + Int32(1)], sEpi[sq + Int32(2)], sEpi[sq + Int32(3)])
+                            else:
+                                for r_it in cutlass.range_constexpr(4):
+                                    r_in_w = Int32(r_it * 8) + c_row0
+                                    if warp_row_base_in_exp + r_in_w < cnt:
+                                        r_xor = (r_in_w >> Int32(1)) & Int32(3)
+                                        sq = w_epi_base + (r_in_w << Int32(4)) + ((c_col ^ r_xor) << Int32(2))
+                                        dst_ptr = mOut0.iterator + (warp_out_row_base + Int64(r_in_w)) * out_row_u32 + sub_col_u32
+                                        _st_global_cs_v4_u32(dst_ptr, sEpi[sq], sEpi[sq + Int32(1)], sEpi[sq + Int32(2)], sEpi[sq + Int32(3)])
                             cute.arch.sync_warp()
                     else:
                         if cutlass.const_expr(self.overlapping_accum):
@@ -3462,13 +3982,14 @@ def make_sm100_moe_slot_aot(fused_swiglu: bool, unique_name: str, fp4_weights: b
         use_slots: Int32,
         use_sched: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         k.aot_entry(
             mAct, mW, mSAct_u8, mSW_u8, mOut0, mOut1,
             mMaskedM, mBlk0, mSlots, mSched, mTiles,
             N_w, K, G, b_rows, b_groups, sf_b_m, m_cap, max_active, tiles_cap,
-            is_compact, list_mode, use_slots, use_sched, grid_x, stream,
+            is_compact, list_mode, use_slots, use_sched, grid_x, pdl, stream,
         )
 
     _entry.__name__ = unique_name
@@ -3501,11 +4022,12 @@ def make_sm100_moe_fused_fc1_fc2_aot(unique_name: str, fp4_weights: bool = False
         tiles_cap: Int32,
         list_mode: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         k.aot_entry(
             mA1, mW13, mSA1_u8, mSW13_u8, mW2, mSW2_u8, mDQ, mSD_u8, mDN_u16,
-            mBlk0, mSched, mTiles, R, G, H, I, max_active, tiles_cap, list_mode, grid_x, stream,
+            mBlk0, mSched, mTiles, R, G, H, I, max_active, tiles_cap, list_mode, grid_x, pdl, stream,
         )
 
     _entry.__name__ = unique_name
@@ -3535,11 +4057,12 @@ def make_sm100_moe_prefill_aot(tile_n: int, fused_swiglu: bool, unique_name: str
         m_cap: Int32,
         is_compact: Int32,
         grid_x: Int32,
+        pdl: Int32,
         stream,
     ):
         k.aot_entry(
             mAct, mW, mSAct_u8, mSW_u8, mOut0, mOut1, mMaskedM, mBlk0,
-            N_w, K, G, a_rows, a_groups, sf_a_m, m_cap, is_compact, grid_x, stream,
+            N_w, K, G, a_rows, a_groups, sf_a_m, m_cap, is_compact, grid_x, pdl, stream,
         )
 
     _entry.__name__ = unique_name
@@ -3567,4 +4090,718 @@ sm100_moe_prefill_128x192_plain_fp4 = make_sm100_moe_prefill_aot(192, False, "sm
 sm100_moe_prefill_128x192_swiglu_fp4 = make_sm100_moe_prefill_aot(192, True, "sm100_moe_prefill_128x192_swiglu_fp4", fp4_weights=True)
 sm100_moe_prefill_128x256_plain_fp4 = make_sm100_moe_prefill_aot(256, False, "sm100_moe_prefill_128x256_plain_fp4", fp4_weights=True)
 sm100_moe_prefill_128x256_swiglu_fp4 = make_sm100_moe_prefill_aot(256, True, "sm100_moe_prefill_128x256_swiglu_fp4", fp4_weights=True)
+
+
+# =============================================================================
+# 4. 256-Thread Compact Routing Builder for G <= 256 (eliminates 32-warp barrier tax!)
+# =============================================================================
+import cuda.bindings.driver as _cuda_drv
+from kernels.common.sync import pdl_prologue_gated as _pdl_prologue_gated
+from kernels.sm120.moe_glue import _emit_problem_shapes, _emit_ptr_arrays_set, _shfl_idx_u32_local
+
+_COMPACT_T256_THREADS = 256
+
+
+@cute.jit
+def _warp_incl_scan_i32_moe(val: Int32, lane: Int32) -> Int32:
+    x = val
+    for off in cutlass.range_constexpr(5):
+        d = 1 << off
+        y = _shfl_up_i32_moe(x, Int32(d))
+        if lane >= Int32(d):
+            x = x + y
+    return x
+
+
+@cute.jit
+def _block_excl_scan3_256(
+    v0: Int32,
+    v1: Int32,
+    v2: Int32,
+    s_w0: cute.Tensor,
+    s_w1: cute.Tensor,
+    s_w2: cute.Tensor,
+    lane: Int32,
+    warp: Int32,
+):
+    """Fused 3-channel exclusive prefix scan across 256 threads (8 warps) in 1 single barrier!"""
+    iv0 = _warp_incl_scan_i32_moe(v0, lane)
+    iv1 = _warp_incl_scan_i32_moe(v1, lane)
+    iv2 = _warp_incl_scan_i32_moe(v2, lane)
+    if lane == Int32(31):
+        s_w0[warp] = iv0
+        s_w1[warp] = iv1
+        s_w2[warp] = iv2
+    cute.arch.barrier()
+    wt0 = s_w0[lane] if lane < Int32(8) else Int32(0)
+    wt1 = s_w1[lane] if lane < Int32(8) else Int32(0)
+    wt2 = s_w2[lane] if lane < Int32(8) else Int32(0)
+    wi0 = wt0
+    wi1 = wt1
+    wi2 = wt2
+    for sh in cutlass.range_constexpr(3):
+        d = 1 << sh
+        y0 = _shfl_up_i32_moe(wi0, Int32(d))
+        y1 = _shfl_up_i32_moe(wi1, Int32(d))
+        y2 = _shfl_up_i32_moe(wi2, Int32(d))
+        if lane >= Int32(d):
+            wi0 = wi0 + y0
+            wi1 = wi1 + y1
+            wi2 = wi2 + y2
+    we0 = _shfl_idx_i32(wi0 - wt0, warp)
+    we1 = _shfl_idx_i32(wi1 - wt1, warp)
+    we2 = _shfl_idx_i32(wi2 - wt2, warp)
+    tot0 = _shfl_idx_i32(wi0, Int32(7))
+    tot1 = _shfl_idx_i32(wi1, Int32(7))
+    tot2 = _shfl_idx_i32(wi2, Int32(7))
+    return we0 + iv0 - v0, tot0, we1 + iv1 - v1, tot1, we2 + iv2 - v2, tot2
+
+
+@cute.kernel
+def _moe_routing_compact_t256_sm100_kernel(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    problem_shapes: cute.Tensor,
+    ptr_arrays: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    slot_tiles: cute.Tensor,
+    num_pairs: Int32,
+    topk: Int32,
+    num_groups: Int32,
+    tiles_cap: Int32,
+    has_slots: Int32,
+    has_row_map: Int32,
+    has_weights: Int32,
+    want_ptrs: Int32,
+    with_tiles: Int32,
+    num_ps: Int32,
+    ps_n0: Int32,
+    ps_k0: Int32,
+    ps_n1: Int32,
+    ps_k1: Int32,
+    ps_n2: Int32,
+    ps_k2: Int32,
+    ps_n3: Int32,
+    ps_k3: Int32,
+    pb00: Int64,
+    pb01: Int64,
+    pb02: Int64,
+    pb10: Int64,
+    pb11: Int64,
+    pb12: Int64,
+    pb20: Int64,
+    pb21: Int64,
+    pb22: Int64,
+    pb30: Int64,
+    pb31: Int64,
+    pb32: Int64,
+    st00: Int64,
+    st01: Int64,
+    st02: Int64,
+    st10: Int64,
+    st11: Int64,
+    st12: Int64,
+    st20: Int64,
+    st21: Int64,
+    st22: Int64,
+    st30: Int64,
+    st31: Int64,
+    st32: Int64,
+    pdl: Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    smem = cutlass.utils.SmemAllocator()
+    s_cnt = smem.allocate_tensor(Int32, cute.make_layout((256,)), byte_alignment=16)
+    s_blk0 = smem.allocate_tensor(Int32, cute.make_layout((256,)), byte_alignment=16)
+    s_bits = smem.allocate_tensor(Uint32, cute.make_layout((8,)), byte_alignment=16)
+    s_gt64 = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
+    s_w0 = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+    s_w1 = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+    s_w2 = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+
+    # Zero SMEM before pdl_wait (overlaps prior kernel tail!)
+    if tidx < num_groups:
+        s_cnt[tidx] = Int32(0)
+    if tidx < Int32(8):
+        s_bits[tidx] = Uint32(0)
+    if tidx == Int32(0):
+        s_gt64[0] = Int32(0)
+
+    _pdl_prologue_gated(pdl, tidx, Int32(1))
+
+    lane = tidx & Int32(31)
+    warp = tidx >> Int32(5)
+
+    ev0 = Int32(-1)
+    ev1 = Int32(-1)
+    ev2 = Int32(-1)
+    ev3 = Int32(-1)
+    i0 = tidx
+    i1 = i0 + Int32(_COMPACT_T256_THREADS)
+    i2 = i1 + Int32(_COMPACT_T256_THREADS)
+    i3 = i2 + Int32(_COMPACT_T256_THREADS)
+    if i0 < num_pairs:
+        e = topk_ids[i0]
+        if e >= Int32(0) and e < num_groups:
+            ev0 = e
+    if num_pairs > Int32(_COMPACT_T256_THREADS):
+        if i1 < num_pairs:
+            e = topk_ids[i1]
+            if e >= Int32(0) and e < num_groups:
+                ev1 = e
+        if i2 < num_pairs:
+            e = topk_ids[i2]
+            if e >= Int32(0) and e < num_groups:
+                ev2 = e
+        if i3 < num_pairs:
+            e = topk_ids[i3]
+            if e >= Int32(0) and e < num_groups:
+                ev3 = e
+    cute.arch.barrier()
+
+    rk0 = Int32(0)
+    rk1 = Int32(0)
+    rk2 = Int32(0)
+    rk3 = Int32(0)
+    if ev0 >= Int32(0):
+        rk0 = cute.arch.atomic_add(s_cnt.iterator + ev0, Int32(1))
+        if rk0 == Int32(0):
+            cute.arch.atomic_or(s_bits.iterator + (ev0 >> Int32(5)), Uint32(1) << Uint32(ev0 & Int32(31)))
+        elif rk0 == Int32(64):
+            s_gt64[0] = Int32(1)
+    if num_pairs > Int32(_COMPACT_T256_THREADS):
+        if ev1 >= Int32(0):
+            rk1 = cute.arch.atomic_add(s_cnt.iterator + ev1, Int32(1))
+            if rk1 == Int32(0):
+                cute.arch.atomic_or(s_bits.iterator + (ev1 >> Int32(5)), Uint32(1) << Uint32(ev1 & Int32(31)))
+            elif rk1 == Int32(64):
+                s_gt64[0] = Int32(1)
+        if ev2 >= Int32(0):
+            rk2 = cute.arch.atomic_add(s_cnt.iterator + ev2, Int32(1))
+            if rk2 == Int32(0):
+                cute.arch.atomic_or(s_bits.iterator + (ev2 >> Int32(5)), Uint32(1) << Uint32(ev2 & Int32(31)))
+            elif rk2 == Int32(64):
+                s_gt64[0] = Int32(1)
+        if ev3 >= Int32(0):
+            rk3 = cute.arch.atomic_add(s_cnt.iterator + ev3, Int32(1))
+            if rk3 == Int32(0):
+                cute.arch.atomic_or(s_bits.iterator + (ev3 >> Int32(5)), Uint32(1) << Uint32(ev3 & Int32(31)))
+            elif rk3 == Int32(64):
+                s_gt64[0] = Int32(1)
+        if num_pairs > Int32(_COMPACT_T256_THREADS * 4):
+            s_gt64[0] = Int32(1)
+            i = i3 + Int32(_COMPACT_T256_THREADS)
+            while i < num_pairs:
+                eid = topk_ids[i]
+                if eid >= Int32(0) and eid < num_groups:
+                    rk = cute.arch.atomic_add(s_cnt.iterator + eid, Int32(1))
+                    slot_of_flat[i] = rk
+                else:
+                    slot_of_flat[i] = Int32(-1)
+                i = i + Int32(_COMPACT_T256_THREADS)
+    cute.arch.barrier()
+
+    cnt = s_cnt[tidx] if tidx < num_groups else Int32(0)
+    b0 = Int32(0)
+    a0 = Int32(0)
+    t0 = Int32(0)
+    blocks_total = Int32(0)
+    active_total = Int32(0)
+    tiles_total = Int32(0)
+    nb = Int32(1) if cnt > Int32(0) else Int32(0)
+    nt_i = nb if with_tiles != Int32(0) else Int32(0)
+
+    if s_gt64[0] == Int32(0):
+        # 2-barrier register popc fast path when all active experts have cnt <= 64 (b0 == a0 == t0)!
+        num_words = (num_groups + Int32(31)) >> Int32(5)
+        word = s_bits[lane] if lane < num_words else Uint32(0)
+        pc = Int32(cute.arch.popc(word))
+        incl = pc
+        for sh in cutlass.range_constexpr(3):
+            off = 1 << sh
+            v = _shfl_up_i32_moe(incl, Int32(off))
+            if lane >= Int32(off):
+                incl = incl + v
+        excl = incl - pc
+        active = _shfl_idx_i32(incl, num_words - Int32(1))
+        blocks_total = active
+        active_total = active
+        tiles_total = active if with_tiles != Int32(0) else Int32(0)
+
+        ew0 = (ev0 >> Int32(5)) if ev0 >= Int32(0) else Int32(0)
+        w_e0 = _shfl_idx_u32_local(word, ew0)
+        ex_e0 = _shfl_idx_i32(excl, ew0)
+        if i0 < num_pairs:
+            if ev0 < Int32(0):
+                slot_of_flat[i0] = Int32(-1)
+            else:
+                bm0 = (Uint32(1) << Uint32(ev0 & Int32(31))) - Uint32(1)
+                row0 = ((ex_e0 + Int32(cute.arch.popc(w_e0 & bm0))) << Int32(7)) + rk0
+                slot_of_flat[i0] = row0
+                if has_row_map != Int32(0):
+                    row_map[row0] = i0 // topk
+                if has_weights != Int32(0):
+                    weight_of_slot[row0] = topk_w[i0]
+
+        if num_pairs > Int32(_COMPACT_T256_THREADS):
+            ew1 = (ev1 >> Int32(5)) if ev1 >= Int32(0) else Int32(0)
+            w_e1 = _shfl_idx_u32_local(word, ew1)
+            ex_e1 = _shfl_idx_i32(excl, ew1)
+            if i1 < num_pairs:
+                if ev1 < Int32(0):
+                    slot_of_flat[i1] = Int32(-1)
+                else:
+                    bm1 = (Uint32(1) << Uint32(ev1 & Int32(31))) - Uint32(1)
+                    row1 = ((ex_e1 + Int32(cute.arch.popc(w_e1 & bm1))) << Int32(7)) + rk1
+                    slot_of_flat[i1] = row1
+                    if has_row_map != Int32(0):
+                        row_map[row1] = i1 // topk
+                    if has_weights != Int32(0):
+                        weight_of_slot[row1] = topk_w[i1]
+
+            ew2 = (ev2 >> Int32(5)) if ev2 >= Int32(0) else Int32(0)
+            w_e2 = _shfl_idx_u32_local(word, ew2)
+            ex_e2 = _shfl_idx_i32(excl, ew2)
+            if i2 < num_pairs:
+                if ev2 < Int32(0):
+                    slot_of_flat[i2] = Int32(-1)
+                else:
+                    bm2 = (Uint32(1) << Uint32(ev2 & Int32(31))) - Uint32(1)
+                    row2 = ((ex_e2 + Int32(cute.arch.popc(w_e2 & bm2))) << Int32(7)) + rk2
+                    slot_of_flat[i2] = row2
+                    if has_row_map != Int32(0):
+                        row_map[row2] = i2 // topk
+                    if has_weights != Int32(0):
+                        weight_of_slot[row2] = topk_w[i2]
+
+            ew3 = (ev3 >> Int32(5)) if ev3 >= Int32(0) else Int32(0)
+            w_e3 = _shfl_idx_u32_local(word, ew3)
+            ex_e3 = _shfl_idx_i32(excl, ew3)
+            if i3 < num_pairs:
+                if ev3 < Int32(0):
+                    slot_of_flat[i3] = Int32(-1)
+                else:
+                    bm3 = (Uint32(1) << Uint32(ev3 & Int32(31))) - Uint32(1)
+                    row3 = ((ex_e3 + Int32(cute.arch.popc(w_e3 & bm3))) << Int32(7)) + rk3
+                    slot_of_flat[i3] = row3
+                    if has_row_map != Int32(0):
+                        row_map[row3] = i3 // topk
+                    if has_weights != Int32(0):
+                        weight_of_slot[row3] = topk_w[i3]
+
+        word_g = _shfl_idx_u32_local(word, warp)
+        excl_g = _shfl_idx_i32(excl, warp)
+        bm_g = (Uint32(1) << Uint32(lane)) - Uint32(1)
+        b0 = excl_g + Int32(cute.arch.popc(word_g & bm_g))
+        a0 = b0
+        t0 = b0
+    else:
+        nb = (cnt + Int32(127)) >> Int32(7)
+        act = Int32(1) if cnt > Int32(0) else Int32(0)
+        nt_i = ((cnt + Int32(63)) >> Int32(6)) if with_tiles != Int32(0) else Int32(0)
+
+        b0, blocks_total, a0, active_total, t0, tiles_total = _block_excl_scan3_256(
+            nb, act, nt_i, s_w0, s_w1, s_w2, lane, warp
+        )
+        if tidx < num_groups:
+            s_blk0[tidx] = b0
+        cute.arch.barrier()
+
+        if i0 < num_pairs:
+            if ev0 < Int32(0):
+                slot_of_flat[i0] = Int32(-1)
+            else:
+                row0 = (s_blk0[ev0] << Int32(7)) + rk0
+                slot_of_flat[i0] = row0
+                if has_row_map != Int32(0):
+                    row_map[row0] = i0 // topk
+                if has_weights != Int32(0):
+                    weight_of_slot[row0] = topk_w[i0]
+        if i1 < num_pairs:
+            if ev1 < Int32(0):
+                slot_of_flat[i1] = Int32(-1)
+            else:
+                row1 = (s_blk0[ev1] << Int32(7)) + rk1
+                slot_of_flat[i1] = row1
+                if has_row_map != Int32(0):
+                    row_map[row1] = i1 // topk
+                if has_weights != Int32(0):
+                    weight_of_slot[row1] = topk_w[i1]
+        if i2 < num_pairs:
+            if ev2 < Int32(0):
+                slot_of_flat[i2] = Int32(-1)
+            else:
+                row2 = (s_blk0[ev2] << Int32(7)) + rk2
+                slot_of_flat[i2] = row2
+                if has_row_map != Int32(0):
+                    row_map[row2] = i2 // topk
+                if has_weights != Int32(0):
+                    weight_of_slot[row2] = topk_w[i2]
+        if i3 < num_pairs:
+            if ev3 < Int32(0):
+                slot_of_flat[i3] = Int32(-1)
+            else:
+                row3 = (s_blk0[ev3] << Int32(7)) + rk3
+                slot_of_flat[i3] = row3
+                if has_row_map != Int32(0):
+                    row_map[row3] = i3 // topk
+                if has_weights != Int32(0):
+                    weight_of_slot[row3] = topk_w[i3]
+        if num_pairs > Int32(_COMPACT_T256_THREADS * 4):
+            io = i3 + Int32(_COMPACT_T256_THREADS)
+            while io < num_pairs:
+                rko = slot_of_flat[io]
+                if rko >= Int32(0):
+                    eo = topk_ids[io]
+                    rowo = (s_blk0[eo] << Int32(7)) + rko
+                    slot_of_flat[io] = rowo
+                    if has_row_map != Int32(0):
+                        row_map[rowo] = io // topk
+                    if has_weights != Int32(0):
+                        weight_of_slot[rowo] = topk_w[io]
+                io = io + Int32(_COMPACT_T256_THREADS)
+
+    # Single shared per-expert metadata emission (zero duplicated ptr_arrays register pressure!)
+    if tidx < num_groups:
+        masked_m[tidx] = cnt
+        blk0[tidx] = b0
+        if num_ps > Int32(0):
+            _emit_problem_shapes(
+                problem_shapes, tidx, num_groups, cnt, num_ps,
+                ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            )
+        if want_ptrs != Int32(0):
+            b0_i64 = Int64(b0)
+            if num_ps > Int32(0):
+                _emit_ptr_arrays_set(ptr_arrays, Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
+            if num_ps > Int32(1):
+                _emit_ptr_arrays_set(ptr_arrays, Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
+            if num_ps > Int32(2):
+                _emit_ptr_arrays_set(ptr_arrays, Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
+            if num_ps > Int32(3):
+                _emit_ptr_arrays_set(ptr_arrays, Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
+        if has_slots != Int32(0):
+            slot_sched[Int32(2) + tidx] = Int32(0)
+            if cnt > Int32(0):
+                c_clamp = cnt if cnt < Int32(0xFFFF) else Int32(0xFFFF)
+                slot_to_expert[a0] = tidx
+                slot_sched[Int32(2) + num_groups + a0] = tidx | (c_clamp << Int32(16))
+            if tidx >= active_total:
+                slot_to_expert[tidx] = Int32(-1)
+                slot_sched[Int32(2) + num_groups + tidx] = Int32(-1)
+        if with_tiles != Int32(0) and cnt > Int32(0):
+            if nt_i == Int32(1):
+                if t0 < tiles_cap:
+                    slot_tiles[t0] = (b0 << Int32(1)) | (tidx << Int32(14)) | ((cnt - Int32(1)) << Int32(24))
+                if has_slots != Int32(0):
+                    slot_sched[Int32(2) + (num_groups << Int32(1)) + b0] = Int32(1) << Int32(20)
+            else:
+                k = Int32(0)
+                while k < nt_i:
+                    ti = t0 + k
+                    left = cnt - k * Int32(64)
+                    rr = left if left < Int32(64) else Int32(64)
+                    if ti < tiles_cap:
+                        packed_tile = (
+                            ((b0 << Int32(1)) + k)
+                            | (tidx << Int32(14))
+                            | ((rr - Int32(1)) << Int32(24))
+                        )
+                        slot_tiles[ti] = packed_tile
+                    k = k + Int32(1)
+                if has_slots != Int32(0):
+                    blk_base = Int32(2) + (num_groups << Int32(1))
+                    bl = Int32(0)
+                    while bl < nb:
+                        rem_b = cnt - (bl << Int32(7))
+                        h = Int32(2) if rem_b > Int32(64) else Int32(1)
+                        slot_sched[blk_base + b0 + bl] = h << Int32(20)
+                        bl = bl + Int32(1)
+
+    if with_tiles != Int32(0):
+        tf = tiles_total + tidx
+        while tf < tiles_cap:
+            slot_tiles[tf] = Int32(-1)
+            tf = tf + Int32(_COMPACT_T256_THREADS)
+        if tidx == Int32(0):
+            tt = tiles_cap if tiles_total > tiles_cap else tiles_total
+            slot_tiles[tiles_cap] = tt
+
+    if tidx == Int32(0):
+        blk0[num_groups] = blocks_total
+        if has_slots != Int32(0):
+            slot_sched[0] = Int32(0)
+            slot_sched[1] = Int32(0)
+
+
+@cute.jit
+def moe_build_routing_compact_t256_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    problem_shapes: cute.Tensor,
+    ptr_arrays: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    slot_tiles: cute.Tensor,
+    num_pairs: Int32,
+    topk: Int32,
+    num_groups: Int32,
+    tiles_cap: Int32,
+    has_slots: Int32,
+    has_row_map: Int32,
+    has_weights: Int32,
+    want_ptrs: Int32,
+    with_tiles: Int32,
+    num_ps: Int32,
+    ps_n0: Int32,
+    ps_k0: Int32,
+    ps_n1: Int32,
+    ps_k1: Int32,
+    ps_n2: Int32,
+    ps_k2: Int32,
+    ps_n3: Int32,
+    ps_k3: Int32,
+    pb00: Int64,
+    pb01: Int64,
+    pb02: Int64,
+    pb10: Int64,
+    pb11: Int64,
+    pb12: Int64,
+    pb20: Int64,
+    pb21: Int64,
+    pb22: Int64,
+    pb30: Int64,
+    pb31: Int64,
+    pb32: Int64,
+    st00: Int64,
+    st01: Int64,
+    st02: Int64,
+    st10: Int64,
+    st11: Int64,
+    st12: Int64,
+    st20: Int64,
+    st21: Int64,
+    st22: Int64,
+    st30: Int64,
+    st31: Int64,
+    st32: Int64,
+    pdl: Int32,
+    stream: _cuda_drv.CUstream,
+):
+    if pdl != Int32(0):
+        _moe_routing_compact_t256_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
+            st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
+            pdl,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_t256_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
+            st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
+            pdl,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.kernel
+def _moe_routing_compact_small_pdl_sm100_kernel(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    problem_shapes: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    num_pairs: Int32,
+    topk: Int32,
+    num_groups: Int32,
+    has_slots: Int32,
+    has_row_map: Int32,
+    has_weights: Int32,
+    num_ps: Int32,
+    ps_n0: Int32,
+    ps_k0: Int32,
+    ps_n1: Int32,
+    ps_k1: Int32,
+    ps_n2: Int32,
+    ps_k2: Int32,
+    ps_n3: Int32,
+    ps_k3: Int32,
+    pdl: Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    smem = cutlass.utils.SmemAllocator()
+    s_cnt = smem.allocate_tensor(Int32, cute.make_layout((256,)), byte_alignment=16)
+    s_bits = smem.allocate_tensor(Uint32, cute.make_layout((8,)), byte_alignment=16)
+
+    if tidx < num_groups:
+        s_cnt[tidx] = Int32(0)
+    if tidx < Int32(8):
+        s_bits[tidx] = Uint32(0)
+
+    _pdl_prologue_gated(pdl, tidx, Int32(1))
+
+    lane = tidx & Int32(31)
+    warp = tidx >> Int32(5)
+
+    e = Int32(-1)
+    if tidx < num_pairs:
+        eid = topk_ids[tidx]
+        if eid >= Int32(0) and eid < num_groups:
+            e = eid
+    cute.arch.barrier()
+
+    rank = Int32(0)
+    if e >= Int32(0):
+        rank = cute.arch.atomic_add(s_cnt.iterator + e, Int32(1))
+        bit_mask = Uint32(1) << Uint32(e & Int32(31))
+        cute.arch.atomic_or(s_bits.iterator + (e >> Int32(5)), bit_mask)
+    cute.arch.barrier()
+
+    num_words = (num_groups + Int32(31)) >> Int32(5)
+    word = s_bits[lane] if lane < num_words else Uint32(0)
+    pc = Int32(cute.arch.popc(word))
+    incl = pc
+    for sh in cutlass.range_constexpr(3):
+        off = 1 << sh
+        v = _shfl_up_i32_moe(incl, Int32(off))
+        if lane >= Int32(off):
+            incl = incl + v
+    excl = incl - pc
+    active = _shfl_idx_i32(incl, num_words - Int32(1))
+
+    ew = (e >> Int32(5)) if e >= Int32(0) else Int32(0)
+    word_e = _shfl_idx_u32_local(word, ew)
+    excl_e = _shfl_idx_i32(excl, ew)
+
+    if tidx < num_pairs:
+        if e < Int32(0):
+            slot_of_flat[tidx] = Int32(-1)
+        else:
+            below_mask_e = (Uint32(1) << Uint32(e & Int32(31))) - Uint32(1)
+            b0_e = excl_e + Int32(cute.arch.popc(word_e & below_mask_e))
+            row = (b0_e << Int32(7)) + rank
+            slot_of_flat[tidx] = row
+            if has_row_map != Int32(0):
+                row_map[row] = tidx // topk
+            if has_weights != Int32(0):
+                weight_of_slot[row] = topk_w[tidx]
+
+    word_g = _shfl_idx_u32_local(word, warp)
+    excl_g = _shfl_idx_i32(excl, warp)
+    if tidx < num_groups:
+        below_mask_g = (Uint32(1) << Uint32(lane)) - Uint32(1)
+        b0_g = excl_g + Int32(cute.arch.popc(word_g & below_mask_g))
+        cnt = s_cnt[tidx]
+        masked_m[tidx] = cnt
+        blk0[tidx] = b0_g
+        if num_ps > Int32(0):
+            _emit_problem_shapes(
+                problem_shapes, tidx, num_groups, cnt, num_ps,
+                ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            )
+        if has_slots != Int32(0):
+            slot_sched[Int32(2) + tidx] = Int32(0)
+            if cnt > Int32(0):
+                c_clamp = cnt if cnt < Int32(0xFFFF) else Int32(0xFFFF)
+                slot_to_expert[b0_g] = tidx
+                slot_sched[Int32(2) + num_groups + b0_g] = tidx | (c_clamp << Int32(16))
+            if tidx >= active:
+                slot_to_expert[tidx] = Int32(-1)
+                slot_sched[Int32(2) + num_groups + tidx] = Int32(-1)
+
+    if tidx == Int32(0):
+        blk0[num_groups] = active
+        if has_slots != Int32(0):
+            slot_sched[0] = Int32(0)
+            slot_sched[1] = Int32(0)
+
+
+@cute.jit
+def moe_build_routing_compact_small_pdl_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    problem_shapes: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    num_pairs: Int32,
+    topk: Int32,
+    num_groups: Int32,
+    has_slots: Int32,
+    has_row_map: Int32,
+    has_weights: Int32,
+    num_ps: Int32,
+    ps_n0: Int32,
+    ps_k0: Int32,
+    ps_n1: Int32,
+    ps_k1: Int32,
+    ps_n2: Int32,
+    ps_k2: Int32,
+    ps_n3: Int32,
+    ps_k3: Int32,
+    pdl: Int32,
+    stream: _cuda_drv.CUstream,
+):
+    if pdl != Int32(0):
+        _moe_routing_compact_small_pdl_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            problem_shapes, row_map, weight_of_slot, num_pairs, topk, num_groups,
+            has_slots, has_row_map, has_weights, num_ps,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3, pdl,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_small_pdl_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            problem_shapes, row_map, weight_of_slot, num_pairs, topk, num_groups,
+            has_slots, has_row_map, has_weights, num_ps,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3, pdl,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 

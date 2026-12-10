@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import importlib.util
 import re
 import sys
 from pathlib import Path
@@ -21,10 +20,15 @@ _TESTS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _TESTS_DIR.parent
 _PYTHON_DIR = _REPO_ROOT / "python"
 
-if str(_REPO_ROOT) not in sys.path:
+# Always prepend this worktree's `python/` ahead of site-packages so pytest never imports
+# a stale installed wheel or editable checkout from another worktree.
+for _p in (str(_REPO_ROOT), str(_PYTHON_DIR)):
+    while _p in sys.path:
+        sys.path.remove(_p)
+if _REPO_ROOT.is_dir():
     sys.path.insert(0, str(_REPO_ROOT))
-if importlib.util.find_spec("fish_scales_ops") is None and _PYTHON_DIR.is_dir():
-    sys.path.append(str(_PYTHON_DIR))
+if _PYTHON_DIR.is_dir():
+    sys.path.insert(0, str(_PYTHON_DIR))
 
 from tests.utils.arch import (  # noqa: E402
     current_arch_label,
@@ -49,8 +53,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help=(
             "Path to fish-scales-ops 0.3.0 python/ directory for differential parity/perf tests "
-            "(auto-detects from FSO_030_PATH, /home/aniya/fso-030-kit/python, "
-            "~/fish-scales-ops/python, or /Users/aniya/agy_fso/fish-scales-ops/python)."
+            "(auto-detects from FSO_030_PATH, ~/fso-030-kit/python, or ~/fish-scales-ops/python)."
         ),
     )
     group.addoption(

@@ -5,7 +5,7 @@ import torch
 
 from ..._core.device_ctx import ArchDispatcher
 from .._align import require_bf16_vector_aligned
-from .base import QuantBase, check_cuda_bf16
+from .base import QuantBase, _leading_rows, ceil_div, check_cuda_bf16, require_contiguous_scale_2d
 from .sm90 import QuantSM90
 from .sm100 import QuantSM100
 from .sm120 import QuantSM120
@@ -16,14 +16,30 @@ QuantBase._DISPATCHER = ArchDispatcher(
 )
 
 
+def _empty_1x32_packed_scale(sm_major: int, M: int, device: torch.device) -> torch.Tensor:
+    if sm_major == 10:
+        return torch.empty((0,), dtype=torch.int32, device=device)
+    m_pad = (M + 3) & ~3
+    return torch.empty((0, m_pad), dtype=torch.int32, device=device).t()
+
+
 def quantize_1x32(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
     if not (x.is_cuda and x.dtype == torch.bfloat16):
         raise RuntimeError("x must be CUDA bf16")
     if x.dim() < 2:
         raise RuntimeError("x must be at least 2D")
-    if x.size(-1) & 31:
+    K = int(x.size(-1))
+    if K & 31:
         raise RuntimeError("K must be a multiple of 32 (MXFP8 vec size)")
-    return QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x32").quantize_1x32(x, use_ue8m0)
+    backend = QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x32")
+    if K == 0:
+        backend._require_blackwell("fish_scales_ops::quantize_1x32")
+        m_pad = (_leading_rows(x) + 3) & ~3
+        return (
+            torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((m_pad, 0), dtype=torch.float32, device=x.device),
+        )
+    return backend.quantize_1x32(x, use_ue8m0)
 
 
 def quantize_1x32_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
@@ -32,16 +48,21 @@ def quantize_1x32_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch
     ndim = x.dim()
     if ndim < 2:
         raise RuntimeError("x must be at least 2D")
-    K = x.size(-1)
+    K = int(x.size(-1))
     if K & 127:
         raise RuntimeError("K must be a multiple of 128 (packed scale needs 4 K-blocks per int32)")
     x_c = x if x.is_contiguous() else x.contiguous()
-    M = x_c.size(0) if ndim == 2 else (x_c.numel() // K)
+    M = _leading_rows(x_c)
+    backend = QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x32_packed")
+    if K == 0:
+        backend._require_blackwell("fish_scales_ops::quantize_1x32_packed")
+        return (
+            torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+            _empty_1x32_packed_scale(backend.sm_major, M, x.device),
+        )
     if M > 0 and (x_c.data_ptr() & 7):
         require_bf16_vector_aligned(x_c, M, K, 8, "fish_scales_ops::quantize_1x32_packed", "x")
-    return QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x32_packed").quantize_1x32_packed(
-        x_c, M, K, x.shape, use_ue8m0
-    )
+    return backend.quantize_1x32_packed(x_c, M, K, x.shape, use_ue8m0)
 
 
 def silu_chunk_mul_quantize_1x32(gu: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
@@ -50,34 +71,54 @@ def silu_chunk_mul_quantize_1x32(gu: torch.Tensor, use_ue8m0: bool = True) -> tu
     ndim = gu.dim()
     if ndim < 2:
         raise RuntimeError("gu must be at least 2D")
-    two_inter = gu.size(-1)
+    two_inter = int(gu.size(-1))
     if two_inter & 1:
         raise RuntimeError("last dim must be even (gate || up)")
     inter = two_inter >> 1
     if inter & 127:
         raise RuntimeError("INTER must be a multiple of 128 (packed scale needs 4 K-blocks per int32)")
     gu_c = gu if gu.is_contiguous() else gu.contiguous()
-    M = gu_c.size(0) if ndim == 2 else (gu_c.numel() // two_inter)
+    M = _leading_rows(gu_c)
+    out_shape = (M, inter) if ndim == 2 else (*gu.shape[:-1], inter)
+    backend = QuantBase.for_device(gu.device, "fish_scales_ops::silu_chunk_mul_quantize_1x32")
+    if inter == 0:
+        backend._require_blackwell("fish_scales_ops::silu_chunk_mul_quantize_1x32")
+        return (
+            torch.empty(out_shape, dtype=torch.float8_e4m3fn, device=gu.device),
+            _empty_1x32_packed_scale(backend.sm_major, M, gu.device),
+        )
     if M > 0 and (gu_c.data_ptr() & 7):
         require_bf16_vector_aligned(gu_c, M, two_inter, 8, "fish_scales_ops::silu_chunk_mul_quantize_1x32", "gu")
-    out_shape = (M, inter) if ndim == 2 else (*gu.shape[:-1], inter)
-    return QuantBase.for_device(gu.device, "fish_scales_ops::silu_chunk_mul_quantize_1x32").silu_chunk_mul_quantize_1x32(
-        gu_c, M, inter, out_shape, use_ue8m0
-    )
+    return backend.silu_chunk_mul_quantize_1x32(gu_c, M, inter, out_shape, use_ue8m0)
 
 
 def quantize_1x128(x: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     check_cuda_bf16(x, "x", require_contig=True)
     if x.dim() < 2:
         raise RuntimeError("x must be at least 2D")
-    return QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x128").quantize_1x128(x, use_ue8m0)
+    backend = QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x128")
+    if int(x.size(-1)) == 0:
+        m_pad = (_leading_rows(x) + 3) & ~3
+        return (
+            torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((m_pad, 0), dtype=torch.float32, device=x.device),
+        )
+    return backend.quantize_1x128(x, use_ue8m0)
 
 
 def quantize_1x128_contract(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     check_cuda_bf16(x, "x", require_contig=True)
     if x.dim() != 2:
         raise ValueError(f"quantize_1x128_contract: x must be 2-D [M, K], got {x.dim()}-D")
-    return QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x128_contract").quantize_1x128_contract(x)
+    backend = QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x128_contract")
+    if backend.sm_major == 9 and int(x.size(1)) == 0:
+        M = int(x.size(0))
+        m_pad = ceil_div(M, 4) * 4
+        return (
+            torch.empty((M, 0), dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((m_pad, 0), dtype=torch.float32, device=x.device),
+        )
+    return backend.quantize_1x128_contract(x)
 
 
 def quantize_1x128_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
@@ -85,14 +126,23 @@ def quantize_1x128_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torc
     ndim = x.dim()
     if ndim < 2:
         raise RuntimeError("x must be at least 2D")
-    K = x.size(-1)
+    K = int(x.size(-1))
     if K & 127:
         raise RuntimeError(f"K must be a multiple of 128 (1x128 scale blocks); got K={K}")
-    M = x.size(0) if ndim == 2 else (x.numel() // K)
+    M = _leading_rows(x)
+    backend = QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x128_packed")
+    if K == 0:
+        backend._require_blackwell("fish_scales_ops::quantize_1x128_packed")
+        empty_s = (
+            torch.empty((0,), dtype=torch.int32, device=x.device)
+            if backend.sm_major == 10
+            else torch.empty(((M + 3) & ~3, 0), dtype=torch.int32, device=x.device)
+        )
+        return torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device), empty_s
     vec_bytes = 8 if ((K & 511) == 0) else 4
     if M > 0 and (x.data_ptr() & (vec_bytes - 1)):
         require_bf16_vector_aligned(x, M, K, vec_bytes, "fish_scales_ops::quantize_1x128_packed", "x")
-    return QuantBase.for_device(x.device, "fish_scales_ops::quantize_1x128_packed").quantize_1x128_packed(x, use_ue8m0)
+    return backend.quantize_1x128_packed(x, use_ue8m0)
 
 
 def quantize_128x128(w: torch.Tensor, use_ue8m0: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
@@ -107,9 +157,10 @@ def repack_mxfp8_scales(scales_f32: torch.Tensor) -> torch.Tensor:
         raise RuntimeError("scales must be CUDA fp32")
     if scales_f32.dim() != 2:
         raise RuntimeError("scales must be 2D [pad(M,4), K/32]")
-    return QuantBase.for_device(scales_f32.device, "fish_scales_ops::repack_mxfp8_scales").repack_mxfp8_scales(
-        scales_f32
-    )
+    backend = QuantBase.for_device(scales_f32.device, "fish_scales_ops::repack_mxfp8_scales")
+    backend._require_blackwell("fish_scales_ops::repack_mxfp8_scales")
+    require_contiguous_scale_2d(scales_f32, "fish_scales_ops::repack_mxfp8_scales", "scales_f32")
+    return backend.repack_mxfp8_scales(scales_f32)
 
 
 def repack_fp8_act_scales(sx_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
@@ -117,9 +168,10 @@ def repack_fp8_act_scales(sx_f32: torch.Tensor, check: bool = True) -> torch.Ten
         raise RuntimeError("sx_f32 must be CUDA fp32 (output of quantize_1x128(use_ue8m0=True))")
     if sx_f32.dim() != 2:
         raise RuntimeError("sx_f32 must be 2D [pad(M,4), K/128]")
-    return QuantBase.for_device(sx_f32.device, "fish_scales_ops::repack_fp8_act_scales").repack_fp8_act_scales(
-        sx_f32, check
-    )
+    backend = QuantBase.for_device(sx_f32.device, "fish_scales_ops::repack_fp8_act_scales")
+    backend._require_blackwell("fish_scales_ops::repack_fp8_act_scales")
+    require_contiguous_scale_2d(sx_f32, "fish_scales_ops::repack_fp8_act_scales", "sx_f32")
+    return backend.repack_fp8_act_scales(sx_f32, check)
 
 
 def repack_fp8_wgt_scales(sw_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
@@ -127,9 +179,10 @@ def repack_fp8_wgt_scales(sw_f32: torch.Tensor, check: bool = True) -> torch.Ten
         raise RuntimeError("sw_f32 must be CUDA fp32 (output of quantize_128x128)")
     if sw_f32.dim() != 2:
         raise RuntimeError("sw_f32 must be 2D [N/128, K/128]")
-    return QuantBase.for_device(sw_f32.device, "fish_scales_ops::repack_fp8_wgt_scales").repack_fp8_wgt_scales(
-        sw_f32, check
-    )
+    backend = QuantBase.for_device(sw_f32.device, "fish_scales_ops::repack_fp8_wgt_scales")
+    backend._require_blackwell("fish_scales_ops::repack_fp8_wgt_scales")
+    require_contiguous_scale_2d(sw_f32, "fish_scales_ops::repack_fp8_wgt_scales", "sw_f32")
+    return backend.repack_fp8_wgt_scales(sw_f32, check)
 
 
 def _validate_grouped_gather_inputs(
@@ -277,7 +330,18 @@ def quantize_1x128_grouped_gather_sm90(
         raise RuntimeError("slot_of_flat must be contiguous CUDA int32")
     if slot_of_flat.device != x.device:
         raise RuntimeError(f"{op}: slot_of_flat must be on {x.device}")
-    return QuantBase.for_device(x.device, op).quantize_1x128_grouped_gather_sm90(
+    backend = QuantBase.for_device(x.device, op)
+    if backend.sm_major == 9 and int(x.shape[1]) == 0:
+        mc = int(m_cap)
+        if mc < 1 or mc % 4 != 0:
+            raise RuntimeError("m_cap must be a positive multiple of 4")
+        if slot_of_flat.numel() != int(x.shape[0]) * int(topk):
+            raise RuntimeError("slot_of_flat must be [M*topk]")
+        return (
+            torch.empty((int(num_groups), mc, 0), dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((int(num_groups), 0, mc), dtype=torch.float32, device=x.device),
+        )
+    return backend.quantize_1x128_grouped_gather_sm90(
         x, slot_of_flat, topk, num_groups, m_cap
     )
 
@@ -314,7 +378,20 @@ def silu_chunk_mul_quantize_1x128_grouped_sm90(
         raise RuntimeError("slot_of_flat must be contiguous CUDA int32")
     if slot_of_flat.device != gu.device:
         raise RuntimeError(f"{op}: slot_of_flat must be on {gu.device}")
-    return QuantBase.for_device(gu.device, op).silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat)
+    backend = QuantBase.for_device(gu.device, op)
+    if backend.sm_major == 9:
+        G, mc, two_inter = int(gu.shape[0]), int(gu.shape[1]), int(gu.shape[2])
+        if two_inter == 0 or mc == 0 or G == 0:
+            if mc % 4 != 0:
+                raise RuntimeError("m_cap must be a multiple of 4")
+            if two_inter % 2 != 0 or (two_inter // 2) % 128 != 0:
+                raise RuntimeError("INTER must be a multiple of 128")
+            inter = two_inter // 2
+            return (
+                torch.empty((G, mc, inter), dtype=torch.float8_e4m3fn, device=gu.device),
+                torch.empty((G, inter // 128, mc), dtype=torch.float32, device=gu.device),
+            )
+    return backend.silu_chunk_mul_quantize_1x128_grouped_sm90(gu, slot_of_flat)
 
 
 def silu_chunk_mul_quantize_1x128_sorted_sm90(
@@ -328,7 +405,19 @@ def silu_chunk_mul_quantize_1x128_sorted_sm90(
         raise RuntimeError("flat_to_sorted must be contiguous CUDA int32")
     if flat_to_sorted.device != gu.device:
         raise RuntimeError(f"{op}: flat_to_sorted must be on {gu.device}")
-    return QuantBase.for_device(gu.device, op).silu_chunk_mul_quantize_1x128_sorted_sm90(gu, flat_to_sorted)
+    backend = QuantBase.for_device(gu.device, op)
+    if backend.sm_major == 9:
+        P_max, two_inter = int(gu.shape[0]), int(gu.shape[1])
+        if two_inter == 0 or P_max == 0:
+            if two_inter % 2 != 0 or (two_inter // 2) % 128 != 0:
+                raise RuntimeError("INTER must be a multiple of 128")
+            inter = two_inter // 2
+            sfa_ld = ceil_div(P_max, 4) * 4
+            return (
+                torch.empty((P_max, inter), dtype=torch.float8_e4m3fn, device=gu.device),
+                torch.empty((inter // 128, sfa_ld), dtype=torch.float32, device=gu.device),
+            )
+    return backend.silu_chunk_mul_quantize_1x128_sorted_sm90(gu, flat_to_sorted)
 
 
 __all__ = [

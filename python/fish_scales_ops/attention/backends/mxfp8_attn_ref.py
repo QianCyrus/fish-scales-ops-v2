@@ -33,7 +33,8 @@ def mxfp8_qk_mixed_pv_fwd(
     """
     B, Sq, H, D = q_bf16.shape
     Sk = k_bf16.size(1)
-    assert k_bf16.shape[-1] == D and v_bf16.shape[-1] == D
+    if k_bf16.shape[-1] != D or v_bf16.shape[-1] != D:
+        raise ValueError(f"K/V head_dim mismatch: expected {D}, got {k_bf16.shape[-1]}/{v_bf16.shape[-1]}")
 
     # Quantize Q/K to MXFP8 along the head_dim (inner reduction axis of QK).
     # Reshape to [..., D] so quantize_mxfp8 sees D as inner.
