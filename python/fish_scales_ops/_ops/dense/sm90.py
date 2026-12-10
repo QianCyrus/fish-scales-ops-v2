@@ -24,10 +24,50 @@ from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel, get_tuning_table
 from .._align import require_bf16_vector_aligned
 from ..quant import quantize_1x128_contract, quantize_128x128
-from .base import DenseBase
+from .base import DenseBase, dense_pdl_flag
 
 _SPLITK_MODE_RESOLVED: Optional[str] = None
 _SPLITK_S_RESOLVED: Optional[int] = None
+
+
+def _zero_k_dense_bf16(
+    M: int,
+    N: int,
+    dev: torch.device,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    act_code: int,
+) -> torch.Tensor:
+    """Exact zero-GEMM result for K == 0 with optional bias / erf-GELU / residual."""
+    if bias is None and residual is None:
+        return torch.zeros((M, N), dtype=torch.bfloat16, device=dev)
+    with device_guard(dev):
+        acc = torch.zeros((M, N), dtype=torch.float32, device=dev)
+        if bias is not None:
+            acc = acc + bias.to(torch.float32)
+        if act_code == 1:
+            acc = torch.nn.functional.gelu(acc, approximate="none")
+        if residual is not None:
+            acc = acc + residual.to(torch.float32)
+        return acc.to(torch.bfloat16)
+
+
+def _validate_sm90_scale_2d(
+    t: torch.Tensor, rows: int, cols: int, op: str, name: str
+) -> None:
+    if t.dim() != 2 or int(t.shape[0]) != rows or int(t.shape[1]) != cols:
+        raise RuntimeError(f"{name} must have shape [{rows}, {cols}]; got {list(t.shape)}")
+    if t.numel() > 0:
+        if any(sz > 1 and st == 0 for sz, st in zip(t.shape, t.stride())):
+            raise ValueError(
+                f"{op}: {name} cannot be a zero-stride broadcast view; "
+                f"got shape={list(t.shape)}, stride={list(t.stride())}"
+            )
+        if t.untyped_storage().nbytes() < t.numel() * t.element_size():
+            raise ValueError(
+                f"{op}: {name} storage ({t.untyped_storage().nbytes()} B) is smaller than "
+                f"required {t.numel() * t.element_size()} B for shape {list(t.shape)}"
+            )
 
 
 def _sm90_splitk_mode() -> str:
@@ -38,8 +78,12 @@ def _sm90_splitk_mode() -> str:
 
     cfg = get_config()
     raw = cfg.sm90_dense_splitk_raw
-    fam_cfg = get_tuning_table(9)["families"]["dense_smallm"]
-    bi = cfg.batch_invariant or (int(fam_cfg.get("batch_invariant", 0)) != 0)
+    fams = get_tuning_table(9)["families"]
+    bi = (
+        cfg.batch_invariant
+        or (int(fams["dense_smallm"].get("batch_invariant", 0)) != 0)
+        or (int(fams["dense_bsfp8"].get("batch_invariant", 0)) != 0)
+    )
 
     if bi:
         if raw is not None and raw != "" and raw != "0":
@@ -85,12 +129,23 @@ def _sm90_splitk_s_override() -> int:
 
 
 def _sm90_sa_views(sx: torch.Tensor, m_pad: int, kb: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-copy (sa_col [m_pad, kb] stride (1, m_pad), sx_flat [kb*m_pad]) from either sm_90 layout."""
+    """Zero-copy (sa_col [m_pad, kb] stride (1, m_pad), sx_flat [kb*m_pad]) from either sm_90 layout.
+
+    Rejects non-contiguous / row-sliced column-major scale tensors with an explicit
+    ValueError instead of calling .contiguous() (which would silently transpose layout).
+    """
     if sx.dim() == 2 and sx.stride(0) == 1 and (kb == 1 or sx.stride(1) == m_pad):
         sx_flat = sx.t().reshape(-1)
+    elif sx.dim() == 2 and sx.is_contiguous():
+        sx_flat = sx.view(-1)
     else:
-        sx_flat = sx.contiguous().view(-1)
-    sa_col = sx_flat.view(kb, m_pad).t()
+        raise ValueError(
+            f"fish_scales_ops::linear_fp8 (sm_90): sx must be contiguous [{m_pad}, {kb}] "
+            f"(physical [K/128, m_pad] buffer from quantize_1x128) or tight column-major "
+            f"[{m_pad}, {kb}] with stride (1, {m_pad}); got shape={list(sx.shape)}, "
+            f"stride={list(sx.stride())}"
+        )
+    sa_col = sx_flat.as_strided((m_pad, kb), (1, m_pad))
     return sa_col, sx_flat
 
 
@@ -195,33 +250,34 @@ _SPLITK2_TH_MAP: dict[tuple[int, int], tuple[str, int]] = {
     (64, 5):  ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c5_s8_sm90", 32),
     (80, 5):  ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c5_s8_sm90", 32),
     (96, 5):  ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c5_s8_sm90", 32),
-    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90", 28),
-    (128, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s6_sm90", 28),
-    (64, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90", 32),
-    (80, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90", 32),
-    (96, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90", 32),
-    (112, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90", 28),
-    (128, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s6_sm90", 28),
+    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90", 64),
+    (128, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90", 64),
+    (64, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90", 64),
+    (80, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90", 64),
+    (96, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90", 64),
+    (112, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90", 64),
+    (128, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90", 64),
 }
 
 _SPLITK2_WH_MAP: dict[tuple[int, int], tuple[str, int]] = {
-    (64, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90", 28),
-    (96, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90", 28),
-    (112, 4): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sm90", 28),
-    (64, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sm90", 28),
-    (80, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sm90", 28),
-    (96, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sm90", 28),
-    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sm90", 28),
+    (64, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90", 64),
+    (96, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90", 64),
+    (112, 4): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sm90", 64),
+    (64, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sm90", 64),
+    (80, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sm90", 64),
+    (96, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sm90", 64),
+    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sm90", 64),
 }
 
 _SWAPAB_C1_MAP: dict[tuple[int, int], tuple[str, int]] = {
     # (BLOCK_W, BLOCK_T) -> (kernel_name, max_slice)
-    (64, 16):  ("dense_bsfp8_gemm_swapab_64x16_s9_sm90", 128),
-    (64, 24):  ("dense_bsfp8_gemm_swapab_64x24_s8_sm90", 128),
-    (64, 32):  ("dense_bsfp8_gemm_swapab_64x32_s8_sm90", 96),
-    (64, 48):  ("dense_bsfp8_gemm_swapab_64x48_s6_sm90", 96),
-    (64, 64):  ("dense_bsfp8_gemm_swapab_64x64_s6_sm90", 96),
-    (128, 32): ("dense_bsfp8_gemm_swapab_128x32_s6_sm90", 96),
+    (64, 16):  ("dense_bsfp8_gemm_swapab_64x16_s9_sm90", 256),
+    (64, 24):  ("dense_bsfp8_gemm_swapab_64x24_s8_sm90", 256),
+    (64, 32):  ("dense_bsfp8_gemm_swapab_64x32_s8_sm90", 256),
+    (64, 40):  ("dense_bsfp8_gemm_swapab_64x40_s8_sm90", 256),
+    (64, 48):  ("dense_bsfp8_gemm_swapab_64x48_s6_sm90", 256),
+    (64, 64):  ("dense_bsfp8_gemm_swapab_64x64_s6_sm90", 256),
+    (128, 32): ("dense_bsfp8_gemm_swapab_128x32_s6_sm90", 256),
 }
 
 
@@ -229,17 +285,21 @@ _SWAPAB_C1_MAP: dict[tuple[int, int], tuple[str, int]] = {
 # Pure-Python Route Selection (cached per shape, zero GPU syncs)
 # -----------------------------------------------------------------------------
 
-def _splitk1_preferred_slices(N: int, K: int, sms: int) -> int:
+def _splitk1_preferred_slices(
+    N: int, K: int, sms: int, min_kb: int = 4, max_s: int = 4, ratio_num: int = 3, ratio_den: int = 4
+) -> int:
     if sms <= 0 or N <= 0 or K <= 0 or (K & 127) != 0:
         return 0
     tiles = (N + 63) // 64
     kb = K >> 7
-    for s in (4, 3):
-        if 4 * s * tiles <= 3 * sms and 2 * s <= kb:
+    if kb < min_kb:
+        return 0
+    for s in range(min(max_s, 4), 2, -1):
+        if ratio_den * s * tiles <= ratio_num * sms and 2 * s <= kb:
             return s
-    if K > 4096 and 3 * tiles <= sms and kb >= 6:
+    if max_s >= 3 and K > 4096 and 3 * tiles <= sms and kb >= 6:
         return 3
-    if 2 * tiles <= sms and kb >= 4:
+    if max_s >= 2 and 2 * tiles <= sms and kb >= max(4, min_kb):
         return 2
     return 0
 
@@ -262,19 +322,29 @@ def _bucket_t_splitk1(M: int) -> int:
 
 
 def _pick_splitk2(
-    M: int, N: int, K: int, sms: int, cap1: dict[int, int], mode: str, forced_s: int, swap_overridden: bool
+    M: int,
+    N: int,
+    K: int,
+    sms: int,
+    cap1: dict[int, int],
+    mode: str,
+    forced_s: int,
+    swap_overridden: bool,
+    smallm_m_max: int = 128,
+    min_kb: int = 32,
+    max_s: int = 6,
 ) -> Optional[tuple[str, int, int]]:
     """Exact 0.3.0 get_dense_splitk2_config rule -> (kname, block_w, splits) or None."""
     if mode != "rule" or swap_overridden:
         return None
-    if not (56 < M <= 128 and K >= 4096 and (K & 127) == 0 and (N & 7) == 0):
-        return None
     kb = K >> 7
+    if not (56 < M <= smallm_m_max and kb >= min_kb and (K & 127) == 0 and (N & 7) == 0):
+        return None
     best = None  # (wh, s, ctas)
     for wh in (False, True):
         bw = 128 if wh else 64
         tiles = (N + bw - 1) // bw
-        for s in range(8, 1, -1):
+        for s in range(min(8, max_s + 2), 1, -1):
             if cap1.get(s, 0) < tiles or s * tiles > sms or 2 * s > kb:
                 continue
             ctas = s * tiles
@@ -291,11 +361,15 @@ def _pick_splitk2(
     if forced_s == 1:
         return None
     if forced_s >= 2:
+        bw_check = 128 if wh else 64
+        tiles_check = (N + bw_check - 1) // bw_check
+        if cap1.get(forced_s, 0) < tiles_check or 2 * forced_s > kb:
+            return None
         s = forced_s
 
     if wh:
-        c = min(max(s, 4), 5) if s >= 4 else 0
-        if c == 0:
+        c = min(max(s, 4), min(5, max_s)) if s >= 4 else 0
+        if c < 4:
             return None
         cand_ts = (64, 80, 96, 112) if c == 5 else (64, 96, 112)
         bt = next((t for t in cand_ts if M <= t), None)
@@ -311,7 +385,7 @@ def _pick_splitk2(
         return kname, 128, c
 
     # Token halves
-    c = min(s, 6)
+    c = min(s, 6, max_s)
     if c < 3:
         return None
     cand_ts = (64, 80, 96, 112, 128) if c in (5, 6) else ((64, 96, 112) if c == 4 else (64, 80, 96, 112))
@@ -329,8 +403,19 @@ def _pick_splitk2(
 
 
 def _pick_splitk1(
-    M: int, N: int, K: int, sms: int, cap1: dict[int, int], cap2: dict[int, int],
-    mode: str, forced_s: int, swap_overridden: bool,
+    M: int,
+    N: int,
+    K: int,
+    sms: int,
+    cap1: dict[int, int],
+    cap2: dict[int, int],
+    mode: str,
+    forced_s: int,
+    swap_overridden: bool,
+    min_kb: int = 4,
+    max_s: int = 4,
+    ratio_num: int = 3,
+    ratio_den: int = 4,
 ) -> Optional[tuple[str, int, int]]:
     """Exact 0.3.0 sm90_dense_splitk_route rule -> (kname, block_w=64, splits) or None."""
     if mode == "off" or (mode == "rule" and swap_overridden):
@@ -342,7 +427,11 @@ def _pick_splitk1(
 
     kb = K >> 7
     tiles = (N + 63) // 64
-    s = forced_s if forced_s >= 2 else _splitk1_preferred_slices(N, K, sms)
+    s = (
+        forced_s
+        if forced_s >= 2
+        else _splitk1_preferred_slices(N, K, sms, min_kb=min_kb, max_s=max_s, ratio_num=ratio_num, ratio_den=ratio_den)
+    )
     if s == 0 and mode == "force":
         s = 2
     if s < 2:
@@ -379,7 +468,7 @@ def _pick_splitk1(
 
 
 def _pick_swapab_c1(
-    M: int, N: int, K: int, sms: int, swap_max_m: int, swap_bn: int
+    M: int, N: int, K: int, sms: int, swap_max_m: int, swap_bn: int, smallm_m_max: int = 128
 ) -> Optional[tuple[str, int, int]]:
     """Non-split-K persistent Swap-AB selector -> (kname, block_w, block_t) or None."""
     kb = K >> 7
@@ -395,13 +484,15 @@ def _pick_swapab_c1(
         use = True
     elif 64 < M <= 96 and N <= 4224:
         use = True
+    elif smallm_m_max < M <= smallm_m_max + 16 and N <= 4224 and K >= 4096:
+        use = True
 
     if not use:
         return None
 
     # Choose weight rows (64 when 1-wave on SMs, matching 0.3.0 FH3 lever)
     tiles64 = (N + 63) // 64
-    if swap_max_m > 0 and swap_bn in (16, 24, 32, 48, 64):
+    if swap_max_m > 0 and swap_bn in (16, 24, 32, 40, 48, 64):
         bw = 64
         bt = swap_bn
     elif M <= 32 and tiles64 <= sms:
@@ -412,11 +503,12 @@ def _pick_swapab_c1(
         bt = 32
     elif tiles64 <= sms:
         bw = 64
-        if swap_bn in (16, 24, 32, 48, 64):
+        if swap_bn in (16, 24, 32, 40, 48, 64):
             bt = swap_bn
         else:
             bt = 0
-            for cand in (16, 24, 32, 48, 64):
+            cands = (16, 24, 32, 40, 48, 64) if M > 96 else (16, 24, 32, 48, 64)
+            for cand in cands:
                 if tiles64 * ((M + cand - 1) // cand) <= sms:
                     bt = cand
                     break
@@ -445,6 +537,8 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
     l2_bw = min(64 * sms, int(8e6 / 1.3e3))
     l1_bw = 128 * sms
     blocks_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
+    empty_128 = (128 - (M % 128)) % 128
+    partial_128_heavy = (M < 1024) and (empty_128 >= 48)
 
     candidates: list[tuple[str, int, int, int, int, bool, int, int, float, bool]] = []
     min_2wg_waves = 1 << 30
@@ -454,7 +548,7 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         # Narrow-M tiles (BM < 64) require M <= BM (single M tile, tm == 0)
         if bm < 64 and M > bm:
             continue
-        # 2-WG 128x32 targets M >= 256 narrow-N where 128x64 under-fills >= 75% of 1 wave
+        # 2-WG 128x32 targets narrow-N shapes where 128x64 under-fills >= 75% of 1 wave
         if bm == 128 and bn == 32 and (M < 256 or 4 * blocks_128x64 >= 3 * sms):
             continue
         csize = cm * cn
@@ -464,6 +558,9 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         tn_raw = (N + bn - 1) // bn
         tm = ((tm_raw + cm - 1) // cm) * cm
         tn = ((tn_raw + cn - 1) // cn) * cn
+        # Never pad an odd 2-WG M-tile count up to cm=2 (wastes an entire row of tn dummy CTAs)
+        if bm >= 128 and cm > 1 and tm > tm_raw:
+            continue
         num_blocks = tm * tn
         num_waves = (num_blocks + sms - 1) // sms
 
@@ -509,7 +606,9 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         if bm >= 128:
             if num_waves < min_2wg_waves:
                 min_2wg_waves = num_waves
-            if num_waves == 1 and 4 * num_blocks >= 3 * sms:
+            if num_waves == 1 and (
+                4 * num_blocks >= 3 * sms or (empty_128 < 48 and (128 % bn) == 0 and 5 * num_blocks >= 3 * sms)
+            ):
                 has_full_2wg_1wave = True
         candidates.append((kname, bm, bn, cm, cn, two_sets, num_blocks, num_waves, wave_eff, proven_c2x1_midm))
 
@@ -517,9 +616,14 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
     best = ("dense_bsfp8_gemm_128x128_c1x1_s5_sm90", 128, 128, 1, 1)
 
     for kname, bm, bn, cm, cn, two_sets, num_blocks, num_waves, wave_eff, proven_c2x1_midm in candidates:
-        # At M >= 256, when a 2-WG (bm >= 128) tile fills >= 75% of SMs in 1 wave (>= 1.5x active WGs vs 1-WG),
-        # prefer 2-WG over 1-WG (bm == 64) tiles that leave half of each SM's Tensor Cores idle.
-        if M >= 256 and bm == 64 and has_full_2wg_1wave and not proven_c2x1_midm:
+        # When a 2-WG (bm >= 128) tile fills >= 75% of SMs in 1 wave (>= 1.5x active WGs vs 1-WG),
+        # prefer 2-WG over 1-WG (bm == 64) unless 128-row tiling suffers heavy tail padding (>= 48 empty rows,
+        # e.g. Audio Tower M=533, exact 0.3.0 Rule 5 use_dg2_dense_partial_block).
+        allow_partial_64 = partial_128_heavy and two_sets and (4 * num_blocks >= 3 * sms)
+        prefer_2wg_1wave = has_full_2wg_1wave and (
+            M >= 256 or (96 < M <= 128 and empty_128 < 24 and K < 4096)
+        )
+        if bm == 64 and prefer_2wg_1wave and not (proven_c2x1_midm or allow_partial_64):
             continue
 
         l2_ab = K * (bm // cn + bn // cm)
@@ -533,7 +637,9 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         if bm < 64 and num_waves == 1:
             # Exact 0.3.0 dg2_one_wave_tile priority: 16x160_s10 / 32x160_s8 for wide-N M<=32
             cycles = int(cycles * 0.85)
-        elif bm == 64 and two_sets and M < 512:
+        elif bm == 64 and two_sets and (
+            M <= 64 or (128 < M < 256) or allow_partial_64 or (M == 128 and K >= 8192)
+        ):
             cycles = int(cycles * 0.94)
 
         # Prefer 2-WG (bm >= 128) over 1-WG (bm == 64) on equal-cycle / equal-wave ties
@@ -542,11 +648,11 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
             best_key = key
             best = (kname, bm, bn, cm, cn)
 
-    # At 1024 <= M <= 2048 on 128x160 s5 (8-16 M-tiles giving full L2 weight swizzle reuse),
-    # unclustered c1x1 avoids 2-wave cross-CTA DSMEM empty-barrier skew & GPC cluster jitter
-    # while preserving c2x1 GPC co-scheduling behind PDL activation quantize at M < 1024.
+    # At 1024 <= M < 2048 on 128x160 s5 (8 M-tiles giving full L2 weight swizzle reuse),
+    # unclustered c1x1 avoids <2-wave cross-CTA DSMEM empty-barrier skew & GPC cluster jitter
+    # while preserving c2x1 TMA B-multicast at M >= 2048 (e.g. down 2048x2560x9728).
     _, bm_b, bn_b, cm_b, cn_b = best
-    if bm_b == 128 and bn_b == 160 and (cm_b * cn_b) > 1 and 1024 <= M <= 2048:
+    if bm_b == 128 and bn_b == 160 and (cm_b * cn_b) > 1 and 1024 <= M < 2048:
         best = ("dense_bsfp8_gemm_128x160_c1x1_s5_sm90", 128, 160, 1, 1)
 
     return best
@@ -577,20 +683,39 @@ def launch_sm90_dense_fp8(
     m_pad = (M + 3) & ~3
     kb = K >> 7
 
-    sa_col, sx_flat = _sm90_sa_views(sx, m_pad, kb)
+    sa_col, _sx_flat = _sm90_sa_views(sx, m_pad, kb)
     sw_flat = sw.contiguous().view(-1)
     b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
     r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
     y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
 
     cfg = get_config()
+    tuning = get_tuning_table(9)
+    smallm_m_max = int(tuning["host_family_select"]["smallm_m_max"])
+    smallm_cfg = tuning["families"]["dense_smallm"]
+    bsfp8_cfg = tuning["families"]["dense_bsfp8"]
+    pdl_smallm = dense_pdl_flag(smallm_cfg)
+    pdl_bsfp8 = dense_pdl_flag(bsfp8_cfg)
+
     mode = _sm90_splitk_mode()
     forced_s = _sm90_splitk_s_override()
     swap_overridden = (cfg.sm90_swap_max_m > 0) or (cfg.sm90_swap_bn > 0)
     cap1, cap2 = ctx.sm90_cluster_caps()
 
-    # 1) 2-WG in-cluster DSMEM split-K (56 < M <= 128, K >= 4096)
-    pick2 = _pick_splitk2(M, N, K, sms, cap1, mode, forced_s, swap_overridden)
+    # 1) 2-WG in-cluster DSMEM split-K (56 < M <= smallm_m_max, kb >= dense_bsfp8.splitk_min_k_blocks)
+    pick2 = _pick_splitk2(
+        M,
+        N,
+        K,
+        sms,
+        cap1,
+        mode,
+        forced_s,
+        swap_overridden,
+        smallm_m_max=smallm_m_max,
+        min_kb=int(bsfp8_cfg["splitk_min_k_blocks"]),
+        max_s=int(bsfp8_cfg["splitk_max_s"]),
+    )
     if pick2 is not None:
         kname, bw, splits = pick2
         tiles_w = (N + bw - 1) // bw
@@ -598,15 +723,29 @@ def launch_sm90_dense_fp8(
         log_stderr(f"sm90.dense route=splitk2 k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
             get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, sx_flat, b_u16, r_u16, y,
+                w_fp8, x_fp8, sw_flat, sa_col, b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 1, 0, 0, 0,
-                has_bias, has_res, act_code,
+                has_bias, has_res, act_code, pdl_smallm,
             )
         return y
 
     # 2) 1-WG in-cluster DSMEM split-K (M <= 64)
-    pick1 = _pick_splitk1(M, N, K, sms, cap1, cap2, mode, forced_s, swap_overridden)
+    pick1 = _pick_splitk1(
+        M,
+        N,
+        K,
+        sms,
+        cap1,
+        cap2,
+        mode,
+        forced_s,
+        swap_overridden,
+        min_kb=int(smallm_cfg["splitk_min_k_blocks"]),
+        max_s=int(smallm_cfg["splitk_max_s"]),
+        ratio_num=int(smallm_cfg["splitk_tile_ratio_num"]),
+        ratio_den=max(1, int(smallm_cfg["splitk_tile_ratio_den"])),
+    )
     if pick1 is not None:
         kname, bw, splits = pick1
         tiles_w = (N + bw - 1) // bw
@@ -614,15 +753,17 @@ def launch_sm90_dense_fp8(
         log_stderr(f"sm90.dense route=splitk1 k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
             get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, sx_flat, b_u16, r_u16, y,
+                w_fp8, x_fp8, sw_flat, sa_col, b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 1, 0, 0, 0,
-                has_bias, has_res, act_code,
+                has_bias, has_res, act_code, pdl_smallm,
             )
         return y
 
     # 3) Non-split-K persistent multi-tile Swap-AB (C=1; bitwise identical to Normal WGMMA)
-    pick_sw = _pick_swapab_c1(M, N, K, sms, cfg.sm90_swap_max_m, cfg.sm90_swap_bn)
+    pick_sw = _pick_swapab_c1(
+        M, N, K, sms, cfg.sm90_swap_max_m, cfg.sm90_swap_bn, smallm_m_max=smallm_m_max
+    )
     if pick_sw is not None:
         kname, bw, bt = pick_sw
         tiles_w = (N + bw - 1) // bw
@@ -634,10 +775,10 @@ def launch_sm90_dense_fp8(
         log_stderr(f"sm90.dense route=swapab k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
             get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, sx_flat, b_u16, r_u16, y,
+                w_fp8, x_fp8, sw_flat, sa_col, b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 tiles_t, tt_mul, tt_sh1, tt_sh2,
-                has_bias, has_res, act_code,
+                has_bias, has_res, act_code, pdl_smallm,
             )
         return y
 
@@ -667,15 +808,16 @@ def launch_sm90_dense_fp8(
     else:
         # Exact DeepGEMM v2 scheduler/gemm.cuh get_num_1d_blocks_per_group():
         # pick 8 or 16 blocks along the grouped axis to minimize L2 working set.
+        base_swz = 1 << max(0, int(bsfp8_cfg.get("raster_swizzle_log2", 3)))
         if group_on_n:
-            u8 = 8 * bn + ((sms + 7) // 8) * bm
-            u16 = 16 * bn + ((sms + 15) // 16) * bm
+            u8 = base_swz * bn + ((sms + base_swz - 1) // base_swz) * bm
+            u16 = (2 * base_swz) * bn + ((sms + 2 * base_swz - 1) // (2 * base_swz)) * bm
             c_div = cn
         else:
-            u8 = 8 * bm + ((sms + 7) // 8) * bn
-            u16 = 16 * bm + ((sms + 15) // 16) * bn
+            u8 = base_swz * bm + ((sms + base_swz - 1) // base_swz) * bn
+            u16 = (2 * base_swz) * bm + ((sms + 2 * base_swz - 1) // (2 * base_swz)) * bn
             c_div = cm
-        cand_blocks = 8 if u8 <= u16 else 16
+        cand_blocks = base_swz if u8 <= u16 else (2 * base_swz)
         swz_w = max(1, cand_blocks // c_div)
         if primary < swz_w and (primary & (primary - 1)) == 0:
             swz_w = primary
@@ -692,7 +834,7 @@ def launch_sm90_dense_fp8(
             M, N, K, grid_x, swz_log2,
             grp_tiles, grp_mul, grp_sh1, grp_sh2,
             last_w, last_mul, last_sh1, last_sh2,
-            has_bias, has_res, act_code,
+            has_bias, has_res, act_code, pdl_bsfp8,
         )
     return y
 
@@ -725,15 +867,20 @@ class DenseSM90(DenseBase):
             )
         if w_fp8.device != dev or sx.device != dev or sw.device != dev:
             raise RuntimeError(f"{op}: all tensors must be on {dev}")
-        if M == 0 or N == 0:
-            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if (N & 7) != 0:
+            raise ValueError(
+                f"fish_scales_ops::linear_fp8 (sm_90): N = {N} must be a multiple of 8 "
+                "(16-byte TMA output row stride alignment)"
+            )
         m_pad = ((M + 3) // 4) * 4
         n_blocks = (N + 127) // 128
-        k_blocks_in = int(sx.shape[1]) if sx.dim() == 2 else -1
-        if sx.dim() != 2 or int(sx.shape[0]) != m_pad or k_blocks_in != K // 128:
-            raise RuntimeError(f"sx must have shape [{m_pad}, {K // 128}]; got {list(sx.shape)}")
-        if sw.dim() != 2 or int(sw.shape[0]) != n_blocks or int(sw.shape[1]) != k_blocks_in:
-            raise RuntimeError(f"sw must have shape [{n_blocks}, {k_blocks_in}]; got {list(sw.shape)}")
+        k_blocks = K // 128
+        _validate_sm90_scale_2d(sx, m_pad, k_blocks, op, "sx")
+        _validate_sm90_scale_2d(sw, n_blocks, k_blocks, op, "sw")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         return launch_sm90_dense_fp8(
             x_fp8, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K, self.ctx
         )
@@ -754,8 +901,18 @@ class DenseSM90(DenseBase):
         dev = x_bf16.device
         if w_fp8.device != dev or sw.device != dev:
             raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        if (N & 7) != 0:
+            raise ValueError(
+                f"fish_scales_ops::linear_qx (sm_90): N = {N} must be a multiple of 8 "
+                "(16-byte TMA output row stride alignment)"
+            )
+        n_blocks = (N + 127) // 128
+        k_blocks = K // 128
+        _validate_sm90_scale_2d(sw, n_blocks, k_blocks, op, "sw")
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        if K == 0:
+            return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         x_q, sx = quantize_1x128_contract(x_bf16)
         return launch_sm90_dense_fp8(
             x_q, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K, self.ctx

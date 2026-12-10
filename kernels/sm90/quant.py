@@ -40,6 +40,7 @@ from kernels.sm90.common import (
     ldg64_nc_v2_u32,
     ldg128_nc_v4_u32,
     mul_rn_f32,
+    pdl_epilogue,
     pdl_prologue,
     reduce_max_8lanes_masked,
     reduce_max_16lanes,
@@ -85,6 +86,9 @@ def _absmax_bf16x8_u32(
 #    quantize_1x128_contract (16B aligned).
 # =============================================================================
 
+_LANES_THREADS = 256
+
+
 @cute.kernel
 def _quantize_1x128_lanes_sm90_kernel(
     x_u32: cute.Tensor,       # [M * K // 2] uint32 (16B aligned)
@@ -103,7 +107,7 @@ def _quantize_1x128_lanes_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     k_groups = K >> cutlass.Int32(7)
     m_pad64 = cutlass.Int64(m_pad)
@@ -115,8 +119,8 @@ def _quantize_1x128_lanes_sm90_kernel(
     floor_bits = cutlass.Uint32(_FLOOR_BF16_BITS) if bf16_floor != cutlass.Int32(0) else cutlass.Uint32(_FLOOR_F32_BITS)
     amax_floor = u32_as_float(floor_bits)
 
-    stride = gdimx * cutlass.Int32(_THREADS >> 3)
-    g = (bidx * cutlass.Int32(_THREADS) + tidx) >> cutlass.Int32(3)
+    stride = gdimx * cutlass.Int32(_LANES_THREADS >> 3)
+    g = (bidx * cutlass.Int32(_LANES_THREADS) + tidx) >> cutlass.Int32(3)
 
     while g < num_groups:
         g64 = cutlass.Int64(g)
@@ -164,6 +168,7 @@ def _quantize_1x128_lanes_sm90_kernel(
             if sub == cutlass.Int32(0):
                 scales_f32[scale_index] = div_rn_f32(cutlass.Float32(1.0), qs)
         g = g + stride
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -183,9 +188,14 @@ def quantize_1x128_lanes_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_lanes_sm90_kernel(
-        x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl
-    ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_lanes_sm90_kernel(
+            x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_LANES_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_lanes_sm90_kernel(
+            x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_LANES_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
 # =============================================================================
@@ -210,7 +220,7 @@ def _quantize_1x128_fallback_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks = (K + cutlass.Int32(127)) >> cutlass.Int32(7)
@@ -276,6 +286,7 @@ def _quantize_1x128_fallback_sm90_kernel(
                         (q23 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
                     )
         w = w + n_warps
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -293,9 +304,14 @@ def quantize_1x128_fallback_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_fallback_sm90_kernel(
-        x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
-    ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_fallback_sm90_kernel(
+            x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_fallback_sm90_kernel(
+            x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
 # =============================================================================
@@ -427,7 +443,7 @@ def _quantize_1x128_grouped_gather_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = K >> cutlass.Int32(7)
@@ -463,6 +479,7 @@ def _quantize_1x128_grouped_gather_sm90_kernel(
                 g, m_in = fast_divmod_u32(slot, m_cap, mc_mul, mc_slo, mc_shi)
                 sfa_f32[(cutlass.Int64(g) * kb_cnt64 + cutlass.Int64(kb)) * m_cap64 + cutlass.Int64(m_in)] = dequant
         w = w + n_warps
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -487,10 +504,16 @@ def quantize_1x128_grouped_gather_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_grouped_gather_sm90_kernel(
-        x_u32, slot_of_flat, out_u32, sfa_f32, n_pairs, m_cap, K,
-        kb_mul, kb_slo, kb_shi, tk_mul, tk_slo, tk_shi, mc_mul, mc_slo, mc_shi, pdl,
-    ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_grouped_gather_sm90_kernel(
+            x_u32, slot_of_flat, out_u32, sfa_f32, n_pairs, m_cap, K,
+            kb_mul, kb_slo, kb_shi, tk_mul, tk_slo, tk_shi, mc_mul, mc_slo, mc_shi, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_grouped_gather_sm90_kernel(
+            x_u32, slot_of_flat, out_u32, sfa_f32, n_pairs, m_cap, K,
+            kb_mul, kb_slo, kb_shi, tk_mul, tk_slo, tk_shi, mc_mul, mc_slo, mc_shi, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
 # =============================================================================
@@ -517,7 +540,7 @@ def _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = inter >> cutlass.Int32(7)
@@ -555,6 +578,7 @@ def _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
                 g, m_in = fast_divmod_u32(slot, m_cap, mc_mul, mc_slo, mc_shi)
                 sfa_f32[(cutlass.Int64(g) * kb_cnt64 + cutlass.Int64(kb)) * m_cap64 + cutlass.Int64(m_in)] = dequant
         w = w + n_warps
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -576,10 +600,16 @@ def silu_chunk_mul_quantize_1x128_grouped_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
-        gu_u32, slot_of_flat, out_u32, sfa_f32, n_pairs, m_cap, inter,
-        kb_mul, kb_slo, kb_shi, mc_mul, mc_slo, mc_shi, pdl,
-    ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
+            gu_u32, slot_of_flat, out_u32, sfa_f32, n_pairs, m_cap, inter,
+            kb_mul, kb_slo, kb_shi, mc_mul, mc_slo, mc_shi, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
+            gu_u32, slot_of_flat, out_u32, sfa_f32, n_pairs, m_cap, inter,
+            kb_mul, kb_slo, kb_shi, mc_mul, mc_slo, mc_shi, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
 # =============================================================================
@@ -608,7 +638,7 @@ def _quantize_1x128_sorted_gather_pair_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = K >> cutlass.Int32(7)
@@ -643,6 +673,7 @@ def _quantize_1x128_sorted_gather_pair_sm90_kernel(
             if lane == cutlass.Int32(0):
                 sfa_f32[cutlass.Int64(kb) * sfa_ld64 + cutlass.Int64(r)] = dequant
         w = w + n_warps
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -664,10 +695,16 @@ def quantize_1x128_sorted_gather_pair_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_sorted_gather_pair_sm90_kernel(
-        x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, sfa_ld, K,
-        kb_mul, kb_slo, kb_shi, tk_mul, tk_slo, tk_shi, pdl,
-    ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_sorted_gather_pair_sm90_kernel(
+            x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, sfa_ld, K,
+            kb_mul, kb_slo, kb_shi, tk_mul, tk_slo, tk_shi, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_sorted_gather_pair_sm90_kernel(
+            x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, sfa_ld, K,
+            kb_mul, kb_slo, kb_shi, tk_mul, tk_slo, tk_shi, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
 # =============================================================================
@@ -702,7 +739,7 @@ def _quantize_1x128_sorted_gather_token_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     half = lane >> cutlass.Int32(4)
@@ -857,6 +894,7 @@ def _quantize_1x128_sorted_gather_token_sm90_kernel(
                     p = p + cutlass.Int32(1)
                 s = s + cutlass.Int32(1)
         item = item + n_warps
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -879,23 +917,42 @@ def quantize_1x128_sorted_gather_token_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _quantize_1x128_sorted_gather_token_sm90_kernel(
-        x_u32,
-        flat_to_sorted,
-        out_u32,
-        sfa_f32,
-        n_pairs,
-        topk,
-        sfa_ld,
-        K,
-        steps_per_chunk,
-        log2_chunks,
-        pairs_per_group,
-        log2_groups,
-        n_items,
-        vec16,
-        pdl,
-    ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_sorted_gather_token_sm90_kernel(
+            x_u32,
+            flat_to_sorted,
+            out_u32,
+            sfa_f32,
+            n_pairs,
+            topk,
+            sfa_ld,
+            K,
+            steps_per_chunk,
+            log2_chunks,
+            pairs_per_group,
+            log2_groups,
+            n_items,
+            vec16,
+            pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_sorted_gather_token_sm90_kernel(
+            x_u32,
+            flat_to_sorted,
+            out_u32,
+            sfa_f32,
+            n_pairs,
+            topk,
+            sfa_ld,
+            K,
+            steps_per_chunk,
+            log2_chunks,
+            pairs_per_group,
+            log2_groups,
+            n_items,
+            vec16,
+            pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
 # =============================================================================
@@ -919,7 +976,7 @@ def _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = inter >> cutlass.Int32(7)
@@ -955,6 +1012,7 @@ def _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
             if lane == cutlass.Int32(0):
                 sfa_f32[cutlass.Int64(kb) * sfa_ld64 + cutlass.Int64(r)] = dequant
         w = w + n_warps
+    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -973,6 +1031,11 @@ def silu_chunk_mul_quantize_1x128_sorted_sm90(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
-        gu_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, sfa_ld, inter, kb_mul, kb_slo, kb_shi, pdl
-    ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    if pdl != cutlass.Int32(0):
+        _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
+            gu_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, sfa_ld, inter, kb_mul, kb_slo, kb_shi, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
+            gu_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, sfa_ld, inter, kb_mul, kb_slo, kb_shi, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
