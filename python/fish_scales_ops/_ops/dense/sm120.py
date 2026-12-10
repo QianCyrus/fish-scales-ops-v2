@@ -51,6 +51,7 @@ _MXFP8_DP_BF16_KERNELS: dict[tuple[int, int], str] = {
     (128, 64): "dense_mxfp8_bf16_128x64_sm120",
     (64, 64): "dense_mxfp8_bf16_64x64_sm120",
     (32, 64): "dense_mxfp8_bf16_32x64_sm120",
+    (16, 64): "dense_mxfp8_bf16_16x64_sm120",
 }
 
 _MXFP8_DP_QUANT_KERNELS: dict[tuple[int, int], str] = {
@@ -62,6 +63,14 @@ _MXFP8_DP_QUANT_KERNELS: dict[tuple[int, int], str] = {
     (128, 64): "dense_mxfp8_quant_128x64_sm120",
     (64, 64): "dense_mxfp8_quant_64x64_sm120",
     (32, 64): "dense_mxfp8_quant_32x64_sm120",
+    (16, 64): "dense_mxfp8_quant_16x64_sm120",
+}
+
+_MXFP8_SPLITK_KERNELS: dict[tuple[int, int], str] = {
+    (64, 64): "dense_mxfp8_splitk_sm120",
+    (128, 64): "dense_mxfp8_splitk_128x64_sm120",
+    (96, 128): "dense_mxfp8_splitk_96x128_sm120",
+    (128, 128): "dense_mxfp8_splitk_128x128_sm120",
 }
 
 
@@ -144,6 +153,7 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
     tiles_256 = ((M + 255) // 256) * tiles_n128
     tiles_160 = ((M + 159) // 160) * tiles_n128
     tiles_128 = ((M + 127) // 128) * tiles_n128
+    tiles_96 = ((M + 95) // 96) * tiles_n128
     tiles_64x128 = ((M + 63) // 64) * tiles_n128
     tiles_32x128 = ((M + 31) // 32) * tiles_n128
     tiles_128x64 = ((M + 127) // 128) * tiles_n64
@@ -153,6 +163,10 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
     if bi == 0 and not cfg.disable_streamk and k_blocks > 1 and force >= 1:
         split_k = min(force, k_blocks)
         if split_k > 1:
+            if M > 192:
+                return 128, 128, 2, 1, split_k, swizzle_log2, pdl
+            if M > 128:
+                return 96, 128, 2, 1, split_k, swizzle_log2, pdl
             if M > 64:
                 return 128, 64, 2, 1, split_k, swizzle_log2, pdl
             return 64, 64, 4, 2, split_k, swizzle_log2, pdl
@@ -161,16 +175,20 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
     if M <= 16 and k_blocks <= 32 and tiles_n128 >= 48:
         return 16, 128, 6, 1, 1, swizzle_log2, pdl
 
+    # Narrow-N small-M single-launch (M <= 16, N < 4096): 8-stage 16x64x128 (1 CTA/SM, zero Split-K/reduce overhead)
+    if M <= 16 and tiles_n128 < 32 and tiles_n64 >= 6:
+        return 16, 64, 8, 1, 1, swizzle_log2, pdl
+
     sk_ok = (bi == 0) and (not cfg.disable_streamk) and (force != 1)
 
-    # Narrow-N long-K (N < 4096, K >= 4096, M <= 256): dedicated 1-wave WS-TMA split-K + 170-SM parallel reduce
+    # Narrow-N long-K (N < 4096, K >= 4096, 16 < M <= 256): dedicated 1-wave WS-TMA split-K + 170-SM reduce
     if sk_ok and M <= 256 and tiles_n128 < 32 and k_blocks >= 32:
         if M <= 64:
             target_s = (sm_count // tiles_64) if tiles_64 >= 20 else ((sm_count + tiles_64 - 1) // max(1, tiles_64))
             split_k = max(1, min(max_s, target_s, max(1, k_blocks // 4)))
             if split_k > 1:
                 return 64, 64, 4, 2, split_k, swizzle_log2, pdl
-        else:
+        elif M <= 128:
             target_s = (
                 (sm_count // tiles_128x64)
                 if tiles_128x64 >= 20
@@ -179,6 +197,24 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
             split_k = max(1, min(max_s, target_s, max(1, k_blocks // 4)))
             if split_k > 1:
                 return 128, 64, 2, 1, split_k, swizzle_log2, pdl
+        elif M <= 192:
+            target_s = (
+                (sm_count // tiles_96)
+                if tiles_96 >= 20
+                else ((sm_count + tiles_96 - 1) // max(1, tiles_96))
+            )
+            split_k = max(1, min(max_s, target_s, max(1, k_blocks // 4)))
+            if split_k > 1:
+                return 96, 128, 2, 1, split_k, swizzle_log2, pdl
+        else:
+            target_s = (
+                (sm_count // tiles_128)
+                if tiles_128 >= 20
+                else ((sm_count + tiles_128 - 1) // max(1, tiles_128))
+            )
+            split_k = max(1, min(max_s, target_s, max(1, k_blocks // 4)))
+            if split_k > 1:
+                return 128, 128, 2, 1, split_k, swizzle_log2, pdl
 
     if M >= 2048 and tiles_256 * 2 >= 3 * sm_count:
         return 256, 128, 3, 1, 1, swizzle_log2, pdl
@@ -376,7 +412,7 @@ class DenseSM120(DenseBase):
             and (sw_flat.data_ptr() & 15) == 0
         )
 
-        # Mid-M narrow-N long-K (e.g. down M=128..256, N=2560, K=9728): 1-wave WS-TMA 128x64 split-K + 170-SM reduce
+        # Mid-M narrow-N long-K (e.g. down M=65..256, N=2560, K=9728): 1-wave WS-TMA split-K + 170-SM reduce
         if (
             tma_align_ok
             and (N & 63) == 0
@@ -386,7 +422,8 @@ class DenseSM120(DenseBase):
             and (N // 128) < 32
             and k_blocks >= 32
         ):
-            grid_x = ((M + 127) // 128) * (N // 64)
+            use_128x128_sk = (M > 128) and ((N & 127) == 0)
+            grid_x = ((M + 127) // 128) * ((N // 128) if use_128x128_sk else (N // 64))
             target_s = (
                 (self.sm_count // grid_x)
                 if grid_x >= 20
@@ -396,9 +433,10 @@ class DenseSM120(DenseBase):
             if split_k > 1:
                 swizzle_log2 = max(0, int(fam_cfg.get("raster_swizzle_log2", 0)))
                 pdl = dense_pdl_flag(fam_cfg)
+                sk_kn = "dense_bsfp8_splitk_128x128_sm120" if use_128x128_sk else "dense_bsfp8_splitk_128x64_sm120"
                 with device_guard(dev):
-                    partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
-                    get_kernel("dense_bsfp8_splitk_128x64_sm120", 12)(
+                    partials = alloc_workspace(split_k * M * N * 2, dev).view(torch.uint16)
+                    get_kernel(sk_kn, 12)(
                         x_fp8.view(torch.uint8).view(M, K),
                         w_fp8.view(torch.uint8).view(N, K),
                         sx_flat,
@@ -414,9 +452,10 @@ class DenseSM120(DenseBase):
                         grid_x,
                         pdl,
                     )
-                    red_ctas = min(max(1, (M * N + 255) // 256), self.sm_count * 16)
+                    red_work = (M * N) >> 3
+                    red_ctas = min(max(1, (red_work + 255) // 256), self.sm_count * 16)
                     dummy = dummy_u16(dev)
-                    get_kernel("dense_splitk_reduce_bf16_sm120", 12)(
+                    get_kernel("dense_splitk_reduce_bf16p_sm120", 12)(
                         partials,
                         dummy,
                         dummy,
@@ -551,7 +590,9 @@ class DenseSM120(DenseBase):
                     grid_x,
                     pdl,
                 )
-                red_ctas = min(max(1, (M * N + 255) // 256), self.sm_count * 16)
+                elems_per_thread = 8 if (N % 8 == 0) else (2 if (N % 2 == 0) else 1)
+                red_work = (M * N + elems_per_thread - 1) // elems_per_thread
+                red_ctas = min(max(1, (red_work + 255) // 256), self.sm_count * 16)
                 dummy = dummy_u16(dev)
                 get_kernel("dense_splitk_reduce_bf16_sm120", 12)(
                     partials,
@@ -679,8 +720,14 @@ class DenseSM120(DenseBase):
                 tiles_m = (M + tm - 1) // tm
                 tiles_n = N // tn
                 grid_x = tiles_m * tiles_n
-                sk_kname = "dense_mxfp8_splitk_128x64_sm120" if tm == 128 else "dense_mxfp8_splitk_sm120"
-                partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+                sk_kname = _MXFP8_SPLITK_KERNELS[(tm, tn)]
+                use_bf16p = (tm, tn) != (64, 64)
+                if use_bf16p:
+                    partials = alloc_workspace(split_k * M * N * 2, dev).view(torch.uint16)
+                    red_kname = "dense_splitk_reduce_bf16p_sm120"
+                else:
+                    partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+                    red_kname = "dense_splitk_reduce_bf16_sm120"
                 get_kernel(sk_kname, 12)(
                     x_c.view(torch.uint8).view(M, K),
                     w_c.view(torch.uint8).view(N, K),
@@ -699,7 +746,7 @@ class DenseSM120(DenseBase):
                 elems_per_thread = 8 if (N % 8 == 0) else (2 if (N % 2 == 0) else 1)
                 red_work = (M * N + elems_per_thread - 1) // elems_per_thread
                 red_ctas = min(max(1, (red_work + 255) // 256), self.sm_count * 16)
-                get_kernel("dense_splitk_reduce_bf16_sm120", 12)(
+                get_kernel(red_kname, 12)(
                     partials,
                     b_u16,
                     r_u16,
@@ -872,8 +919,14 @@ class DenseSM120(DenseBase):
                 tiles_m = (M + tm - 1) // tm
                 tiles_n = N // tn
                 grid_x = tiles_m * tiles_n
-                sk_kname = "dense_mxfp8_splitk_128x64_sm120" if tm == 128 else "dense_mxfp8_splitk_sm120"
-                partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+                sk_kname = _MXFP8_SPLITK_KERNELS[(tm, tn)]
+                use_bf16p = (tm, tn) != (64, 64)
+                if use_bf16p:
+                    partials = alloc_workspace(split_k * M * N * 2, dev).view(torch.uint16)
+                    red_kname = "dense_splitk_reduce_quant_bf16p_sm120"
+                else:
+                    partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
+                    red_kname = "dense_splitk_reduce_quant_sm120"
                 get_kernel(sk_kname, 12)(
                     x_c.view(torch.uint8).view(M, K),
                     w_c.view(torch.uint8).view(N, K),
@@ -891,7 +944,7 @@ class DenseSM120(DenseBase):
                 )
                 total_chunks = m_pad * (N >> 3)
                 red_ctas = min(max(1, (total_chunks + 255) // 256), self.sm_count * 16)
-                get_kernel("dense_splitk_reduce_quant_sm120", 12)(
+                get_kernel(red_kname, 12)(
                     partials,
                     b_u16,
                     xq.view(torch.uint8).view(-1),

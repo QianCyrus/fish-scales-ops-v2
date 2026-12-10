@@ -102,6 +102,22 @@ def _dense_mxfp8_splitk_args(cute, cutlass):
     )
 
 
+def _dense_mxfp8_splitk_bf16p_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    m_sym = cute.sym_int()
+    n_sym = cute.sym_int(divisibility=128)
+    k_sym = cute.sym_int(divisibility=128)
+    return (
+        _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Uint16, 16),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
 def _dense_splitk_reduce_bf16_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
@@ -114,10 +130,34 @@ def _dense_splitk_reduce_bf16_args(cute, cutlass):
     )
 
 
+def _dense_splitk_reduce_bf16p_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint16, 16),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 16),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
 def _dense_splitk_reduce_quant_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
         _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint8, 8),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_splitk_reduce_quant_bf16p_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint16, 16),
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_1d(cute, cutlass.Uint8, 8),
         _fake_1d(cute, cutlass.Int32, 4),
@@ -228,7 +268,23 @@ def _dense_bsfp8_tma_splitk_args(cute, cutlass):
         _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
         _fake_1d(cute, cutlass.Int32, 16),
         _fake_1d(cute, cutlass.Int32, 16),
-        _fake_1d(cute, cutlass.Float32, 16),
+        _fake_1d(cute, cutlass.Uint16, 16),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_bsfp8_tma_splitk_128_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    m_sym = cute.sym_int()
+    n_sym = cute.sym_int(divisibility=128)
+    k_sym = cute.sym_int(divisibility=128)
+    return (
+        _fake_2d_rowmajor(cute, cutlass.Uint8, m_sym, k_sym, 16),
+        _fake_2d_rowmajor(cute, cutlass.Uint8, n_sym, k_sym, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Uint16, 16),
         i32, i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
@@ -467,6 +523,66 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_dense_mxfp8_bf16_args,
     ),
     KernelSpec(
+        name="dense_mxfp8_bf16_16x64_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_bf16_16x64_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_bf16_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_quant_16x64_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_quant_16x64_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("raster_swizzle_log2", "pdl_enabled"),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_quant_args,
+    ),
+    KernelSpec(
+        name="dense_mxfp8_splitk_96x128_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_splitk_96x128_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=(
+            "splitk_min_k_blocks",
+            "splitk_max_s",
+            "splitk_tile_ratio_num",
+            "splitk_tile_ratio_den",
+            "raster_swizzle_log2",
+            "batch_invariant",
+            "force_route",
+            "pdl_enabled",
+        ),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_splitk_bf16p_args,
+        workspace_formula="split_k * M * N * 2",
+    ),
+    KernelSpec(
+        name="dense_mxfp8_splitk_128x128_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_mxfp8_splitk_128x128_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=(
+            "splitk_min_k_blocks",
+            "splitk_max_s",
+            "splitk_tile_ratio_num",
+            "splitk_tile_ratio_den",
+            "raster_swizzle_log2",
+            "batch_invariant",
+            "force_route",
+            "pdl_enabled",
+        ),
+        reg_cap=168,
+        make_fake_args=_dense_mxfp8_splitk_bf16p_args,
+        workspace_formula="split_k * M * N * 2",
+    ),
+    KernelSpec(
         name="dense_mxfp8_splitk_128x64_sm120",
         module="kernels.sm120.dense_mxfp8",
         fn="dense_mxfp8_splitk_128x64_sm120",
@@ -483,8 +599,8 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
             "pdl_enabled",
         ),
         reg_cap=168,
-        make_fake_args=_dense_mxfp8_splitk_args,
-        workspace_formula="split_k * M * N * 4",
+        make_fake_args=_dense_mxfp8_splitk_bf16p_args,
+        workspace_formula="split_k * M * N * 2",
     ),
     KernelSpec(
         name="dense_mxfp8_splitk_sm120",
@@ -517,6 +633,16 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_dense_splitk_reduce_bf16_args,
     ),
     KernelSpec(
+        name="dense_splitk_reduce_bf16p_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_splitk_reduce_bf16p_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("pdl_enabled",),
+        reg_cap=96,
+        make_fake_args=_dense_splitk_reduce_bf16p_args,
+    ),
+    KernelSpec(
         name="dense_splitk_reduce_quant_sm120",
         module="kernels.sm120.dense_mxfp8",
         fn="dense_splitk_reduce_quant_sm120",
@@ -525,6 +651,16 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=96,
         make_fake_args=_dense_splitk_reduce_quant_args,
+    ),
+    KernelSpec(
+        name="dense_splitk_reduce_quant_bf16p_sm120",
+        module="kernels.sm120.dense_mxfp8",
+        fn="dense_splitk_reduce_quant_bf16p_sm120",
+        family="dense",
+        tuning_family="dense_mxfp8",
+        route_fields=("pdl_enabled",),
+        reg_cap=96,
+        make_fake_args=_dense_splitk_reduce_quant_bf16p_args,
     ),
     # Decode-band small-M (M <= 64) SM120 MXFP8 kernels (G2 fused bf16x + G1 pre-quantized)
     KernelSpec(
@@ -630,6 +766,26 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_dense_bsfp8_tma_dp_args,
     ),
     KernelSpec(
+        name="dense_bsfp8_splitk_128x128_sm120",
+        module="kernels.sm120.dense_bsfp8",
+        fn="dense_bsfp8_splitk_128x128_sm120",
+        family="dense",
+        tuning_family="dense_bsfp8",
+        route_fields=(
+            "splitk_min_k_blocks",
+            "splitk_max_s",
+            "splitk_tile_ratio_num",
+            "splitk_tile_ratio_den",
+            "raster_swizzle_log2",
+            "batch_invariant",
+            "force_route",
+            "pdl_enabled",
+        ),
+        reg_cap=168,
+        make_fake_args=_dense_bsfp8_tma_splitk_128_args,
+        workspace_formula="split_k * M * N * 2",
+    ),
+    KernelSpec(
         name="dense_bsfp8_splitk_128x64_sm120",
         module="kernels.sm120.dense_bsfp8",
         fn="dense_bsfp8_splitk_128x64_sm120",
@@ -647,7 +803,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         ),
         reg_cap=168,
         make_fake_args=_dense_bsfp8_tma_splitk_args,
-        workspace_formula="split_k * M * N * 4",
+        workspace_formula="split_k * M * N * 2",
     ),
     KernelSpec(
         name="dense_bsfp8_sm120",
