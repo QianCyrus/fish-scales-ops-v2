@@ -85,6 +85,22 @@ def _tma_l2_evict_last(*, loc=None, ip=None) -> Int64:
     return Int64(res)
 
 
+@dsl_user_op
+def _tma_l2_evict_normal(*, loc=None, ip=None) -> Int64:
+    res = llvm.inline_asm(
+        T.i64(),
+        [],
+        "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+        "=l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int64(res)
+
+
 # =============================================================================
 # 1. In-Cluster DSMEM Split-K Swap-AB Kernel (narrow-N decode & mid-M bands)
 # =============================================================================
@@ -585,7 +601,12 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             tAgSFA_s = tAgSFA[(None, tile_m, None, Int32(0))]
             tBgSFB_s = tBgSFB[(None, slice_n, None, Int32(0))]
 
-            w_pol = _tma_l2_evict_first() if cutlass.const_expr(self.use_l2_policy) else None
+            _, gdimy, _ = cute.arch.grid_dim()
+            w_pol = (
+                (_tma_l2_evict_first() if Int32(gdimy) <= Int32(1) else _tma_l2_evict_normal())
+                if cutlass.const_expr(self.use_l2_policy)
+                else None
+            )
             x_pol = _tma_l2_evict_last() if cutlass.const_expr(self.use_l2_policy) else None
 
             pre = wf_stages
@@ -648,9 +669,9 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                 if ab_producer_state.count < k_block_cnt:
                     peek = ab_pipeline.producer_try_acquire(ab_producer_state)
 
-            ab_pipeline.producer_tail(ab_producer_state)
             if pdl != Int32(0):
                 griddepcontrol_launch_dependents()
+            ab_pipeline.producer_tail(ab_producer_state)
 
         # =====================================================================
         # MMA warp
@@ -808,8 +829,6 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             tTR_tAcc = cute.group_modes(
                 tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)], 3, 5
             )
-            acc_pipeline.consumer_wait(acc_consumer_state)
-
             subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
             peer_count = self.split_k_slices - 1
             values_per_thread = self.reduce_values_per_thread
@@ -820,9 +839,10 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
             b1 = Float32(0.0)
             b2 = Float32(0.0)
             b3 = Float32(0.0)
+            rRes_u16 = None
             if cutlass.const_expr(self.with_epilogue):
-                # Swap-AB C is M-major -> Ld16x256bOp spans 4 distinct weight rows {n0, n0+8, n0+16, n0+24}
-                # across every subtile. Hoist all 4 bias scalars ONCE per tile!
+                # Hoist per-row bias AND owner CTA's residual loads BEFORE acc_pipeline.consumer_wait
+                # so Cold-DRAM bias/residual latency overlaps 100% with the MMA K-loop!
                 if has_bias != Int32(0):
                     tTR_cC_0 = tTR_cC[(None, None, None, Int32(0))]
                     nb0 = _fso_clamp_index(tTR_cC_0[0][0], m_total)
@@ -833,6 +853,17 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                     b1 = _fso_bias_term(fso_bias[(nb1, Int32(0), Int32(0))].to(Float32))
                     b2 = _fso_bias_term(fso_bias[(nb2, Int32(0), Int32(0))].to(Float32))
                     b3 = _fso_bias_term(fso_bias[(nb3, Int32(0), Int32(0))].to(Float32))
+                if cutlass.const_expr(self.num_epilogue_subtiles <= self.split_k_slices):
+                    rRes_u16 = cute.make_rmem_tensor(cute.make_layout((n_vals,)), cutlass.BFloat16)
+                    if has_res != Int32(0) and cta_rank_in_cluster < Int32(subtile_cnt):
+                        tTR_cC_pf = tTR_cC[(None, None, None, cta_rank_in_cluster)]
+                        for i in cutlass.range_constexpr(n_vals):
+                            c_pf = tTR_cC_pf[i]
+                            mi_pf = _fso_clamp_index(c_pf[0], m_total)
+                            ni_pf = _fso_clamp_index(c_pf[1], n_total)
+                            rRes_u16[i] = fso_res[(mi_pf, ni_pf, Int32(0))]
+
+            acc_pipeline.consumer_wait(acc_consumer_state)
 
             for epi_phase in cutlass.range_constexpr(2):
                 for subtile_idx in cutlass.range(subtile_cnt, unroll_full=not self.with_activation):
@@ -903,11 +934,15 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                                                 tTR_rAcc[i], tTR_rAcc[i + 1]
                                             )
                                 if has_res != Int32(0):
-                                    for i in cutlass.range_constexpr(n_vals):
-                                        c = tTR_cC_sub[i]
-                                        mi = _fso_clamp_index(c[0], m_total)
-                                        ni = _fso_clamp_index(c[1], n_total)
-                                        tTR_rAcc[i] = _fso_add_rn(tTR_rAcc[i], fso_res[(mi, ni, Int32(0))].to(Float32))
+                                    if cutlass.const_expr(self.num_epilogue_subtiles <= self.split_k_slices):
+                                        for i in cutlass.range_constexpr(n_vals):
+                                            tTR_rAcc[i] = _fso_add_rn(tTR_rAcc[i], rRes_u16[i].to(Float32))
+                                    else:
+                                        for i in cutlass.range_constexpr(n_vals):
+                                            c = tTR_cC_sub[i]
+                                            mi = _fso_clamp_index(c[0], m_total)
+                                            ni = _fso_clamp_index(c[1], n_total)
+                                            tTR_rAcc[i] = _fso_add_rn(tTR_rAcc[i], fso_res[(mi, ni, Int32(0))].to(Float32))
                                 acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load().to(self.c_dtype)
                             else:
                                 acc_vec = tRS_rAcc.load().to(self.c_dtype)
@@ -1458,7 +1493,11 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
             ab_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
             )
-            w_pol = _tma_l2_evict_first() if cutlass.const_expr(self.use_l2_policy) else None
+            w_pol = (
+                (_tma_l2_evict_first() if Int32(cute.size(gC_mnl, mode=[3])) <= Int32(1) else _tma_l2_evict_normal())
+                if cutlass.const_expr(self.use_l2_policy)
+                else None
+            )
             x_pol = _tma_l2_evict_last() if cutlass.const_expr(self.use_l2_policy) else None
 
             if work_tile.is_valid_tile:
@@ -1582,9 +1621,9 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
 
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
-            ab_pipeline.producer_tail(ab_producer_state)
             if pdl != Int32(0):
                 griddepcontrol_launch_dependents()
+            ab_pipeline.producer_tail(ab_producer_state)
 
         # =====================================================================
         # MMA warp

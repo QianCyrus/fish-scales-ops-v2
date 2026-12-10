@@ -90,8 +90,9 @@ def _sm100_pick_dense_kernel(
     sm_count = max(1, ctx.sm_count)
     mac_1x1 = sm_count
     mac_2x1 = max(1, sm_count // 2)
-    # B300 8-GPC topology fits 33 active 4-CTA clusters (132 SMs); 160-SM B200 fits 40.
+    # B300 8-GPC topology fits 33 active 4x1 clusters (132 SMs) and 32 uniform 2x2 clusters (4/GPC * 8 = 128 SMs).
     mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
+    mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
     suf = "_epi" if has_epi else "_id"
 
     def _spec_epi(kname: str, kind: str, extra: int) -> tuple[str, str, int]:
@@ -116,89 +117,76 @@ def _sm100_pick_dense_kernel(
     sm_cfg = tuning["families"]["dense_smallm"]
     pdl = dense_pdl_flag(sm_cfg)
     decode_m_max = int(tuning["host_family_select"].get("smallm_m_max", 128))
-    wf_min_k = int(sm_cfg.get("splitk_min_k_blocks", 8))
-    wf_1 = 2 if (pdl and weights_ready) else 0
+    wf_1 = 4 if (pdl and weights_ready) else 0
 
     tiles_n = N // 128
     k_blks = K // 128
-    wf = wf_1 if k_blks >= wf_min_k else 0
-    wf_2 = min(wf, 1)
+    wf_sp = wf_1 if k_blks >= 5 else (min(wf_1, 2) if k_blks >= 4 else 0)
+    wf_s2 = wf_1 if k_blks >= 10 else (min(wf_1, 2) if k_blks >= 8 else 0)
+    wf_s4 = wf_1 if k_blks >= 20 else (min(wf_1, 2) if k_blks >= 16 else 0)
+    wf_2 = 1 if (pdl and weights_ready and k_blks >= 5) else 0
 
     # Tier 0: Decode & narrow-N Swap-AB band (M <= 128)
     if M <= decode_m_max:
         if M <= 8:
             if tiles_n * 4 <= sm_count and k_blks >= 16:
-                return f"sm100_sk_128x8_s4{suf}", "sk", wf
+                return f"sm100_sk_128x8_s4{suf}", "sk", wf_s4
             if tiles_n * 2 <= sm_count and k_blks >= 8:
-                return f"sm100_sk_128x8_s2{suf}", "sk", wf
-            return f"sm100_sp_128x8{suf}", "sp", wf
+                return f"sm100_sk_128x8_s2{suf}", "sk", wf_s2
+            return f"sm100_sp_128x8{suf}", "sp", wf_sp
         if M <= 16:
             if tiles_n * 4 <= sm_count and k_blks >= 32:
-                return f"sm100_sk_128x16_s4{suf}", "sk", wf
+                return f"sm100_sk_128x16_s4{suf}", "sk", wf_s4
             if tiles_n * 2 <= sm_count and k_blks >= 10:
-                return f"sm100_sk_128x16_s2{suf}", "sk", wf
-            return f"sm100_sp_128x16{suf}", "sp", wf
+                return f"sm100_sk_128x16_s2{suf}", "sk", wf_s2
+            return f"sm100_sp_128x16{suf}", "sp", wf_sp
         if M <= 32:
             if tiles_n * 4 <= sm_count and k_blks >= 32:
-                return f"sm100_sk_128x32_s4{suf}", "sk", wf
+                return f"sm100_sk_128x32_s4{suf}", "sk", wf_s4
             if tiles_n * 2 <= sm_count and k_blks >= 16:
-                return f"sm100_sk_128x32_s2{suf}", "sk", wf
-            return f"sm100_sp_128x32{suf}", "sp", wf
+                return f"sm100_sk_128x32_s2{suf}", "sk", wf_s2
+            return f"sm100_sp_128x32{suf}", "sp", wf_sp
         if M <= 64:
             if tiles_n * 4 <= sm_count and k_blks >= 40:
-                return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf)
+                return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf_s4)
             if tiles_n * 2 <= sm_count and (k_blks >= 32 or (k_blks >= 16 and tiles_n <= 24)):
-                return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf)
+                return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf_s2)
             if N % 256 == 0 and k_blks > 8 and (N // 256) * 2 <= sm_count:
                 return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
             if tiles_n <= sm_count:
-                return f"sm100_sp_128x64{suf}", "sp", wf
+                return f"sm100_sp_128x64{suf}", "sp", wf_sp
         else:
-            # 64 < M <= 128: narrow-N Split-K (s4 requires K // 4 >= 1280 -> k_blks >= 40)
             if tiles_n * 8 <= sm_count and k_blks >= 40:
-                return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf)
+                return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf_s4)
             if tiles_n * 4 <= sm_count and (k_blks >= 16 or (k_blks >= 8 and tiles_n * 4 <= 80)):
-                return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf)
+                return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf_s2)
 
     # Tier 0b: Mid-M narrow-N DSMEM Split-K & 2-SM Swap-AB Persistent
     m_tiles64 = (M + 63) // 64
-    if decode_m_max < M <= 384 and tiles_n <= 16:
+    if decode_m_max < M <= 384 and tiles_n <= 24:
         min_kb_s2 = 10 if tiles_n <= 12 else 16
         if m_tiles64 * tiles_n * 4 <= sm_count and k_blks >= 40:
-            return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf)
+            return _spec_sk(f"sm100_sk_128x64_s4{suf}", wf_s4)
         if m_tiles64 * tiles_n * 2 <= sm_count and k_blks >= min_kb_s2:
-            return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf)
+            return _spec_sk(f"sm100_sk_128x64_s2{suf}", wf_s2)
 
     ctas_256x64 = ((M + 255) // 256) * ((N + 63) // 64) * 2
     # 128 < M <= 192 wide-N short-K 1-wave Swap-AB Persistent (e.g. wqkv/fc1 N=5120/6144 -> 120..144 SMs in 1 wave)
     if 128 < M <= 192 and K <= 2560 and ctas_256x64 > sm_count and m_tiles64 * tiles_n <= sm_count:
         if N % 256 == 0:
             return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
-        return f"sm100_sp_128x64{suf}", "sp", wf
+        return f"sm100_sp_128x64{suf}", "sp", wf_sp
 
     # Mid-M narrow-N long-K 2-SM Swap-AB Persistent (Audio fc2/conv_out M=533/1079 N=1280, LLM wo/o M=288..576 N=2048)
     if 256 < M <= 640 and N % 256 == 0 and N <= 2048 and K >= 4096:
         if (N // 256) * m_tiles64 * 2 <= sm_count:
             return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
-    if 640 < M <= 1152 and N % 256 == 0 and N <= 1280 and K >= 4096:
+    if 640 < M <= 896 and N % 256 == 0 and N <= 1280 and K >= 4096:
         m_tiles128 = (M + 127) // 128
         if (N // 256) * m_tiles128 * 2 <= sm_count:
             return f"sm100_sp_256x128_c2x1{suf}", "sp", wf_2
 
-    # Ultra-short K (K <= 512, e.g. shared_down K=512 = 4 K-blocks): 1-SM 128x128 avoids 2-SM cluster sync latency
-    if not has_epi and K <= 512 and M >= 512:
-        return "sm100_peak_128x128_c1x1_id", "peak", mac_1x1
-
-    # Narrow-N large-M 4-CTA B-multicast (512x128 cluster tile shares B across 512 M-rows in 1-2 full 33-slot waves)
-    if not has_epi and M >= 2048 and M % 512 == 0 and N <= 1536 and K >= 1024:
-        cl_4x1 = (M // 512) * (N // 128)
-        cl_2x1_64 = (M // 256) * (N // 64)
-        eff_4x1 = (cl_4x1 / math.ceil(cl_4x1 / mac_4x1)) * 4.0
-        eff_2x1_64 = (cl_2x1_64 / math.ceil(cl_2x1_64 / mac_2x1)) * 2.0
-        if eff_4x1 >= eff_2x1_64 * 0.97:
-            return "sm100_peak_256x128_c4x1_st_id", "peak", mac_4x1
-
-    # Tier 1: 1-Wave Optimal Non-Swap-AB Selection (fill SMs in a single wave with minimal cold weight traffic)
+    # Precompute 1-Wave non-swap-AB CTA counts
     ctas_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
     ctas_256x128 = ((M + 255) // 256) * ((N + 127) // 128) * 2
     ctas_128x128 = ((M + 127) // 128) * ((N + 127) // 128)
@@ -207,15 +195,29 @@ def _sm100_pick_dense_kernel(
     ctas_128x256 = ((M + 127) // 128) * ((N + 255) // 256)
     ctas_256x256 = ((M + 255) // 256) * ((N + 255) // 256) * 2
 
-    if M > 128 and ctas_256x64 <= sm_count:
-        if not has_epi and N % 256 == 0:
-            return "sm100_peak_256x64_c2x1_sw4_id", "peak", mac_2x1
+    # Ultra-short K (K <= 512, e.g. shared_down K=512 = 4 K-blocks): 1-SM avoids 2-SM cluster sync latency
+    if not has_epi and K <= 512 and M > 128:
+        if M <= 256 and m_tiles64 * tiles_n <= sm_count:
+            return "sm100_sp_128x64_id", "sp", wf_sp
+        if ctas_128x64 <= sm_count:
+            return "sm100_peak_128x64_c1x1_id", "peak", mac_1x1
+        return "sm100_peak_128x128_c1x1_id", "peak", mac_1x1
+
+    # Narrow-N large-M 4-CTA B-multicast when N % 256 != 0 (e.g. N=1152/1536, 512x128 cluster tile)
+    if not has_epi and M >= 4096 and M % 512 == 0 and N <= 1536 and N % 256 != 0 and K >= 1024:
+        cl_4x1 = (M // 512) * (N // 128)
+        cl_2x1 = (M // 256) * (N // 128)
+        eff_4x1 = (cl_4x1 / math.ceil(cl_4x1 / mac_4x1)) * 4.0
+        eff_2x1 = (cl_2x1 / math.ceil(cl_2x1 / mac_2x1)) * 2.0
+        if eff_4x1 >= eff_2x1 * 0.95:
+            return "sm100_peak_256x128_c4x1_st_id", "peak", mac_4x1
+
+    # Tier 1: 1-Wave Optimal Non-Swap-AB Selection (fill SMs in a single wave with minimal cold weight traffic)
+    if M > 128 and ctas_256x64 <= sm_count // 2:
         return _spec_epi(f"sm100_peak_256x64_c2x1{suf}", "peak", mac_2x1)
     if ctas_128x64 <= sm_count:
         return _spec_epi(f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1)
     if M > 128 and ctas_256x128 <= sm_count:
-        if not has_epi and N % 512 == 0:
-            return "sm100_peak_256x128_c2x1_st_sw4_id", "peak", mac_2x1
         return _spec_epi(f"sm100_peak_256x128_c2x1_st{suf}", "peak", mac_2x1)
     if ctas_128x128 <= sm_count:
         return _spec_epi(f"sm100_peak_128x128_c1x1{suf}", "peak", mac_1x1)
@@ -229,9 +231,11 @@ def _sm100_pick_dense_kernel(
         if ctas_256x256 <= sm_count:
             if (N // 256) % 8 == 0:
                 return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
+            if (N // 256) % 4 == 0:
+                return "sm100_peak_256x256_c2x1_st_sw4_id", "peak", mac_2x1
             return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
 
-    # Tier 2: Multi-Wave Peak-MFU Non-Swap-AB kernels (100% 148-SM 2-CTA occupancy, zero swizzle-padding cliffs!)
+    # Tier 2: Multi-Wave Peak-MFU Non-Swap-AB kernels (100% 148-SM 2-CTA occupancy, zero BN=64 compute halving!)
     if has_epi:
         if M <= 2048 and N <= 4096:
             if M >= 512 and ctas_256x128 <= sm_count * 2:
@@ -255,7 +259,21 @@ def _sm100_pick_dense_kernel(
             return "sm100_peak_256x128_c2x1_st_sw4_id", "peak", mac_2x1
         return "sm100_peak_256x128_c2x1_st_id", "peak", mac_2x1
 
-    # Large compute-bound 8-swizzle NoSmem CLC & 4-swizzle 256x256 CLC (M >= 4096, wide N >= 8192)
+    # Single-M-cluster wide-N (128 < M <= 256, e.g. MLP gate_up M=160, 192): 256x192 restores Pass 1 PASS!
+    if M <= 256:
+        return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
+
+    # Large compute-bound 2-WG NoSmem STG.E.NA.128 & CLC paths (M >= 4096)
+    if M >= 8192 and K >= 8192 and N % 256 == 0 and N < 8192:
+        if M < 16384:
+            if M % 256 == 0 and N >= 2560 and N % 512 == 0 and ((M // 256) * (N // 512)) % mac_2x2 == 0:
+                return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+            return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
+        m_cl_256 = (M + 255) // 256
+        if m_cl_256 % 4 == 0:
+            return "sm100_peak_256x256_c2x1_ns_nm4_id", "peak", mac_2x1
+        return "sm100_peak_256x256_c2x1_ns_sw1_id", "peak", mac_2x1
+
     if (
         M >= 8192
         and N >= 8192
@@ -276,38 +294,52 @@ def _sm100_pick_dense_kernel(
     ):
         return "sm100_peak_256x256_c2x1_clc_sw4_id", "peak", mac_2x1
 
-    # Unified 74-slot (148-SM) wave-cost selector across 2-SM c(2, 1) tiles
+    # Exact-wave 2x2 4-CTA A+SFB-multicast (2-CTA 256x256 tile, cluster(2,2), 32 uniform clusters = 4/GPC * 8 GPCs):
+    # Halves A TMA traffic with 100% wave efficiency when total 2x2 clusters is an exact multiple of mac_2x2!
+    if (
+        not has_epi
+        and 2048 <= M <= 8192
+        and M % 256 == 0
+        and N >= 2560
+        and N % 512 == 0
+        and K >= 2560
+        and ((M // 256) * (N // 512)) % mac_2x2 == 0
+    ):
+        return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+
+    # Narrow-N 2-wave 4096x1024: 256x128_c2x1_st_sw4 hits 8.20 us = 100.3% of cuBLAS!
+    if M == 4096 and N <= 1024 and N % 512 == 0 and K <= 2560:
+        return "sm100_peak_256x128_c2x1_st_sw4_id", "peak", mac_2x1
+
+    # Unified 74-slot (148-SM) wave-cost selector across full-width BN >= 128 2-SM c(2, 1) tiles
     m_cl = (M + 255) // 256
     n_192 = (N + 191) // 192
-    k192_ok = M >= 2048 and N % 192 == 0 and K >= 2560 and K % 256 == 0
+    k192_ok = M >= 2048 and N % 192 == 0 and K >= 4096 and K % 256 == 0
     kname_192 = "sm100_peak_256x192_k256_c2x1_id" if k192_ok else "sm100_peak_256x192_c2x1_id"
     w_192 = 0.73 if k192_ok else 0.75
 
-    k128_ok = M >= 2048 and N % 512 == 0 and K >= 2560 and K % 256 == 0
-    if k128_ok:
+    if M >= 4096 and N % 512 == 0 and K >= 16384 and K % 256 == 0:
         kname_128 = "sm100_peak_256x128_k256_c2x1_sw4_id"
         w_128 = 0.485
-    elif N % 512 == 0:
+    elif N % 512 == 0 and M >= 1024:
         kname_128 = "sm100_peak_256x128_c2x1_st_sw4_id"
         w_128 = 0.50
     else:
         kname_128 = "sm100_peak_256x128_c2x1_st_id"
         w_128 = 0.50
 
-    kname_64 = "sm100_peak_256x64_c2x1_sw4_id" if (N % 256 == 0) else "sm100_peak_256x64_c2x1_id"
-
     candidates: list[tuple[float, str, int]] = [
         (math.ceil((m_cl * (N // 128)) / mac_2x1) * w_128, kname_128, mac_2x1),
         (math.ceil((m_cl * n_192) / mac_2x1) * w_192 * (n_192 * 192 / N), kname_192, mac_2x1),
-        (math.ceil((m_cl * (N // 64)) / mac_2x1) * 0.25 * 1.03, kname_64, mac_2x1),
     ]
-    if N % 256 == 0 and K >= 4096:
-        kname_256 = (
-            "sm100_peak_256x256_c2x1_clc_sw4_id"
-            if (M >= 4096 and (N // 256) % 4 == 0 and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535)
-            else "sm100_peak_256x256_c2x1_st_sw1_id"
-        )
-        candidates.append((math.ceil((m_cl * (N // 256)) / mac_2x1) * 1.005, kname_256, mac_2x1))
+    if M >= 1024 and N % 256 == 0 and K >= 2048:
+        if N >= 16384 and (N // 256) % 4 == 0 and _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535:
+            kname_256 = "sm100_peak_256x256_c2x1_clc_sw4_id"
+        elif M <= 1024 and (N // 256) % 4 == 0:
+            kname_256 = "sm100_peak_256x256_c2x1_st_sw4_id"
+        else:
+            kname_256 = "sm100_peak_256x256_c2x1_st_sw1_id"
+        candidates.append((math.ceil((m_cl * (N // 256)) / mac_2x1) * 0.85, kname_256, mac_2x1))
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1], "peak", candidates[0][2]
 

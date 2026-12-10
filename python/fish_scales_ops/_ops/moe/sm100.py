@@ -268,15 +268,17 @@ class MoESM100(MoEBase):
     def _compact_sched_len(self, num_groups: int, num_blocks: int, with_tiles: bool) -> int:
         return 2 + 2 * num_groups + (int(num_blocks) if with_tiles else 0)
 
+    def _kernel(self, name: str):
+        if name == "moe_build_routing_compact_small_sm100" and not get_config().routing_compact_path:
+            name = "moe_build_routing_compact_small_pdl_sm100"
+        return super()._kernel(name)
+
     def _compact_kernel_name(self, pairs: int, num_groups: int, forced_path: str) -> str:
-        use_cluster8 = forced_path in ("cluster2", "cluster4", "cluster8") or (
-            forced_path == "" and pairs > 4096
-        )
-        return (
-            "moe_build_routing_compact_cluster8_sm100"
-            if use_cluster8
-            else "moe_build_routing_compact_sm100"
-        )
+        if forced_path in ("cluster2", "cluster4", "cluster8") or (forced_path == "" and pairs > 4096):
+            return "moe_build_routing_compact_cluster8_sm100"
+        if (forced_path == "" or forced_path == "cta256") and num_groups <= 256 and pairs <= 1024:
+            return "moe_build_routing_compact_t256_sm100"
+        return "moe_build_routing_compact_sm100"
 
     def build_routing_compact(
         self,
