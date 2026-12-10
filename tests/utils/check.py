@@ -66,9 +66,8 @@ def _int_bit_view(t: torch.Tensor) -> torch.Tensor:
 
 def cosine_sim(actual: torch.Tensor, ref: torch.Tensor) -> float:
     """Compute cosine similarity in float64."""
-    assert tuple(actual.shape) == tuple(ref.shape), (
-        f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}"
-    )
+    if tuple(actual.shape) != tuple(ref.shape):
+        raise AssertionError(f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}")
     if actual.numel() == 0:
         return 1.0
     a64 = actual.detach().reshape(-1).to(torch.float64)
@@ -86,9 +85,8 @@ def cosine_sim(actual: torch.Tensor, ref: torch.Tensor) -> float:
 
 def rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
     """Compute relative L2 error ``||actual - ref||_2 / ||ref||_2`` in float64."""
-    assert tuple(actual.shape) == tuple(ref.shape), (
-        f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}"
-    )
+    if tuple(actual.shape) != tuple(ref.shape):
+        raise AssertionError(f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}")
     if actual.numel() == 0:
         return 0.0
     a64 = actual.detach().reshape(-1).to(torch.float64)
@@ -108,9 +106,8 @@ def max_row_rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
     For zero-norm reference rows (``||ref[i]||_2 <= 1e-12``), uses absolute L2 norm
     ``||actual[i] - ref[i]||_2`` so dead/unmasked rows cannot hide behind zero refs.
     """
-    assert tuple(actual.shape) == tuple(ref.shape), (
-        f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}"
-    )
+    if tuple(actual.shape) != tuple(ref.shape):
+        raise AssertionError(f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}")
     if actual.numel() == 0:
         return 0.0
     if actual.dim() < 2 or actual.shape[0] == 0:
@@ -127,9 +124,8 @@ def max_row_rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
 
 def max_bf16_ulp(actual: torch.Tensor, ref: torch.Tensor) -> int:
     """Compute maximum IEEE-754 bfloat16 ULP distance between ``actual`` and ``ref``."""
-    assert tuple(actual.shape) == tuple(ref.shape), (
-        f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}"
-    )
+    if tuple(actual.shape) != tuple(ref.shape):
+        raise AssertionError(f"Shape mismatch: {tuple(actual.shape)} vs {tuple(ref.shape)}")
     if actual.numel() == 0:
         return 0
     a_bf = actual.detach().to(torch.bfloat16).contiguous()
@@ -150,14 +146,12 @@ def assert_bit_exact(
 ) -> None:
     """Assert exact bit-level equality (dtype, shape, optional stride, and raw bits)."""
     prefix = f"{msg}: " if msg else ""
-    assert actual.dtype == ref.dtype, f"{prefix}dtype mismatch {actual.dtype} vs {ref.dtype}"
-    assert tuple(actual.shape) == tuple(ref.shape), (
-        f"{prefix}shape mismatch {tuple(actual.shape)} vs {tuple(ref.shape)}"
-    )
-    if check_stride:
-        assert tuple(actual.stride()) == tuple(ref.stride()), (
-            f"{prefix}stride mismatch {tuple(actual.stride())} vs {tuple(ref.stride())}"
-        )
+    if actual.dtype != ref.dtype:
+        raise AssertionError(f"{prefix}dtype mismatch {actual.dtype} vs {ref.dtype}")
+    if tuple(actual.shape) != tuple(ref.shape):
+        raise AssertionError(f"{prefix}shape mismatch {tuple(actual.shape)} vs {tuple(ref.shape)}")
+    if check_stride and tuple(actual.stride()) != tuple(ref.stride()):
+        raise AssertionError(f"{prefix}stride mismatch {tuple(actual.stride())} vs {tuple(ref.stride())}")
     if actual.numel() == 0:
         return
     ref_dev = ref.to(actual.device) if ref.device != actual.device else ref
@@ -186,9 +180,8 @@ def assert_close(
 ) -> None:
     """Verify finiteness and closeness (or bit-exactness) between ``actual`` and ``ref``."""
     prefix = f"{msg}: " if msg else ""
-    assert tuple(actual.shape) == tuple(ref.shape), (
-        f"{prefix}shape mismatch {tuple(actual.shape)} vs {tuple(ref.shape)}"
-    )
+    if tuple(actual.shape) != tuple(ref.shape):
+        raise AssertionError(f"{prefix}shape mismatch {tuple(actual.shape)} vs {tuple(ref.shape)}")
     if actual.numel() == 0:
         return
 
@@ -197,16 +190,18 @@ def assert_close(
     # Mandatory finiteness check for floating-point tensors (in float64 to avoid fp32 overflow).
     if actual.is_floating_point():
         af = actual.detach().to(torch.float64)
-        assert bool(torch.isfinite(af).all()), (
-            f"{prefix}actual contains non-finite values "
-            f"(nan={int(torch.isnan(af).sum())}, inf={int(torch.isinf(af).sum())})"
-        )
+        if not bool(torch.isfinite(af).all()):
+            raise AssertionError(
+                f"{prefix}actual contains non-finite values "
+                f"(nan={int(torch.isnan(af).sum())}, inf={int(torch.isinf(af).sum())})"
+            )
     if ref_dev.is_floating_point():
         rf = ref_dev.detach().to(torch.float64)
-        assert bool(torch.isfinite(rf).all()), (
-            f"{prefix}ref contains non-finite values "
-            f"(nan={int(torch.isnan(rf).sum())}, inf={int(torch.isinf(rf).sum())})"
-        )
+        if not bool(torch.isfinite(rf).all()):
+            raise AssertionError(
+                f"{prefix}ref contains non-finite values "
+                f"(nan={int(torch.isnan(rf).sum())}, inf={int(torch.isinf(rf).sum())})"
+            )
 
     if bit_exact:
         assert_bit_exact(actual, ref_dev, msg=msg)

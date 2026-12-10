@@ -1,11 +1,9 @@
 """1x128 / 128x128 FP8 ops — quantize, GEMM, scale repack, and sm_90 compat helpers."""
 from __future__ import annotations
 
-import os
-
 import torch
 
-from .._core.config import get_config
+from .._core.config import fc2_swap_enabled, get_config
 from .._core.device_ctx import current_device_ctx, get_device_ctx
 from . import _epilogue
 
@@ -103,12 +101,12 @@ def quantize_128x128_fp8(
 
 def repack_fp8_act_scales(sx_f32: torch.Tensor) -> torch.Tensor:
     _require_blackwell_scale_layout("repack_fp8_act_scales", sx_f32)
-    return torch.ops.fish_scales_ops.repack_fp8_act_scales(sx_f32.contiguous())
+    return torch.ops.fish_scales_ops.repack_fp8_act_scales(sx_f32)
 
 
 def repack_fp8_wgt_scales(sw_f32: torch.Tensor) -> torch.Tensor:
     _require_blackwell_scale_layout("repack_fp8_wgt_scales", sw_f32)
-    return torch.ops.fish_scales_ops.repack_fp8_wgt_scales(sw_f32.contiguous())
+    return torch.ops.fish_scales_ops.repack_fp8_wgt_scales(sw_f32)
 
 
 def linear_qx(
@@ -317,10 +315,7 @@ def moe_layer_transient_bytes_sm90(tokens, num_experts, topk, hidden, inter):
 def _sm90_fc2_swap(use_swap: bool) -> bool:
     if use_swap:
         return True
-    forced = os.environ.get("FSO_FC2_SWAP")
-    if forced:
-        return forced[:1] != "0"
-    return False
+    return fc2_swap_enabled()
 
 
 def moe_layer_fp8_sm90(hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w):

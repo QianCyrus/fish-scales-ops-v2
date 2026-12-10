@@ -181,7 +181,7 @@ def compute_cold_rotations(
 
     if full_copy_bytes and vram_budget_bytes and full_copy_bytes > 0:
         cap = max(1, int(vram_budget_bytes // int(full_copy_bytes)))
-        min_r = max(1, int(math.ceil(float(min_mult) * l2 / unit)))
+        min_r = min(int(max_r), max(1, int(math.ceil(float(min_mult) * l2 / unit))))
         if cap < r:
             r = max(min(r, cap), 1)
         if r < min_r and cap >= min_r:

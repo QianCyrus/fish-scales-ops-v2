@@ -6,14 +6,17 @@ from typing import Optional
 import torch
 
 from ..._core.device_ctx import ArchDispatcher
-from .._align import require_tma_aligned
+from .._align import require_bf16_vector_aligned, require_tma_aligned
+from ..quant import quantize_1x32_packed
 from .base import (
     DenseBase,
     _validate_dense_epilogue,
     jit_compiler_sm90,
     mxfp8_dense_route_sm120,
     mxfp8_dense_smallm_route_sm120,
+    raw_flat_i32,
     sm120_smallm_rules_impl,
+    zero_k_dense_bf16,
 )
 from .sm90 import DenseSM90
 from .sm100 import DenseSM100
@@ -23,6 +26,34 @@ DenseBase._DISPATCHER = ArchDispatcher(
     "dense",
     {9: DenseSM90, 10: DenseSM100, 12: DenseSM120},
 )
+
+
+def _check_mxfp8_scale_bounds(
+    op: str,
+    sm_major: int,
+    M: int,
+    N: int,
+    K: int,
+    sx_int32: Optional[torch.Tensor],
+    sw_int32: torch.Tensor,
+) -> None:
+    """Validate contiguity/layout and minimum element counts for packed UE8M0 int32 scales."""
+    kb = K // 128
+    if sx_int32 is not None:
+        raw_flat_i32(sx_int32)
+        min_sx = (((M + 127) // 128) * 128 * kb) if sm_major == 10 else (((M + 3) & ~3) * kb)
+        if int(sx_int32.numel()) < min_sx:
+            raise ValueError(
+                f"{op}: sx_int32 has {int(sx_int32.numel())} int32 words, below required minimum {min_sx} "
+                f"for [M, K] = [{M}, {K}] on sm_{sm_major}0"
+            )
+    raw_flat_i32(sw_int32)
+    min_sw = N * kb
+    if int(sw_int32.numel()) < min_sw:
+        raise ValueError(
+            f"{op}: sw_int32 has {int(sw_int32.numel())} int32 words, below required minimum {min_sw} "
+            f"for [N, K] = [{N}, {K}]"
+        )
 
 
 def linear_mxfp8_raw(
@@ -35,8 +66,8 @@ def linear_mxfp8_raw(
     act: int = 0,
 ) -> torch.Tensor:
     op = "fish_scales_ops::linear_mxfp8_raw"
-    if not (x_fp8.is_cuda and w_fp8.is_cuda):
-        raise RuntimeError("x/w must be on CUDA")
+    if not (x_fp8.is_cuda and w_fp8.is_cuda and sx_int32.is_cuda and sw_int32.is_cuda):
+        raise RuntimeError("x/w/scales must be on CUDA")
     if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
         raise RuntimeError("x_fp8 / w_fp8 must be float8_e4m3fn")
     if sx_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
@@ -66,6 +97,13 @@ def linear_mxfp8_raw(
     dev = x_fp8.device
     if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
         raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if hasattr(backend, "_require_residual_aligned16"):
+        backend._require_residual_aligned16(op, residual, M, N)
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    if K == 0:
+        return zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+    _check_mxfp8_scale_bounds(op, backend.sm_major, M, N, K, sx_int32, sw_int32)
     return backend.linear_mxfp8_raw(
         x_fp8, w_fp8, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
     )
@@ -80,11 +118,46 @@ def linear_mxfp8_bf16x(
     act: int = 0,
 ) -> torch.Tensor:
     op = "fish_scales_ops::linear_mxfp8_bf16x"
-    if not (x.is_cuda and w_fp8.is_cuda):
-        raise RuntimeError("linear_mxfp8_bf16x: x / w must be on CUDA")
-    return DenseBase.for_device(x.device, op).linear_mxfp8_bf16x(
-        x, w_fp8, sw_int32, bias, residual, act
-    )
+    if not (x.is_cuda and w_fp8.is_cuda and sw_int32.is_cuda):
+        raise RuntimeError("linear_mxfp8_bf16x: x / w / sw must be on CUDA")
+    backend = DenseBase.for_device(x.device, op)
+    if backend.sm_major != 12:
+        return backend.linear_mxfp8_bf16x(x, w_fp8, sw_int32, bias, residual, act)
+    if x.dtype != torch.bfloat16:
+        raise RuntimeError(f"linear_mxfp8_bf16x: x must be bf16, got {x.dtype}")
+    if w_fp8.dtype != torch.float8_e4m3fn:
+        raise RuntimeError("linear_mxfp8_bf16x: w_fp8 must be float8_e4m3fn")
+    if sw_int32.dtype != torch.int32:
+        raise RuntimeError("linear_mxfp8_bf16x: sw must be int32 (packed UE8M0)")
+    if x.dim() != 2 or w_fp8.dim() != 2:
+        raise RuntimeError("linear_mxfp8_bf16x: x / w_fp8 must be 2D")
+    if not x.is_contiguous():
+        raise RuntimeError("linear_mxfp8_bf16x: x must be contiguous")
+
+    M, K = int(x.shape[0]), int(x.shape[1])
+    N = int(w_fp8.shape[0])
+    if int(w_fp8.shape[1]) != K:
+        raise RuntimeError("linear_mxfp8_bf16x: w.size(1) must match x.size(1)")
+    if K % 128 != 0:
+        raise RuntimeError("linear_mxfp8_bf16x: K must be a multiple of 128")
+    if N % 128 != 0:
+        raise RuntimeError("linear_mxfp8_bf16x: N must be a multiple of 128 (BlockScaled atom requires it)")
+
+    require_bf16_vector_aligned(x, M, K, 8, op, "x")
+    if M > 0:
+        require_tma_aligned(w_fp8, op, "w_fp8")
+        require_tma_aligned(sw_int32, op, "sw_int32")
+
+    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x.device)
+    dev = x.device
+    if w_fp8.device != dev or sw_int32.device != dev:
+        raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if M == 0 or N == 0:
+        return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+    if K == 0:
+        return zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+    _check_mxfp8_scale_bounds(op, backend.sm_major, M, N, K, None, sw_int32)
+    return backend.linear_mxfp8_bf16x(x, w_fp8, sw_int32, bias, residual, act)
 
 
 def linear_mxfp8_quantized_raw(
@@ -96,8 +169,8 @@ def linear_mxfp8_quantized_raw(
     act: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     op = "fish_scales_ops::linear_mxfp8_quantized_raw"
-    if not (x_fp8.is_cuda and w_fp8.is_cuda):
-        raise RuntimeError(f"{op}: x/w must be on CUDA")
+    if not (x_fp8.is_cuda and w_fp8.is_cuda and sx_int32.is_cuda and sw_int32.is_cuda):
+        raise RuntimeError(f"{op}: x/w/scales must be on CUDA")
     if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
         raise RuntimeError(f"{op}: x_fp8 / w_fp8 must be float8_e4m3fn")
     if sx_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
@@ -130,6 +203,22 @@ def linear_mxfp8_quantized_raw(
     dev = x_fp8.device
     if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
         raise RuntimeError(f"{op}: all tensors must be on {dev}")
+    if M == 0 or N == 0:
+        if backend.sm_major == 10:
+            m_pad = ((M + 127) // 128) * 128
+            return (
+                torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((m_pad * (N >> 7),), dtype=torch.int32, device=dev),
+            )
+        m_pad = (M + 3) & ~3
+        return (
+            torch.empty((M, N), dtype=torch.float8_e4m3fn, device=dev),
+            torch.empty((N >> 7, m_pad), dtype=torch.int32, device=dev).t(),
+        )
+    if K == 0:
+        y_bf16 = zero_k_dense_bf16(M, N, dev, bias, None, act_code)
+        return quantize_1x32_packed(y_bf16, True)
+    _check_mxfp8_scale_bounds(op, backend.sm_major, M, N, K, sx_int32, sw_int32)
     return backend.linear_mxfp8_quantized_raw(
         x_fp8, w_fp8, sx_int32, sw_int32, bias, has_bias, act_code, M, N, K
     )
@@ -173,6 +262,54 @@ def linear_fp8(
             require_tma_aligned(sw, op, "sw")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
+    dev = x_fp8.device
+
+    if backend.sm_major == 9 and M > 0 and N > 0 and K == 0:
+        if sx.dtype != torch.float32 or sw.dtype != torch.float32:
+            return backend.linear_fp8(x_fp8, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K)
+        if w_fp8.device != dev or sx.device != dev or sw.device != dev:
+            raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        return zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+
+    if M > 0 and N > 0 and K > 0:
+        kb = K // 128
+        n_blocks = (N + 127) // 128
+        if backend.sm_major == 10:
+            if sx.dtype == torch.float32:
+                m_pad4 = (M + 3) & ~3
+                if sx.dim() != 2 or int(sx.shape[0]) < m_pad4 or int(sx.shape[1]) != kb:
+                    raise RuntimeError(f"sx must be 2D with shape >= [{m_pad4}, {kb}]; got {list(sx.shape)}")
+            elif sx.dtype == torch.int32:
+                raw_flat_i32(sx)
+                min_sx = ((M + 127) // 128) * 128 * kb
+                if int(sx.numel()) < min_sx:
+                    raise ValueError(f"{op}: sx has {int(sx.numel())} words, below minimum {min_sx}")
+            if sw.dtype == torch.float32:
+                if sw.dim() != 2 or int(sw.shape[0]) < n_blocks or int(sw.shape[1]) != kb:
+                    raise RuntimeError(f"sw must be 2D with shape >= [{n_blocks}, {kb}]; got {list(sw.shape)}")
+            elif sw.dtype == torch.int32:
+                raw_flat_i32(sw)
+                min_sw = n_blocks * 128 * kb
+                if int(sw.numel()) < min_sw:
+                    raise ValueError(f"{op}: sw has {int(sw.numel())} words, below minimum {min_sw}")
+        elif backend.sm_major == 12:
+            kp = (kb + 3) // 4
+            if sx.dtype == torch.float32 and sw.dtype == torch.float32:
+                m_pad4 = (M + 3) & ~3
+                if sx.dim() != 2 or int(sx.shape[0]) < m_pad4 or int(sx.shape[1]) != kb:
+                    raise RuntimeError(f"sx must be 2D with shape >= [{m_pad4}, {kb}]; got {list(sx.shape)}")
+                if sw.dim() != 2 or int(sw.shape[0]) < n_blocks or int(sw.shape[1]) != kb:
+                    raise RuntimeError(f"sw must be 2D with shape >= [{n_blocks}, {kb}]; got {list(sw.shape)}")
+            elif sx.dtype == torch.int32 and sw.dtype == torch.int32:
+                raw_flat_i32(sx)
+                raw_flat_i32(sw)
+                min_sx = ((M + 3) & ~3) * kp
+                min_sw = ((N + 3) & ~3) * kp
+                if int(sx.numel()) < min_sx:
+                    raise ValueError(f"{op}: sx has {int(sx.numel())} words, below minimum {min_sx}")
+                if int(sw.numel()) < min_sw:
+                    raise ValueError(f"{op}: sw has {int(sw.numel())} words, below minimum {min_sw}")
+
     return backend.linear_fp8(
         x_fp8, w_fp8, sx, sw, bias, residual, has_bias, has_res, act_code, M, N, K
     )
@@ -189,7 +326,16 @@ def linear_qx(
     op = "fish_scales_ops::linear_qx"
     if not (x_bf16.is_cuda and x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous()):
         raise RuntimeError("x_bf16 must be contiguous CUDA bf16")
-    return DenseBase.for_device(x_bf16.device, op).linear_qx(x_bf16, w_fp8, sw, bias, residual, act)
+    backend = DenseBase.for_device(x_bf16.device, op)
+    if backend.sm_major == 9 and x_bf16.dim() == 2 and int(x_bf16.shape[1]) == 0:
+        M, N, _, _, _, act_code = backend._validate_linear_qx_operands(op, x_bf16, w_fp8, sw, bias, residual, act)
+        dev = x_bf16.device
+        if w_fp8.device != dev or sw.device != dev:
+            raise RuntimeError(f"{op}: all tensors must be on {dev}")
+        if M == 0 or N == 0:
+            return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        return zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+    return backend.linear_qx(x_bf16, w_fp8, sw, bias, residual, act)
 
 
 def linear_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
