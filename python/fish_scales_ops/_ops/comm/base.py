@@ -1,10 +1,11 @@
 """CUDA IPC runtime plumbing, validation, ArchDispatcher, and lazy torch.library registration for P2P comm."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import dataclasses
 import os
-from typing import Optional
+from typing import Iterator, Optional
 
 import torch
 
@@ -35,6 +36,7 @@ _SECTION_ALIGN = 256
 
 _CUDART: Optional[ctypes.CDLL] = None
 _COMM_LIB: Optional[torch.library.Library] = None
+_COMM_KNOBS_CACHE: Optional[tuple[int, bool, int, int, int]] = None
 
 
 def _align_up(n: int, a: int) -> int:
@@ -69,6 +71,9 @@ def _load_cudart() -> ctypes.CDLL:
 def _setup_cudart_signatures(lib: ctypes.CDLL) -> None:
     lib.cudaGetErrorString.argtypes = [ctypes.c_int]
     lib.cudaGetErrorString.restype = ctypes.c_char_p
+
+    lib.cudaGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    lib.cudaGetDevice.restype = ctypes.c_int
 
     lib.cudaSetDevice.argtypes = [ctypes.c_int]
     lib.cudaSetDevice.restype = ctypes.c_int
@@ -111,40 +116,58 @@ def _check_cuda(err: int, call_name: str, extra: str = "") -> None:
     raise RuntimeError(f"fish_scales_ops.comm: {call_name} failed: cudaError {err} ({msg}){suffix}")
 
 
+@contextlib.contextmanager
+def _cudart_device_guard(lib: ctypes.CDLL, dev_idx: int, *, check_set: bool = True) -> Iterator[None]:
+    """Temporarily set active CUDA runtime device and restore caller's device on exit."""
+    prev = ctypes.c_int(-1)
+    has_prev = lib.cudaGetDevice(ctypes.byref(prev)) == 0 and int(prev.value) >= 0
+    target = int(dev_idx)
+    need_switch = (not has_prev) or (int(prev.value) != target)
+    if need_switch:
+        err = lib.cudaSetDevice(target)
+        if check_set:
+            _check_cuda(err, "cudaSetDevice")
+    try:
+        yield
+    finally:
+        if need_switch and has_prev:
+            lib.cudaSetDevice(int(prev.value))
+
+
 def cuda_malloc_zeroed(nbytes: int, dev_idx: int) -> int:
     lib = _load_cudart()
-    _check_cuda(lib.cudaSetDevice(int(dev_idx)), "cudaSetDevice")
-    ptr = ctypes.c_void_p(0)
-    _check_cuda(lib.cudaMalloc(ctypes.byref(ptr), int(nbytes)), "cudaMalloc", f"bytes={nbytes}")
-    err = lib.cudaMemset(ptr, 0, int(nbytes))
-    if err != 0:
-        lib.cudaFree(ptr)
-        _check_cuda(err, "cudaMemset", f"bytes={nbytes}")
-    return int(ptr.value)
+    with _cudart_device_guard(lib, int(dev_idx), check_set=True):
+        ptr = ctypes.c_void_p(0)
+        _check_cuda(lib.cudaMalloc(ctypes.byref(ptr), int(nbytes)), "cudaMalloc", f"bytes={nbytes}")
+        err = lib.cudaMemset(ptr, 0, int(nbytes))
+        if err != 0:
+            lib.cudaFree(ptr)
+            _check_cuda(err, "cudaMemset", f"bytes={nbytes}")
+        return int(ptr.value)
 
 
 def cuda_free_ptr(ptr: int, dev_idx: int) -> None:
     if not ptr:
         return
     lib = _load_cudart()
-    lib.cudaSetDevice(int(dev_idx))
-    lib.cudaFree(ctypes.c_void_p(int(ptr)))
+    with _cudart_device_guard(lib, int(dev_idx), check_set=False):
+        lib.cudaFree(ctypes.c_void_p(int(ptr)))
 
 
 def cuda_ipc_get_handle(ptr: int, dev_idx: int) -> bytes:
     lib = _load_cudart()
-    _check_cuda(lib.cudaSetDevice(int(dev_idx)), "cudaSetDevice")
-    handle = _CudaIpcMemHandle()
-    err = lib.cudaIpcGetMemHandle(ctypes.byref(handle), ctypes.c_void_p(int(ptr)))
-    if err != 0:
-        msg_b = lib.cudaGetErrorString(int(err))
-        msg = msg_b.decode("utf-8", errors="replace") if msg_b else f"error {err}"
-        raise RuntimeError(
-            f"fish_scales_ops.comm: cudaIpcGetMemHandle failed on cuda:{dev_idx} "
-            f"(cudaError {err}: {msg}). CUDA IPC is not available (e.g. MIG instances do not "
-            f"support cross-instance CUDA IPC; run without MIG or use NCCL instead)."
-        )
-    return bytes(ctypes.string_at(ctypes.byref(handle), _IPC_HANDLE_SIZE))
+    with _cudart_device_guard(lib, int(dev_idx), check_set=True):
+        handle = _CudaIpcMemHandle()
+        err = lib.cudaIpcGetMemHandle(ctypes.byref(handle), ctypes.c_void_p(int(ptr)))
+        if err != 0:
+            msg_b = lib.cudaGetErrorString(int(err))
+            msg = msg_b.decode("utf-8", errors="replace") if msg_b else f"error {err}"
+            raise RuntimeError(
+                f"fish_scales_ops.comm: cudaIpcGetMemHandle failed on cuda:{dev_idx} "
+                f"(cudaError {err}: {msg}). CUDA IPC is not available (e.g. MIG instances do not "
+                f"support cross-instance CUDA IPC; run without MIG or use NCCL instead)."
+            )
+        return bytes(ctypes.string_at(ctypes.byref(handle), _IPC_HANDLE_SIZE))
 
 
 def cuda_ipc_open_handle(handle_bytes: bytes, dev_idx: int) -> int:
@@ -154,28 +177,28 @@ def cuda_ipc_open_handle(handle_bytes: bytes, dev_idx: int) -> int:
             f"got {type(handle_bytes).__name__} of length {len(handle_bytes) if hasattr(handle_bytes, '__len__') else 'N/A'}"
         )
     lib = _load_cudart()
-    _check_cuda(lib.cudaSetDevice(int(dev_idx)), "cudaSetDevice")
-    handle = _CudaIpcMemHandle()
-    ctypes.memmove(ctypes.byref(handle), bytes(handle_bytes), _IPC_HANDLE_SIZE)
-    peer_ptr = ctypes.c_void_p(0)
-    err = lib.cudaIpcOpenMemHandle(ctypes.byref(peer_ptr), handle, _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
-    if err != 0:
-        msg_b = lib.cudaGetErrorString(int(err))
-        msg = msg_b.decode("utf-8", errors="replace") if msg_b else f"error {err}"
-        raise RuntimeError(
-            f"fish_scales_ops.comm: cudaIpcOpenMemHandle failed on cuda:{dev_idx} "
-            f"(cudaError {err}: {msg}). Verify peer GPUs have P2P access enabled, are not MIG "
-            f"instances, and are run with one process per card."
-        )
-    return int(peer_ptr.value)
+    with _cudart_device_guard(lib, int(dev_idx), check_set=True):
+        handle = _CudaIpcMemHandle()
+        ctypes.memmove(ctypes.byref(handle), bytes(handle_bytes), _IPC_HANDLE_SIZE)
+        peer_ptr = ctypes.c_void_p(0)
+        err = lib.cudaIpcOpenMemHandle(ctypes.byref(peer_ptr), handle, _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
+        if err != 0:
+            msg_b = lib.cudaGetErrorString(int(err))
+            msg = msg_b.decode("utf-8", errors="replace") if msg_b else f"error {err}"
+            raise RuntimeError(
+                f"fish_scales_ops.comm: cudaIpcOpenMemHandle failed on cuda:{dev_idx} "
+                f"(cudaError {err}: {msg}). Verify peer GPUs have P2P access enabled, are not MIG "
+                f"instances, and are run with one process per card."
+            )
+        return int(peer_ptr.value)
 
 
 def cuda_ipc_close_handle(ptr: int, dev_idx: int) -> None:
     if not ptr:
         return
     lib = _load_cudart()
-    lib.cudaSetDevice(int(dev_idx))
-    lib.cudaIpcCloseMemHandle(ctypes.c_void_p(int(ptr)))
+    with _cudart_device_guard(lib, int(dev_idx), check_set=False):
+        lib.cudaIpcCloseMemHandle(ctypes.c_void_p(int(ptr)))
 
 
 def cuda_can_access_peer(dev: int, peer_dev: int) -> bool:
@@ -293,22 +316,32 @@ def compute_workspace_layout(
 
 
 def _comm_runtime_knobs() -> tuple[int, int, int]:
-    """Return `(pdl, sync_mode, max_spin)`."""
+    """Return cached `(pdl, sync_mode, max_spin)` invalidated on `reset_config_cache()`."""
+    global _COMM_KNOBS_CACHE
     cfg = get_config()
+    cfg_id = id(cfg)
+    pdl_en = bool(cfg.pdl_enabled)
+    cached = _COMM_KNOBS_CACHE
+    if cached is not None and cached[0] == cfg_id and cached[1] == pdl_en:
+        return cached[2], cached[3], cached[4]
+
     pdl_raw = os.environ.get("FSO_COMM_PDL", "").strip()
-    if not cfg.pdl_enabled:
+    if not pdl_en:
         pdl = 0
     elif pdl_raw:
-        pdl = int(pdl_raw)
+        pdl = 1 if int(pdl_raw) != 0 else 0
     else:
         pdl = 1
 
     sync_raw = os.environ.get("FSO_COMM_SYNC_MODE", "").strip()
-    # Default 1: standard PTX 8.5 cumulativity (bar.sync -> T0 st.release.sys); ~0.28 us faster at M=1..64.
+    # Modes: 1 = standard PTX 8.5 cumulativity (bar.sync -> T0 st.release.sys); 2 = fence.acq_rel.sys.
     sync_mode = int(sync_raw) if sync_raw else 1
+    if sync_mode not in (1, 2):
+        raise ValueError(f"fish_scales_ops.comm: FSO_COMM_SYNC_MODE must be 1 or 2, got {sync_mode}")
 
     spin_raw = os.environ.get("FSO_COMM_MAX_SPIN", "").strip()
     max_spin = max(0, int(spin_raw)) if spin_raw else 0
+    _COMM_KNOBS_CACHE = (cfg_id, pdl_en, pdl, sync_mode, max_spin)
     return pdl, sync_mode, max_spin
 
 
@@ -808,7 +841,6 @@ def p2p_allreduce_cuda(
     max_ctas: int,
     rank: int,
     reduce_mode: int,
-    out_opt: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return _COMM_DISPATCH.get(x.device, "fish_scales_ops_comm::p2p_allreduce").allreduce(
         x,
@@ -824,7 +856,41 @@ def p2p_allreduce_cuda(
         max_ctas,
         rank,
         reduce_mode,
-        out_opt,
+        None,
+    )
+
+
+def p2p_allreduce_out_cuda(
+    x: torch.Tensor,
+    local_buf: int,
+    peer_buf: int,
+    local_flags: int,
+    peer_flags: int,
+    local_epochs: int,
+    slot_hidden: int,
+    stage_rows: int,
+    slot_mask: int,
+    flag_stride: int,
+    max_ctas: int,
+    rank: int,
+    reduce_mode: int,
+    out: torch.Tensor,
+) -> None:
+    _COMM_DISPATCH.get(x.device, "fish_scales_ops_comm::p2p_allreduce_out").allreduce(
+        x,
+        local_buf,
+        peer_buf,
+        local_flags,
+        peer_flags,
+        local_epochs,
+        slot_hidden,
+        stage_rows,
+        slot_mask,
+        flag_stride,
+        max_ctas,
+        rank,
+        reduce_mode,
+        out,
     )
 
 
@@ -887,7 +953,6 @@ def moe_combine_p2p_cuda(
     max_ctas: int,
     rank: int,
     reduce_mode: int,
-    out_opt: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return _COMM_DISPATCH.get(dn.device, "fish_scales_ops_comm::moe_combine_p2p").moe_combine(
         dn,
@@ -908,7 +973,51 @@ def moe_combine_p2p_cuda(
         max_ctas,
         rank,
         reduce_mode,
-        out_opt,
+        None,
+    )
+
+
+def moe_combine_p2p_out_cuda(
+    dn: torch.Tensor,
+    slot_of_flat: torch.Tensor,
+    topk_w: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    bias_scale: Optional[torch.Tensor],
+    bias_after_reduce: bool,
+    local_buf: int,
+    peer_buf: int,
+    local_flags: int,
+    peer_flags: int,
+    local_epochs: int,
+    slot_hidden: int,
+    stage_rows: int,
+    slot_mask: int,
+    flag_stride: int,
+    max_ctas: int,
+    rank: int,
+    reduce_mode: int,
+    out: torch.Tensor,
+) -> None:
+    _COMM_DISPATCH.get(dn.device, "fish_scales_ops_comm::moe_combine_p2p_out").moe_combine(
+        dn,
+        slot_of_flat,
+        topk_w,
+        bias,
+        bias_scale,
+        bias_after_reduce,
+        local_buf,
+        peer_buf,
+        local_flags,
+        peer_flags,
+        local_epochs,
+        slot_hidden,
+        stage_rows,
+        slot_mask,
+        flag_stride,
+        max_ctas,
+        rank,
+        reduce_mode,
+        out,
     )
 
 
@@ -981,10 +1090,28 @@ def _p2p_allreduce_meta(
     max_ctas,
     rank,
     reduce_mode,
-    out=None,
 ):
     out_rows = x.shape[0] if reduce_mode == 0 else (x.shape[0] // 2)
-    return out if out is not None else x.new_empty((out_rows, x.shape[1]))
+    return x.new_empty((out_rows, x.shape[1]))
+
+
+def _p2p_allreduce_out_meta(
+    x,
+    local_buf,
+    peer_buf,
+    local_flags,
+    peer_flags,
+    local_epochs,
+    slot_hidden,
+    stage_rows,
+    slot_mask,
+    flag_stride,
+    max_ctas,
+    rank,
+    reduce_mode,
+    out,
+):
+    return None
 
 
 def _p2p_allreduce_rmsnorm_meta(
@@ -1029,10 +1156,33 @@ def _moe_combine_p2p_meta(
     max_ctas,
     rank,
     reduce_mode,
-    out=None,
 ):
     out_rows = topk_w.shape[0] if reduce_mode == 0 else (topk_w.shape[0] // 2)
-    return out if out is not None else dn.new_empty((out_rows, dn.shape[-1]))
+    return dn.new_empty((out_rows, dn.shape[-1]))
+
+
+def _moe_combine_p2p_out_meta(
+    dn,
+    slot_of_flat,
+    topk_w,
+    bias,
+    bias_scale,
+    bias_after_reduce,
+    local_buf,
+    peer_buf,
+    local_flags,
+    peer_flags,
+    local_epochs,
+    slot_hidden,
+    stage_rows,
+    slot_mask,
+    flag_stride,
+    max_ctas,
+    rank,
+    reduce_mode,
+    out,
+):
+    return None
 
 
 def _moe_combine_p2p_rmsnorm_meta(
@@ -1075,9 +1225,17 @@ def register_comm_ops() -> None:
             "p2p_allreduce",
             "p2p_allreduce(Tensor x, int local_buf, int peer_buf, int local_flags, int peer_flags, "
             "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
-            "int rank, int reduce_mode, Tensor? out=None) -> Tensor",
+            "int rank, int reduce_mode) -> Tensor",
             p2p_allreduce_cuda,
             _p2p_allreduce_meta,
+        ),
+        (
+            "p2p_allreduce_out",
+            "p2p_allreduce_out(Tensor x, int local_buf, int peer_buf, int local_flags, int peer_flags, "
+            "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
+            "int rank, int reduce_mode, Tensor(a!) out) -> ()",
+            p2p_allreduce_out_cuda,
+            _p2p_allreduce_out_meta,
         ),
         (
             "p2p_allreduce_rmsnorm",
@@ -1093,9 +1251,18 @@ def register_comm_ops() -> None:
             "moe_combine_p2p(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
             "Tensor? bias_scale, bool bias_after_reduce, int local_buf, int peer_buf, "
             "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
-            "int flag_stride, int max_ctas, int rank, int reduce_mode, Tensor? out=None) -> Tensor",
+            "int flag_stride, int max_ctas, int rank, int reduce_mode) -> Tensor",
             moe_combine_p2p_cuda,
             _moe_combine_p2p_meta,
+        ),
+        (
+            "moe_combine_p2p_out",
+            "moe_combine_p2p_out(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
+            "Tensor? bias_scale, bool bias_after_reduce, int local_buf, int peer_buf, "
+            "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
+            "int flag_stride, int max_ctas, int rank, int reduce_mode, Tensor(a!) out) -> ()",
+            moe_combine_p2p_out_cuda,
+            _moe_combine_p2p_out_meta,
         ),
         (
             "moe_combine_p2p_rmsnorm",

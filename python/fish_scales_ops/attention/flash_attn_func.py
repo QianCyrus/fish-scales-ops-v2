@@ -72,8 +72,10 @@ def flash_attn_fwd(
     window_right: int = -1,
     return_dispatch: bool = False,
 ) -> torch.Tensor | Tuple[torch.Tensor, FlashAttnDispatch]:
-    assert q.is_cuda and k.is_cuda and v.is_cuda, "inputs must be CUDA"
-    assert q.dim() == k.dim() == v.dim() == 4, "q/k/v must be 4D [B,S,H,D]"
+    if not (q.is_cuda and k.is_cuda and v.is_cuda):
+        raise ValueError("inputs must be CUDA")
+    if not (q.dim() == k.dim() == v.dim() == 4):
+        raise ValueError("q/k/v must be 4D [B,S,H,D]")
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(q.size(-1))
     out = _torch_sdpa_fwd(q, k, v, softmax_scale, causal, window_left, window_right)

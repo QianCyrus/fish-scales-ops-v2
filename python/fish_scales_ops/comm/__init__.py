@@ -162,13 +162,15 @@ class P2PComm:
             )
 
         # When multiple GPUs are visible in this process (e.g. CUDA_VISIBLE_DEVICES=uuid2,uuid3),
-        # fail fast if the driver reports P2P is unsupported between this card and the peer card.
-        if torch.cuda.device_count() >= self.world_size:
-            other_dev = 1 - self.device_index if self.device_index < 2 else -1
-            if other_dev >= 0 and not cuda_can_access_peer(self.device_index, other_dev):
+        # fail fast if no visible peer GPU supports P2P BAR1 access with this card.
+        n_devs = torch.cuda.device_count()
+        if n_devs >= self.world_size:
+            peer_candidates = [d for d in range(n_devs) if d != self.device_index]
+            if peer_candidates and not any(cuda_can_access_peer(self.device_index, d) for d in peer_candidates):
                 raise RuntimeError(
-                    f"fish_scales_ops.comm.P2PComm.connect: cudaDeviceCanAccessPeer(cuda:{self.device_index}, "
-                    f"cuda:{other_dev}) is False. Peer-to-peer BAR1 access is required; nothing falls back."
+                    f"fish_scales_ops.comm.P2PComm.connect: cudaDeviceCanAccessPeer(cuda:{self.device_index}, peer) "
+                    f"is False for all visible peers {peer_candidates}. Peer-to-peer BAR1 access is required; "
+                    f"nothing falls back."
                 )
 
         peer_base = cuda_ipc_open_handle(peer_handle, self.device_index)
@@ -312,9 +314,10 @@ def supported(world_size: int = 2, *, device=None) -> bool:
             return False
         if not has_aot_library():
             return False
-        if torch.cuda.device_count() >= 2:
-            other = 1 - int(dev.index) if int(dev.index) < 2 else 0
-            if other != int(dev.index) and not cuda_can_access_peer(int(dev.index), other):
+        n_devs = torch.cuda.device_count()
+        if n_devs >= 2:
+            d0 = int(dev.index)
+            if not any(cuda_can_access_peer(d0, d) for d in range(n_devs) if d != d0):
                 return False
         return True
     except Exception:
@@ -384,12 +387,15 @@ def describe(comm: P2PComm | None = None) -> str:
         f"  supported(world_size=2): {supported(2, device=comm.device if comm is not None else None)}",
     ]
     if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+        n_devs = torch.cuda.device_count()
         d0 = int(comm.device.index) if comm is not None else torch.cuda.current_device()
-        d1 = 1 - d0 if d0 < 2 else 0
-        lines.append(
-            f"  cuda:{d0}<->cuda:{d1}: can_access_peer={cuda_can_access_peer(d0, d1)}, "
-            f"native_peer_atomics={cuda_p2p_native_atomics(d0, d1)}"
-        )
+        peers = [d for d in range(n_devs) if d != d0]
+        if peers:
+            d1 = next((d for d in peers if cuda_can_access_peer(d0, d)), peers[0])
+            lines.append(
+                f"  cuda:{d0}<->cuda:{d1}: can_access_peer={cuda_can_access_peer(d0, d1)}, "
+                f"native_peer_atomics={cuda_p2p_native_atomics(d0, d1)}"
+            )
     if comm is not None:
         lines.append(
             f"  communicator: world_size={comm.world_size}, rank={comm.rank}, hidden={comm.hidden}, "
@@ -474,12 +480,21 @@ def _run_plain_collective(
             desc["max_ctas"], desc["rank"], reduce_mode,
         )
 
+    if out is not None:
+        torch.ops.fish_scales_ops_comm.p2p_allreduce_out(
+            x_c,
+            desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
+            desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
+            desc["max_ctas"], desc["rank"], reduce_mode,
+            out,
+        )
+        return out
+
     return torch.ops.fish_scales_ops_comm.p2p_allreduce(
         x_c,
         desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
         desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
         desc["max_ctas"], desc["rank"], reduce_mode,
-        out,
     )
 
 
@@ -547,7 +562,12 @@ def moe_experts(
     op = "fso.comm.moe_experts"
     if not isinstance(experts, MoeExperts):
         raise TypeError(f"{op}: experts must be a MoeExperts handle from fso.moe.prepare_experts()")
-    if sm_major() != 12 or experts.kind != "mxfp8":
+    dev_sm_major = (
+        get_device_ctx(hidden.device).sm_major
+        if isinstance(hidden, torch.Tensor) and hidden.is_cuda
+        else sm_major()
+    )
+    if dev_sm_major != 12 or experts.kind != "mxfp8":
         raise NotImplementedError(f"{op}: currently serves sm_120/sm_121 kind='mxfp8' experts")
     if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
         raise ValueError(f"{op}: hidden must be bf16 [M, H]")
@@ -721,10 +741,19 @@ def moe_combine_reduce(
             desc["max_ctas"], desc["rank"], rmode,
         )
 
+    if out is not None:
+        torch.ops.fish_scales_ops_comm.moe_combine_p2p_out(
+            dn_c, sof_c, tw_c, bias_c, bscale_c, bool(bias_after_reduce),
+            desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
+            desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
+            desc["max_ctas"], desc["rank"], rmode,
+            out,
+        )
+        return out
+
     return torch.ops.fish_scales_ops_comm.moe_combine_p2p(
         dn_c, sof_c, tw_c, bias_c, bscale_c, bool(bias_after_reduce),
         desc["local_buf"], desc["peer_buf"], desc["local_flags"], desc["peer_flags"],
         desc["local_epochs"], desc["hidden"], desc["stage_rows"], desc["slot_mask"], desc["flag_stride"],
         desc["max_ctas"], desc["rank"], rmode,
-        out,
     )

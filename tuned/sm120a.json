@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "provenance": {
-    "git_commit": "35e8af4ce564-sm120-attn-and-moe",
+    "git_commit": "fix/sm120-audit-and-fulltable-perf",
     "arch": "sm_120a",
     "device": "NVIDIA GeForce RTX 5090 (170 SMs, 96 MiB L2)",
-    "measured_at": "2026-12-09T21:55:00Z",
-    "bench_cmd": "P0-3/P0-3b MoE decode_m_gate=32 routing compact layer to pf64 and masked grouped BF16 to mid32x64s3 (2 CTA/SM) / pf64"
+    "measured_at": "2026-12-10T08:45:00Z",
+    "bench_cmd": "SM120 audit remediation + WS-TMA BSFP8 full-table tile/Split-K/Stream-K & MXFP8 1-wave 64x128/96x128/32x64-BF16p/Stream-K tuning"
   },
   "host_family_select": {
     "smallm_m_max": 64,

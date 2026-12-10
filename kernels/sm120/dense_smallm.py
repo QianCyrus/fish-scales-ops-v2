@@ -58,7 +58,7 @@ from kernels.common.quant_math import (
     shfl_bfly_f32,
     unpack_bf16x2_to_f32_pair,
 )
-from kernels.common.sync import pdl_prologue, sync_warp
+from kernels.common.sync import pdl_prologue_gated, sync_warp
 
 _THREADS = 256
 _KW = 8
@@ -1626,6 +1626,7 @@ def _dense_smallm_bf16x_m8_rt1_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M8_RT1_SMEM_BYTES,)), byte_alignment=16)
@@ -1655,7 +1656,6 @@ def _dense_smallm_bf16x_m8_rt1_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_bf16(
             X_i64, xs_q_base, xs_b_base, K,
@@ -1683,7 +1683,6 @@ def _dense_smallm_bf16x_m8_rt1_kernel(
             )
             tg = tg_next
     else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
             acc = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
@@ -1744,18 +1743,32 @@ def dense_smallm_bf16x_m8_rt1_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_bf16x_m8_rt1_kernel(
-        X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_bf16x_m8_rt1_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_bf16x_m8_rt1_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -1783,6 +1796,7 @@ def _dense_smallm_prequant_m8_rt1_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M8_RT1_SMEM_BYTES,)), byte_alignment=16)
@@ -1811,7 +1825,6 @@ def _dense_smallm_prequant_m8_rt1_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_prequant(
             X_u8, SX_i32, xs_q_base, xs_b_base, K, m_pad,
@@ -1839,7 +1852,6 @@ def _dense_smallm_prequant_m8_rt1_kernel(
             )
             tg = tg_next
     else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
             acc = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
@@ -1902,18 +1914,32 @@ def dense_smallm_prequant_m8_rt1_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_prequant_m8_rt1_kernel(
-        X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_prequant_m8_rt1_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_prequant_m8_rt1_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -1939,6 +1965,7 @@ def _dense_smallm_bf16x_m8_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M8_SMEM_BYTES,)), byte_alignment=16)
@@ -1967,7 +1994,6 @@ def _dense_smallm_bf16x_m8_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_bf16(
             X_i64, xs_q_base, xs_b_base, K,
@@ -1995,7 +2021,6 @@ def _dense_smallm_bf16x_m8_kernel(
             )
             tg = tg_next
     else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
             acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4), stride=(4, 1)), cutlass.Float32)
@@ -2056,18 +2081,32 @@ def dense_smallm_bf16x_m8_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_bf16x_m8_kernel(
-        X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_bf16x_m8_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_bf16x_m8_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2095,6 +2134,7 @@ def _dense_smallm_prequant_m8_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M8_SMEM_BYTES,)), byte_alignment=16)
@@ -2123,7 +2163,6 @@ def _dense_smallm_prequant_m8_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_prequant(
             X_u8, SX_i32, xs_q_base, xs_b_base, K, m_pad,
@@ -2151,7 +2190,6 @@ def _dense_smallm_prequant_m8_kernel(
             )
             tg = tg_next
     else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
             acc = cute.make_rmem_tensor(cute.make_layout((_M8_RT, 4), stride=(4, 1)), cutlass.Float32)
@@ -2214,18 +2252,32 @@ def dense_smallm_prequant_m8_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_prequant_m8_kernel(
-        X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_prequant_m8_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_prequant_m8_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2251,6 +2303,7 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, bidy, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M16_RT1_SMEM_BYTES,)), byte_alignment=16)
@@ -2285,7 +2338,6 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
                 W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                 bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
             )
-            pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
             _stage_x_bf16(
                 X_i64, xs_q_base, xs_b_base, K,
@@ -2313,7 +2365,6 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
                 )
                 tg = tg_next
         else:
-            pdl_prologue(pdl, tidx, cutlass.Int32(1))
             tg = bidx
             while tg < ntg:
                 acc = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
@@ -2354,9 +2405,6 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
                     tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
                 )
                 tg = tg + gdim
-    else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
-
 
 @cute.jit
 def dense_smallm_bf16x_m16_rt1_sm120(
@@ -2377,18 +2425,32 @@ def dense_smallm_bf16x_m16_rt1_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_bf16x_m16_rt1_kernel(
-        X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, grid_y, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_bf16x_m16_rt1_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_bf16x_m16_rt1_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2416,6 +2478,7 @@ def _dense_smallm_prequant_m16_rt1_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, bidy, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M16_RT1_SMEM_BYTES,)), byte_alignment=16)
@@ -2450,7 +2513,6 @@ def _dense_smallm_prequant_m16_rt1_kernel(
                 W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                 bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
             )
-            pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
             _stage_x_prequant(
                 X_u8, SX_i32, xs_q_base, xs_b_base, K, m_pad,
@@ -2478,7 +2540,6 @@ def _dense_smallm_prequant_m16_rt1_kernel(
                 )
                 tg = tg_next
         else:
-            pdl_prologue(pdl, tidx, cutlass.Int32(1))
             tg = bidx
             while tg < ntg:
                 acc = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
@@ -2519,9 +2580,6 @@ def _dense_smallm_prequant_m16_rt1_kernel(
                     tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
                 )
                 tg = tg + gdim
-    else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
-
 
 @cute.jit
 def dense_smallm_prequant_m16_rt1_sm120(
@@ -2544,18 +2602,32 @@ def dense_smallm_prequant_m16_rt1_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_prequant_m16_rt1_kernel(
-        X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, grid_y, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=2,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_prequant_m16_rt1_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_prequant_m16_rt1_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=2,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2581,6 +2653,7 @@ def _dense_smallm_bf16x_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, bidy, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M64_SMEM_BYTES,)), byte_alignment=16)
@@ -2616,7 +2689,6 @@ def _dense_smallm_bf16x_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_bf16(
                     X_i64, xs_q_base, xs_b_m16, K,
@@ -2643,7 +2715,6 @@ def _dense_smallm_bf16x_kernel(
                     )
                     tg = tg_next
             else:
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
                     acc16 = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
@@ -2697,7 +2768,6 @@ def _dense_smallm_bf16x_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_bf16(
                     X_i64, xs_q_base, xs_b_base, K,
@@ -2724,7 +2794,6 @@ def _dense_smallm_bf16x_kernel(
                     )
                     tg = tg_next
             else:
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
                     acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
@@ -2765,9 +2834,6 @@ def _dense_smallm_bf16x_kernel(
                         tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
                     )
                     tg = tg + gdim
-    else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
-
 
 @cute.jit
 def dense_smallm_bf16x_sm120(
@@ -2788,18 +2854,32 @@ def dense_smallm_bf16x_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_bf16x_kernel(
-        X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, grid_y, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_bf16x_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_bf16x_kernel(
+            X_i64, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
 
 
 # =============================================================================
@@ -2827,6 +2907,7 @@ def _dense_smallm_prequant_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, bidy, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     smem = cutlass.utils.SmemAllocator()
     s_buf = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((_M64_SMEM_BYTES,)), byte_alignment=16)
@@ -2862,7 +2943,6 @@ def _dense_smallm_prequant_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_prequant(
                     X_u8, SX_i32, xs_q_base, xs_b_m16, K, m_pad,
@@ -2889,7 +2969,6 @@ def _dense_smallm_prequant_kernel(
                     )
                     tg = tg_next
             else:
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
                     acc16 = cute.make_rmem_tensor(cute.make_layout((2, 4), stride=(4, 1)), cutlass.Float32)
@@ -2943,7 +3022,6 @@ def _dense_smallm_prequant_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_prequant(
                     X_u8, SX_i32, xs_q_base, xs_b_base, K, m_pad,
@@ -2970,7 +3048,6 @@ def _dense_smallm_prequant_kernel(
                     )
                     tg = tg_next
             else:
-                pdl_prologue(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
                     acc = cute.make_rmem_tensor(cute.make_layout((4, 4), stride=(4, 1)), cutlass.Float32)
@@ -3011,9 +3088,6 @@ def _dense_smallm_prequant_kernel(
                         tg, m_base, m_cur, N, has_bias, has_res, act_code, tidx, wk, lane, need_bar,
                     )
                     tg = tg + gdim
-    else:
-        pdl_prologue(pdl, tidx, cutlass.Int32(1))
-
 
 @cute.jit
 def dense_smallm_prequant_sm120(
@@ -3036,15 +3110,29 @@ def dense_smallm_prequant_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _dense_smallm_prequant_kernel(
-        X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
-        M, N, K, m_pad, has_bias, has_res, act_code, pdl,
-    ).launch(
-        grid=[grid_x, grid_y, 1],
-        block=[_THREADS, 1, 1],
-        cluster=[1, 1, 1],
-        stream=stream,
-        use_pdl=True,
-        min_blocks_per_mp=1,
-        preferred_smem_carveout=100,
-    )
+    if pdl != cutlass.Int32(0):
+        _dense_smallm_prequant_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=True,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )
+    else:
+        _dense_smallm_prequant_kernel(
+            X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
+            M, N, K, m_pad, has_bias, has_res, act_code, pdl,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[_THREADS, 1, 1],
+            cluster=[1, 1, 1],
+            stream=stream,
+            use_pdl=False,
+            min_blocks_per_mp=1,
+            preferred_smem_carveout=100,
+        )

@@ -556,7 +556,10 @@ class MoESM120(MoEBase):
         )
         self._validate_masked_extras(op, G, slot_to_expert, problem_shapes)
         y = torch.empty((G, m_cap, N), dtype=torch.bfloat16, device=a_fp8.device)
-        if m_cap == 0:
+        if m_cap == 0 or N == 0:
+            return y
+        if K == 0:
+            y.zero_()
             return y
 
         self._launch_grouped_bf16(
@@ -595,7 +598,11 @@ class MoESM120(MoEBase):
 
         h = torch.empty((G, m_cap, inter), dtype=torch.float8_e4m3fn, device=a_fp8.device)
         sh = torch.empty((G, inter // 128, m_cap), dtype=torch.int32, device=a_fp8.device)
-        if m_cap == 0:
+        if m_cap == 0 or N == 0:
+            return h, sh
+        if K == 0:
+            h.zero_()
+            sh.fill_(0x55555555)
             return h, sh
 
         self._launch_grouped_swiglu(
@@ -637,7 +644,7 @@ class MoESM120(MoEBase):
             raise RuntimeError(f"{op}: every tensor must be on {dev}")
         require_tma_store_aligned(out, op, "out")
 
-        if m_cap == 0 or int(out.shape[0]) == 0:
+        if m_cap == 0 or int(out.shape[0]) == 0 or N == 0 or K == 0:
             return out
 
         self._launch_grouped_combine(
@@ -670,6 +677,11 @@ class MoESM120(MoEBase):
         )
         _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
         require_tma_store_aligned(d, op, "d")
+        if N == 0:
+            return
+        if K == 0:
+            d.zero_()
+            return
 
         self._launch_grouped_bf16(
             a, b, sa, sb, masked_m, blk0, d,
@@ -701,6 +713,12 @@ class MoESM120(MoEBase):
         )
         _refuse_sm100_compact_extras(op, slot_to_expert, problem_shapes, ptr_arrays, slot_sched, slot_tiles)
         require_tma_store_aligned(dq, op, "dq")
+        if N == 0:
+            return
+        if K == 0:
+            dq.zero_()
+            sd.fill_(0x55555555)
+            return
 
         self._launch_grouped_swiglu(
             a, b, sa, sb, masked_m, blk0, dq, sd,
@@ -742,7 +760,7 @@ class MoESM120(MoEBase):
             raise RuntimeError(f"{op}: every tensor must be on {dev}")
         require_tma_store_aligned(out, op, "out")
 
-        if int(out.shape[0]) == 0:
+        if int(out.shape[0]) == 0 or N == 0 or K == 0:
             return
 
         self._launch_grouped_combine(

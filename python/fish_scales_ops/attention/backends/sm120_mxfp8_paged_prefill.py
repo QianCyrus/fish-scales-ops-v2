@@ -83,10 +83,11 @@ def _raise_prefill_non_contiguous(
         ("qo_indptr", qo_indptr), ("paged_kv_indices", paged_kv_indices),
         ("paged_kv_indptr", paged_kv_indptr), ("paged_kv_last_page_len", paged_kv_last_page_len),
     ):
-        assert _t.is_contiguous(), (
-            f"PrefillPagedPlan.run: {_name} must be contiguous; "
-            f"call .contiguous() before run() or use mxfp8_paged_prefill_fwd"
-        )
+        if not _t.is_contiguous():
+            raise ValueError(
+                f"PrefillPagedPlan.run: {_name} must be contiguous; "
+                f"call .contiguous() before run() or use mxfp8_paged_prefill_fwd"
+            )
 
 
 def mxfp8_paged_prefill_fwd(
@@ -105,6 +106,12 @@ def mxfp8_paged_prefill_fwd(
     causal: bool = True,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """Paged-KV ragged SM120 MXFP8 prefill/extend forward.
+
+    Causal masking uses bottom-right KV-extend alignment
+    (``k_pos <= q_pos + (kv_len - q_len)``), matching FlashInfer and
+    fish-scales-ops 0.3.0 ``mxfp8_paged_prefill_fwd``.
+    """
     _require_sm120("mxfp8_paged_prefill_fwd", q_fp8)
     if not (q_fp8.is_cuda and k_pool_fp8.is_cuda and v_pool_fp8.is_cuda):
         raise RuntimeError("q / k_pool / v_pool must be CUDA")
@@ -207,8 +214,33 @@ class PrefillPagedPlan:
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         dev = self.device
-        if q_fp8.device != dev:
-            raise RuntimeError(f"PrefillPagedPlan.run: q_fp8 must be on {dev}, got {q_fp8.device}")
+        if not (
+            q_fp8.device == dev
+            and q_scales.device == dev
+            and k_pool_fp8.device == dev
+            and k_chan_scale.device == dev
+            and v_pool_fp8.device == dev
+            and v_chan_scale.device == dev
+            and qo_indptr.device == dev
+            and paged_kv_indices.device == dev
+            and paged_kv_indptr.device == dev
+            and paged_kv_last_page_len.device == dev
+        ):
+            raise RuntimeError(f"PrefillPagedPlan.run: all input tensors must be on {dev}")
+
+        if not (
+            q_fp8.dtype == torch.float8_e4m3fn
+            and k_pool_fp8.dtype == torch.float8_e4m3fn
+            and v_pool_fp8.dtype == torch.float8_e4m3fn
+            and q_scales.dtype == torch.uint8
+            and k_chan_scale.dtype == torch.uint8
+            and v_chan_scale.dtype == torch.float32
+            and qo_indptr.dtype == torch.int32
+            and paged_kv_indices.dtype == torch.int32
+            and paged_kv_indptr.dtype == torch.int32
+            and paged_kv_last_page_len.dtype == torch.int32
+        ):
+            raise ValueError("PrefillPagedPlan.run: invalid input dtype")
 
         if not (
             q_fp8.is_contiguous()
@@ -241,11 +273,26 @@ class PrefillPagedPlan:
         k_shape = k_pool_fp8.shape
         if len(k_shape) != 4:
             raise RuntimeError("k_pool must be 4D [num_pages, page_size, H_kv, D]")
-        num_pages, page_size, H_kv = int(k_shape[0]), int(k_shape[1]), int(k_shape[2])
+        num_pages, page_size, H_kv, k_d = int(k_shape[0]), int(k_shape[1]), int(k_shape[2]), int(k_shape[3])
         if page_size <= 0 or (page_size & (_MIN_PAGE_SIZE - 1)) != 0:
             raise NotImplementedError(
                 f"page_size={page_size} must be a positive multiple of {_MIN_PAGE_SIZE} (MXFP8 sf_vec_size)."
             )
+        B_ind = int(paged_kv_last_page_len.numel())
+        if (
+            total_q != self._total_q
+            or H_q != self.num_q_heads
+            or k_d != D
+            or H_kv <= 0
+            or H_q % H_kv != 0
+            or v_pool_fp8.shape != (num_pages, D, H_kv, page_size)
+            or k_chan_scale.shape != (H_kv, D >> 5)
+            or v_chan_scale.shape != (H_kv, D)
+            or q_scales.numel() != ((total_q + 15) >> 4) * H_q * (D >> 5)
+            or qo_indptr.shape != (B_ind + 1,)
+            or paged_kv_indptr.shape != (B_ind + 1,)
+        ):
+            raise ValueError("PrefillPagedPlan.run: input tensor shapes do not match planned dimensions")
 
         tw = int(self.total_work)
         if tw <= 0 or total_q == 0:
@@ -325,20 +372,21 @@ class PrefillPagedPlan:
         dev_idx = self._dev_idx
         stream_handle = _get_raw_stream(dev_idx)
         causal_i = 1 if causal else 0
+        pdl = int(getattr(self._op, "_pdl", self._pdl))
         if torch.cuda.current_device() != dev_idx:
             with device_guard(dev):
                 fn(
                     q_ptr, qs_ptr, k_ptr, ks_ptr, v_ptr, vs_ptr,
                     qo_ptr, kv_idx_ptr, kv_ind_ptr, kv_last_ptr, wu_ptr, o_ptr,
                     num_pages, tw, H_q, H_kv, page_size, causal_i,
-                    scale_log2, self._grid_x, self._pdl, stream_handle,
+                    scale_log2, self._grid_x, pdl, stream_handle,
                 )
         else:
             fn(
                 q_ptr, qs_ptr, k_ptr, ks_ptr, v_ptr, vs_ptr,
                 qo_ptr, kv_idx_ptr, kv_ind_ptr, kv_last_ptr, wu_ptr, o_ptr,
                 num_pages, tw, H_q, H_kv, page_size, causal_i,
-                scale_log2, self._grid_x, self._pdl, stream_handle,
+                scale_log2, self._grid_x, pdl, stream_handle,
             )
 
         if needs_copy and out is not None:
@@ -362,8 +410,13 @@ def _ue8m0_pack(log2_scale: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_q_ragged(q_bf16: torch.Tensor, n_q_heads: int, block: int = 32):
+    if q_bf16.dim() != 3:
+        raise ValueError(f"quantize_q_ragged expects 3D [total_q, H_q, D], got {tuple(q_bf16.shape)}")
     total_q, H_q, D = q_bf16.shape
-    assert H_q == n_q_heads, f"H_q={H_q} != n_q_heads={n_q_heads}"
+    if H_q != n_q_heads:
+        raise ValueError(f"H_q={H_q} != n_q_heads={n_q_heads}")
+    if block <= 0 or D % block != 0:
+        raise ValueError(f"D={D} must be a multiple of block={block}")
     n_kblk = D // block
     n_q_tile = (total_q + 15) // 16
 
@@ -378,7 +431,7 @@ def quantize_q_ragged(q_bf16: torch.Tensor, n_q_heads: int, block: int = 32):
     amax = q5.abs().amax(dim=(1, 4)).clamp_min(1e-30)
     log2_s = torch.ceil(torch.log2(amax / FP8_E4M3_MAX))
     sb = _ue8m0_pack(log2_s)
-    sf = torch.pow(torch.tensor(2.0, device=q_bf16.device), log2_s.to(torch.float32))
+    sf = torch.pow(2.0, log2_s.to(torch.float32))
     sc = sf.unsqueeze(1).unsqueeze(-1)
     qf = (q5 / sc).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn).reshape(n_q_tile * 16, H_q, D)
     if pad > 0:

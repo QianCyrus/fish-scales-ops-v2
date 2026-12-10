@@ -19,27 +19,31 @@ def _get_raw_stream(dev_idx: int) -> int:
     return int(torch.cuda.current_stream(dev_idx).cuda_stream)
 
 
-def _attn_tuning_flags() -> tuple[int, int]:
-    """Return `(prefill_tile_order, pdl)` from sm_120 tuning table + RuntimeConfig."""
+def _attn_tuning_flags() -> tuple[int, bool]:
+    """Return `(prefill_tile_order, tuned_pdl_enabled)` from sm_120 tuning table."""
     attn_cfg = get_tuning_table(12)["families"]["attention"]
     tile_order = int(attn_cfg.get("prefill_tile_order", 0))
-    pdl = 1 if (get_config().pdl_enabled and int(attn_cfg.get("pdl_enabled", 1)) != 0) else 0
-    return tile_order, pdl
+    tuned_pdl = int(attn_cfg.get("pdl_enabled", 1)) != 0
+    return tile_order, tuned_pdl
 
 
-_PREFILL_CTAS_PER_SM: dict[int, int] = {32: 3, 64: 4, 128: 2, 256: 1}
+_PREFILL_CTAS_PER_SM: dict[int, int] = {32: 2, 64: 2, 128: 2, 256: 1}
 
 
 class PrefillSM120(PrefillBase):
     """SM120 AOT contiguous MXFP8 attention prefill."""
 
-    __slots__ = ("_tile_order", "_pdl", "_dev_idx", "_fns")
+    __slots__ = ("_tile_order", "_tuned_pdl", "_dev_idx", "_fns")
 
     def __init__(self, ctx: DeviceContext) -> None:
         super().__init__(ctx)
-        self._tile_order, self._pdl = _attn_tuning_flags()
+        self._tile_order, self._tuned_pdl = _attn_tuning_flags()
         self._dev_idx = int(ctx.device_index)
         self._fns: dict[int, Callable[..., Any]] = {}
+
+    @property
+    def _pdl(self) -> int:
+        return 1 if (self._tuned_pdl and get_config().pdl_enabled) else 0
 
     def _get_fn(self, D: int) -> Callable[..., Any]:
         fn = self._fns.get(D)
@@ -128,14 +132,18 @@ class PrefillSM120(PrefillBase):
 class PagedPrefillSM120(PagedPrefillBase):
     """SM120 AOT paged-KV ragged MXFP8 attention prefill."""
 
-    __slots__ = ("_pdl", "_dev_idx", "_max_grid", "_fns")
+    __slots__ = ("_tuned_pdl", "_dev_idx", "_max_grid", "_fns")
 
     def __init__(self, ctx: DeviceContext) -> None:
         super().__init__(ctx)
-        _, self._pdl = _attn_tuning_flags()
+        _, self._tuned_pdl = _attn_tuning_flags()
         self._dev_idx = int(ctx.device_index)
         self._max_grid = int(self.sm_count * 2)
         self._fns: dict[int, Callable[..., Any]] = {}
+
+    @property
+    def _pdl(self) -> int:
+        return 1 if (self._tuned_pdl and get_config().pdl_enabled) else 0
 
     def _get_fn(self, D: int) -> Callable[..., Any]:
         fn = self._fns.get(D)
@@ -230,13 +238,17 @@ class PagedPrefillSM120(PagedPrefillBase):
 class DecodeSM120(DecodeBase):
     """SM120 AOT paged-KV single-token MXFP8 decode."""
 
-    __slots__ = ("_pdl", "_dev_idx", "_fns")
+    __slots__ = ("_tuned_pdl", "_dev_idx", "_fns")
 
     def __init__(self, ctx: DeviceContext) -> None:
         super().__init__(ctx)
-        _, self._pdl = _attn_tuning_flags()
+        _, self._tuned_pdl = _attn_tuning_flags()
         self._dev_idx = int(ctx.device_index)
         self._fns: dict[int, Callable[..., Any]] = {}
+
+    @property
+    def _pdl(self) -> int:
+        return 1 if (self._tuned_pdl and get_config().pdl_enabled) else 0
 
     def _get_fn(self, D: int) -> Callable[..., Any]:
         fn = self._fns.get(D)
