@@ -568,6 +568,26 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_build_routing_compact_small_args,
     ),
     KernelSpec(
+        name="moe_build_routing_compact_small_pdl_sm100",
+        module="kernels.sm100.moe",
+        fn="moe_build_routing_compact_small_pdl_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_small_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_t256_sm100",
+        module="kernels.sm100.moe",
+        fn="moe_build_routing_compact_t256_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_args,
+    ),
+    KernelSpec(
         name="moe_build_routing_compact_sm100",
         module="kernels.sm100.moe_glue_sm100",
         fn="moe_build_routing_compact_sm100",
@@ -619,6 +639,14 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
     ),
 )
 
+def _with_pdl_arg(base_fn):
+    def _make(cute, cutlass):
+        args = base_fn(cute, cutlass)
+        return (*args[:-1], cutlass.Int32(1), args[-1])
+
+    return _make
+
+
 def _fp4_weight_args(base_fn, weight_indices: tuple[int, ...]):
     def _make(cute, cutlass):
         args = list(base_fn(cute, cutlass))
@@ -638,7 +666,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=168,
-        make_fake_args=_sm100_moe_slot_plain_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_slot_plain_args),
     ),
     KernelSpec(
         name="sm100_moe_slot_swiglu",
@@ -648,7 +676,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=168,
-        make_fake_args=_sm100_moe_slot_swiglu_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_slot_swiglu_args),
     ),
     KernelSpec(
         name="sm100_moe_fused_fc1_fc2",
@@ -658,7 +686,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=192,
-        make_fake_args=_sm100_moe_fused_fc1_fc2_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_fused_fc1_fc2_args),
     ),
     KernelSpec(
         name="sm100_moe_prefill_128x128_plain",
@@ -668,7 +696,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=168,
-        make_fake_args=_sm100_moe_prefill_plain_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_prefill_plain_args),
     ),
     KernelSpec(
         name="sm100_moe_prefill_128x128_swiglu",
@@ -678,7 +706,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=192,
-        make_fake_args=_sm100_moe_prefill_swiglu_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_prefill_swiglu_args),
     ),
     KernelSpec(
         name="sm100_moe_prefill_128x192_plain",
@@ -688,7 +716,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=168,
-        make_fake_args=_sm100_moe_prefill_plain_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_prefill_plain_args),
     ),
     KernelSpec(
         name="sm100_moe_prefill_128x192_swiglu",
@@ -698,7 +726,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=192,
-        make_fake_args=_sm100_moe_prefill_swiglu_u8_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_prefill_swiglu_u8_args),
     ),
     KernelSpec(
         name="sm100_moe_prefill_128x256_plain",
@@ -708,7 +736,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=168,
-        make_fake_args=_sm100_moe_prefill_plain_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_prefill_plain_args),
     ),
     KernelSpec(
         name="sm100_moe_prefill_128x256_swiglu",
@@ -718,7 +746,7 @@ _SM100_MOE_MXFP8_SPECS: tuple[KernelSpec, ...] = (
         tuning_family="moe_grouped",
         route_fields=("pdl_enabled", "batch_invariant", "force_route"),
         reg_cap=192,
-        make_fake_args=_sm100_moe_prefill_swiglu_args,
+        make_fake_args=_with_pdl_arg(_sm100_moe_prefill_swiglu_args),
     ),
 )
 
@@ -752,10 +780,15 @@ def _dense_spec(name: str, module: str, fn: str, make_args, tuning_family: str, 
     )
 
 
+_sm100_swapab_splitk_pdl_args = _with_pdl_arg(_sm100_swapab_splitk_args)
+_sm100_swapab_pers_pdl_args = _with_pdl_arg(_sm100_swapab_pers_args)
+_sm100_peak_pdl_args = _with_pdl_arg(_sm100_peak_args)
+_sm100_qout_pdl_args = _with_pdl_arg(_sm100_qout_args)
+
 SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
     # In-cluster DSMEM Split-K Swap-AB (narrow-N decode & mid-M: s2, s4)
     *tuple(
-        _dense_spec(nm, "kernels.sm100.smallm_gemm", nm, _sm100_swapab_splitk_args, "dense_smallm", 168)
+        _dense_spec(nm, "kernels.sm100.smallm_gemm", nm, _sm100_swapab_splitk_pdl_args, "dense_smallm", 168)
         for nm in (
             "sm100_sk_128x8_s2_id", "sm100_sk_128x8_s4_id",
             "sm100_sk_128x16_s2_id", "sm100_sk_128x16_s4_id",
@@ -765,41 +798,55 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_sk_128x16_s2_epi", "sm100_sk_128x16_s4_epi",
             "sm100_sk_128x32_s2_epi", "sm100_sk_128x32_s4_epi",
             "sm100_sk_128x64_s2_epi", "sm100_sk_128x64_s4_epi",
+            "sm100_sk_128x64_s2_biasres", "sm100_sk_128x64_s4_biasres",
         )
     ),
-    # Persistent Swap-AB (1-SM wide-N decode & short-K)
+    # Persistent Swap-AB (1-SM wide-N decode & 2-SM cluster(2,1) 64/128-tok)
     *tuple(
-        _dense_spec(nm, "kernels.sm100.smallm_gemm", nm, _sm100_swapab_pers_args, "dense_smallm", 168)
+        _dense_spec(nm, "kernels.sm100.smallm_gemm", nm, _sm100_swapab_pers_pdl_args, "dense_smallm", 168)
         for nm in (
             "sm100_sp_128x8_id", "sm100_sp_128x16_id",
             "sm100_sp_128x32_id", "sm100_sp_128x64_id",
             "sm100_sp_128x8_epi", "sm100_sp_128x16_epi",
             "sm100_sp_128x32_epi", "sm100_sp_128x64_epi",
+            "sm100_sp_256x64_c2x1_id", "sm100_sp_256x64_c2x1_epi",
+            "sm100_sp_256x128_c2x1_id", "sm100_sp_256x128_c2x1_epi",
         )
     ),
     # Peak-MFU Non-Swap-AB (Pareto-optimal B200/B300 production set)
     *tuple(
         _dense_spec(
-            nm, "kernels.sm100.bs_gemm", nm, _sm100_peak_args, "dense_mxfp8",
-            168 if nm.endswith("_epi") else 96,
+            nm, "kernels.sm100.bs_gemm", nm, _sm100_peak_pdl_args, "dense_mxfp8",
+            168 if (nm.endswith("_epi") or nm.endswith("_bias")) else 96,
         )
         for nm in (
-            "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi",
-            "sm100_peak_128x128_c1x1_id", "sm100_peak_128x128_c1x1_epi",
-            "sm100_peak_128x192_c1x1_id", "sm100_peak_128x192_c1x1_epi",
+            "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi", "sm100_peak_128x64_c1x1_bias",
+            "sm100_peak_256x64_c2x1_id", "sm100_peak_256x64_c2x1_epi", "sm100_peak_256x64_c2x1_bias",
+            "sm100_peak_128x128_c1x1_id",
+            "sm100_peak_128x128_c1x1_epi", "sm100_peak_128x128_c1x1_bias",
+            "sm100_peak_128x192_c1x1_id", "sm100_peak_128x192_c1x1_epi", "sm100_peak_128x192_c1x1_bias",
             "sm100_peak_128x256_c1x1_id",
-            "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_epi",
-            "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi",
+            "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_sw4_id",
+            "sm100_peak_256x128_k256_c2x1_sw4_id",
+            "sm100_peak_256x128_c4x1_st_id",
+            "sm100_peak_256x128_c2x4_clc_nm_id",
+            "sm100_peak_256x128_c2x1_st_epi", "sm100_peak_256x128_c2x1_st_bias",
+            "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi", "sm100_peak_256x192_c2x1_bias",
             "sm100_peak_256x192_k256_c2x1_id", "sm100_peak_256x192_k256_c2x1_epi",
+            "sm100_peak_256x256_c2x1_st_sw1_id", "sm100_peak_256x256_c2x1_st_sw4_id",
+            "sm100_peak_256x256_c2x2_st_nm_id",
+            "sm100_peak_256x256_c2x1_ns_sw1_id",
+            "sm100_peak_256x256_c2x1_ns_nm4_id",
             "sm100_peak_256x256_c2x1_clc_sw4_id", "sm100_peak_256x256_c2x1_clc_sw4_epi",
             "sm100_peak_256x256_c2x1_st_sw8_id",
             "sm100_peak_256x256_c2x1_ns_clc_sw8_id",
         )
     ),
     # Fused 1-WG / 2-WG Quantized-Output MXFP8 GEMMs (linear_quantized)
-    _dense_spec("sm100_qout_128x64_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x64_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
-    _dense_spec("sm100_qout_128x128_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_c1x1", _sm100_qout_args, "dense_mxfp8", 192),
-    _dense_spec("sm100_qout_256x128_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1", _sm100_qout_args, "dense_mxfp8", 192),
+    _dense_spec("sm100_qout_128x64_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x64_c1x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
+    _dense_spec("sm100_qout_128x128_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_c1x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
+    _dense_spec("sm100_qout_128x192_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x192_c1x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
+    _dense_spec("sm100_qout_256x128_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
 )
 
 def _sm100_gdn_decode_args(cute, cutlass):
