@@ -9,8 +9,12 @@ import copy
 import json
 import os
 import pathlib
+import shutil
+import subprocess
 import sys
+import tarfile
 import tomllib
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -325,23 +329,123 @@ def test_aot_build_isolation_and_atomic_helpers(tmp_path: pathlib.Path) -> None:
     _check(meta_p.name == "kernels_meta_quant.json", f"Partial family build clobbered full meta: {meta_p.name}")
 
 
-def test_compliance_license_pyproject_spec_docs_and_bench(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1. Root LICENSE has Apache-2.0 + NVIDIA BSD-3-Clause notice
+def test_compliance_license_pyproject_spec_docs_and_bench(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Root LICENSE, tracked python/LICENSE, and tracked python/fish_scales_ops/THIRD_PARTY_LICENSES
     lic_path = _REPO_ROOT / "LICENSE"
+    py_lic_path = _REPO_ROOT / "python" / "LICENSE"
+    tp_lic_path = _REPO_ROOT / "python" / "fish_scales_ops" / "THIRD_PARTY_LICENSES"
     _check(lic_path.is_file(), "Root LICENSE file missing")
+    _check(py_lic_path.is_file(), "Tracked python/LICENSE file missing")
+    _check(tp_lic_path.is_file(), "Tracked python/fish_scales_ops/THIRD_PARTY_LICENSES file missing")
     lic_txt = lic_path.read_text(encoding="utf-8")
+    py_lic_txt = py_lic_path.read_text(encoding="utf-8")
+    tp_lic_txt = tp_lic_path.read_text(encoding="utf-8")
     _check("Apache License" in lic_txt and "Version 2.0" in lic_txt, "Apache-2.0 missing from root LICENSE")
     _check(
         "Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES" in lic_txt and "BSD-3-Clause" in lic_txt,
         "NVIDIA BSD-3-Clause notice missing from root LICENSE",
     )
+    _check(py_lic_txt == lic_txt, "python/LICENSE must match root LICENSE verbatim")
+    for req_tok in (
+        "BSD-3-Clause",
+        "Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES",
+        "CUTLASS",
+        "FlashInfer",
+        "Apache License",
+        "Version 2.0",
+    ):
+        _check(req_tok in tp_lic_txt, f"python/fish_scales_ops/THIRD_PARTY_LICENSES missing {req_tok!r}")
 
-    # 2. pyproject.toml drops torch from [build-system].requires and declares Apache-2.0 AND BSD-3-Clause
+    ls_res = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(_REPO_ROOT),
+            "ls-files",
+            "--error-unmatch",
+            "python/LICENSE",
+            "python/fish_scales_ops/THIRD_PARTY_LICENSES",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    _check(
+        ls_res.returncode == 0,
+        f"python/LICENSE and python/fish_scales_ops/THIRD_PARTY_LICENSES must be git-tracked: {ls_res.stderr}",
+    )
+
+    # 2. pyproject.toml PEP 639 license + license-files + package-data & hermetic setuptools wheel/sdist build
     pyproject = tomllib.loads((_REPO_ROOT / "python" / "pyproject.toml").read_text(encoding="utf-8"))
     bs_reqs = pyproject["build-system"]["requires"]
     _check(not any("torch" in r for r in bs_reqs), f"torch must not be in build-system.requires: {bs_reqs}")
-    lic_decl = pyproject["project"]["license"]["text"]
+    lic_raw = pyproject["project"]["license"]
+    lic_decl = lic_raw if isinstance(lic_raw, str) else lic_raw["text"]
     _check("Apache-2.0" in lic_decl and "BSD-3-Clause" in lic_decl, f"Unexpected project.license: {lic_decl}")
+    _check(
+        pyproject["project"].get("license-files") == ["LICENSE", "fish_scales_ops/THIRD_PARTY_LICENSES"],
+        f"Unexpected project.license-files: {pyproject['project'].get('license-files')}",
+    )
+    pkg_data_fso = pyproject["tool"]["setuptools"]["package-data"]["fish_scales_ops"]
+    _check(
+        "THIRD_PARTY_LICENSES" in pkg_data_fso,
+        f"THIRD_PARTY_LICENSES missing from [tool.setuptools.package-data].fish_scales_ops: {pkg_data_fso}",
+    )
+
+    # Build both wheel and sdist via setuptools.build_meta in an isolated temp copy WITHOUT _lib/* AOT files
+    pkg_src = tmp_path / "python_pkg_src"
+    shutil.copytree(
+        _REPO_ROOT / "python",
+        pkg_src,
+        ignore=shutil.ignore_patterns("_lib", "__pycache__", "*.pyc", "*.pyo", "*.egg-info", "build", "dist"),
+    )
+    (pkg_src / "fish_scales_ops" / "_lib").mkdir(parents=True, exist_ok=True)
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    build_code = (
+        "import sys, setuptools.build_meta as bm\n"
+        "d = sys.argv[1]\n"
+        "print('WHEEL=' + bm.build_wheel(d))\n"
+        "print('SDIST=' + bm.build_sdist(d))\n"
+    )
+    b_res = subprocess.run(
+        [sys.executable, "-c", build_code, str(dist_dir)],
+        cwd=str(pkg_src),
+        capture_output=True,
+        text=True,
+    )
+    _check(
+        b_res.returncode == 0,
+        f"setuptools.build_meta failed on python/pyproject.toml:\nSTDOUT:\n{b_res.stdout}\nSTDERR:\n{b_res.stderr}",
+    )
+    whls = list(dist_dir.glob("*.whl"))
+    sdists = list(dist_dir.glob("*.tar.gz"))
+    _check(len(whls) == 1 and len(sdists) == 1, f"Expected 1 wheel and 1 sdist, got {whls}, {sdists}")
+    with zipfile.ZipFile(whls[0]) as zf:
+        wnames = set(zf.namelist())
+        _check("fish_scales_ops/THIRD_PARTY_LICENSES" in wnames, f"Wheel missing package THIRD_PARTY_LICENSES: {wnames}")
+        _check(
+            any(n.endswith(".dist-info/licenses/LICENSE") for n in wnames),
+            f"Wheel .dist-info missing LICENSE: {wnames}",
+        )
+        _check(
+            any(n.endswith(".dist-info/licenses/fish_scales_ops/THIRD_PARTY_LICENSES") for n in wnames),
+            f"Wheel .dist-info missing fish_scales_ops/THIRD_PARTY_LICENSES: {wnames}",
+        )
+        meta_entry = next(n for n in wnames if n.endswith(".dist-info/METADATA"))
+        meta_txt = zf.read(meta_entry).decode("utf-8")
+        _check(
+            "Apache-2.0 AND BSD-3-Clause" in meta_txt,
+            f"Wheel METADATA missing Apache-2.0 AND BSD-3-Clause:\n{meta_txt}",
+        )
+    with tarfile.open(sdists[0], "r:gz") as tf:
+        snames = set(tf.getnames())
+        _check(any(n.endswith("/LICENSE") for n in snames), f"Sdist missing LICENSE: {snames}")
+        _check(
+            any(n.endswith("/fish_scales_ops/THIRD_PARTY_LICENSES") for n in snames),
+            f"Sdist missing fish_scales_ops/THIRD_PARTY_LICENSES: {snames}",
+        )
 
     # 3. Dead spec/op_schemas.py removed & dense._contract_layout matches spec.quant_contract.contract_layout
     _check(not (_REPO_ROOT / "spec" / "op_schemas.py").exists(), "Dead spec/op_schemas.py still exists")
@@ -354,6 +458,7 @@ def test_compliance_license_pyproject_spec_docs_and_bench(monkeypatch: pytest.Mo
         rtxt = (_REPO_ROOT / rname).read_text(encoding="utf-8")
         _check("BSD-3-Clause" in rtxt, f"{rname} missing BSD-3-Clause attribution")
         _check("fso.moe.router_topk" not in rtxt, f"{rname} still contains broken fso.moe.router_topk")
+        _check("155.3" not in rtxt, f"{rname} contains stale 155.3 µs benchmark figure")
         for line in rtxt.splitlines():
             if "**2. Dense" in line:
                 _check("`silu`" not in line, f"{rname} Dense catalog row still claims nonexistent silu: {line}")
@@ -361,11 +466,20 @@ def test_compliance_license_pyproject_spec_docs_and_bench(monkeypatch: pytest.Mo
         py_block = rtxt.split("```python\n", 1)[1].split("```", 1)[0]
         ast.parse(py_block, filename=rname)
 
-    # 5. bench/README.md and bench/BENCHMARK_SUMMARY.md agree on 5090 EP=2 M=32/64 numbers
+    # 5. bench/README.md, bench/README_zh.md, and bench/BENCHMARK_SUMMARY.md agree on 5090 EP=2 M=32/64 numbers
     b_readme = (_REPO_ROOT / "bench" / "README.md").read_text(encoding="utf-8")
+    b_readme_zh = (_REPO_ROOT / "bench" / "README_zh.md").read_text(encoding="utf-8")
     b_summary = (_REPO_ROOT / "bench" / "BENCHMARK_SUMMARY.md").read_text(encoding="utf-8")
-    for token in ("160.60", "223.50", "144.91", "204.45"):
-        _check(token in b_readme and token in b_summary, f"5090 EP=2 token {token} missing from bench docs")
+    for doc_name, doc_txt in (
+        ("bench/README.md", b_readme),
+        ("bench/README_zh.md", b_readme_zh),
+        ("bench/BENCHMARK_SUMMARY.md", b_summary),
+    ):
+        for token in ("160.60", "223.50", "144.91", "204.45"):
+            _check(token in doc_txt, f"5090 EP=2 token {token} missing from {doc_name}")
+        _check("155.3" not in doc_txt, f"Stale 155.3 µs still present in {doc_name}")
+    for stale_zh in ("160.9 µs", "169.3 µs"):
+        _check(stale_zh not in b_readme_zh, f"Stale {stale_zh!r} still present in bench/README_zh.md")
 
     # 6. bench_qwen3_4b_mlp_forward._build_mlp_fn("bf16", 10) works without importing fish_scales_ops
     import importlib.util
