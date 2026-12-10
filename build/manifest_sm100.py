@@ -829,6 +829,7 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_sw4_id",
             "sm100_peak_256x128_k256_c2x1_sw4_id",
             "sm100_peak_256x128_c4x1_st_id",
+            "sm100_peak_256x128_c2x4_clc_nm_id",
             "sm100_peak_256x128_c2x1_st_epi", "sm100_peak_256x128_c2x1_st_bias",
             "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi", "sm100_peak_256x192_c2x1_bias",
             "sm100_peak_256x192_k256_c2x1_id", "sm100_peak_256x192_k256_c2x1_epi",

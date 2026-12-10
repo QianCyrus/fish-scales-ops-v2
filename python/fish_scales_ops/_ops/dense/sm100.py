@@ -43,14 +43,19 @@ def _zero_k_dense_bf16(
         return acc.to(torch.bfloat16)
 
 
-def _sm100_clc_clusters(M: int, N: int, tm: int, tn: int, cm: int, cn: int, sw: int) -> int:
+def _sm100_clc_clusters(
+    M: int, N: int, tm: int, tn: int, cm: int, cn: int, sw: int, raster_along_m: bool = True
+) -> int:
     """Upper bound on CLC gridDim.z clusters (must be <= 65535 for CUDA launch)."""
     m_ctas = (M + tm - 1) // tm
     n_ctas = (N + tn - 1) // tn
     m_cl = (m_ctas + cm - 1) // cm
     n_cl = (n_ctas + cn - 1) // cn
     if sw > 1:
-        n_cl = ((n_cl + sw - 1) // sw) * sw
+        if raster_along_m:
+            n_cl = ((n_cl + sw - 1) // sw) * sw
+        else:
+            m_cl = ((m_cl + sw - 1) // sw) * sw
     return m_cl * n_cl
 
 
@@ -90,9 +95,11 @@ def _sm100_pick_dense_kernel(
     sm_count = max(1, ctx.sm_count)
     mac_1x1 = sm_count
     mac_2x1 = max(1, sm_count // 2)
-    # B300 8-GPC topology fits 33 active 4x1 clusters (132 SMs) and 32 uniform 2x2 clusters (4/GPC * 8 = 128 SMs).
+    # B300 8-GPC topology fits 33 active 4x1 clusters (132 SMs), 32 uniform 2x2 clusters (4/GPC * 8 = 128 SMs),
+    # and 16 active 8-CTA 2x4 clusters (2/GPC * 8 = 128 SMs).
     mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
     mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
+    mac_2x4_clc = 16 if sm_count == 148 else max(1, sm_count // 8)
     suf = "_epi" if has_epi else "_id"
 
     def _spec_epi(kname: str, kind: str, extra: int) -> tuple[str, str, int]:
@@ -306,6 +313,26 @@ def _sm100_pick_dense_kernel(
         and ((M // 256) * (N // 512)) % mac_2x2 == 0
     ):
         return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+
+    # Long-K 8-CTA 2x4 4-way A+SFA multicast CLC (matching nvjet_sm103_qqtst_128x128_128x8_2x4_2cta_h_bz):
+    # On mlp_dn M=2048 (2048, 2560, 9728), 40 2x4 clusters across 16 active 2x4 slots = 3 waves (identical 3-wave
+    # depth to 160 2x1 clusters across 74 slots) while cutting A TMA traffic 4x with 8 AB stages + pre-PDL prefetch!
+    if (
+        not has_epi
+        and 2048 <= M <= 4096
+        and M % 256 == 0
+        and N >= 2048
+        and N % 512 == 0
+        and K >= 8192
+    ):
+        waves_128_2x4 = math.ceil(((M // 256) * (N // 512)) / mac_2x4_clc)
+        waves_128_2x1 = math.ceil(((M // 256) * (N // 128)) / mac_2x1)
+        if (
+            waves_128_2x4 <= waves_128_2x1
+            and waves_128_2x4 <= 3
+            and _sm100_clc_clusters(M, N, 128, 128, 2, 4, 1, False) <= 65535
+        ):
+            return "sm100_peak_256x128_c2x4_clc_nm_id", "peak", mac_2x4_clc
 
     # Narrow-N 2-wave 4096x1024: 256x128_c2x1_st_sw4 hits 8.20 us = 100.3% of cuBLAS!
     if M == 4096 and N <= 1024 and N % 512 == 0 and K <= 2560:
