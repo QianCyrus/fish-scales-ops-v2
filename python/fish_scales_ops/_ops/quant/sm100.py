@@ -7,7 +7,7 @@ from ..._core.device_ctx import device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel
 from ..._core.routing import quant_gather_scatter_mode
-from .._align import require_bf16_vector_aligned
+from .._align import require_bf16_vector_aligned, require_out_aligned
 from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid
 
 
@@ -368,6 +368,117 @@ class QuantSM100(QuantBase):
                 self.pdl,
             )
         return True
+
+    def run_grouped_gather(
+        self,
+        x: torch.Tensor,
+        slot_of_flat: torch.Tensor,
+        topk: int,
+        num_groups: int,
+        m_cap: int,
+        use_ue8m0: bool,
+        x_q: torch.Tensor,
+        packed: torch.Tensor,
+        op_name: str,
+        *,
+        blk0: torch.Tensor | None = None,
+        masked_m: torch.Tensor | None = None,
+        se_expert0: int = -1,
+        num_se: int = 0,
+    ) -> None:
+        if int(num_se) == 0:
+            super().run_grouped_gather(
+                x, slot_of_flat, topk, num_groups, m_cap, use_ue8m0, x_q, packed, op_name,
+            )
+            return
+        self._require_blackwell(op_name)
+        if num_groups != 1:
+            raise ValueError(f"{op_name}: shared-expert gather requires compact layout (num_groups=1), got {num_groups}")
+        if blk0 is None or masked_m is None or int(se_expert0) < 0:
+            raise ValueError(f"{op_name}: shared-expert gather requires blk0, masked_m, se_expert0 >= 0")
+        dev = x.device
+        M, K = int(x.shape[0]), int(x.shape[1])
+        if K % 128 != 0:
+            raise RuntimeError("K must be a multiple of 128")
+        if topk < 1:
+            raise RuntimeError("topk must be >= 1")
+        if m_cap < 1 or m_cap % 4 != 0:
+            raise RuntimeError("m_cap must be a positive multiple of 4")
+        n_pairs = M * topk
+        if slot_of_flat.numel() != n_pairs:
+            raise RuntimeError("slot_of_flat must have M * topk entries")
+
+        require_bf16_vector_aligned(x, M, K, 8, op_name, "x")
+        require_out_aligned(x_q, m_cap, K, 4, op_name, "x_q")
+        if int(x_q.numel()) < m_cap * K:
+            raise ValueError(
+                f"{op_name}: x_q has {int(x_q.numel())} elements, below required {m_cap * K}"
+            )
+        num_kp = K >> 7
+        req_packed = (((m_cap + 127) // 128) * 128) * num_kp
+        if int(packed.numel()) < req_packed:
+            raise ValueError(
+                f"{op_name}: packed has {int(packed.numel())} int32 words, below required {req_packed}"
+            )
+
+        if n_pairs == 0 or K == 0:
+            return
+
+        sof = slot_of_flat.reshape(-1)
+        blk0_arg = blk0.reshape(-1)
+        mm_arg = masked_m.reshape(-1)
+        if use_ue8m0 and (x.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0:
+            scatter_mode = quant_gather_scatter_mode(M, topk, num_kp, self.ctx, warps_per_cta=16)
+            work_groups = (M * num_kp) if scatter_mode else (n_pairs * num_kp)
+            ctas = max(1, (work_groups + 15) >> 4)
+            grid_x = min(ctas, self.sm_count * 32)
+            fn = get_kernel("quantize_1x32_grouped_gather_wide_se_sm100", 10)
+            with device_guard(dev):
+                fn(
+                    x.view(-1).view(torch.uint32),
+                    sof,
+                    x_q.view(-1).view(torch.uint32),
+                    packed.reshape(-1),
+                    blk0_arg,
+                    mm_arg,
+                    n_pairs,
+                    M,
+                    topk,
+                    K,
+                    scatter_mode,
+                    int(se_expert0),
+                    int(num_se),
+                    grid_x,
+                    self.pdl,
+                )
+            return
+
+        iters = 2 if ((num_kp & 1) == 0) else 1
+        k_groups = num_kp // iters
+        scatter_mode = quant_gather_scatter_mode(M, topk, k_groups, self.ctx)
+        work_warps = (M * k_groups) if scatter_mode else (n_pairs * k_groups)
+        grid_x = fast_grid(work_warps, self.flat_cap, self.stride_cap)
+        with device_guard(dev):
+            get_kernel("quantize_1x32_grouped_gather_se_sm100", 10)(
+                x.view(-1).view(torch.int64),
+                sof,
+                x_q.view(-1).view(torch.int32),
+                packed.view(-1),
+                blk0_arg,
+                mm_arg,
+                n_pairs,
+                M,
+                topk,
+                m_cap,
+                K,
+                1 if use_ue8m0 else 0,
+                iters,
+                scatter_mode,
+                int(se_expert0),
+                int(num_se),
+                grid_x,
+                self.pdl,
+            )
 
     def alloc_silu_grouped_outputs(
         self,

@@ -53,7 +53,7 @@ def build_info() -> dict:
 
 
 def __getattr__(name: str):
-    if name in ("comm", "gdn"):
+    if name in ("comm", "gdn", "moe_shared"):
         import importlib
 
         mod = importlib.import_module(f".{name}", __name__)
