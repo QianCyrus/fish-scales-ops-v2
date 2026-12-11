@@ -427,6 +427,10 @@ def _sm100_identity_route_fixes(
             w128, w192, w256 = (math.ceil(m_cl * ((N + t - 1) // t) / mac_2x1) for t in (128, 192, 256))
             if w192 < w128 and w192 <= w256 + 1 and w192 * 192 <= w256 * 256:
                 return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
+        # R4: exact-wave 2x2 (4-CTA clusters: 32 resident = 128 of 148 SMs) at N >= 4096: the 256x256 c2x1 static tile
+        # (148 SMs). N < 4096 keeps 2x2 (wo / down M=8192 are fastest on it).
+        if is_c2x2 and N >= 4096:
+            return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
 
     return kname, kind, extra
 
