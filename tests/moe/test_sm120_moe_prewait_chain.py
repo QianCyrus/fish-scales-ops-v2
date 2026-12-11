@@ -24,7 +24,8 @@ from fish_scales_ops._ops.moe import base as moe_base
 from fish_scales_ops._ops.moe import sm120 as moe_sm120
 
 E, H, INTER, TOPK = 64, 2048, 768, 8
-ROUTING = "moe_build_routing"
+# routing kernels: moe_build_routing_sm120 / _multi (masked slab), moe_routing_compact_{cta,cta256,small,cluster} (compact)
+ROUTING = ("moe_build_routing", "moe_routing_compact")
 GATHER = "quantize_1x32_grouped_gather"
 CHECKED_FSO = ("quantize_1x32_grouped_gather", "silu_chunk_mul_quantize_1x32_grouped", "moe_grouped_")
 
@@ -61,7 +62,7 @@ def _check_order(names: list[str], tag: str) -> int:
     n_grouped = 0
     last_r = None
     for i, nm in enumerate(names):
-        if ROUTING in nm:
+        if any(r in nm for r in ROUTING):
             last_r = i
             assert i + 1 < len(names), f"{tag}: routing kernel is the last kernel: {names}"
             nxt = names[i + 1]
