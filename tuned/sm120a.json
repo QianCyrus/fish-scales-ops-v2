@@ -14,7 +14,7 @@
   "families": {
     "quant": {
       "scatter_min_waves": 1,
-      "flat_max_waves": 16,
+      "flat_max_waves": 64,
       "stride_waves": 4,
       "pdl_enabled": 1,
       "force_route": -1

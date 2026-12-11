@@ -62,6 +62,7 @@ def _ldg64_nc(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
     )
 
 
+
 @dsl_user_op
 def _abs_max_bf16x8_f32(
     w0: cutlass.Uint32,
@@ -431,21 +432,34 @@ def _quantize_1x32_packed_kernel(
         if align_bad == cutlass.Uint64(0):
             vec16 = cutlass.Int32(1)
 
-    # M-fastest warp assignment: 8 warps of a CTA write 8 consecutive m rows
-    # of the same kp slice, coalescing out_sf writes into 1 32B sector per kp.
+    # Adaptive warp assignment: M-fastest pow2 shift/mask for small L2-resident tensors,
+    # K-fastest contiguous row streaming for large DRAM-streaming tensors.
     m_pad_u = cutlass.Uint32(m_pad)
-    m_pad_mask = m_pad_u - cutlass.Uint32(1)
-    m_pad_pow2 = cutlass.Int32(0)
-    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
-        m_pad_pow2 = cutlass.Int32(1)
-    m_pad_shift = _bfind_u32(m_pad_u)
     n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
     w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
     if vec16 != cutlass.Int32(0):
-        total_u = m_pad_u * cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        k_groups_u = cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        total_u = m_pad_u * k_groups_u
+        use_m_fast = cutlass.Int32(0)
+        if total_u <= cutlass.Uint32(4096):
+            if (m_pad_u & (m_pad_u - cutlass.Uint32(1))) == cutlass.Uint32(0):
+                use_m_fast = cutlass.Int32(1)
+        den_u = k_groups_u
+        if use_m_fast != cutlass.Int32(0):
+            den_u = m_pad_u
+        den_mask = den_u - cutlass.Uint32(1)
+        den_pow2 = cutlass.Int32(0)
+        if (den_u & den_mask) == cutlass.Uint32(0):
+            den_pow2 = cutlass.Int32(1)
+        den_shift = _bfind_u32(den_u)
         while w_u < total_u:
-            kg_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            q_u, r_u = _divmod_u32(w_u, den_u, den_pow2, den_shift, den_mask)
+            m_u = q_u
+            kg_u = r_u
+            if use_m_fast != cutlass.Int32(0):
+                m_u = r_u
+                kg_u = q_u
             m = cutlass.Int32(m_u)
             kg = cutlass.Int32(kg_u)
             if m >= M:
@@ -464,16 +478,16 @@ def _quantize_1x32_packed_kernel(
                 if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                     kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                     out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(packed_w)
-            sync_warp()
             w_u = w_u + n_warps_u
     else:
         # Flat 1-kp-per-iter fallback (handles odd K/128 and unaligned pointers without nested unroll)
-        total_u = m_pad_u * cutlass.Uint32(num_kp)
+        num_kp_u = cutlass.Uint32(num_kp)
+        total_u = m_pad_u * num_kp_u
         k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
         while w_u < total_u:
-            kp_u = w_u // m_pad_u
-            m = cutlass.Int32(w_u - kp_u * m_pad_u)
-            kp = cutlass.Int32(kp_u)
+            m_u = w_u // num_kp_u
+            kp = cutlass.Int32(w_u - m_u * num_kp_u)
+            m = cutlass.Int32(m_u)
             sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
             if m >= M:
                 if lane == cutlass.Int32(0):
@@ -557,19 +571,33 @@ def _silu_chunk_mul_quantize_1x32_kernel(
         if align_bad == cutlass.Uint64(0):
             vec16 = cutlass.Int32(1)
 
+    # K-fastest warp assignment: 8 consecutive warps stream contiguous gate/up/fp8 along K.
     m_pad_u = cutlass.Uint32(m_pad)
-    m_pad_mask = m_pad_u - cutlass.Uint32(1)
-    m_pad_pow2 = cutlass.Int32(0)
-    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
-        m_pad_pow2 = cutlass.Int32(1)
-    m_pad_shift = _bfind_u32(m_pad_u)
     n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
     w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
     if vec16 != cutlass.Int32(0):
-        total_u = m_pad_u * cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        k_groups_u = cutlass.Uint32(num_kp >> cutlass.Int32(1))
+        total_u = m_pad_u * k_groups_u
+        use_m_fast = cutlass.Int32(0)
+        if total_u <= cutlass.Uint32(4096):
+            if (m_pad_u & (m_pad_u - cutlass.Uint32(1))) == cutlass.Uint32(0):
+                use_m_fast = cutlass.Int32(1)
+        den_u = k_groups_u
+        if use_m_fast != cutlass.Int32(0):
+            den_u = m_pad_u
+        den_mask = den_u - cutlass.Uint32(1)
+        den_pow2 = cutlass.Int32(0)
+        if (den_u & den_mask) == cutlass.Uint32(0):
+            den_pow2 = cutlass.Int32(1)
+        den_shift = _bfind_u32(den_u)
         while w_u < total_u:
-            kg_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            q_u, r_u = _divmod_u32(w_u, den_u, den_pow2, den_shift, den_mask)
+            m_u = q_u
+            kg_u = r_u
+            if use_m_fast != cutlass.Int32(0):
+                m_u = r_u
+                kg_u = q_u
             m = cutlass.Int32(m_u)
             kg = cutlass.Int32(kg_u)
             if m >= M:
@@ -596,15 +624,15 @@ def _silu_chunk_mul_quantize_1x32_kernel(
                 if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                     kp = (kg << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                     out_sf[cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = cutlass.Int32(packed_w)
-            sync_warp()
             w_u = w_u + n_warps_u
     else:
-        total_u = m_pad_u * cutlass.Uint32(num_kp)
+        num_kp_u = cutlass.Uint32(num_kp)
+        total_u = m_pad_u * num_kp_u
         inter_i64 = cutlass.Int64(inter >> cutlass.Int32(2))
         while w_u < total_u:
-            kp_u = w_u // m_pad_u
-            m = cutlass.Int32(w_u - kp_u * m_pad_u)
-            kp = cutlass.Int32(kp_u)
+            m_u = w_u // num_kp_u
+            kp = cutlass.Int32(w_u - m_u * num_kp_u)
+            m = cutlass.Int32(m_u)
             sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
             if m >= M:
                 if lane == cutlass.Int32(0):
@@ -703,11 +731,6 @@ def _quantize_1x128_fp32_kernel(
             vec16 = cutlass.Int32(1)
 
     rows_u = cutlass.Uint32(rows_to_run)
-    rows_mask = rows_u - cutlass.Uint32(1)
-    rows_pow2 = cutlass.Int32(0)
-    if (rows_u & rows_mask) == cutlass.Uint32(0):
-        rows_pow2 = cutlass.Int32(1)
-    rows_shift = _bfind_u32(rows_u)
     n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
     w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
@@ -716,9 +739,27 @@ def _quantize_1x128_fp32_kernel(
         amax_floor = u32_as_float(cutlass.Uint32(0x2EDC0000))
 
     if vec16 != cutlass.Int32(0):
-        total_u = rows_u * cutlass.Uint32(k_blocks >> cutlass.Int32(1))
+        k_groups_u = cutlass.Uint32(k_blocks >> cutlass.Int32(1))
+        total_u = rows_u * k_groups_u
+        use_m_fast = cutlass.Int32(0)
+        if total_u <= cutlass.Uint32(4096):
+            if (rows_u & (rows_u - cutlass.Uint32(1))) == cutlass.Uint32(0):
+                use_m_fast = cutlass.Int32(1)
+        den_u = k_groups_u
+        if use_m_fast != cutlass.Int32(0):
+            den_u = rows_u
+        den_mask = den_u - cutlass.Uint32(1)
+        den_pow2 = cutlass.Int32(0)
+        if (den_u & den_mask) == cutlass.Uint32(0):
+            den_pow2 = cutlass.Int32(1)
+        den_shift = _bfind_u32(den_u)
         while w_u < total_u:
-            kp_u, m_u = _divmod_u32(w_u, rows_u, rows_pow2, rows_shift, rows_mask)
+            q_u, r_u = _divmod_u32(w_u, den_u, den_pow2, den_shift, den_mask)
+            m_u = q_u
+            kp_u = r_u
+            if use_m_fast != cutlass.Int32(0):
+                m_u = r_u
+                kp_u = q_u
             m = cutlass.Int32(m_u)
             kp = cutlass.Int32(kp_u)
             if m >= M:
@@ -736,15 +777,15 @@ def _quantize_1x128_fp32_kernel(
                 if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
                     kb = (kp << cutlass.Int32(1)) + (lane >> cutlass.Int32(4))
                     out_sf[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)] = ds
-            sync_warp()
             w_u = w_u + n_warps_u
     else:
-        total_u = rows_u * cutlass.Uint32(k_blocks)
+        kb_cnt_u = cutlass.Uint32(k_blocks)
+        total_u = rows_u * kb_cnt_u
         k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
         while w_u < total_u:
-            kb_u = w_u // rows_u
-            m = cutlass.Int32(w_u - kb_u * rows_u)
-            kb = cutlass.Int32(kb_u)
+            m_u = w_u // kb_cnt_u
+            kb = cutlass.Int32(w_u - m_u * kb_cnt_u)
+            m = cutlass.Int32(m_u)
             sf_idx = cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)
             if m >= M:
                 if lane == cutlass.Int32(0):
@@ -835,12 +876,8 @@ def _quantize_1x128_packed_kernel(
             vec16 = cutlass.Int32(1)
 
     m_pad_u = cutlass.Uint32(m_pad)
-    m_pad_mask = m_pad_u - cutlass.Uint32(1)
-    m_pad_pow2 = cutlass.Int32(0)
-    if (m_pad_u & m_pad_mask) == cutlass.Uint32(0):
-        m_pad_pow2 = cutlass.Int32(1)
-    m_pad_shift = _bfind_u32(m_pad_u)
-    total_u = m_pad_u * cutlass.Uint32(k_words)
+    k_words_u = cutlass.Uint32(k_words)
+    total_u = m_pad_u * k_words_u
     n_warps_u = cutlass.Uint32(gdim * cutlass.Int32(_WARPS))
     w_u = cutlass.Uint32(bidx * cutlass.Int32(_WARPS) + (tidx >> cutlass.Int32(5)))
 
@@ -849,8 +886,25 @@ def _quantize_1x128_packed_kernel(
         amax_floor = u32_as_float(cutlass.Uint32(0x2EDC0000))
 
     if vec16 != cutlass.Int32(0):
+        use_m_fast = cutlass.Int32(0)
+        if total_u <= cutlass.Uint32(4096):
+            if (m_pad_u & (m_pad_u - cutlass.Uint32(1))) == cutlass.Uint32(0):
+                use_m_fast = cutlass.Int32(1)
+        den_u = k_words_u
+        if use_m_fast != cutlass.Int32(0):
+            den_u = m_pad_u
+        den_mask = den_u - cutlass.Uint32(1)
+        den_pow2 = cutlass.Int32(0)
+        if (den_u & den_mask) == cutlass.Uint32(0):
+            den_pow2 = cutlass.Int32(1)
+        den_shift = _bfind_u32(den_u)
         while w_u < total_u:
-            kp_u, m_u = _divmod_u32(w_u, m_pad_u, m_pad_pow2, m_pad_shift, m_pad_mask)
+            q_u, r_u = _divmod_u32(w_u, den_u, den_pow2, den_shift, den_mask)
+            m_u = q_u
+            kp_u = r_u
+            if use_m_fast != cutlass.Int32(0):
+                m_u = r_u
+                kp_u = q_u
             m = cutlass.Int32(m_u)
             kp = cutlass.Int32(kp_u)
             sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
@@ -884,14 +938,13 @@ def _quantize_1x128_packed_kernel(
 
                 if lane == cutlass.Int32(0):
                     out_sf[sf_idx] = cutlass.Int32(packed)
-            sync_warp()
             w_u = w_u + n_warps_u
     else:
         k_i64 = cutlass.Int64(K >> cutlass.Int32(2))
         while w_u < total_u:
-            kp_u = w_u // m_pad_u
-            m = cutlass.Int32(w_u - kp_u * m_pad_u)
-            kp = cutlass.Int32(kp_u)
+            m_u = w_u // k_words_u
+            kp = cutlass.Int32(w_u - m_u * k_words_u)
+            m = cutlass.Int32(m_u)
             sf_idx = cutlass.Int64(kp) * cutlass.Int64(m_pad) + cutlass.Int64(m)
             if m >= M:
                 if lane == cutlass.Int32(0):
