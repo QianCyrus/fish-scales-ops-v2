@@ -406,6 +406,16 @@ def _sm100_identity_route_fixes(
     if kname == "sm100_sp_256x64_c2x1_id" and 256 < M <= 640 and N <= 2048 and K >= 4096:
         return "sm100_peak_256x64_c2x1_id", "peak", mac_2x1
 
+    # R3: ultra-short K (K <= 512) once 1-SM 128x128 needs more than two waves: 1-SM 128x256 while its tiles fit two
+    # waves, else the 2-SM 256x192 TileK-256 tile (shared_down M >= 4096; M=2048 keeps 128x128).
+    if kname == "sm100_peak_128x128_c1x1_id" and K <= 512 and M > 256:
+        m128 = (M + 127) // 128
+        if m128 * ((N + 127) // 128) > 2 * sm_count:
+            if N % 256 == 0 and m128 * (N // 256) <= 2 * sm_count:
+                return "sm100_peak_128x256_c1x1_id", "peak", mac_1x1
+            if K % 256 == 0:
+                return "sm100_peak_256x192_k256_c2x1_id", "peak", mac_2x1
+
     is_c2x2 = kname == "sm100_peak_256x256_c2x2_st_nm_id"
     # R5 / R4 leave the exact-wave 2x2 route alone at M <= 2048 (wqkv 6144x2560 M=2048: no evidence either way).
     if not (is_c2x2 and M <= 2048):
