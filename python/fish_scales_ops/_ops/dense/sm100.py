@@ -74,7 +74,7 @@ _NO_ACT_SK_MAP: dict[str, str] = {
 }
 
 
-def _sm100_pick_dense_kernel(
+def _sm100_pick_dense_kernel_base(
     M: int,
     N: int,
     K: int,
@@ -85,7 +85,8 @@ def _sm100_pick_dense_kernel(
     act_code: int = 0,
     weights_ready: bool = True,
 ) -> tuple[str, str, int]:
-    """Select empirically optimal B300 CuTe-DSL AOT dense kernel.
+    """Select empirically optimal B300 CuTe-DSL AOT dense kernel (rule cascade; identity calls are then
+    post-processed by _sm100_identity_route_fixes, see _sm100_pick_dense_kernel).
 
     Returns (kernel_name, kind, extra) where:
       - kind == 'sk': Swap-AB in-cluster DSMEM Split-K (extra = wf_stages)
@@ -369,6 +370,59 @@ def _sm100_pick_dense_kernel(
         candidates.append((math.ceil((m_cl * (N // 256)) / mac_2x1) * 0.85, kname_256, mac_2x1))
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1], "peak", candidates[0][2]
+
+
+# Identity-call (no bias / residual / activation) route fixes R1-R7 (B300 dense attribution, ATTRIBUTION.md r2).
+# Each rule keys on the kernel the cascade above picked (the "main route") plus (M, N, K), and replaces it with an
+# existing AOT kernel that the official dense worker measured faster for those cells. Epilogue calls never reach this
+# function. Everything the rules do not match keeps the main route, launch arguments included.
+_R5_FROM_PREFIXES = ("sm100_peak_256x128_c2x1", "sm100_peak_256x256_c2x1", "sm100_peak_256x256_c2x2")
+
+
+def _sm100_identity_route_fixes(
+    M: int, N: int, K: int, sm_count: int, kname: str, kind: str, extra: int, weights_ready: bool
+) -> tuple[str, str, int]:
+    """Apply the identity-call route fixes to the cascade's (kname, kind, extra). New launch arguments follow the
+    cascade's own formulas for the new kernel (peak: max_active_clusters by cluster shape; sp: wf_stages)."""
+    mac_1x1 = sm_count
+    mac_2x1 = max(1, sm_count // 2)
+    mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
+    mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
+
+    is_c2x2 = kname == "sm100_peak_256x256_c2x2_st_nm_id"
+    # R5 / R4 leave the exact-wave 2x2 route alone at M <= 2048 (wqkv 6144x2560 M=2048: no evidence either way).
+    if not (is_c2x2 and M <= 2048):
+        # R5: wide N, mid/large M on a 2-SM 256x128 / 256x256 tile: the 2-SM 256x192 tile when it needs fewer waves
+        # (74 cluster slots) than 256x128, at most one more than 256x256, and no more wave-padded columns than
+        # 256x256 (w192 * 192 <= w256 * 256; keeps wqkv_gated 9216x2048 M=1024, where 192 measured neutral).
+        if kname.startswith(_R5_FROM_PREFIXES) and N >= 4096 and 512 <= M <= 4096:
+            m_cl = (M + 255) // 256
+            w128, w192, w256 = (math.ceil(m_cl * ((N + t - 1) // t) / mac_2x1) for t in (128, 192, 256))
+            if w192 < w128 and w192 <= w256 + 1 and w192 * 192 <= w256 * 256:
+                return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
+
+    return kname, kind, extra
+
+
+def _sm100_pick_dense_kernel(
+    M: int,
+    N: int,
+    K: int,
+    has_epi: bool,
+    ctx: DeviceContext,
+    *,
+    has_res: bool = False,
+    act_code: int = 0,
+    weights_ready: bool = True,
+) -> tuple[str, str, int]:
+    """The B300 dense route: the rule cascade (_sm100_pick_dense_kernel_base), then, for identity calls only, the
+    route fixes R1-R7 (_sm100_identity_route_fixes). Returns (kernel_name, kind, extra) as the cascade does."""
+    kname, kind, extra = _sm100_pick_dense_kernel_base(
+        M, N, K, has_epi, ctx, has_res=has_res, act_code=act_code, weights_ready=weights_ready
+    )
+    if has_epi:
+        return kname, kind, extra
+    return _sm100_identity_route_fixes(M, N, K, max(1, ctx.sm_count), kname, kind, extra, weights_ready)
 
 
 class DenseSM100(DenseBase):
