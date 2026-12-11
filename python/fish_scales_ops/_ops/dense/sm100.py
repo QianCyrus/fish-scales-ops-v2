@@ -432,6 +432,10 @@ def _sm100_identity_route_fixes(
         if is_c2x2 and N >= 4096:
             return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
 
+    # R6: long-K 2x4 CLC (8-CTA clusters: 16 resident = 128 SMs; down 2560x9728 M=2048): the 2-SM 256x192 tile.
+    if kname == "sm100_peak_256x128_c2x4_clc_nm_id":
+        return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
+
     return kname, kind, extra
 
 
