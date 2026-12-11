@@ -3279,8 +3279,10 @@ def _moe_combine_body(
     total = cutlass.Int64(M) * cutlass.Int64(num_hvec)
     idx = cutlass.Int64(bidx) * cutlass.Int64(THREADS) + cutlass.Int64(tidx)
 
-    # Wait on PDL upstream producer BEFORE reading any routing/expert buffers;
-    # do NOT fire early launch_dependents before writing out_i64.
+    # Wait on PDL upstream producer BEFORE reading any routing/expert buffers, then let the dependent launch
+    # start (bb8a72c behaviour). Safe before out_i64 is written: a dependent kernel launched with the PDL
+    # attribute reads out_i64 only after its own griddepcontrol.wait, which waits for this whole grid to
+    # complete and flush; launch_dependents only lets it be scheduled earlier.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     t0 = cutlass.Int32(0)

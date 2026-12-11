@@ -1274,7 +1274,10 @@ def _quantize_1x32_grouped_gather_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
+    # No early launch_dependents here (unlike bb8a72c): measured on the official MoE bench (RTX 5090), triggering
+    # the grouped FC1 early from this kernel makes qwen3-30a3 ep2 layer M=1 3 % and M=256 1.6 % slower than
+    # without it, while its gains elsewhere are <= 2.5 %; see REVERT_NOTES.md.
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
