@@ -80,8 +80,37 @@ _SXTMA_SWAPAB_NAMES = frozenset((
 ))
 
 
+# Large-K twins: restored kernel -> (twin built from the per-stage SX TMA factory, the twin's max_slice = main's value).
+# The pickers switch to the twin only when the restored kernel's bb8a72c max_slice is exceeded.
+_SXTMA_TWINS: dict[str, tuple[str, int]] = {
+    "dense_bsfp8_gemm_swapab_64x16_s9_sm90": ("dense_bsfp8_gemm_swapab_64x16_s9_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x24_s8_sm90": ("dense_bsfp8_gemm_swapab_64x24_s8_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x32_s8_sm90": ("dense_bsfp8_gemm_swapab_64x32_s8_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x48_s6_sm90": ("dense_bsfp8_gemm_swapab_64x48_s6_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x64_s6_sm90": ("dense_bsfp8_gemm_swapab_64x64_s6_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_128x32_s6_sm90": ("dense_bsfp8_gemm_swapab_128x32_s6_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sxtma_sm90", 64),
+}
+
+
+def _sxtma_twin(kname: str, kb_slice: int) -> Optional[str]:
+    t = _SXTMA_TWINS.get(kname)
+    return t[0] if (t is not None and kb_slice <= t[1]) else None
+
+
 def _swapab_sx_arg(kname: str, sa_col: torch.Tensor, sx_flat: torch.Tensor) -> torch.Tensor:
-    return sa_col if kname in _SXTMA_SWAPAB_NAMES else sx_flat
+    return sa_col if (kname in _SXTMA_SWAPAB_NAMES or kname.endswith("_sxtma_sm90")) else sx_flat
 
 
 def _sm90_splitk_mode() -> str:
@@ -395,7 +424,9 @@ def _pick_splitk2(
         kname, max_sl = entry
         kb_slice = (kb + c - 1) // c
         if kb_slice > max_sl:
-            return None
+            kname = _sxtma_twin(kname, kb_slice)
+            if kname is None:
+                return None
         return kname, 128, c
 
     # Token halves
@@ -412,7 +443,9 @@ def _pick_splitk2(
     kname, max_sl = entry
     kb_slice = (kb + c - 1) // c
     if kb_slice > max_sl:
-        return None
+        kname = _sxtma_twin(kname, kb_slice)
+        if kname is None:
+            return None
     return kname, 64, c
 
 
@@ -541,7 +574,9 @@ def _pick_swapab_c1(
         return None
     kname, max_sl = entry
     if kb > max_sl:
-        return None
+        kname = _sxtma_twin(kname, kb)
+        if kname is None:
+            return None
     return kname, bw, bt
 
 

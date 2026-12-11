@@ -2801,11 +2801,13 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
     ENABLE_EPILOGUE: bool = True,
     USE_PDL: bool = True,
     MAX_SLICE: Optional[int] = None,
+    NAME_SUFFIX: str = "",
 ):
     """Factory for Swap-AB non-split-K (C=1) and in-cluster DSMEM split-K (C>1), per-stage SX TMA variant (cb8feed).
 
-    Used only for swapab_64x40_s8 and splitk2_th_t128_c{5,6}_s7 (see _SXTMA_SWAPAB_NAMES); every other swap-AB kernel
-    uses make_dense_bsfp8_swapab_sm90.
+    Used for swapab_64x40_s8, splitk2_th_t128_c{5,6}_s7, splitk2_th_t96_c3_s8 (_SXTMA_SWAPAB_NAMES) and for the
+    large-K twins "*_sxtma_sm90" (NAME_SUFFIX = "_sxtma"); every other swap-AB kernel uses
+    make_dense_bsfp8_swapab_sm90.
     """
     assert not (WEIGHT_HALVES and NUM_MATH_WGS != 2)
     BLOCK_W = 128 if WEIGHT_HALVES else 64
@@ -4029,6 +4031,7 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
         cls_tag = f"dense_bsfp8_gemm_swapab_splitk_t{BLOCK_T}_c{CLUSTER_C}_s{NUM_STAGES}{'' if ONE_CTA_PER_SM else '_2cta'}{'' if ENABLE_EPILOGUE else '_noepi'}"
     else:
         cls_tag = f"dense_bsfp8_gemm_swapab_splitk2_{'wh' if WEIGHT_HALVES else 'th'}_t{BLOCK_T}_c{CLUSTER_C}_s{NUM_STAGES}{'' if ENABLE_EPILOGUE else '_noepi'}"
+    cls_tag = cls_tag + NAME_SUFFIX
     DenseBsFp8SwapAbSm90.__name__ = cls_tag
     DenseBsFp8SwapAbSm90.__qualname__ = cls_tag
     return DenseBsFp8SwapAbSm90()
@@ -4044,13 +4047,13 @@ _RE_NORMAL = _re.compile(
     r"^dense_bsfp8_gemm_(\d+)x(\d+)_c(\d+)x(\d+)_s(\d+)(_2s)?(_noepi|_bgelu)?_sm90$"
 )
 _RE_SWAPAB_C1 = _re.compile(
-    r"^dense_bsfp8_gemm_swapab_(\d+)x(\d+)_s(\d+)(_noepi)?_sm90$"
+    r"^dense_bsfp8_gemm_swapab_(\d+)x(\d+)_s(\d+)(_noepi)?(_sxtma)?_sm90$"
 )
 _RE_SPLITK1 = _re.compile(
     r"^dense_bsfp8_gemm_swapab_splitk_t(\d+)_c(\d+)_s(\d+)(_2cta)?(_noepi)?_sm90$"
 )
 _RE_SPLITK2 = _re.compile(
-    r"^dense_bsfp8_gemm_swapab_splitk2_(th|wh)_t(\d+)_c(\d+)_s(\d+)(_noepi)?_sm90$"
+    r"^dense_bsfp8_gemm_swapab_splitk2_(th|wh)_t(\d+)_c(\d+)_s(\d+)(_noepi)?(_sxtma)?_sm90$"
 )
 
 
@@ -4080,6 +4083,10 @@ def __getattr__(name: str):
             BIAS_GELU_ONLY=(m.group(7) == "_bgelu"),
         )
     swapab_factory = make_dense_bsfp8_swapab_sxtma_sm90 if name in _SXTMA_SWAPAB_NAMES else make_dense_bsfp8_swapab_sm90
+    if name.endswith("_sxtma_sm90"):
+        # large-K twin of a restored kernel: same tile, cb8feed per-stage SX TMA design, distinct symbol name
+        def swapab_factory(**kw):
+            return make_dense_bsfp8_swapab_sxtma_sm90(NAME_SUFFIX="_sxtma", **kw)
     m = _RE_SWAPAB_C1.match(name)
     if m:
         bw = int(m.group(1))
