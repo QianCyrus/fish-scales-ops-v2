@@ -1477,6 +1477,27 @@ def make_dense_bsfp8_gemm_sm90(
 #           In-Cluster DSMEM Split-K (1-WG C=2..4 & 2-WG C=3..6)
 # =============================================================================
 
+@dsl_user_op
+def _mbar_wait_cta(mbar_u32: cutlass.Uint32, phase: cutlass.Int32, *, loc=None, ip=None):
+    """bb8a72c kernels/sm90/common.py::mbar_wait: CTA-scope parity spin on a local mbarrier (mbarrier.try_wait default
+    .acquire.cta). Used by the restored swap-AB split-K mailbox wait (user decision 2026-12-11; cb8feed used the
+    cluster-scope mbar_wait_cluster, which adds a CCTL.IVALL after every successful wait)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint32(mbar_u32).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred P1; LAB_WAIT: mbarrier.try_wait.parity.shared::cta.b64 P1, [$0], $1; @!P1 bra LAB_WAIT; }",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def make_dense_bsfp8_swapab_sm90(
     BLOCK_T: int = 16,
     NUM_MATH_WGS: int = 1,
@@ -1495,8 +1516,10 @@ def make_dense_bsfp8_swapab_sm90(
     per kernel. This is the bb8a72c design: cb8feed's per-stage SX TMA (make_dense_bsfp8_swapab_sxtma_sm90, kept for
     the kernels that need it) added a TMA, a proxy fence and a warp sync to every k-block and measured 5-16 % slower
     on the H200 small-M table rows (runs/perf/revert_sm90/REVERT_NOTES.md). The cb8feed correctness items are kept:
-    runtime-gated PDL, unconditional mbarrier_init_fence, cluster-scope mailbox wait, sD reuse wait on every C, exit
-    TMA-store wait and exit cluster barrier for C > 1.
+    runtime-gated PDL, unconditional mbarrier_init_fence, sD reuse wait on every C, exit
+    TMA-store wait for C > 1. Dropped by user decision (2026-12-11, 1-2 % on the split-K cells): the exit cluster
+    barrier for C > 1 (audit item 5, second half) and the cluster-scope acquire on the mailbox wait (audit slide 06);
+    both are bb8a72c behaviour again.
     """
     assert not (WEIGHT_HALVES and NUM_MATH_WGS != 2)
     BLOCK_W = 128 if WEIGHT_HALVES else 64
@@ -1908,8 +1931,6 @@ def make_dense_bsfp8_swapab_sm90(
                             pipe.producer_tail(prod_state)
                 if cutlass.const_expr(CLUSTER_C > 1):
                     cute.arch.cluster_wait()
-                    # Exit cluster barrier, arrive half: the producer issues no DSMEM operation.
-                    cute.arch.cluster_arrive_relaxed()
             else:
                 # ---------------- MATH WARPGROUP(S) ----------------
                 if cutlass.const_expr(USE_SETREG):
@@ -2534,7 +2555,8 @@ def make_dense_bsfp8_swapab_sm90(
                                 )
                         else:
                             mbar_u = mail_bar_base + cutlass.Uint32(local_slab * cutlass.Int32(8))
-                            mbar_wait_cluster(mbar_u, cutlass.Int32(0))
+                            # CTA-scope parity wait (bb8a72c); see REVERT_NOTES.md section 3 (user decision)
+                            _mbar_wait_cta(mbar_u, cutlass.Int32(0))
                             slab_mail_base = mail_data_base + cutlass.Uint32(
                                 local_slab * cutlass.Int32((CLUSTER_C - 1) * FRAG_BYTES)
                             )
@@ -2588,10 +2610,6 @@ def make_dense_bsfp8_swapab_sm90(
                                 final_acc[((1, 0, q), 0, 0)] = s10
                                 final_acc[((0, 1, q), 0, 0)] = s01
                                 final_acc[((1, 1, q), 0, 0)] = s11
-                        # Exit cluster barrier, arrive half: this warp's last DSMEM operation is above (mailbox
-                        # st.async on non-owner warps; mailbox wait + reads on owner warps). Runs once: the
-                        # CLUSTER_C > 1 tile loop has n_iters_max = 1.
-                        cute.arch.cluster_arrive_relaxed()
 
                     # ---------------- POST-REDUCTION EPILOGUE + STSM_T + TMA STORE ----------------
                     if is_owner:
@@ -2761,9 +2779,6 @@ def make_dense_bsfp8_swapab_sm90(
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
                     sync_warp()
 
-            if cutlass.const_expr(CLUSTER_C > 1):
-                # Exit cluster barrier, wait half: no CTA exits while a peer may still access its shared memory.
-                cute.arch.cluster_wait()
 
     if CLUSTER_C == 1:
         cls_tag = f"dense_bsfp8_gemm_swapab_{BLOCK_W}x{BLOCK_T}_s{NUM_STAGES}{'' if ENABLE_EPILOGUE else '_noepi'}"
