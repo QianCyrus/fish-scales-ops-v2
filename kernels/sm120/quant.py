@@ -1294,6 +1294,9 @@ def _quantize_1x32_grouped_gather_kernel(
     # No early launch_dependents here (unlike bb8a72c): measured on the official MoE bench (RTX 5090), triggering
     # the grouped FC1 early from this kernel makes qwen3-30a3 ep2 layer M=1 3 % and M=256 1.6 % slower than
     # without it, while its gains elsewhere are <= 2.5 %; see REVERT_NOTES.md.
+    # D2' (T5, REVERT_NOTES.md): in fso's MoE layer this kernel sits between the routing kernel and the grouped
+    # GEMMs, which read masked_m / blk0 before their wait. It must keep releasing its dependents only after its own
+    # griddepcontrol.wait (checked in SASS: no PREEXIT / EXIT before the wait).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
@@ -1585,6 +1588,9 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
     # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
     # reads W / SW before its wait (REVERT_NOTES.md section 3).
+    # D2' (T5, REVERT_NOTES.md): in fso's MoE layer this kernel sits between the routing kernel and the grouped
+    # GEMMs, which read masked_m / blk0 before their wait. It must keep releasing its dependents only after its own
+    # griddepcontrol.wait (checked in SASS: no PREEXIT / EXIT before the wait).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)

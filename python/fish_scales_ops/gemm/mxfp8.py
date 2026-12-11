@@ -11,6 +11,7 @@ from .._core.loader import get_tuning_table
 from .._core.routing import resolve_force_and_bi
 from .._core.workspace import caching_allocator_upper_bound
 from . import _epilogue
+from .._ops.moe.prewait import routing_prewait_ok
 
 
 def _tensor_sm_major(t=None) -> int:
@@ -65,6 +66,16 @@ def linear_mxfp8(
     residual: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor:
+    """MXFP8 GEMM y = x_fp8 @ w_fp8^T with packed UE8M0 scales (sx, sw) and an optional fused epilogue.
+
+    Precondition (sm_120 / sm_121, small M): the GEMM may start reading ``w_fp8`` / ``sw`` while the previous kernel
+    on the stream is still finishing (PDL weight prefetch before griddepcontrol.wait). The weights must therefore
+    already be in place before the call -- quantized / prepared at load time (``fso.dense.prepare_weight``,
+    ``quantize_1x32_fp8`` once, ...). Do not quantize or otherwise write the weights and then immediately call this
+    GEMM on the same stream with nothing in between: its weight reads could overlap the producer's last writes.
+    A copy this op makes itself (non-contiguous weight, non-canonical scale view) is handled: that call runs without
+    PDL.
+    """
     major = _require_mxfp8_arch(x_fp8)
     _require_prequant_aligned("linear_mxfp8", "x_fp8", x_fp8)
     _require_prequant_aligned("linear_mxfp8", "sx", sx)
@@ -908,28 +919,35 @@ def _moe_layer_mxfp8_compact(
     ps_fc2 = shapes[i2] if plan.want_ps_fc2 else None
     ptr_fc2 = ptrs[i2] if plan.want_ps_fc2 else None
 
+    # Launch order (D2', REVERT_NOTES.md): routing -> gather -> grouped FC1 -> [SiLU quant] -> [torch fill] -> grouped
+    # FC2. The routing kernel is never a grouped GEMM's direct predecessor and the gather kernel waits for it before
+    # releasing anything, so the grouped GEMMs may read masked_m / blk0 before their wait (routing_prewait_ok, sm120).
+    # Keep it that way: no kernel that writes masked_m / blk0 may be launched right before a grouped GEMM below.
     ops.quantize_1x32_grouped_gather_out(hidden, slot_of_flat, topk, 1, r, True, hq, sh)
     a1 = hq.view(r, hsz)
     if plan.fused_slot:
-        ops.linear_mxfp8_grouped_compact_fc1_fc2(
-            a1, w13_fp8, sh, sw13, w2_fp8, sw2, masked_m, blk0,
-            plan.m_cap, plan.expected_m, plan.max_active_groups,
-            slot_to_expert, sched, dq.view(r, inter), sd, dn.view(r, hsz), tiles,
-        )
+        with routing_prewait_ok():
+            ops.linear_mxfp8_grouped_compact_fc1_fc2(
+                a1, w13_fp8, sh, sw13, w2_fp8, sw2, masked_m, blk0,
+                plan.m_cap, plan.expected_m, plan.max_active_groups,
+                slot_to_expert, sched, dq.view(r, inter), sd, dn.view(r, hsz), tiles,
+            )
         if join is not None:
             join()
         return ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)
 
     if plan.fused_fc1:
-        ops.linear_mxfp8_grouped_compact_swiglu(
-            a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
-            slot_to_expert, ps_fc1, ptr_fc1, dq.view(r, inter), sd, sched, tiles,
-        )
+        with routing_prewait_ok():
+            ops.linear_mxfp8_grouped_compact_swiglu(
+                a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
+                slot_to_expert, ps_fc1, ptr_fc1, dq.view(r, inter), sd, sched, tiles,
+            )
     else:
-        ops.linear_mxfp8_grouped_compact(
-            a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
-            slot_to_expert, ps_fc1, ptr_fc1, gu.view(r, n_w), sched, tiles,
-        )
+        with routing_prewait_ok():
+            ops.linear_mxfp8_grouped_compact(
+                a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
+                slot_to_expert, ps_fc1, ptr_fc1, gu.view(r, n_w), sched, tiles,
+            )
         ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, w13_interleaved, dq, sd)
     a2 = dq.view(r, inter)
     if plan.scatter:
@@ -942,15 +960,17 @@ def _moe_layer_mxfp8_compact(
             dst.copy_(bias)
         else:
             torch.mul(bias, bias_scale.unsqueeze(1), out=dst)
-        ops.linear_mxfp8_grouped_compact_combine(
-            a2, w2_fp8, sd, sw2, masked_m, blk0, row_map, weight_of_slot, plan.m_cap, plan.expected_m,
-            plan.max_active_groups, dst,
-        )
+        with routing_prewait_ok():
+            ops.linear_mxfp8_grouped_compact_combine(
+                a2, w2_fp8, sd, sw2, masked_m, blk0, row_map, weight_of_slot, plan.m_cap, plan.expected_m,
+                plan.max_active_groups, dst,
+            )
         return dst
-    ops.linear_mxfp8_grouped_compact(
-        a2, w2_fp8, sd, sw2, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
-        slot_to_expert, ps_fc2, ptr_fc2, dn.view(r, hsz), sched, tiles,
-    )
+    with routing_prewait_ok():
+        ops.linear_mxfp8_grouped_compact(
+            a2, w2_fp8, sd, sw2, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
+            slot_to_expert, ps_fc2, ptr_fc2, dn.view(r, hsz), sched, tiles,
+        )
     if join is not None:
         join()
     return ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)
@@ -1016,15 +1036,19 @@ def _moe_layer_mxfp8(
         masked_m, row_map, slot_of_flat, _slots, _shapes, _w = ops.moe_build_routing(
             topk_ids, num_experts, plan.m_cap
         )
+    # Launch order (D2', see _moe_layer_mxfp8_compact): routing -> gather -> grouped FC1 -> [SiLU quant] ->
+    # [torch fill] -> grouped FC2; the routing kernel is never a grouped GEMM's direct predecessor.
     hq, sh = ops.quantize_1x32_grouped_gather(hidden, slot_of_flat, topk, num_experts, plan.m_cap)
     if plan.fused_fc1:
-        dq, sd = ops.linear_mxfp8_grouped_masked_swiglu(
-            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
-        )
+        with routing_prewait_ok():
+            dq, sd = ops.linear_mxfp8_grouped_masked_swiglu(
+                hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
+            )
     else:
-        gu = ops.linear_mxfp8_grouped_masked(
-            hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
-        )
+        with routing_prewait_ok():
+            gu = ops.linear_mxfp8_grouped_masked(
+                hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
+            )
         dq, sd = ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, w13_interleaved)
     if plan.scatter:
         dst = out if out is not None else torch.empty(m, hidden_size, device=hidden.device, dtype=torch.bfloat16)
@@ -1036,12 +1060,14 @@ def _moe_layer_mxfp8(
             dst.copy_(bias)
         else:
             torch.mul(bias, bias_scale.unsqueeze(1), out=dst)
-        return ops.linear_mxfp8_grouped_masked_combine(
-            dq, w2_fp8, sd, sw2, masked_m, row_map, weight_of_slot, dst, plan.expected_m, plan.max_active_groups
+        with routing_prewait_ok():
+            return ops.linear_mxfp8_grouped_masked_combine(
+                dq, w2_fp8, sd, sw2, masked_m, row_map, weight_of_slot, dst, plan.expected_m, plan.max_active_groups
+            )
+    with routing_prewait_ok():
+        dn = ops.linear_mxfp8_grouped_masked(
+            dq, w2_fp8, sd, sw2, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc2
         )
-    dn = ops.linear_mxfp8_grouped_masked(
-        dq, w2_fp8, sd, sw2, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc2
-    )
     if join is not None:
         join()
     return ops.moe_combine(dn, slot_of_flat, topk_w, bias, bias_scale, out)

@@ -7,9 +7,10 @@ Hardware-limit Swap-AB tensor-core GEMV / small-M kernels:
   preceding kernel; x, its scale, bias and residual are read and D is written only after the wait --
   the same contract as 0.3.0 smallm_tc.cuh), then griddepcontrol.launch_dependents right after the
   wait. Both are gated on pdl != 0 (pdl == 0: launched without the PDL attribute, no wait / trigger).
-  This relies on two invariants: no kernel that can write weights (quantize_1x32_packed, quantize_128x128,
-  repack_ue8m0_*) ever triggers early, and the host launches with pdl = 0 whenever the op itself had to
-  copy W or SW for the call (python/fish_scales_ops/_ops/dense/sm120.py).
+  This relies on two invariants: no kernel that can write weights (quantize_1x32_packed, quantize_1x32_fp32,
+  quantize_1x128_*, quantize_128x128, repack_ue8m0_*) ever triggers early, and the host launches with pdl = 0
+  whenever the op itself had to copy W or SW for the call (python/fish_scales_ops/_ops/dense/sm120.py). The
+  weights must also be in place before the call (prepared / quantized at load time), see the raw entries.
 - Cross-tile-group ring prefetch overlapping next tile group's DRAM weights with reduction/store
 - Pipelined, 100% division-free, valid-row-only activation staging:
   - G2 bf16x: 4-lanes/block 128-bit coalesced ldg128_nc, 1-pass-ahead pipelined (4 rows/pass at
