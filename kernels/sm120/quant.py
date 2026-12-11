@@ -1291,13 +1291,13 @@ def _quantize_1x32_grouped_gather_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    # No early launch_dependents here (unlike bb8a72c): measured on the official MoE bench (RTX 5090), triggering
-    # the grouped FC1 early from this kernel makes qwen3-30a3 ep2 layer M=1 3 % and M=256 1.6 % slower than
-    # without it, while its gains elsewhere are <= 2.5 %; see REVERT_NOTES.md.
-    # D2' (T5, REVERT_NOTES.md): in fso's MoE layer this kernel sits between the routing kernel and the grouped
-    # GEMMs, which read masked_m / blk0 before their wait. It must keep releasing its dependents only after its own
-    # griddepcontrol.wait (checked in SASS: no PREEXIT / EXIT before the wait).
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    # Early trigger right after the wait (bb8a72c / prototype pFM2). With D2' the MoE layer's grouped FC1 runs on
+    # pdl == 2, and this trigger is what lets it run its routing scan / expert-weight prefetch while this kernel
+    # finishes. (Without pdl == 2 this trigger made qwen3-30a3 ep2 layer M=1 3 % slower, so e763f94 had removed it.)
+    # D2' invariant (T5, REVERT_NOTES.md): this kernel sits between the routing kernel and the grouped GEMMs, which
+    # read masked_m / blk0 before their wait; it must release its dependents only after its own griddepcontrol.wait
+    # (checked in SASS: no PREEXIT / EXIT before the wait).
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
