@@ -538,7 +538,7 @@ def _silu_chunk_mul_quantize_1x32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = inter >> cutlass.Int32(7)
@@ -1274,7 +1274,7 @@ def _quantize_1x32_grouped_gather_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = K >> cutlass.Int32(7)
@@ -1562,7 +1562,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     num_kp = inter >> cutlass.Int32(7)

@@ -3281,7 +3281,7 @@ def _moe_combine_body(
 
     # Wait on PDL upstream producer BEFORE reading any routing/expert buffers;
     # do NOT fire early launch_dependents before writing out_i64.
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     t0 = cutlass.Int32(0)
     hv0 = cutlass.Int32(0)

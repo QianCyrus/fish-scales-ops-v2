@@ -2185,7 +2185,7 @@ def _dense_mxfp8_bf16_64x64_kernel(
         mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(6)
@@ -2357,7 +2357,7 @@ def _dense_mxfp8_quant_64x64_kernel(
         mbarrier_init_u32(mbar_empty_3, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
     tiles_n = N >> cutlass.Int32(6)
@@ -2556,7 +2556,7 @@ def _dense_mxfp8_bf16_32x64_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
     tiles_n = N >> cutlass.Int32(6)
@@ -2752,7 +2752,7 @@ def _dense_mxfp8_quant_32x64_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
     tiles_n = N >> cutlass.Int32(6)
@@ -6157,7 +6157,7 @@ def _dense_mxfp8_bf16_16x128_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(7)
@@ -6314,7 +6314,7 @@ def _dense_mxfp8_quant_16x128_kernel(
         mbarrier_init_u32(mbar_empty_5, cutlass.Int32(128))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(7)
@@ -8764,7 +8764,7 @@ def _dense_mxfp8_bf16_16x64_kernel(
         mbarrier_init_u32(mbar_e7, cutlass.Int32(64))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(6)
@@ -8915,7 +8915,7 @@ def _dense_mxfp8_quant_16x64_kernel(
         mbarrier_init_u32(mbar_e7, cutlass.Int32(64))
         fence_mbarrier_init_release()
     cute.arch.barrier()
-    pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
     tiles_n = N >> cutlass.Int32(6)

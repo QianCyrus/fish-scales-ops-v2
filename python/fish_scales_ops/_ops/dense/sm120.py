@@ -422,7 +422,10 @@ def plan_bsfp8_tma_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[in
 
     if n128_ok and M <= 16 and k_blocks <= 32 and tiles_n128 >= 48:
         return 16, 128, 1, swizzle_log2
-    if M <= 16 and tiles_n128 < 32 and tiles_n64 >= 6:
+    # Narrow-N single launch only up to K = 4096 (as the 16x128 rule above; 0.3.0's small_m_narrow_n has a K bound
+    # too): at K = 9728 (down) 40 CTAs would scan 76 k-blocks each; the narrow-N long-K split-K rule below runs
+    # 32x64 S=4 (160 CTAs) instead.
+    if M <= 16 and tiles_n128 < 32 and tiles_n64 >= 6 and k_blocks <= 32:
         return 16, 64, 1, swizzle_log2
 
     sk_ok = (bi == 0) and (not cfg.disable_streamk) and (force != 1)
