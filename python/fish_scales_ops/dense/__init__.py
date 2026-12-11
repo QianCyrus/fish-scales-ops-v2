@@ -719,9 +719,10 @@ def _gemm_quantized(major: int, kind: str, x, weight, scale, x_scale, epilogue, 
     if major in (10, 12) and kind == "mxfp8":
         if x_scale is None:
             x, x_scale = quantize_1x32_fp8(x)
+        # Pass weight as is so the sm100/sm120 backend sees any non-contiguous copy and sets weights_ready=False.
         return torch.ops.fish_scales_ops.linear_mxfp8_quantized_raw(
             x.contiguous(),
-            weight.contiguous(),
+            weight,
             x_scale.contiguous() if x_scale.is_contiguous() else x_scale,
             scale.contiguous() if scale.is_contiguous() else scale,
             epilogue.bias,

@@ -43,6 +43,22 @@ def _zero_k_dense_bf16(
         return acc.to(torch.bfloat16)
 
 
+def _prepare_sm100_weight_scale(sw: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """Return ``(scale_for_launch, weights_ready)`` for an int32 SM100 weight scale.
+
+    Contiguous tensors and 2-D N-fastest views are consumed zero-copy by ``raw_flat_i32``
+    (``weights_ready=True``). A 1-D strided view has no transpose ambiguity, so copy it
+    contiguously and mark ``weights_ready=False`` to suppress pre-wait PDL TMA weight prefetch.
+    Non-canonical multi-dimensional views are rejected by ``raw_flat_i32``.
+    """
+    if sw.is_contiguous() or (sw.dim() == 2 and sw.t().is_contiguous()):
+        return sw, True
+    if sw.dim() == 1:
+        return sw.contiguous(), False
+    raw_flat_i32(sw)  # raises ValueError for non-canonical multi-dim scale views
+    return sw, True
+
+
 def _sm100_clc_clusters(
     M: int, N: int, tm: int, tn: int, cm: int, cn: int, sw: int, raster_along_m: bool = True
 ) -> int:
@@ -440,6 +456,8 @@ class DenseSM100(DenseBase):
         M: int,
         N: int,
         K: int,
+        *,
+        weights_ready: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x_fp8.device
         m_pad = ((M + 127) // 128) * 128
@@ -466,7 +484,8 @@ class DenseSM100(DenseBase):
             kname, use_2sm = "sm100_qout_256x128_c2x1", True
         mac = max(1, sm_count // 2) if use_2sm else sm_count
         pdl = dense_pdl_flag(get_tuning_table(10)["families"]["dense_mxfp8"])
-        pdl_qout = (2 if K >= 512 else 1) if pdl else 0
+        # pdl_qout == 2 enables pre-wait TMA prefetch of W/SW in bs_gemm.py (QOUT); disable when W/SW were just copied.
+        pdl_qout = (2 if (weights_ready and K >= 512) else 1) if pdl else 0
         sfx_u8 = raw_flat_i32(sx_int32).view(torch.uint8)
         sfw_u8 = raw_flat_i32(sw_int32).view(torch.uint8)
         b_t = bias if bias is not None else dummy_bf16_1d(dev)
@@ -501,8 +520,12 @@ class DenseSM100(DenseBase):
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        sw_c, sw_ready = _prepare_sm100_weight_scale(sw_int32)
+        # If this op just enqueued a D2D copy for W or SW, disable pre-wait PDL TMA weight prefetch so the GEMM
+        # waits on griddepcontrol_wait before reading the newly copied buffers.
         return self._launch_dense_mxfp8(
-            x_c, w_c, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+            x_c, w_c, sx_int32, sw_c, bias, residual, has_bias, has_res, act_code, M, N, K,
+            weights_ready=(w_c is w_fp8) and sw_ready,
         )
 
     def linear_mxfp8_quantized_raw(
@@ -530,8 +553,11 @@ class DenseSM100(DenseBase):
             return quantize_1x32_packed(y_bf16, True)
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        sw_c, sw_ready = _prepare_sm100_weight_scale(sw_int32)
+        # Disable pre-wait PDL TMA weight prefetch (pdl_qout = 1) whenever this op just copied W or SW.
         return self._launch_dense_mxfp8_qout(
-            x_c, w_c, sx_int32, sw_int32, bias, has_bias, act_code, M, N, K
+            x_c, w_c, sx_int32, sw_c, bias, has_bias, act_code, M, N, K,
+            weights_ready=(w_c is w_fp8) and sw_ready,
         )
 
     def linear_fp8(
@@ -573,8 +599,12 @@ class DenseSM100(DenseBase):
             if int(sw.shape[1]) != K // 128:
                 raise RuntimeError(f"sw.size(1) must be K/128; got {int(sw.shape[1])} for K={K}")
             sw_use = None if K == 0 else repack_fp8_wgt_scales(sw, check=False)
+            sw_ready = False
         elif sw.dtype == torch.int32:
-            sw_use = sw
+            if K == 0:
+                sw_use, sw_ready = None, True
+            else:
+                sw_use, sw_ready = _prepare_sm100_weight_scale(sw)
         else:
             raise RuntimeError(
                 "sm_100/sm_103 FP8 weight scales must be FP32 (quantize_128x128_fp8) or int32 "
@@ -582,9 +612,10 @@ class DenseSM100(DenseBase):
             )
         if K == 0:
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+        w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
         return self._launch_dense_mxfp8(
-            x_fp8, w_fp8, sx_use, sw_use, bias, residual, has_bias, has_res, act_code, M, N, K,
-            weights_ready=(sw.dtype == torch.int32),
+            x_fp8, w_c, sx_use, sw_use, bias, residual, has_bias, has_res, act_code, M, N, K,
+            weights_ready=(w_c is w_fp8) and sw_ready,
         )
 
     def linear_qx(

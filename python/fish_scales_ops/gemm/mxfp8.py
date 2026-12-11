@@ -65,6 +65,15 @@ def linear_mxfp8(
     residual: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor:
+    """MXFP8 GEMM y = x_fp8 @ w_fp8^T with packed UE8M0 scales (sx, sw) and an optional fused epilogue.
+
+    Precondition (sm_100 / sm_103 and sm_120 / sm_121 PDL weight prefetch): the GEMM may start reading ``w_fp8`` /
+    ``sw`` before ``griddepcontrol.wait`` while the previous kernel on the stream is still finishing. Weights must
+    already be in place before the call (prepared at load time via ``fso.dense.prepare_weight``,
+    ``quantize_1x32_fp8`` once, etc.); do not quantize or write weights and immediately call this GEMM on the same
+    stream with nothing in between. Any copy the op makes itself (non-contiguous ``w_fp8`` or 1-D strided ``sw``)
+    is handled automatically by disabling pre-wait weight prefetch.
+    """
     major = _require_mxfp8_arch(x_fp8)
     _require_prequant_aligned("linear_mxfp8", "x_fp8", x_fp8)
     _require_prequant_aligned("linear_mxfp8", "sx", sx)
@@ -90,9 +99,12 @@ def linear_mxfp8(
                 int(x_fp8.shape[0]), int(w_fp8.shape[0]), int(w_fp8.shape[1]), _sm_count(w_fp8.device)
             )
             _epilogue.require("sm120.smallm" if r[0] else "sm120.mxfp8", epilogue, "linear_mxfp8")
+    # W is passed as is: the sm100 / sm120 backends make the contiguous copy themselves when needed, and that is
+    # what tells them to disable pre-wait PDL weight prefetch (weights_ready=False on sm100). Copying here would
+    # hide the copy kernel from the backend.
     return torch.ops.fish_scales_ops.linear_mxfp8_raw(
         x_fp8.contiguous(),
-        w_fp8.contiguous(),
+        w_fp8,
         sx.contiguous() if sx.is_contiguous() else sx,
         sw.contiguous() if sw.is_contiguous() else sw,
         *(() if epilogue is None else _epilogue.raw_args(epilogue)),
