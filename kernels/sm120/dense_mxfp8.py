@@ -2186,7 +2186,8 @@ def _dense_mxfp8_bf16_64x64_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
@@ -2360,7 +2361,8 @@ def _dense_mxfp8_quant_64x64_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(63)) >> cutlass.Int32(6)
@@ -2561,7 +2563,8 @@ def _dense_mxfp8_bf16_32x64_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
@@ -2759,7 +2762,8 @@ def _dense_mxfp8_quant_32x64_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(31)) >> cutlass.Int32(5)
@@ -6166,7 +6170,8 @@ def _dense_mxfp8_bf16_16x128_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
@@ -6325,7 +6330,8 @@ def _dense_mxfp8_quant_16x128_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
@@ -8777,7 +8783,8 @@ def _dense_mxfp8_bf16_16x64_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)
@@ -8930,7 +8937,8 @@ def _dense_mxfp8_quant_16x64_kernel(
         fence_mbarrier_init_release()
     cute.arch.barrier()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     tiles_m = (M + cutlass.Int32(15)) >> cutlass.Int32(4)

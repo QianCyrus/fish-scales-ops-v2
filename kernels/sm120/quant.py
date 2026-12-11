@@ -543,7 +543,8 @@ def _silu_chunk_mul_quantize_1x32_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
@@ -1582,7 +1583,8 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
-    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
+    # quantize_1x32_fp32, quantize_1x128_*, quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm
+    # reads W / SW before its wait (REVERT_NOTES.md section 3).
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)

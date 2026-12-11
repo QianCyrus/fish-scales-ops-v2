@@ -90,9 +90,12 @@ def linear_mxfp8(
                 int(x_fp8.shape[0]), int(w_fp8.shape[0]), int(w_fp8.shape[1]), _sm_count(w_fp8.device)
             )
             _epilogue.require("sm120.smallm" if r[0] else "sm120.mxfp8", epilogue, "linear_mxfp8")
+    # W is passed as is: the sm120 / sm100 backends make the contiguous copy themselves when needed, and on sm120 that
+    # is what tells the small-M launch to run without PDL (its kernels read W / SW before griddepcontrol.wait, which
+    # is unsafe when the immediately preceding kernel is the copy that writes W). Copying here would hide it.
     return torch.ops.fish_scales_ops.linear_mxfp8_raw(
         x_fp8.contiguous(),
-        w_fp8.contiguous(),
+        w_fp8,
         sx.contiguous() if sx.is_contiguous() else sx,
         sw.contiguous() if sw.is_contiguous() else sw,
         *(() if epilogue is None else _epilogue.raw_args(epilogue)),
