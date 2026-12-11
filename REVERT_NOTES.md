@@ -1,13 +1,52 @@
 # REVERT_NOTES：恢复 sm120 小 M 的 PDL 重叠（分支 `opt/revert-sm120-pdl`）
 
-- 分支 / 提交：`opt/revert-sm120-pdl`，基于 main `bdc58b3`。只在本地，没有推送。
-  - `7e55023`：回退本身。
-  - `e763f94`：去掉 `quantize_1x32_grouped_gather` 的提前触发（官方表上它让一格比 main 慢，§4.3），并改正 `moe_combine` 里过时的注释。
-  - `4afbd7c`：本文件第一版。
-  - 之后一个提交（与本版文件同一提交）：按独立审核（`~/fso-work/opt/reviews/T5RV_review_20261211T0436Z/REVIEW.md`，APPROVED）的建议 1、3、4：op 自己拷贝了 W / SW 时这次 smallm 不带 PDL，加测试；写明"可能产出权重的 kernel 不许提前触发"并在 SASS 上确认；补充说明。kernel 没变（.so 与 e763f94 逐字节相同）。
-  - `4d53455`：上面这一条。第二轮审核（`~/fso-work/opt/reviews/T5FU_review_20261211T0537Z/REVIEW.md`）NOT APPROVED，只有一条阻塞：公开的 `compat.linear_mxfp8` wrapper 自己先拷贝了 W，op 看不到拷贝，smallm 仍以 pdl=1 启动。
-  - 最新提交（与本版文件同一提交）：修掉这一条，并处理该轮审核的非阻塞建议（§3）。kernel 仍然没变，.so 与 e763f94 逐字节相同。
-  - 下文 RV = 7e55023，RV2 = e763f94，RV3 = 4d53455，RV4 = 最新提交。
+## 0. 交接（新负责人先看这里）
+
+分支 `opt/revert-sm120-pdl`（worktree `~/fso-work/opt_revert_sm120`），基于 main `bdc58b3`。只在本地提交，**没有推送，没有合入 main**。
+
+**提交（从旧到新）与审核状态**
+
+| 提交 | 内容 | 审核 |
+|---|---|---|
+| `7e55023` | 回退本身：smallm 8 个 kernel 恢复 wait 前权重预取 + wait 后触发；DP 16x64 / 16x128 / 32x64 / 64x64、SiLU 量化、`moe_combine` 恢复 wait 后触发；bsfp8 16x64 规则加 `k_blocks <= 32`（R1） | T5RV 审核 **APPROVED**（`~/fso-work/opt/reviews/T5RV_review_20261211T0436Z/REVIEW.md`，审的是 e763f94 为止） |
+| `e763f94` | 去掉 `quantize_1x32_grouped_gather` 的触发（官方表上它让一格比 main 慢）；改正 `moe_combine` 的过时注释 | 同上，**APPROVED** |
+| `4afbd7c` | 本文件第一版 | 同上 |
+| `4d53455` | op 自己拷贝了 W / SW（W 不连续、SW 不规范）时，smallm 以 pdl = 0 启动；新增测试；35 处触发点和权重产出 kernel 处写明不变量 | T5FU 审核 **NOT APPROVED**（`~/fso-work/opt/reviews/T5FU_review_20261211T0537Z/REVIEW.md`）：唯一阻塞是 `compat.linear_mxfp8` 自己先拷贝 W，op 看不到 → 已在 a922d88 修 |
+| `a922d88` | `compat.linear_mxfp8` 不再自己拷贝 W；测试补 compat 和 bf16x 退回 raw 的用例；注释补全权重 kernel 名单；说明残余风险 | T5FU2 审核 **NOT APPROVED，只因文档**（`~/fso-work/opt/reviews/T5FU2_review_20261211T0559Z/REVIEW.md`）：代码、测试、.so 都确认过。文档项已在最后的文档提交里改（§3：用户选 (a) 及各选项代价、raw API docstring、对照组说明、`dense_smallm.py` 名单） |
+| `1ffa72f` | D2'（用户批准）：fso 自己的 MoE layer 链里 grouped GEMM 传 pdl = 2，在 wait 前读 `masked_m` / `blk0`；raw grouped 入口不变；新增 launch 顺序测试；raw / compat 入口 docstring 写明前提（用户决定 (a)）；中间 kernel 触发处的不变量注释 | **未审核** |
+| `956b6da` | 修 D2' 测试里 compact 布局 routing kernel 的名字（只改测试） | **未审核** |
+| `b51d746` | D2' 补全：重新打开 `quantize_1x32_grouped_gather` 的提前触发（wait 之后），也就是原型 pFM2 的顺序。只有 1ffa72f 时 layer 格子只回来一半，见 §6 | **未审核** |
+| 本文件所在的提交（文档，紧跟 `b51d746`） | 本文件的 D2' 一节、交接一节、(a) 决定的文档项 | **未审核** |
+
+- kernel 二进制（逐个 cubin 核对过）：
+  - `e763f94`–`956b6da`：`libfso_kernels_sm120a.so` 是 `9498a445…`，这些提交只改 host 代码、测试和注释；
+  - `b51d746` 重新打开 gather 的触发后，.so 回到 `de8cac6d…`，与 7e55023 逐字节相同。
+- 下文 RV = 7e55023，RV2 = e763f94，RV3 = 4d53455，RV4 = a922d88，RV5 = 1ffa72f（D2' 第一版），RV6 = b51d746（分支头）。
+
+**原始数据在哪里**
+- 本分支的验证数据：`runs/perf/t5_revert/`，不进 git，按仓库惯例。主要有：
+  - `official/`：每一遍 run_perf 原样拷回的目录，以及 `commands.txt`；
+  - `rv/`、`rv2/`、`rv3/`、`rv4/`、`rv5/`、`rv6/`：各提交的 parity、bitcheck、测试 xml、race_check、nvidia-smi 快照、命令记录（rv5 = 1ffa72f / 956b6da，rv6 = b51d746）；
+  - `prewait/`：v1.2 扫描、`hand_prewait_slice.py`、`d2_sass_check.py` 及其输出、负对照；
+  - `make_revert_tables.py`：生成本文件所有表格；
+  - `revert_tables/`：生成的各张表。
+- T5 的归因与规格：`~/fso-work/opt/specs/T5-5090-regression.md`；原始测量在 `~/fso-work/opt/specs/T5_measure/`（`revert/` 有本分支脚本和表格的副本）；进度记录在 `~/fso-work/opt/specs/T5.PROGRESS.md`。
+- 5090 pod 上的工作目录：`~/fso-work/t5/`，含各臂的树 `v_*` 和各 chain 的原始输出。
+
+**还剩什么没做**
+1. D2'（`1ffa72f`、`956b6da`、`b51d746`）和最后的文档提交需要一轮新的独立审核。
+2. 合入：本分支没有推送、没有合入 main。S4 合入时须遵守两点：
+   - sm120 白名单不能包含权重产出 kernel（§3）；
+   - 64x128 DP 和 split-K reduce 的触发在官方表上会变慢（§5 第 3 条）。
+3. 按范围有意不做、留给以后的：
+   - raw grouped 入口（官方 MoE 表的 `fso_mxfp8_grouped` 行）不恢复；
+   - split-K fp32 部分和的格子（wo / gdn_out / down，M = 96–256）；
+   - mlp_fwd M = 160 / 192 / 256 未拆分归因；
+   - Stream-K 大 M；
+   - bb8a72c 时就落后 0.3.0 的格子（§5）。
+
+## 说明
+
 - 背景与归因：`~/fso-work/opt/specs/T5-5090-regression.md`（T5 规格），原始数据 `~/fso-work/opt/specs/T5_measure/`。本分支的验证数据在 `runs/perf/t5_revert/`（不进 git，按仓库惯例）：构建日志、门禁日志、pre-wait 扫描、parity、bitcheck、官方 run_perf 的每一遍原样拷回的目录，以及生成下面表格的脚本 `runs/perf/t5_revert/make_revert_tables.py`。
 - 所有 GPU 测量都在 5090 pod 的卡 1（A1:00.0，UUID GPU-bc5c3881…），每条命令单独一次 `~/bin/gpulock … --gpus 1`；官方 harness 用 `--lock runs/perf/t5_revert/official/5090_gpu1_t5.lock.json`（`bench/env/5090.lock.json` 的拷贝，只换了卡和锁文件；默认 lock 永远落在 C1，不能用 `--gpus 1` 包它）。
 
@@ -17,11 +56,13 @@
 |---|---|---|
 | `kernels/sm120/dense_smallm.py`（8 个小 M kernel：bf16x / prequant × m8_rt1 / m8 / m16_rt1 / m64） | 权重 ring 预取（只读 W 与 SW，前 ≤ 8 步，K ≤ 2048 时就是第一个 tile group 的全部权重）挪回 `griddepcontrol.wait` **之前**；wait 之后立刻 `griddepcontrol.launch_dependents` | bb8a72c / 0.3.0 `smallm_tc.cuh` 的顺序 |
 | `kernels/sm120/dense_mxfp8.py` | DP tile 16x64 / 16x128 / 32x64 / 64x64（bf16 与 quant 输出各 4 个）在 wait 之后立刻触发 | bb8a72c 的 `release_at_start=1` |
-| `kernels/sm120/quant.py` | `silu_chunk_mul_quantize_1x32`、`silu_chunk_mul_quantize_1x32_grouped` 在 wait 之后立刻触发。`quantize_1x32_grouped_gather` 7e55023 里也恢复了，e763f94 又去掉，原因见 §4.3 的 MoE 变体表 | bb8a72c（gather 除外） |
+| `kernels/sm120/quant.py` | `silu_chunk_mul_quantize_1x32`、`silu_chunk_mul_quantize_1x32_grouped`、`quantize_1x32_grouped_gather` 在 wait 之后立刻触发。gather 的触发经历了三步：7e55023 恢复；e763f94 去掉，因为没有 D2' 时它让一格比 main 慢（§4.3 变体表）；b51d746 在 D2' 之后重新打开（§6） | bb8a72c |
 | `kernels/sm120/moe_glue.py` | `moe_combine`（含 small 版）在 wait 之后立刻触发 | bb8a72c |
 | `python/fish_scales_ops/_ops/dense/sm120.py`（RV3） | `linear_mxfp8_raw` / `linear_mxfp8_bf16x` 如果为这次调用拷贝了 W（不连续）或 SW（布局不规范），这次 smallm launch 传 pdl = 0（§3） | 新增（审核建议 1） |
 | `python/fish_scales_ops/gemm/mxfp8.py`（RV4） | 公开 API `compat.linear_mxfp8`（= `gemm.mxfp8.linear_mxfp8`）不再自己执行 `w_fp8.contiguous()`，把 W 原样交给 op，由 backend 拷贝并据此设 pdl = 0；sm100 backend 也会自己拷贝不连续的 W（`_ops/dense/sm100.py` 的 `w_c`） | 第二轮审核的阻塞项 |
 | `tests/dense/test_sm120_weight_copy_pdl.py`（RV3，RV4 扩充） | 强制走各条拷贝路径（raw op、bf16x op、bf16x 退回 raw、`compat.linear_mxfp8`；W 不连续或 SW 不规范），PDL 开，eager + graph 重放，与不拷贝的结果逐位比较，并记录 smallm 实际收到的 pdl 和 kernel 家族 | 新增 |
+| `python/fish_scales_ops/_ops/moe/prewait.py`（新）、`_ops/moe/sm120.py`、`gemm/mxfp8.py`（RV5） | D2'：fso 自己的 MoE layer 链里 grouped GEMM 传 pdl = 2（wait 前读 `masked_m` / `blk0` 并预取专家权重）；raw grouped 入口不变（§6） | bb8a72c 的 grouped 顺序，范围收窄到 layer 链 |
+| `tests/moe/test_sm120_moe_prewait_chain.py`（RV5） | D2' 的 launch 顺序、pdl 和逐位一致测试（§6） | 新增 |
 | `python/fish_scales_ops/_ops/dense/sm120.py` | bsfp8 单 launch 16x64 规则加 `k_blocks <= 32`：down K=9728 M ≤ 16 改走已有的窄 N 长 K split-K（32x64，S=4，160 个 CTA） | 修 R1（b0db612 新加的规则没有 K 上限） |
 
 保留 b0db612 的其余全部改动：WS-TMA 路由（bsfp8 大 M 明显变快）、越界 / 零维 / clobber / fence 修复，以及 host 侧按 `pdl != 0` 门控（`FSO_DISABLE_PDL=1` 时不带 PDL 属性、不 wait、不触发）。
@@ -149,6 +190,7 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | dense_smallm_prequant（2，相同） | 13 → 290 | 90（其中 2 条 W/SW 合并） | BRANCH 6 | DRV:0x358 DRV:0x370 DRV:0x37c P#14:I P#2:T P#3:T P#7:I P#8:I P#9:I | PASS |
 | moe_combine（2，相同） | 17 → 18 | 0 | BRANCH 1 | DRV:0x358 DRV:0x37c P#11:I P#6:I P#8:I | PASS |
 | moe_combine_small（2，相同） | 17 → 18 | 0 | BRANCH 1 | DRV:0x358 DRV:0x37c P#11:I P#6:I P#8:I | PASS |
+| quantize_1x32_grouped_gather（2，相同） | 21 → 22 | 0 | BRANCH 1 | DRV:0x358 DRV:0x370 DRV:0x37c P#0:T P#10:I P#12:I P#2:T P#8:I | PASS |
 | silu_chunk_mul_quantize_1x32_grouped（2，相同） | 20 → 21 | 0 | BRANCH 1 | DRV:0x358 DRV:0x370 DRV:0x37c P#0:T P#10:I P#2:T P#6:I P#9:I | PASS |
 | silu_chunk_mul_quantize_1x32（2，相同） | 18 → 19 | 0 | BRANCH 1 | DRV:0x358 DRV:0x370 DRV:0x37c P#0:T P#1:T P#7:I P#8:I | PASS |
 
@@ -174,12 +216,20 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
     - `gemm/mxfp8.py` 里专家权重的拷贝和量化发生在准备权重的时候，不在每次调用里。
   - 测试覆盖：`compat.linear_mxfp8` 用例，以及 bf16x 退回 raw 的用例（x 按 8B 对齐但不是 16B 对齐）。
 - **跨 kernel 的不变量**：可能产出权重的 kernel（`quantize_1x32_packed`、`quantize_1x32_fp32`、`quantize_1x128_*`、`quantize_128x128`、`repack_ue8m0_*`）永远不许提前触发，因为 smallm 在 wait 前读 W / SW。
-  - **这一条是必要条件，不是充分条件。剩下一个小的残余风险，需要用户决定。**
-    - 一个不提前触发的前驱（torch 的 copy、权重量化 kernel）也会在自己的 grid 全部结束时隐式放行后继。smallm 这时开始在 wait 前读 W，而前驱写 W 的内存可见性并没有经过 `griddepcontrol.wait` 的正式保证。
-    - op 自己拷贝的情形已经用 pdl = 0 换回了完整的 stream 顺序。
-    - 调用方在同一个 stream 上"刚量化完 W 就立刻调 raw 入口"（例如 `compat.quantize_1x32_fp8(W)` 后马上 `compat.linear_mxfp8`）仍属于这种情形。目前的实测都没有出错：审核者的负向场景三组、每组 5400 次比较，压力探针 18 个配置，都是 0 次不一致（T5RV 审核报告 §3）。但这不是保证。
+  - **这一条是必要条件，不是充分条件，剩下一个残余风险。用户已决定选 (a)：接受这个风险，保留 raw 入口默认的 wait 前预取（2026-12-11）。**
+    - 风险是什么：一个不提前触发的前驱（torch 的 copy、权重量化 kernel）也会在自己的 grid 全部结束时隐式放行后继。smallm 这时开始在 wait 前读 W，而前驱写 W 的内存可见性没有经过 `griddepcontrol.wait` 的正式保证。
+    - op 自己拷贝的情形另作处理：那次调用读的是 op 自己刚写的缓冲区，所以用 pdl = 0 换回完整的 stream 顺序。这是正确性要求，不是策略选择。
+    - 调用方在同一个 stream 上"刚量化完 W 就立刻调 raw 入口"（例如 `compat.quantize_1x32_fp8(W)` 后马上 `compat.linear_mxfp8`）仍属于这种情形。
+    - 目前的实测都没有出错：审核者的负向场景三组、每组 5400 次比较，压力探针 18 个配置，都是 0 次不一致（T5RV 审核报告 §3）。但这不是保证。三组里只有"RV2、PDL 开"这一组真正走到了有风险的组合（wait 前读、前驱是权重量化）；"RV2、PDL 关"和"B0、PDL 开"是对照组。
     - 正常推理流程在加载时量化权重（`prepare_weight` / `prepare_experts`），不受影响。
-    - 可选的处理：(a) 接受，并在 raw API 文档里写明"W / SW 不得由紧挨着的前一个 kernel 产生"；(b) raw 入口改成默认不做 wait 前预取（即原规格 D1 的 (b)，代价是 raw 入口的小 M 收益）；(c) 给 raw 入口加一个关键字参数，由调用方声明权重是静态的。
+    - 前提已写进 raw / compat 入口的 docstring（`compat.linear_mxfp8`、`fish_scales_ops::linear_mxfp8_raw`、`linear_mxfp8_bf16x`）：
+      - 权重必须在调用之前就位，也就是在加载时量化或准备好；
+      - 不要在同一个 stream 上量化 W 之后、中间什么也不隔就立刻调 raw GEMM；
+      - 原因：GEMM 可能在前一个 kernel 还没结束时就开始读权重。
+    - 当时列出的选项与代价，留作记录：
+      - (a) 已选，也就是当前实现：形式上留一个残余风险，不付性能代价。
+      - (b) raw 入口默认不做 wait 前预取：等于放弃官方 raw 入口表上 smallm 的主要恢复。T5 规格 §0 / §7 里，只恢复提前触发时 raw 入口的小 M 格子只回收 2–9%，34 个 SMALLM_PDL 的 LOSS 点仍是 LOSS。
+      - (c) 加关键字参数由调用方声明权重是静态的：效果取决于默认值。默认"非静态"时，对所有不传这个参数的调用方都等于 (b)，包括官方 harness；默认"静态"时等于 (a)。两种默认都要改 0.3.0 的 op schema。
   - 这一条已写在每个提前触发的位置（35 处）、这几个 kernel 的序言，以及 `dense_smallm.py` 的模块说明里。
   - 今天的 SASS 里它们都没有 PREEXIT，本分支和 bdc58b3 一样（下表由 `make_revert_tables.py` 直接数 `cuobjdump -sass`）。`quantize_128x128` 和 repack 根本没有 PDL 序言，启动时也不带 PDL 属性。
   - S4 的 sm120 白名单含量化 kernel，合入时必须把这几个排除。
@@ -215,7 +265,7 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | 负对照（上一版测试）：跑在 e763f94 上，应当失败 | e763f94 + 上一版测试 | 3 | 3 | 0 | 0 | 2.0 |
 | 上一版测试，PDL 开（4d53455 时） | RV3 | 3 | 0 | 0 | 0 | 2.0 |
 
-`bench/verify_parity_030_vs_v2.py --fso-030-path ~/fso-030-kit/python --fso-v2-path <arm>`（0.3.0 kit 对 V2，RV / B0 / RV2 在卡 1，RV3 / RV4 在卡 3；命令与起止时间在 `rv/`、`rv2/`、`rv3/` 的 `commands.txt`）：
+`bench/verify_parity_030_vs_v2.py --fso-030-path ~/fso-030-kit/python --fso-v2-path <arm>`（0.3.0 kit 对 V2，RV / B0 / RV2 在卡 1，RV3 / RV4 / RV5 / RV6 在卡 3；命令与起止时间在 `rv/`、`rv2/`、`rv3/` 的 `commands.txt`）：
 
 | 臂 | 文件 | total | passed | failed | all_pass |
 |---|---|---|---|---|---|
@@ -224,6 +274,8 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | RV2 | `rv2/parity_RV2_5090.json` | 219 | 219 | 0 | True |
 | RV3 | `rv3/parity_RV3_5090.json` | 219 | 219 | 0 | True |
 | RV4 | `rv4/parity_RV4_5090.json` | 219 | 219 | 0 | True |
+| RV5 | `rv5/parity_RV5_5090.json` | 219 | 219 | 0 | True |
+| RV6 | `rv6/parity_RV6_5090.json` | 219 | 219 | 0 | True |
 
 输出逐位对照（参照 = B0 PDL 开；脚本：S4 的 `bitcheck.py` / `moe_bitcheck.py` 原样拷贝，T5 的 `t5_bitcheck_prequant.py`、`t5_bitcheck_bsfp8.py`；eager + CUDA graph 重放 3 次）：
 
@@ -237,6 +289,10 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | RV2 | 开 | 131 | 126/131 |
 | RV3 | 关 | 131 | 126/131 |
 | RV3 | 开 | 131 | 126/131 |
+| RV5 | 关 | 131 | 126/131 |
+| RV5 | 开 | 131 | 126/131 |
+| RV6 | 关 | 131 | 126/131 |
+| RV6 | 开 | 131 | 126/131 |
 
 与 B0 不同的用例（应当只有 R1 改路由的 bsfp8 down 2560×9728 M ≤ 16）：
 
@@ -272,6 +328,26 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | RV3 | on | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
 | RV3 | on | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
 | RV3 | on | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
+| RV5 | off | bsfp8_2560x9728 M=1 | 0.999314 | 0.999315 |
+| RV5 | off | bsfp8_2560x9728 M=2 | 0.999284 | 0.999286 |
+| RV5 | off | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
+| RV5 | off | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
+| RV5 | off | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
+| RV5 | on | bsfp8_2560x9728 M=1 | 0.999314 | 0.999315 |
+| RV5 | on | bsfp8_2560x9728 M=2 | 0.999284 | 0.999286 |
+| RV5 | on | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
+| RV5 | on | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
+| RV5 | on | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
+| RV6 | off | bsfp8_2560x9728 M=1 | 0.999314 | 0.999315 |
+| RV6 | off | bsfp8_2560x9728 M=2 | 0.999284 | 0.999286 |
+| RV6 | off | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
+| RV6 | off | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
+| RV6 | off | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
+| RV6 | on | bsfp8_2560x9728 M=1 | 0.999314 | 0.999315 |
+| RV6 | on | bsfp8_2560x9728 M=2 | 0.999284 | 0.999286 |
+| RV6 | on | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
+| RV6 | on | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
+| RV6 | on | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
 
 ### 4.3 性能（官方 harness）
 - 协议：`bench/run_perf.py`（bdc58b3 的 harness，未改）`--lock official/5090_gpu1_t5.lock.json`，每个格子一个新的 `--worker` 子进程，冷 L2 权重轮换，CUDA graph 重放。
@@ -307,12 +383,34 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | o4f_RV2 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1770 | 156.4 | 0 |
 | o4r_B0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1732 | 150.8 | 0 |
 | o4r_RV2 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1767 | 151.8 | 0 |
+| o5df_RV4 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 2019 | 213.3 | 0 |
+| o5df_RV5 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 2022 | 201.7 | 0 |
+| o5dr_RV4 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 2012 | 203.2 | 0 |
+| o5dr_RV5 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 2016 | 212.4 | 0 |
+| o5mf_030 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1665 | 157.7 | 0 |
+| o5mf_A0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1719 | 151.7 | 0 |
+| o5mf_B0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1729 | 151.0 | 0 |
+| o5mf_RV5 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1711 | 150.1 | 0 |
+| o5mr_030 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1692 | 161.6 | 0 |
+| o5mr_A0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1720 | 153.0 | 0 |
+| o5mr_B0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1727 | 149.2 | 0 |
+| o5mr_RV5 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1717 | 153.1 | 0 |
+| o6mf_030 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1689 | 164.9 | 0 |
+| o6mf_A0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1745 | 149.3 | 0 |
+| o6mf_B0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1713 | 155.5 | 0 |
+| o6mf_RV6 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1726 | 153.6 | 0 |
+| o6mr_030 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1694 | 154.9 | 0 |
+| o6mr_A0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1722 | 153.1 | 0 |
+| o6mr_B0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1707 | 146.6 | 0 |
+| o6mr_RV6 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1721 | 143.2 | 0 |
 
-- `official/nvsmi_apps.txt`：44 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 / rv4 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
-- `rv/nvsmi_apps.txt`：12 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 / rv4 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
-- `rv2/nvsmi_apps.txt`：6 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 / rv4 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
-- `rv3/nvsmi_apps.txt`：16 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 / rv4 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
-- `rv4/nvsmi_apps.txt`：10 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 / rv4 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `official/nvsmi_apps.txt`：84 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv/nvsmi_apps.txt`：12 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv2/nvsmi_apps.txt`：6 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv3/nvsmi_apps.txt`：16 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv4/nvsmi_apps.txt`：10 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv5/nvsmi_apps.txt`：28 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 12 行（/home/aniya/venvs/fso-481/bin/python）
+- `rv6/nvsmi_apps.txt`：20 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3–rv6 为卡 3 = GPU-12f78813…）上列出的计算进程 4 行（/home/aniya/venvs/fso-481/bin/python）
 
 - **0.3.0 和 bb8a72c 的参照值是跨会话的**：表里的 030、A0 列取自 o1（2026-12-10 23:19 – 12-11 01:23Z），比 o2 早约 2 小时，比 o4 早约 3 小时；o2 / o4 里同时测了 B0，用它检查漂移（下一行），漂移不超过 0.5%。独立审核者在卡 3 上做了同一会话里交错的抽查（030 / B0 / RV2），结论相同（审核报告 §4.2）。
 - 漂移检查：B0(o2) / B0(o1)：323 格，中位数 1.0000，最小 0.9963，最大 1.0048；B0(o4) / B0(o1)：89 格，中位数 1.0000，最小 0.9981，最大 1.0016
@@ -320,7 +418,7 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 
 | 组 | 格子 | B0 比 bb8a72c 慢 > 3% | 其中 RV ≤ bb8a72c × 1.02 | RV 比 main 慢 > 2% | 对 0.3.0 > +2%：B0 → RV（有 0.3.0 的格子数） |
 |---|---|---|---|---|---|
-| MoE | 89 | 34 | 0 | 0 | 12 → 12 (89) |
+| MoE | 89 | 35 | 19 | 0 | 11 → 5 (89) |
 | dense bsfp8 | 156 | 2 | 2 | 0 | 8 → 3 (156) |
 | dense mxfp8 | 156 | 75 | 50 | 0 | 46 → 7 (156) |
 | mlp_fwd | 34 | 3 | 0 | 0 | 0 → 0 (0) |
@@ -339,40 +437,22 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | 未恢复到 bb8a72c | o1+o2 | qwen3_35a3_dense wo mxfp8 M=256 | 14.293 | 10.983 | 12.628 | 12.624 | 1.149 | 1.000 | 0.883 |
 | 未恢复到 bb8a72c | o1+o2 | qwen3_35a3_dense gdn_out_proj mxfp8 M=128 | 11.012 | 8.780 | 9.513 | 9.504 | 1.082 | 0.999 | 0.863 |
 | 未恢复到 bb8a72c | o1+o2 | qwen3_35a3_dense gdn_out_proj mxfp8 M=256 | 14.295 | 10.987 | 12.624 | 12.627 | 1.149 | 1.000 | 0.883 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.891 | 13.170 | 15.014 | 14.983 | 1.138 | 0.998 | 1.079 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.862 | 22.760 | 24.244 | 24.260 | 1.066 | 1.001 | 1.017 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.888 | 32.784 | 35.400 | 35.333 | 1.078 | 0.998 | 1.013 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.034 | 56.500 | 58.944 | 59.047 | 1.045 | 1.002 | 0.967 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.577 | 24.673 | 27.015 | 26.986 | 1.094 | 0.999 | 0.979 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.674 | 22.679 | 24.181 | 24.176 | 1.066 | 1.000 | 1.021 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.362 | 58.561 | 60.801 | 60.756 | 1.037 | 0.999 | 0.944 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.595 | 85.479 | 88.953 | 88.785 | 1.039 | 0.998 | 0.980 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.218 | 106.514 | 109.881 | 109.827 | 1.031 | 1.000 | 0.937 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.306 | 21.260 | 23.317 | 23.348 | 1.098 | 1.001 | 1.047 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.929 | 21.440 | 23.620 | 23.546 | 1.098 | 0.997 | 1.027 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.421 | 21.607 | 23.684 | 23.576 | 1.091 | 0.995 | 1.007 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.898 | 22.484 | 23.828 | 23.655 | 1.052 | 0.993 | 0.950 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.742 | 22.791 | 25.996 | 25.878 | 1.135 | 0.995 | 1.046 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.118 | 114.011 | 118.605 | 118.511 | 1.039 | 0.999 | 0.963 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.442 | 28.353 | 30.479 | 29.978 | 1.057 | 0.984 | 0.953 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.262 | 42.546 | 45.306 | 44.828 | 1.054 | 0.989 | 0.949 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.351 | 68.314 | 71.566 | 71.105 | 1.041 | 0.994 | 0.956 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.958 | 11.464 | 12.305 | 12.305 | 1.073 | 1.000 | 1.029 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.190 | 20.871 | 22.509 | 22.532 | 1.080 | 1.001 | 1.015 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.575 | 38.613 | 40.067 | 40.043 | 1.037 | 0.999 | 0.987 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:down  M=1 | 5.971 | 5.792 | 7.492 | 7.492 | 1.293 | 1.000 | 1.255 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:down  M=2 | 11.516 | 10.285 | 12.372 | 12.374 | 1.203 | 1.000 | 1.074 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:down  M=4 | 20.632 | 19.156 | 21.165 | 21.139 | 1.104 | 0.999 | 1.025 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_grouped:down  M=8 | 38.900 | 37.190 | 38.650 | 38.630 | 1.039 | 0.999 | 0.993 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_layer:layer  M=1 | 21.752 | 21.531 | 23.527 | 23.438 | 1.089 | 0.996 | 1.078 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_layer:layer  M=2 | 37.665 | 36.015 | 38.454 | 38.457 | 1.068 | 1.000 | 1.021 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_35a3 fso_mxfp8_layer:layer  M=4 | 64.475 | 61.454 | 64.196 | 64.220 | 1.045 | 1.000 | 0.996 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3 fso_mxfp8_grouped:gate_up  M=1 | 17.218 | 16.185 | 17.182 | 17.182 | 1.062 | 1.000 | 0.998 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3 fso_mxfp8_grouped:down  M=1 | 9.340 | 7.688 | 9.482 | 9.509 | 1.237 | 1.003 | 1.018 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3 fso_mxfp8_grouped:down  M=2 | 16.525 | 15.624 | 16.925 | 16.924 | 1.083 | 1.000 | 1.024 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3 fso_mxfp8_grouped:down  M=4 | 28.728 | 27.138 | 28.387 | 28.373 | 1.046 | 1.000 | 0.988 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3 fso_mxfp8_layer:layer  M=1 | 29.838 | 28.339 | 30.171 | 30.121 | 1.063 | 0.998 | 1.009 |
-| 未恢复到 bb8a72c | o1+o4 | qwen3_30a3 fso_mxfp8_layer:layer  M=4 | 86.762 | 81.840 | 85.196 | 85.222 | 1.041 | 1.000 | 0.982 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.899 | 13.158 | 15.014 | 13.428 | 1.021 | 0.894 | 0.966 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.962 | 11.472 | 12.302 | 12.303 | 1.072 | 1.000 | 1.029 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.188 | 20.854 | 22.535 | 22.533 | 1.081 | 1.000 | 1.016 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.597 | 38.645 | 40.062 | 40.055 | 1.036 | 1.000 | 0.987 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:down  M=1 | 5.977 | 5.792 | 7.498 | 7.485 | 1.292 | 0.998 | 1.252 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:down  M=2 | 11.534 | 10.291 | 12.374 | 12.390 | 1.204 | 1.001 | 1.074 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:down  M=4 | 20.647 | 19.197 | 21.161 | 21.134 | 1.101 | 0.999 | 1.024 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3 fso_mxfp8_grouped:down  M=8 | 38.936 | 37.159 | 38.633 | 38.651 | 1.040 | 1.000 | 0.993 |
+| 未恢复到 bb8a72c | o6m | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.683 | 22.654 | 24.168 | 23.217 | 1.025 | 0.961 | 0.980 |
+| 未恢复到 bb8a72c | o6m | qwen3_30a3 fso_mxfp8_grouped:gate_up  M=1 | 17.226 | 16.186 | 17.185 | 17.183 | 1.062 | 1.000 | 0.997 |
+| 未恢复到 bb8a72c | o6m | qwen3_30a3 fso_mxfp8_grouped:down  M=1 | 9.345 | 7.685 | 9.501 | 9.497 | 1.236 | 1.000 | 1.016 |
+| 未恢复到 bb8a72c | o6m | qwen3_30a3 fso_mxfp8_grouped:down  M=2 | 16.508 | 15.628 | 16.928 | 16.921 | 1.083 | 1.000 | 1.025 |
+| 未恢复到 bb8a72c | o6m | qwen3_30a3 fso_mxfp8_grouped:down  M=4 | 28.712 | 27.119 | 28.382 | 28.392 | 1.047 | 1.000 | 0.989 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.947 | 21.438 | 23.610 | 21.956 | 1.024 | 0.930 | 0.957 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.423 | 21.555 | 23.675 | 22.455 | 1.042 | 0.948 | 0.959 |
+| 未恢复到 bb8a72c | o6m | qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.756 | 22.787 | 26.006 | 24.043 | 1.055 | 0.925 | 0.971 |
 | 未恢复到 bb8a72c | o3d | qwen3_35a3_dense wo mxfp8 M=96 | 10.669 | 8.803 | 9.454 | 9.453 | 1.074 | 1.000 | 0.886 |
 | 未恢复到 bb8a72c | o3d | qwen3_35a3_dense wo mxfp8 M=160 | 11.888 | 9.458 | 10.423 | 10.426 | 1.102 | 1.000 | 0.877 |
 | 未恢复到 bb8a72c | o3d | qwen3_35a3_dense wo mxfp8 M=192 | 13.533 | 9.634 | 10.866 | 10.863 | 1.128 | 1.000 | 0.803 |
@@ -393,12 +473,15 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | 未恢复到 bb8a72c | o3m | qwen3_4b_mlp_fwd mlp mxfp8 M=256 | — | 70.687 | 75.276 | 75.162 | 1.063 | 0.998 | — |
 
 **验收结论**：
-1. **不许比 main 慢**：RV（dense / mlp 行 = 7e55023，MoE 行 = e763f94）比 main 慢 > 1% 的格子：0 个；各组最大 RV/B0：MoE 1.0028（qwen3_30a3 fso_mxfp8_grouped:down  M=1（o1+o4））；dense bsfp8 1.0033（qwen3_35a3_dense shared_gate_up bsfp8 M=160（o3d））；dense mxfp8 1.0036（qwen3_4b wo mxfp8 M=32（o1+o2））；mlp_fwd 1.0042（qwen3_4b_mlp_fwd mlp mxfp8 M=2048（o3m））。
+1. **不许比 main 慢**：RV（dense / mlp 行 = 7e55023，dense 与分支头逐字节同 kernel、host 改动不涉及 dense，见 o5d；MoE 行 = 分支头 b51d746，o6m）比 main 慢 > 1% 的格子：0 个；各组最大 RV/B0：MoE 1.0019（qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256（o6m））；dense bsfp8 1.0033（qwen3_35a3_dense shared_gate_up bsfp8 M=160（o3d））；dense mxfp8 1.0036（qwen3_4b wo mxfp8 M=32（o1+o2））；mlp_fwd 1.0042（qwen3_4b_mlp_fwd mlp mxfp8 M=2048（o3m））。
 2. **回退格子回到 ≤ bb8a72c × 1.02**：
    - dense mxfp8：没回来的格子全部是 split-K fp32 部分和的格子（wo / gdn_out_proj / down，M = 96–256；§5 第 4 条，按用户要求保留 b0db612 的这项数值改动）。它们 RV/B0 ≈ 1.00，并且全部快于 0.3.0。
    - mlp_fwd：M = 160 / 192 / 256 没回来，没有逐个 kernel 拆分归因；RV 与 main 相同（RV/B0 ≤ 1.00）。
    - dense bsfp8：两个回退格子（R1）回来了。
-   - MoE：34 格一格也没回来。恢复它们需要 grouped `pdl = 2`，即 wait 前读 routing 元数据（§5 第 1 条），与"wait 前只读权重"冲突，待用户决定。
+   - MoE（分支头 b51d746，o6m，四个臂同一会话；D2' 见 §6）：B0 比 bb8a72c 慢 > 3% 的 35 格里，19 格回到 ≤ bb8a72c × 1.02。没回来的 16 格：
+     - 11 格是 raw grouped 入口（`fso_mxfp8_grouped` 行）。按范围不改，RV/B0 = 1.00。
+     - 5 格是 layer 格子：30a3 ep2 M=2、35a3 ep2 M=1、35a3 padded live=1 的 bucket 32 / 64 / 256。RV/A0 = 1.02–1.06，但都比 main 快 4–11%，也都比 0.3.0 快。
+     - 对 0.3.0 > +2% 的 MoE 格子从 11 降到 5，剩下的全是 raw grouped 格子。
 
 #### dense mxfp8（o2：RV / B0 同一组 A-B-B-A；A0 / 030 取自同卡 o1）
 | 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
@@ -613,98 +696,98 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | qwen3_35a3_dense shared_down  M=8 | 3.214 | 3.519 | 2.397 | 2.396 | 0.681 | 0.681 | 0.999 | 0.745 | — |
 | qwen3_35a3_dense shared_down  M=16 | 3.235 | 3.555 | 2.439 | 2.439 | 0.686 | 0.686 | 1.000 | 0.754 | — |
 
-#### MoE（fso 行；RV 列 = e763f94，o4：RV2 B0 B0 RV2，只跑 MoE 步骤；A0 / 030 取自同卡 o1）
+#### MoE（fso 行；RV 列 = 分支头 RV6 = b51d746，o6m：030 A0 B0 RV6 同一会话正序 + 倒序，只跑 MoE 步骤）
 | 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
 |---|---|---|---|---|---|---|---|---|---|
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.891 | 13.170 | 15.014 | 14.983 | 1.140 | 1.138 | 0.998 | 1.079 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.862 | 22.760 | 24.244 | 24.260 | 1.065 | 1.066 | 1.001 | 1.017 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.888 | 32.784 | 35.400 | 35.333 | 1.080 | 1.078 | 0.998 | 1.013 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.034 | 56.500 | 58.944 | 59.047 | 1.043 | 1.045 | 1.002 | 0.967 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=16 | 101.077 | 92.480 | 94.734 | 94.730 | 1.024 | 1.024 | 1.000 | 0.937 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=32 | 160.468 | 144.697 | 147.920 | 147.957 | 1.022 | 1.023 | 1.000 | 0.922 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=64 | 223.652 | 204.236 | 205.663 | 205.665 | 1.007 | 1.007 | 1.000 | 0.920 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=128 | 252.602 | 230.861 | 234.266 | 234.344 | 1.015 | 1.015 | 1.000 | 0.928 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=256 | 264.679 | 241.001 | 242.856 | 242.840 | 1.008 | 1.008 | 1.000 | 0.917 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.577 | 24.673 | 27.015 | 26.986 | 1.095 | 1.094 | 0.999 | 0.979 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.674 | 22.679 | 24.181 | 24.176 | 1.066 | 1.066 | 1.000 | 1.021 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.362 | 58.561 | 60.801 | 60.756 | 1.038 | 1.037 | 0.999 | 0.944 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.595 | 85.479 | 88.953 | 88.785 | 1.041 | 1.039 | 0.998 | 0.980 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.218 | 106.514 | 109.881 | 109.827 | 1.032 | 1.031 | 1.000 | 0.937 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=32 | 164.614 | 149.957 | 153.639 | 153.633 | 1.025 | 1.025 | 1.000 | 0.933 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=64 | 191.739 | 175.429 | 178.256 | 178.273 | 1.016 | 1.016 | 1.000 | 0.930 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=128 | 198.502 | 179.642 | 182.904 | 182.824 | 1.018 | 1.018 | 1.000 | 0.921 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256 | 202.089 | 199.885 | 200.330 | 200.142 | 1.002 | 1.001 | 0.999 | 0.990 | — |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.306 | 21.260 | 23.317 | 23.348 | 1.097 | 1.098 | 1.001 | 1.047 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.929 | 21.440 | 23.620 | 23.546 | 1.102 | 1.098 | 0.997 | 1.027 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.421 | 21.607 | 23.684 | 23.576 | 1.096 | 1.091 | 0.995 | 1.007 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=16 M=64 | 203.803 | 188.182 | 191.523 | 191.485 | 1.018 | 1.018 | 1.000 | 0.940 | — |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.898 | 22.484 | 23.828 | 23.655 | 1.060 | 1.052 | 0.993 | 0.950 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.742 | 22.791 | 25.996 | 25.878 | 1.141 | 1.135 | 0.995 | 1.046 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.118 | 114.011 | 118.605 | 118.511 | 1.040 | 1.039 | 0.999 | 0.963 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=64 M=256 | 442.559 | 415.862 | 419.790 | 419.779 | 1.009 | 1.009 | 1.000 | 0.949 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.442 | 28.353 | 30.479 | 29.978 | 1.075 | 1.057 | 0.984 | 0.953 | **未恢复** |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.262 | 42.546 | 45.306 | 44.828 | 1.065 | 1.054 | 0.989 | 0.949 | **未恢复** |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.351 | 68.314 | 71.566 | 71.105 | 1.048 | 1.041 | 0.994 | 0.956 | **未恢复** |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=8 | 129.632 | 118.540 | 121.868 | 121.277 | 1.028 | 1.023 | 0.995 | 0.936 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=16 | 213.321 | 195.132 | 199.010 | 198.732 | 1.020 | 1.018 | 0.999 | 0.932 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=32 | 335.121 | 310.560 | 313.916 | 313.481 | 1.011 | 1.009 | 0.999 | 0.935 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=64 | 454.520 | 427.281 | 430.007 | 429.438 | 1.006 | 1.005 | 0.999 | 0.945 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=128 | 518.585 | 486.614 | 489.899 | 489.318 | 1.007 | 1.006 | 0.999 | 0.944 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=256 | 536.912 | 507.872 | 511.902 | 511.253 | 1.008 | 1.007 | 0.999 | 0.952 | — |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.958 | 11.464 | 12.305 | 12.305 | 1.073 | 1.073 | 1.000 | 1.029 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.190 | 20.871 | 22.509 | 22.532 | 1.078 | 1.080 | 1.001 | 1.015 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.575 | 38.613 | 40.067 | 40.043 | 1.038 | 1.037 | 0.999 | 0.987 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=8 | 77.280 | 73.948 | 75.165 | 75.204 | 1.016 | 1.017 | 1.001 | 0.973 | — |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=16 | 132.821 | 125.157 | 126.208 | 126.182 | 1.008 | 1.008 | 1.000 | 0.950 | — |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=32 | 212.640 | 200.517 | 201.492 | 201.551 | 1.005 | 1.005 | 1.000 | 0.948 | — |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=64 | 290.853 | 274.081 | 274.967 | 275.065 | 1.003 | 1.004 | 1.000 | 0.946 | — |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=128 | 331.002 | 311.689 | 313.038 | 313.077 | 1.004 | 1.004 | 1.000 | 0.946 | — |
-| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=256 | 337.756 | 313.577 | 314.932 | 314.981 | 1.004 | 1.004 | 1.000 | 0.933 | — |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=1 | 5.971 | 5.792 | 7.492 | 7.492 | 1.293 | 1.293 | 1.000 | 1.255 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=2 | 11.516 | 10.285 | 12.372 | 12.374 | 1.203 | 1.203 | 1.000 | 1.074 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=4 | 20.632 | 19.156 | 21.165 | 21.139 | 1.105 | 1.104 | 0.999 | 1.025 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=8 | 38.900 | 37.190 | 38.650 | 38.630 | 1.039 | 1.039 | 0.999 | 0.993 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=16 | 67.621 | 65.403 | 65.426 | 65.415 | 1.000 | 1.000 | 1.000 | 0.967 | — |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=32 | 107.624 | 102.532 | 102.569 | 102.568 | 1.000 | 1.000 | 1.000 | 0.953 | — |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=64 | 146.702 | 139.406 | 139.449 | 139.424 | 1.000 | 1.000 | 1.000 | 0.950 | — |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=128 | 167.888 | 158.505 | 158.724 | 158.748 | 1.001 | 1.002 | 1.000 | 0.946 | — |
-| qwen3_35a3 fso_mxfp8_grouped:down  M=256 | 172.495 | 159.837 | 159.800 | 159.801 | 1.000 | 1.000 | 1.000 | 0.926 | — |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=1 | 21.752 | 21.531 | 23.527 | 23.438 | 1.093 | 1.089 | 0.996 | 1.078 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=2 | 37.665 | 36.015 | 38.454 | 38.457 | 1.068 | 1.068 | 1.000 | 1.021 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=4 | 64.475 | 61.454 | 64.196 | 64.220 | 1.045 | 1.045 | 1.000 | 0.996 | **未恢复** |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=8 | 119.520 | 112.149 | 114.400 | 114.225 | 1.020 | 1.019 | 0.998 | 0.956 | — |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=16 | 202.452 | 187.359 | 190.701 | 190.682 | 1.018 | 1.018 | 1.000 | 0.942 | — |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=32 | 322.525 | 301.572 | 304.042 | 304.063 | 1.008 | 1.008 | 1.000 | 0.943 | — |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=64 | 441.761 | 415.940 | 417.965 | 417.982 | 1.005 | 1.005 | 1.000 | 0.946 | — |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=128 | 504.643 | 474.020 | 476.707 | 476.762 | 1.006 | 1.006 | 1.000 | 0.945 | — |
-| qwen3_35a3 fso_mxfp8_layer:layer  M=256 | 519.888 | 490.559 | 493.599 | 493.649 | 1.006 | 1.006 | 1.000 | 0.950 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=1 | 17.218 | 16.185 | 17.182 | 17.182 | 1.062 | 1.062 | 1.000 | 0.998 | **未恢复** |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=2 | 33.843 | 31.876 | 32.374 | 32.382 | 1.016 | 1.016 | 1.000 | 0.957 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=4 | 55.552 | 53.292 | 54.670 | 54.676 | 1.026 | 1.026 | 1.000 | 0.984 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=8 | 94.214 | 89.190 | 90.309 | 90.273 | 1.013 | 1.012 | 1.000 | 0.958 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=16 | 161.892 | 153.644 | 154.678 | 154.680 | 1.007 | 1.007 | 1.000 | 0.955 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=32 | 208.416 | 197.667 | 198.625 | 198.512 | 1.005 | 1.004 | 0.999 | 0.952 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=64 | 245.798 | 232.609 | 233.522 | 233.502 | 1.004 | 1.004 | 1.000 | 0.950 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=128 | 252.974 | 239.802 | 240.396 | 240.400 | 1.002 | 1.002 | 1.000 | 0.950 | — |
-| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=256 | 255.817 | 240.947 | 241.656 | 241.621 | 1.003 | 1.003 | 1.000 | 0.945 | — |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=1 | 9.340 | 7.688 | 9.482 | 9.509 | 1.233 | 1.237 | 1.003 | 1.018 | **未恢复** |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=2 | 16.525 | 15.624 | 16.925 | 16.924 | 1.083 | 1.083 | 1.000 | 1.024 | **未恢复** |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=4 | 28.728 | 27.138 | 28.387 | 28.373 | 1.046 | 1.046 | 1.000 | 0.988 | **未恢复** |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=8 | 47.711 | 45.260 | 46.262 | 46.245 | 1.022 | 1.022 | 1.000 | 0.969 | — |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=16 | 81.977 | 78.089 | 78.995 | 79.002 | 1.012 | 1.012 | 1.000 | 0.964 | — |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=32 | 105.639 | 99.703 | 100.587 | 100.608 | 1.009 | 1.009 | 1.000 | 0.952 | — |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=64 | 124.918 | 117.534 | 118.124 | 118.249 | 1.005 | 1.006 | 1.001 | 0.947 | — |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=128 | 128.863 | 121.006 | 121.834 | 121.790 | 1.007 | 1.006 | 1.000 | 0.945 | — |
-| qwen3_30a3 fso_mxfp8_grouped:down  M=256 | 132.262 | 121.163 | 121.984 | 122.008 | 1.007 | 1.007 | 1.000 | 0.922 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=1 | 29.838 | 28.339 | 30.171 | 30.121 | 1.065 | 1.063 | 0.998 | 1.009 | **未恢复** |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=2 | 53.585 | 50.705 | 52.084 | 52.027 | 1.027 | 1.026 | 0.999 | 0.971 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=4 | 86.762 | 81.840 | 85.196 | 85.222 | 1.041 | 1.041 | 1.000 | 0.982 | **未恢复** |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=8 | 143.567 | 135.321 | 137.745 | 137.674 | 1.018 | 1.017 | 0.999 | 0.959 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=16 | 245.296 | 227.913 | 231.520 | 231.555 | 1.016 | 1.016 | 1.000 | 0.944 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=32 | 316.877 | 297.019 | 299.324 | 299.300 | 1.008 | 1.008 | 1.000 | 0.945 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=64 | 373.423 | 351.373 | 354.509 | 354.635 | 1.009 | 1.009 | 1.000 | 0.950 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=128 | 386.771 | 364.494 | 366.600 | 366.474 | 1.006 | 1.005 | 1.000 | 0.948 | — |
-| qwen3_30a3 fso_mxfp8_layer:layer  M=256 | 394.371 | 387.348 | 387.904 | 387.762 | 1.001 | 1.001 | 1.000 | 0.983 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.491 | 28.358 | 30.474 | 28.429 | 1.075 | 1.003 | 0.933 | 0.903 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.237 | 42.556 | 45.286 | 42.644 | 1.064 | 1.002 | 0.942 | 0.903 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.349 | 68.331 | 71.614 | 68.468 | 1.048 | 1.002 | 0.956 | 0.921 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=8 | 129.600 | 118.335 | 121.887 | 118.364 | 1.030 | 1.000 | 0.971 | 0.913 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=16 | 213.310 | 195.174 | 198.977 | 195.585 | 1.019 | 1.002 | 0.983 | 0.917 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=32 | 335.064 | 310.525 | 313.983 | 311.170 | 1.011 | 1.002 | 0.991 | 0.929 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=64 | 454.447 | 427.390 | 429.854 | 427.845 | 1.006 | 1.001 | 0.995 | 0.941 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=128 | 518.700 | 486.658 | 489.768 | 486.884 | 1.006 | 1.000 | 0.994 | 0.939 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=256 | 536.682 | 507.919 | 511.950 | 508.087 | 1.008 | 1.000 | 0.992 | 0.947 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.899 | 13.158 | 15.014 | 13.428 | 1.141 | 1.021 | 0.894 | 0.966 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.882 | 22.758 | 24.257 | 23.077 | 1.066 | 1.014 | 0.951 | 0.966 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.933 | 32.787 | 35.343 | 33.033 | 1.078 | 1.007 | 0.935 | 0.946 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.073 | 56.570 | 58.968 | 56.714 | 1.042 | 1.003 | 0.962 | 0.929 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=16 | 101.104 | 92.347 | 94.565 | 92.902 | 1.024 | 1.006 | 0.982 | 0.919 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=32 | 160.420 | 144.665 | 147.866 | 145.095 | 1.022 | 1.003 | 0.981 | 0.904 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=64 | 223.607 | 204.157 | 205.513 | 204.472 | 1.007 | 1.002 | 0.995 | 0.914 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=128 | 252.551 | 230.930 | 234.397 | 231.128 | 1.015 | 1.001 | 0.986 | 0.915 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=256 | 264.824 | 241.060 | 242.838 | 241.315 | 1.007 | 1.001 | 0.994 | 0.911 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.962 | 11.472 | 12.302 | 12.303 | 1.072 | 1.072 | 1.000 | 1.029 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.188 | 20.854 | 22.535 | 22.533 | 1.081 | 1.081 | 1.000 | 1.016 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.597 | 38.645 | 40.062 | 40.055 | 1.037 | 1.036 | 1.000 | 0.987 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=8 | 77.301 | 73.931 | 75.203 | 75.191 | 1.017 | 1.017 | 1.000 | 0.973 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=16 | 132.728 | 125.191 | 126.183 | 126.185 | 1.008 | 1.008 | 1.000 | 0.951 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=32 | 212.605 | 200.560 | 201.404 | 201.544 | 1.004 | 1.005 | 1.001 | 0.948 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=64 | 290.800 | 274.081 | 274.995 | 274.971 | 1.003 | 1.003 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=128 | 331.080 | 311.698 | 313.059 | 313.020 | 1.004 | 1.004 | 1.000 | 0.945 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=256 | 337.794 | 313.628 | 314.986 | 314.957 | 1.004 | 1.004 | 1.000 | 0.932 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=1 | 5.977 | 5.792 | 7.498 | 7.485 | 1.295 | 1.292 | 0.998 | 1.252 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=2 | 11.534 | 10.291 | 12.374 | 12.390 | 1.202 | 1.204 | 1.001 | 1.074 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=4 | 20.647 | 19.197 | 21.161 | 21.134 | 1.102 | 1.101 | 0.999 | 1.024 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=8 | 38.936 | 37.159 | 38.633 | 38.651 | 1.040 | 1.040 | 1.000 | 0.993 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=16 | 67.629 | 65.356 | 65.472 | 65.429 | 1.002 | 1.001 | 0.999 | 0.967 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=32 | 107.620 | 102.560 | 102.547 | 102.612 | 1.000 | 1.001 | 1.001 | 0.953 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=64 | 146.615 | 139.392 | 139.457 | 139.438 | 1.000 | 1.000 | 1.000 | 0.951 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=128 | 167.848 | 158.485 | 158.658 | 158.717 | 1.001 | 1.001 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=256 | 172.450 | 159.812 | 159.861 | 159.886 | 1.000 | 1.000 | 1.000 | 0.927 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=1 | 21.766 | 21.520 | 23.528 | 21.874 | 1.093 | 1.016 | 0.930 | 1.005 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=2 | 37.693 | 36.026 | 38.438 | 36.421 | 1.067 | 1.011 | 0.948 | 0.966 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=4 | 64.480 | 61.453 | 64.194 | 61.679 | 1.045 | 1.004 | 0.961 | 0.957 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=8 | 119.493 | 112.052 | 114.267 | 111.776 | 1.020 | 0.998 | 0.978 | 0.935 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=16 | 202.455 | 187.290 | 190.673 | 187.492 | 1.018 | 1.001 | 0.983 | 0.926 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=32 | 322.554 | 301.658 | 304.071 | 301.783 | 1.008 | 1.000 | 0.992 | 0.936 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=64 | 441.741 | 415.992 | 417.995 | 416.332 | 1.005 | 1.001 | 0.996 | 0.942 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=128 | 504.579 | 473.949 | 476.711 | 474.271 | 1.006 | 1.001 | 0.995 | 0.940 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=256 | 519.791 | 490.503 | 493.583 | 490.645 | 1.006 | 1.000 | 0.994 | 0.944 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.603 | 24.686 | 27.013 | 24.869 | 1.094 | 1.007 | 0.921 | 0.901 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.683 | 22.654 | 24.168 | 23.217 | 1.067 | 1.025 | 0.961 | 0.980 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.369 | 58.583 | 60.801 | 58.799 | 1.038 | 1.004 | 0.967 | 0.913 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.606 | 85.455 | 88.834 | 85.884 | 1.040 | 1.005 | 0.967 | 0.948 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.247 | 106.563 | 109.858 | 106.659 | 1.031 | 1.001 | 0.971 | 0.910 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=32 | 164.596 | 150.028 | 153.720 | 150.397 | 1.025 | 1.002 | 0.978 | 0.914 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=64 | 191.725 | 175.431 | 178.275 | 175.837 | 1.016 | 1.002 | 0.986 | 0.917 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=128 | 198.625 | 179.755 | 182.875 | 180.079 | 1.017 | 1.002 | 0.985 | 0.907 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256 | 202.073 | 199.950 | 200.295 | 200.672 | 1.002 | 1.004 | 1.002 | 0.993 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=1 | 17.226 | 16.186 | 17.185 | 17.183 | 1.062 | 1.062 | 1.000 | 0.997 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=2 | 33.819 | 31.842 | 32.346 | 32.368 | 1.016 | 1.017 | 1.001 | 0.957 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=4 | 55.572 | 53.290 | 54.656 | 54.676 | 1.026 | 1.026 | 1.000 | 0.984 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=8 | 94.222 | 89.154 | 90.276 | 90.250 | 1.013 | 1.012 | 1.000 | 0.958 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=16 | 161.933 | 153.657 | 154.678 | 154.658 | 1.007 | 1.007 | 1.000 | 0.955 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=32 | 208.529 | 197.627 | 198.538 | 198.544 | 1.005 | 1.005 | 1.000 | 0.952 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=64 | 245.790 | 232.514 | 233.564 | 233.506 | 1.005 | 1.004 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=128 | 253.033 | 239.808 | 240.361 | 240.412 | 1.002 | 1.003 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=256 | 255.772 | 240.958 | 241.621 | 241.637 | 1.003 | 1.003 | 1.000 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=1 | 9.345 | 7.685 | 9.501 | 9.497 | 1.236 | 1.236 | 1.000 | 1.016 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=2 | 16.508 | 15.628 | 16.928 | 16.921 | 1.083 | 1.083 | 1.000 | 1.025 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=4 | 28.712 | 27.119 | 28.382 | 28.392 | 1.047 | 1.047 | 1.000 | 0.989 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=8 | 47.724 | 45.294 | 46.211 | 46.211 | 1.020 | 1.020 | 1.000 | 0.968 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=16 | 81.976 | 78.038 | 78.991 | 79.021 | 1.012 | 1.013 | 1.000 | 0.964 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=32 | 105.642 | 99.660 | 100.629 | 100.638 | 1.010 | 1.010 | 1.000 | 0.953 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=64 | 124.923 | 117.517 | 118.239 | 118.232 | 1.006 | 1.006 | 1.000 | 0.946 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=128 | 128.964 | 121.048 | 121.818 | 121.839 | 1.006 | 1.007 | 1.000 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=256 | 132.252 | 121.354 | 122.022 | 122.022 | 1.006 | 1.006 | 1.000 | 0.923 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=1 | 29.839 | 28.355 | 30.192 | 28.362 | 1.065 | 1.000 | 0.939 | 0.950 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=2 | 53.607 | 50.708 | 52.039 | 51.247 | 1.026 | 1.011 | 0.985 | 0.956 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=4 | 86.768 | 81.839 | 85.177 | 82.091 | 1.041 | 1.003 | 0.964 | 0.946 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=8 | 143.579 | 135.305 | 137.769 | 135.698 | 1.018 | 1.003 | 0.985 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=16 | 245.302 | 227.936 | 231.535 | 228.497 | 1.016 | 1.002 | 0.987 | 0.931 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=32 | 316.856 | 297.082 | 299.320 | 297.152 | 1.008 | 1.000 | 0.993 | 0.938 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=64 | 373.446 | 351.230 | 354.540 | 351.900 | 1.009 | 1.002 | 0.993 | 0.942 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=128 | 386.721 | 364.549 | 366.501 | 365.210 | 1.005 | 1.002 | 0.996 | 0.944 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=256 | 394.292 | 387.224 | 387.979 | 387.936 | 1.002 | 1.002 | 1.000 | 0.984 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.299 | 21.263 | 23.315 | 21.595 | 1.097 | 1.016 | 0.926 | 0.968 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.947 | 21.438 | 23.610 | 21.956 | 1.101 | 1.024 | 0.930 | 0.957 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.423 | 21.555 | 23.675 | 22.455 | 1.098 | 1.042 | 0.948 | 0.959 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=16 M=64 | 203.842 | 188.184 | 191.464 | 188.770 | 1.017 | 1.003 | 0.986 | 0.926 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.904 | 22.468 | 23.821 | 22.660 | 1.060 | 1.009 | 0.951 | 0.910 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.756 | 22.787 | 26.006 | 24.043 | 1.141 | 1.055 | 0.925 | 0.971 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.137 | 114.072 | 118.500 | 114.769 | 1.039 | 1.006 | 0.969 | 0.932 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=64 M=256 | 442.494 | 415.844 | 419.878 | 416.188 | 1.010 | 1.001 | 0.991 | 0.941 | — |
 
 #### 为什么 e763f94 去掉 `quantize_1x32_grouped_gather` 的触发
 - 7e55023 在 o2 上有一格比 main 慢：qwen3_30a3_ep2 layer M=1，×1.029。o1 里同一组触发的原型 pS 也是这个数；ep2 M=256 还有 ×1.016。
@@ -759,7 +842,424 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | shared35 layer_shared layer M=2 | 45.300 | 44.477 | 44.573 | 44.813 | 44.465 | 44.820 | 0.982 | 0.984 | 0.989 | 0.982 | 0.989 |
 round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped', 'down', 2, '')), > 1 %: 0
 
-#### MoE：7e55023 的数（o2，供对照）
+#### 7e55023 / e763f94 时的 MoE 表见 §6 末尾
+
+#### mlp_fwd（Qwen3-4B MLP 块，完整 M 网格，o3m：A0 / B0 / RV）
+| 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
+|---|---|---|---|---|---|---|---|---|---|
+| qwen3_4b_mlp_fwd mlp  M=1 | — | 52.348 | 52.789 | 52.284 | 1.008 | 0.999 | 0.990 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=1 | — | 55.366 | 54.511 | 53.207 | 0.985 | 0.961 | 0.976 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=2 | — | 52.603 | 52.905 | 52.504 | 1.006 | 0.998 | 0.992 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=2 | — | 55.321 | 54.613 | 53.203 | 0.987 | 0.962 | 0.974 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=4 | — | 52.602 | 52.996 | 52.571 | 1.007 | 0.999 | 0.992 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=4 | — | 55.375 | 54.667 | 53.310 | 0.987 | 0.963 | 0.975 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=8 | — | 52.610 | 52.990 | 52.559 | 1.007 | 0.999 | 0.992 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=8 | — | 55.527 | 54.682 | 53.288 | 0.985 | 0.960 | 0.975 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=16 | — | 52.634 | 53.143 | 52.602 | 1.010 | 0.999 | 0.990 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=16 | — | 55.882 | 54.716 | 53.313 | 0.979 | 0.954 | 0.974 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=32 | — | 53.531 | 53.869 | 53.288 | 1.006 | 0.995 | 0.989 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=32 | — | 56.314 | 53.923 | 53.903 | 0.958 | 0.957 | 1.000 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=64 | — | 54.152 | 54.691 | 54.145 | 1.010 | 1.000 | 0.990 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=64 | — | 57.153 | 54.855 | 54.894 | 0.960 | 0.960 | 1.001 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=96 | — | 56.392 | 56.742 | 56.545 | 1.006 | 1.003 | 0.997 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=96 | — | 57.324 | 56.749 | 56.761 | 0.990 | 0.990 | 1.000 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=128 | — | 56.764 | 58.150 | 57.908 | 1.024 | 1.020 | 0.996 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=128 | — | 57.888 | 57.889 | 57.945 | 1.000 | 1.001 | 1.001 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=160 | — | 59.778 | 62.205 | 61.868 | 1.041 | 1.035 | 0.995 | — | **未恢复** |
+| qwen3_4b_mlp_fwd mlp  M=160 | — | 62.927 | 61.558 | 61.568 | 0.978 | 0.978 | 1.000 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=192 | — | 63.370 | 66.434 | 66.308 | 1.048 | 1.046 | 0.998 | — | **未恢复** |
+| qwen3_4b_mlp_fwd mlp  M=192 | — | 72.916 | 66.932 | 66.791 | 0.918 | 0.916 | 0.998 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=256 | — | 70.687 | 75.276 | 75.162 | 1.065 | 1.063 | 0.998 | — | **未恢复** |
+| qwen3_4b_mlp_fwd mlp  M=256 | — | 75.921 | 76.002 | 75.996 | 1.001 | 1.001 | 1.000 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=512 | — | 129.745 | 129.778 | 129.808 | 1.000 | 1.000 | 1.000 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=512 | — | 136.356 | 136.418 | 135.641 | 1.000 | 0.995 | 0.994 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=1024 | — | 248.905 | 248.958 | 243.600 | 1.000 | 0.979 | 0.978 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=1024 | — | 252.363 | 252.788 | 252.529 | 1.002 | 1.001 | 0.999 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=2048 | — | 512.165 | 512.242 | 514.414 | 1.000 | 1.004 | 1.004 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=2048 | — | 530.859 | 534.204 | 534.925 | 1.006 | 1.008 | 1.001 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=4096 | — | 1033.236 | 1034.374 | 1034.297 | 1.001 | 1.001 | 1.000 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=4096 | — | 1116.892 | 1107.318 | 1106.697 | 0.991 | 0.991 | 0.999 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=8192 | — | 2070.293 | 2078.889 | 2074.838 | 1.004 | 1.002 | 0.998 | — | — |
+| qwen3_4b_mlp_fwd mlp  M=8192 | — | 2303.000 | 2262.569 | 2260.641 | 0.982 | 0.982 | 0.999 | — | — |
+
+#### bench_abba_cliffs `sm120_llm_tp2`（`fso.dense.linear` 的 bf16 输入路径，o_tp2 / qkv_tp2；ab3：A = 0.3.0，B = RV，3 轮 A-B-B-A，判定是 harness 自己的）
+| point | 0.3.0 µs [CI95]（ab3 A） | RV µs [CI95]（ab3 B） | RV/0.3.0 | harness verdict | bb8a72c µs（ab1 A） | bdc58b3 µs（ab1 B） | RV/bb8a72c（跨 run） |
+|---|---|---|---|---|---|---|---|
+| llm_o_tp2_fso_today_M1 | 2.970 [2.965, 2.975] | 2.948 [2.941, 2.958] | 0.993 | PASS (v2_le_030) | 2.925 | 4.109 | 1.008 |
+| llm_o_tp2_fso_epi_M1 | 2.971 [2.965, 2.974] | 2.943 [2.932, 2.954] | 0.991 | PASS (v2_le_030) | 2.932 | 4.104 | 1.003 |
+| llm_o_tp2_fso_today_M2 | 3.035 [3.033, 3.041] | 2.969 [2.965, 2.973] | 0.978 | PASS (v2_le_030) | 2.953 | 4.225 | 1.006 |
+| llm_o_tp2_fso_epi_M2 | 3.037 [3.033, 3.040] | 2.973 [2.968, 2.985] | 0.979 | PASS (v2_le_030) | 2.957 | 4.216 | 1.006 |
+| llm_o_tp2_fso_today_M4 | 3.199 [3.194, 3.204] | 3.033 [3.023, 3.054] | 0.948 | PASS (v2_le_030) | 3.020 | 4.342 | 1.004 |
+| llm_o_tp2_fso_epi_M4 | 3.202 [3.194, 3.205] | 3.034 [3.029, 3.039] | 0.948 | PASS (v2_le_030) | 3.022 | 4.341 | 1.004 |
+| llm_qkv_tp2_fso_today_M1 | 3.889 [3.885, 3.895] | 3.602 [3.586, 3.610] | 0.926 | PASS (v2_le_030) | 3.587 | 4.797 | 1.004 |
+| llm_qkv_tp2_fso_today_M2 | 4.005 [4.001, 4.009] | 3.686 [3.670, 3.693] | 0.920 | PASS (v2_le_030) | 3.671 | 4.949 | 1.004 |
+
+（来源：`T5_measure/abba/pod/ab3_030_vs_RV/abba_sm120.json`、`ab1_bb8a72c_vs_bdc58b3/abba_sm120.json`，harness 原样）
+
+## 5. 没有恢复的（以及为什么）
+
+1. **MoE grouped GEMM 的 wait 前序言**（bb8a72c 时 host 传 `pdl = 2`）。**后来用户批准了 D2'，在 fso 自己的 MoE layer 里已经恢复，见 §6；独立的 raw grouped 入口仍然不恢复。** 下面是批准之前的记录。
+   - 这条路径在 wait 之前读 `masked_m` / `blk0`，即 MoE routing kernel 写的每个专家的 token 数和块偏移，不是权重。
+   - 按当时"wait 前只允许读权重"的规则不能恢复。host 仍只传 0 / 1，kernel 里的 `pdl == 2` 分支不改。
+   - 结果：独立 grouped GEMM（官方 MoE 表的 `fso_mxfp8_grouped` 行）停在 bdc58b3 的水平；MoE layer 只回收了 glue / 量化提前触发的那部分（§4.3 的 MoE 表）。
+   - 要恢复，得用户允许"两跳以前的 routing 元数据"这一类读。S4 §4 例外 (b)：`masked_m` 由 routing 写；FC1 的直接前驱是量化 gather，它先 wait 再触发，所以 FC1 开始时 routing 一定已经完成。允许的话，只在 fso 自己的 MoE layer 里传 2，MoE 小 M 能回到 bb8a72c。
+   - 下表来自 T5 的 MoE probe（官方 MoE bench 原样，同卡正序 + 倒序）。pFM 是"smallm + 全部 DP / reduce + 量化 / glue 触发、不传 2"。它含 gather 的触发，所以在 MoE layer 小 M 上比本分支（RV2）略快，≤ 2.5%，见 §4.3 的变体表；pFM2 是在 pFM 上再传 2：
+
+| 行（T5 MoE probe，官方 MoE bench 原样） | 030 | A0 | B0 | pFM（不传 2） | pFM2（再加 grouped `pdl=2`） | pFM/030 | pFM2/030 |
+|---|---|---|---|---|---|---|---|
+| ep2_35 layer layer M=1 | 13.888 | 13.170 | 15.020 | 14.603 | 13.426 | 1.051 | 0.967 |
+| ep2_35 layer layer M=2 | 23.897 | 22.758 | 24.258 | 24.038 | 23.081 | 1.006 | 0.966 |
+| ep2_35 layer layer M=4 | 34.898 | 32.770 | 35.414 | 35.161 | 33.064 | 1.008 | 0.947 |
+| fso30 grouped gate_up M=1 | 17.224 | 16.188 | 17.179 | 17.180 | 16.189 | 0.997 | 0.940 |
+| fso30 grouped gate_up M=2 | 33.813 | 31.899 | 32.377 | 32.366 | 31.853 | 0.957 | 0.942 |
+| fso30 grouped down M=1 | 9.351 | 7.687 | 9.505 | 9.494 | 7.689 | 1.015 | 0.822 |
+| fso30 grouped down M=2 | 16.547 | 15.623 | 16.927 | 16.923 | 15.634 | 1.023 | 0.945 |
+| fso30 layer layer M=1 | 29.828 | 28.344 | 30.188 | 29.840 | 28.366 | 1.000 | 0.951 |
+| fso30 layer layer M=2 | 53.599 | 50.686 | 52.065 | 52.293 | 51.234 | 0.976 | 0.956 |
+| fso35 grouped gate_up M=1 | 11.959 | 11.465 | 12.298 | 12.313 | 11.479 | 1.030 | 0.960 |
+| fso35 grouped gate_up M=2 | 22.184 | 20.870 | 22.509 | 22.529 | 20.876 | 1.016 | 0.941 |
+| fso35 grouped gate_up M=4 | 40.589 | 38.650 | 40.031 | 40.071 | 38.579 | 0.987 | 0.950 |
+| fso35 grouped down M=1 | 5.970 | 5.791 | 7.493 | 7.495 | 5.799 | 1.255 | 0.971 |
+| fso35 grouped down M=2 | 11.533 | 10.308 | 12.365 | 12.365 | 10.291 | 1.072 | 0.892 |
+| fso35 grouped down M=4 | 20.652 | 19.172 | 21.154 | 21.145 | 19.145 | 1.024 | 0.927 |
+| fso35 layer layer M=1 | 21.760 | 21.539 | 23.523 | 22.941 | 21.873 | 1.054 | 1.005 |
+| fso35 layer layer M=2 | 37.650 | 36.016 | 38.441 | 38.063 | 36.432 | 1.011 | 0.968 |
+| fso35 layer layer M=4 | 64.498 | 61.472 | 64.232 | 63.778 | 61.626 | 0.989 | 0.955 |
+| padded35 layer layer M=8 bucket=8 | 22.311 | 21.265 | 23.313 | 23.258 | 21.591 | 1.042 | 0.968 |
+| padded35 layer layer M=32 bucket=32 | 22.960 | 21.468 | 23.625 | 23.444 | 21.971 | 1.021 | 0.957 |
+| padded35 layer layer M=64 bucket=64 | 23.428 | 21.559 | 23.672 | 23.593 | 22.493 | 1.007 | 0.960 |
+| padded35 layer layer M=128 bucket=128 | 24.919 | 22.485 | 23.830 | 23.600 | 22.666 | 0.947 | 0.910 |
+| padded35 layer layer M=256 bucket=256 | 24.765 | 22.821 | 25.990 | 25.606 | 24.050 | 1.034 | 0.971 |
+| padded35 layer layer M=512 bucket=512 | 25.466 | 23.918 | 26.375 | 25.942 | 24.023 | 1.019 | 0.943 |
+| shared35 layer_shared layer M=1 | 31.471 | 28.356 | 30.483 | 29.481 | 28.438 | 0.937 | 0.904 |
+| shared35 layer_shared layer M=2 | 47.250 | 42.542 | 45.294 | 44.476 | 42.646 | 0.941 | 0.903 |
+
+2. **`quantize_1x32_grouped_gather` 的提前触发**：见 §4.3 的变体表（e763f94）。
+3. **64x128 DP 和 split-K reduce 的提前触发**。bb8a72c 有这两处，本分支不恢复：o1 的官方表上，恢复了它们的原型（pS / pFM2）在若干 M = 32–256 的格子上比 main 慢 1–4%，违反"不许比 main 慢"（`~/fso-work/opt/specs/T5_measure/official/REGRESS_VS_B0.md`、`PER_KERNEL_EFFECT.md`）。
+4. **split-K 的 fp32 部分和**。这是 b0db612 有意的数值改动（单次舍入）。用户要求保留 b0db612 的其余改动，所以保留。代价：wo / gdn_out_proj / down 在 M = 128 / 256 仍比 bb8a72c 慢，但都比 0.3.0 快（§4.3 未达标表的 RV/030 列）。
+5. **Stream-K 大 M**（M = 1024）：不在 M ≤ 256 的范围，机制未定位（T5 规格 §8）。
+6. **bb8a72c 时就落后 0.3.0 的格子**，不是这次回退引入的：shared_down M=16、wo / gdn_out_proj M=64、4b wo M=32、gdn_in_proj M=192（T5 规格 §8）。
+
+## 6. D2'：fso 自己的 MoE layer 里，grouped GEMM 在 wait 前读 routing 输出（用户 2026-12-11 批准；`1ffa72f`，测试修正 `956b6da`，gather 触发 `b51d746`）
+
+**改了什么**
+- `python/fish_scales_ops/_ops/moe/prewait.py`（新文件）：作用域标记 `routing_prewait_ok()`。
+- `_ops/moe/sm120.py` 的 `_resolve_moe_grouped_route`：作用域打开、且 PDL 开时，grouped launch 传 `pdl = 2`，否则仍是 1 / 0。kernel 一行没改：`pdl == 2` 分支在 bb8a72c 时就存在（S4 / v1.2 的 46 个 gate_pdl2 FAIL 就是它），这里只是在特定调用里再次打开。
+- `gemm/mxfp8.py` 的两条 layer 链（compact 布局 `_moe_layer_mxfp8_compact`、masked-slab 布局 `_moe_layer_mxfp8`）只在每个 grouped GEMM 调用外面包这个作用域。routing、gather、SiLU 量化、combine、torch fill、`join()` 都不在作用域里。
+- `kernels/sm120/quant.py`（b51d746）：gather 重新在 wait 之后立刻触发。这样 FC1（pdl = 2）能在 gather 收尾时就开始做 routing 前缀扫描和权重预取，即原型 pFM2 的顺序。
+  - 只有 1ffa72f 时，layer 格子只回来大约一半（o5m，下面的 RV5 表）；pFM2 在同样的格子上离 bb8a72c ≤ 2%（o1）。
+  - e763f94 当时去掉这个触发，是因为没有 pdl = 2 时它让 30a3 ep2 layer M=1 比 main 慢 3%。
+- 覆盖的入口：`fso.moe.layer`（`fish_scales_ops::moe_layer`）、`compat.moe_layer_mxfp8_sm120`、`moe_block_mxfp8_sm120`，它们都走这两个函数。
+- 不覆盖的入口：用户自己直接调用的 `linear_mxfp8_grouped_*`（raw 入口），仍是 pdl 1（测试 `test_sm120_raw_grouped_entry_keeps_pdl1`）。官方 MoE 表的 `fso_mxfp8_grouped` 行就是这种 raw 调用，所以那几格不会恢复，这是按范围有意为之。
+- 不变量写在 `prewait.py` 的模块说明、`_resolve_moe_grouped_route`、两条 layer 链的注释，以及中间 kernel 的触发 / 序言处：gather 和 SiLU 量化的序言、grouped kernel 的 6 处 `pdl_launch_dependents_fence()`。
+
+**为什么安全：writer 和 reader 之间隔着谁（从代码和实际 launch 顺序两方面确认）**
+- 两种布局的链都是：`moe_build_routing(_compact)`（写 `masked_m` / `blk0`）→ `quantize_1x32_grouped_gather(_out)`（只写 hq / sh）→ grouped FC1 → [`silu_chunk_mul_quantize_1x32_grouped(_out)`] → [scatter 变体：`dst.zero_()` / `copy_` / `mul` 这类 torch kernel，不带 PDL 属性] → grouped FC2 → `moe_combine`。
+  - S4 规格写"grouped kernel 的直接前驱写 masked_m"，与代码不符：sm120 的 grouped op 方法（`_ops/moe/sm120.py`）只启动 grouped kernel 本身，不带辅助 kernel；routing 和 grouped 之间一定隔着 gather。
+  - ep2（非本地专家的 id 为 -1）、padded（只有少数行 live，其余 id 为 -1）、shared（layer 之后再跑共享专家的 dense 链）走的是同一条链，只是 routing 的输入不同。
+  - fused-combine scatter（`FSO_MOE_FUSED_COMBINE=1`）的 FC2 前面是 torch fill。
+  - sm_100 的 fc1_fc2 融合路径（`fused_slot` 只在 sm_100 上开）也包了作用域，但 sm_100 backend 不读这个标记。
+- routing kernel 从来不是 grouped GEMM 的直接前驱。紧跟在 routing 后面的是 gather（或者不带 PDL 的 torch kernel，那就是完整的 stream 顺序）。
+  - gather 只在自己的 wait 之后触发（b51d746 起；之前是根本不触发），而且在任何线程路径上都要先 wait 才能结束。
+  - 所以 gather 放行任何后继之前，routing 一定已经完成；之后链上的每一次 launch 都在 routing 完成之后。
+  - 中间其他 kernel（SiLU 量化、作为 FC2 前驱的 FC1）的显式触发也都在自己的 wait 之后。
+- 机械检查（`runs/perf/t5_revert/prewait/d2_sass_check.py`，hand_prewait 风格，P13 各类保守处理，另外认出 ELECT 选一个 lane 的写法和进位谓词输出）：
+  - A：中间 kernel 在 host 可能传的 pdl 值下，没有 wait 之前就能到达的 PREEXIT。gather / SiLU 在任何线程路径上都没有 wait 之前就能到达的 EXIT；grouped kernel 的线程 0 也没有。
+    - grouped kernel 里唯一不 wait 就退出的路径，是 TMA warp 的 1–31 号 lane。它们的退出不会放行 CTA：CTA 的放行要么是 wait 之后的显式触发，要么是整个 CTA 结束，而线程 0 结束之前一定 wait 过。
+  - B：grouped GEMM 在 pdl = 2 时 wait 之前读的东西只有四样：`masked_m`、`blk0`、`SW_u32`（专家权重 scale）、`tma_b` 描述符（专家权重；从描述符地址 = 参数基址 + 0xc0 认出来）。地址也只来自整数参数和线程 / 块号，没有写，也没有 PREEXIT。A / SA / D / out / row_map / weight_of_slot 都在 wait 之后。
+
+A（中间 kernel 的放行位置）：88/88 行 PASS；B（grouped GEMM 在 pdl = 2 时 wait 前读什么）：42/42 行 PASS。全表在 `runs/perf/t5_revert/prewait/D2_SASS_CHECK_rv6.md`（`d2_sass_check.py` 生成，分支头的构建）。
+
+<details><summary>展开 A、B 两张表</summary>
+
+**A.** Intermediate kernels: trigger / release position
+
+| cubin | function | pdl | A1 PREEXIT before wait | A2/A3 EXIT before wait | other-thread exits before wait | verdict |
+|---|---|---|---|---|---|---|
+| moe_grouped_bf16_dec16x128 | `kernel_cutlass_moe_grouped_bf16_dec16x128_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_dec16x128 | `kernel_cutlass_moe_grouped_bf16_dec16x128_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_dec16x128 | `kernel_cutlass_moe_grouped_bf16_dec16x128_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_dec16x128 | `kernel_cutlass_moe_grouped_bf16_dec16x128_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_dec16x128s4 | `kernel_cutlass_moe_grouped_bf16_dec16x128s4_kern…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_dec16x128s4 | `kernel_cutlass_moe_grouped_bf16_dec16x128s4_kern…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_dec16x128s4 | `kernel_cutlass_moe_grouped_bf16_dec16x128s4_kern…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_dec16x128s4 | `kernel_cutlass_moe_grouped_bf16_dec16x128s4_kern…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_decode | `kernel_cutlass_moe_grouped_bf16_decode_kernel_Co…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_decode | `kernel_cutlass_moe_grouped_bf16_decode_kernel_Co…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_decode | `kernel_cutlass_moe_grouped_bf16_decode_kernel_Co…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_decode | `kernel_cutlass_moe_grouped_bf16_decode_kernel_Co…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_mid32 | `kernel_cutlass_moe_grouped_bf16_mid32_kernel_Cop…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_mid32 | `kernel_cutlass_moe_grouped_bf16_mid32_kernel_Cop…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_mid32 | `kernel_cutlass_moe_grouped_bf16_mid32_kernel_Cop…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_mid32 | `kernel_cutlass_moe_grouped_bf16_mid32_kernel_Cop…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_mid32x64s3 | `kernel_cutlass_moe_grouped_bf16_mid32x64s3_kerne…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_mid32x64s3 | `kernel_cutlass_moe_grouped_bf16_mid32x64s3_kerne…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_mid32x64s3 | `kernel_cutlass_moe_grouped_bf16_mid32x64s3_kerne…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_mid32x64s3 | `kernel_cutlass_moe_grouped_bf16_mid32x64s3_kerne…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_pf64 | `kernel_cutlass_moe_grouped_bf16_pf64_kernel_Copy…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_pf64 | `kernel_cutlass_moe_grouped_bf16_pf64_kernel_Copy…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_pf64 | `kernel_cutlass_moe_grouped_bf16_pf64_kernel_Copy…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_pf64 | `kernel_cutlass_moe_grouped_bf16_pf64_kernel_Copy…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_pf64x256 | `kernel_cutlass_moe_grouped_bf16_pf64x256_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_pf64x256 | `kernel_cutlass_moe_grouped_bf16_pf64x256_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_bf16_pf64x256 | `kernel_cutlass_moe_grouped_bf16_pf64x256_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_bf16_pf64x256 | `kernel_cutlass_moe_grouped_bf16_pf64x256_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_combine_decode | `kernel_cutlass_moe_grouped_combine_decode_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_combine_decode | `kernel_cutlass_moe_grouped_combine_decode_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_combine_decode | `kernel_cutlass_moe_grouped_combine_decode_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_combine_decode | `kernel_cutlass_moe_grouped_combine_decode_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_combine_mid32 | `kernel_cutlass_moe_grouped_combine_mid32_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_combine_mid32 | `kernel_cutlass_moe_grouped_combine_mid32_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_combine_mid32 | `kernel_cutlass_moe_grouped_combine_mid32_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_combine_mid32 | `kernel_cutlass_moe_grouped_combine_mid32_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_combine_pf64 | `kernel_cutlass_moe_grouped_combine_pf64_kernel_C…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_combine_pf64 | `kernel_cutlass_moe_grouped_combine_pf64_kernel_C…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_combine_pf64 | `kernel_cutlass_moe_grouped_combine_pf64_kernel_C…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_combine_pf64 | `kernel_cutlass_moe_grouped_combine_pf64_kernel_C…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_compact_bf16 | `kernel_cutlass_moe_grouped_compact_bf16_kernel_C…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_compact_bf16 | `kernel_cutlass_moe_grouped_compact_bf16_kernel_C…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_compact_bf16 | `kernel_cutlass_moe_grouped_compact_bf16_kernel_C…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_compact_bf16 | `kernel_cutlass_moe_grouped_compact_bf16_kernel_C…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_compact_combine | `kernel_cutlass_moe_grouped_compact_combine_kerne…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_compact_combine | `kernel_cutlass_moe_grouped_compact_combine_kerne…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_compact_combine | `kernel_cutlass_moe_grouped_compact_combine_kerne…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_compact_combine | `kernel_cutlass_moe_grouped_compact_combine_kerne…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_compact_swiglu | `kernel_cutlass_moe_grouped_compact_swiglu_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_compact_swiglu | `kernel_cutlass_moe_grouped_compact_swiglu_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_compact_swiglu | `kernel_cutlass_moe_grouped_compact_swiglu_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_compact_swiglu | `kernel_cutlass_moe_grouped_compact_swiglu_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_masked_bf16 | `kernel_cutlass_moe_grouped_masked_bf16_kernel_Co…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_masked_bf16 | `kernel_cutlass_moe_grouped_masked_bf16_kernel_Co…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_masked_bf16 | `kernel_cutlass_moe_grouped_masked_bf16_kernel_Co…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_masked_bf16 | `kernel_cutlass_moe_grouped_masked_bf16_kernel_Co…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_masked_combine | `kernel_cutlass_moe_grouped_masked_combine_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_masked_combine | `kernel_cutlass_moe_grouped_masked_combine_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_masked_combine | `kernel_cutlass_moe_grouped_masked_combine_kernel…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_masked_combine | `kernel_cutlass_moe_grouped_masked_combine_kernel…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_masked_swiglu | `kernel_cutlass_moe_grouped_masked_swiglu_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_masked_swiglu | `kernel_cutlass_moe_grouped_masked_swiglu_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_masked_swiglu | `kernel_cutlass_moe_grouped_masked_swiglu_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_masked_swiglu | `kernel_cutlass_moe_grouped_masked_swiglu_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_dec16x128 | `kernel_cutlass_moe_grouped_swiglu_dec16x128_kern…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_dec16x128 | `kernel_cutlass_moe_grouped_swiglu_dec16x128_kern…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_dec16x128 | `kernel_cutlass_moe_grouped_swiglu_dec16x128_kern…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_dec16x128 | `kernel_cutlass_moe_grouped_swiglu_dec16x128_kern…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_decode | `kernel_cutlass_moe_grouped_swiglu_decode_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_decode | `kernel_cutlass_moe_grouped_swiglu_decode_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_decode | `kernel_cutlass_moe_grouped_swiglu_decode_kernel_…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_decode | `kernel_cutlass_moe_grouped_swiglu_decode_kernel_…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_mid32 | `kernel_cutlass_moe_grouped_swiglu_mid32_kernel_C…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_mid32 | `kernel_cutlass_moe_grouped_swiglu_mid32_kernel_C…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_mid32 | `kernel_cutlass_moe_grouped_swiglu_mid32_kernel_C…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_mid32 | `kernel_cutlass_moe_grouped_swiglu_mid32_kernel_C…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_pf64 | `kernel_cutlass_moe_grouped_swiglu_pf64_kernel_Co…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_pf64 | `kernel_cutlass_moe_grouped_swiglu_pf64_kernel_Co…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_pf64 | `kernel_cutlass_moe_grouped_swiglu_pf64_kernel_Co…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_pf64 | `kernel_cutlass_moe_grouped_swiglu_pf64_kernel_Co…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_pf64x256 | `kernel_cutlass_moe_grouped_swiglu_pf64x256_kerne…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_pf64x256 | `kernel_cutlass_moe_grouped_swiglu_pf64x256_kerne…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| moe_grouped_swiglu_pf64x256 | `kernel_cutlass_moe_grouped_swiglu_pf64x256_kerne…` | 1 | 0 | thread 0: 0 | 0 | PASS |
+| moe_grouped_swiglu_pf64x256 | `kernel_cutlass_moe_grouped_swiglu_pf64x256_kerne…` | 2 | 0 | thread 0: 0 | 1 | PASS |
+| quantize_1x32_grouped_gather | `kernel_cutlass__quantize_1x32_grouped_gather_ker…` | 1 | 0 | any thread: 0 | — | PASS |
+| quantize_1x32_grouped_gather | `kernel_cutlass__quantize_1x32_grouped_gather_ker…` | 1 | 0 | any thread: 0 | — | PASS |
+| silu_chunk_mul_quantize_1x32_grouped | `kernel_cutlass__silu_chunk_mul_quantize_1x32_gro…` | 1 | 0 | any thread: 0 | — | PASS |
+| silu_chunk_mul_quantize_1x32_grouped | `kernel_cutlass__silu_chunk_mul_quantize_1x32_gro…` | 1 | 0 | any thread: 0 | — | PASS |
+
+
+**B.** Grouped GEMMs, pdl = 2: what is read before the wait
+
+| cubin | function | pre-wait reads (any thread) | by parameter | other leaves | writes / PREEXIT before wait | verdict |
+|---|---|---|---|---|---|---|
+| moe_grouped_bf16_dec16x128 | `kernel_cutlass_moe_grouped_bf16_dec16x128_kernel…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 26, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_dec16x128 | `kernel_cutlass_moe_grouped_bf16_dec16x128_kernel…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 26, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_dec16x128s4 | `kernel_cutlass_moe_grouped_bf16_dec16x128s4_kern…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_dec16x128s4 | `kernel_cutlass_moe_grouped_bf16_dec16x128s4_kern…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_decode | `kernel_cutlass_moe_grouped_bf16_decode_kernel_Co…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_decode | `kernel_cutlass_moe_grouped_bf16_decode_kernel_Co…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_mid32 | `kernel_cutlass_moe_grouped_bf16_mid32_kernel_Cop…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 26, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_mid32 | `kernel_cutlass_moe_grouped_bf16_mid32_kernel_Cop…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 26, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_mid32x64s3 | `kernel_cutlass_moe_grouped_bf16_mid32x64s3_kerne…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 26, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_mid32x64s3 | `kernel_cutlass_moe_grouped_bf16_mid32x64s3_kerne…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 26, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_pf64 | `kernel_cutlass_moe_grouped_bf16_pf64_kernel_Copy…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 26, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_pf64 | `kernel_cutlass_moe_grouped_bf16_pf64_kernel_Copy…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 26, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_pf64x256 | `kernel_cutlass_moe_grouped_bf16_pf64x256_kernel_…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 26, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_bf16_pf64x256 | `kernel_cutlass_moe_grouped_bf16_pf64x256_kernel_…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 26, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_combine_decode | `kernel_cutlass_moe_grouped_combine_decode_kernel…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_combine_decode | `kernel_cutlass_moe_grouped_combine_decode_kernel…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_combine_mid32 | `kernel_cutlass_moe_grouped_combine_mid32_kernel_…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 26, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_combine_mid32 | `kernel_cutlass_moe_grouped_combine_mid32_kernel_…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 26, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_combine_pf64 | `kernel_cutlass_moe_grouped_combine_pf64_kernel_C…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 29, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_combine_pf64 | `kernel_cutlass_moe_grouped_combine_pf64_kernel_C…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 29, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_compact_bf16 | `kernel_cutlass_moe_grouped_compact_bf16_kernel_C…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 25, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_compact_bf16 | `kernel_cutlass_moe_grouped_compact_bf16_kernel_C…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 25, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_compact_combine | `kernel_cutlass_moe_grouped_compact_combine_kerne…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 28, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_compact_combine | `kernel_cutlass_moe_grouped_compact_combine_kerne…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 28, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_compact_swiglu | `kernel_cutlass_moe_grouped_compact_swiglu_kernel…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 25, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_compact_swiglu | `kernel_cutlass_moe_grouped_compact_swiglu_kernel…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 25, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_masked_bf16 | `kernel_cutlass_moe_grouped_masked_bf16_kernel_Co…` | 28 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'masked_m': 24, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_masked_bf16 | `kernel_cutlass_moe_grouped_masked_bf16_kernel_Co…` | 28 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'masked_m': 24, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_masked_combine | `kernel_cutlass_moe_grouped_masked_combine_kernel…` | 28 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'masked_m': 26, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_masked_combine | `kernel_cutlass_moe_grouped_masked_combine_kernel…` | 28 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'masked_m': 26, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_masked_swiglu | `kernel_cutlass_moe_grouped_masked_swiglu_kernel_…` | 28 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'masked_m': 24, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_masked_swiglu | `kernel_cutlass_moe_grouped_masked_swiglu_kernel_…` | 28 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'masked_m': 24, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_dec16x128 | `kernel_cutlass_moe_grouped_swiglu_dec16x128_kern…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_dec16x128 | `kernel_cutlass_moe_grouped_swiglu_dec16x128_kern…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_decode | `kernel_cutlass_moe_grouped_swiglu_decode_kernel_…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_decode | `kernel_cutlass_moe_grouped_swiglu_decode_kernel_…` | 34 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 4, 'blk0': 2, 'masked_m': 30, 'tma_b': 4} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_mid32 | `kernel_cutlass_moe_grouped_swiglu_mid32_kernel_C…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 25, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_mid32 | `kernel_cutlass_moe_grouped_swiglu_mid32_kernel_C…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 25, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_pf64 | `kernel_cutlass_moe_grouped_swiglu_pf64_kernel_Co…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 25, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_pf64 | `kernel_cutlass_moe_grouped_swiglu_pf64_kernel_Co…` | 32 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 3, 'blk0': 2, 'masked_m': 25, 'tma_b': 3} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_pf64x256 | `kernel_cutlass_moe_grouped_swiglu_pf64x256_kerne…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 28, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+| moe_grouped_swiglu_pf64x256 | `kernel_cutlass_moe_grouped_swiglu_pf64x256_kerne…` | 30 (0 not allowed; shared stores 154, all allowed: True) | {'SW_u32': 2, 'blk0': 2, 'masked_m': 28, 'tma_b': 2} | DRV:0x358, SR | 0 | PASS |
+
+</details>
+
+- launch 顺序测试 `tests/moe/test_sm120_moe_prewait_chain.py` 覆盖 12 种 layer 情形（compact / masked × uniform / ep / padded，含共享专家和 fused combine），用 torch.profiler 记录 GPU 上的 kernel 顺序，逐个 grouped GEMM 检查：
+  - routing 不是它的直接前驱；
+  - routing 后面紧跟的是 gather 或 torch kernel；
+  - 两者之间只出现 SASS 检查覆盖过的 kernel；
+  - 层内每个 grouped launch 收到 pdl 2（PDL 关时 0）；
+  - 输出与关掉作用域（pdl 1）时逐位相同，eager 和 graph 重放都比。
+- 另有一个用例检查 raw grouped 入口仍是 pdl 1。
+
+| 运行（卡 3，各自一次 gpulock） | 被测代码 | tests | failures | errors | skipped |
+|---|---|---|---|---|---|
+| 新测试 test_sm120_moe_prewait_chain.py，PDL 开 | RV6（分支头） | 13 | 0 | 0 | 0 |
+| 同上，`FSO_DISABLE_PDL=1` | RV6 | 13 | 0 | 0 | 0 |
+| test_sm120_weight_copy_pdl.py，PDL 开 | RV6 | 3 | 0 | 0 | 0 |
+| tests/{dense,moe,quant}/*_correctness.py，PDL 开 | RV6 | 22 | 0 | 0 | 4 |
+| 同上，`FSO_DISABLE_PDL=1` | RV6 | 22 | 0 | 0 | 4 |
+| 新测试，PDL 开 | RV5（1ffa72f + 956b6da 的测试） | 13 | 0 | 0 | 0 |
+| 同上，`FSO_DISABLE_PDL=1` | RV5 | 13 | 0 | 0 | 0 |
+| 负对照：同一测试跑在 a922d88 上（层内 grouped 仍是 pdl 1），应当失败 | a922d88 + 新测试 | 13 | 12 | 0 | 0 |
+| tests/{dense,moe,quant}/*_correctness.py，PDL 开 | RV5 | 22 | 0 | 0 | 4 |
+| 同上，`FSO_DISABLE_PDL=1` | RV5 | 22 | 0 | 0 | 4 |
+
+S4 `race_check.py`（同一个 graph 里 [A, B, A, B]，临时缓冲复用，dense 链和 `fso.moe.layer` 链，M = 1 / 16 / 64 / 256，PDL 开 / 关）：16/16 行 ok（`rv6/race_check.jsonl`）。
+
+S4 `race_check.py`（同一个 graph 里 [A, B, A, B]，临时缓冲复用，dense 链和 `fso.moe.layer` 链，M = 1 / 16 / 64 / 256，PDL 开 / 关）：16/16 行 ok（`rv5/race_check.jsonl`）。
+
+**性能（官方 run_perf，锁定的卡 1）**
+- o6m：MoE 五张表，030 A0 B0 RV6 正序 + 倒序，同一会话。§4.3 的计数表和 MoE 表的 MoE 行取自这里。
+- o5m：同样的配置，跑的是 RV5（1ffa72f，还没有 gather 触发），表在本节末尾。
+- 结果（计数见 §4.3）：
+  - RV6：B0 比 bb8a72c 慢 > 3% 的 35 个 MoE 格子里 19 格回到 ≤ bb8a72c × 1.02，没有格子比 main 慢；
+  - RV5（没有 gather 触发）：只有 7 格回到 ≤ bb8a72c × 1.02；
+  - 没回来的是 raw grouped 的 11 格（按范围）和 5 个 layer 格子（离 bb8a72c 2–6%，比 main 快 4–11%）。
+
+**dense 没有变**：D2' 只改 MoE 的 host 代码，.so 与 e763f94 逐字节相同。o5d 是 dense_A/B/C 上 RV4（a922d88）与 RV5 的同会话 A-B-B-A：
+
+o5d（dense_A/B/C，M ≤ 256，RV4 RV5 RV5 RV4）：234 格，RV5/RV4 中位数 1.0001，最小 0.9976，最大 1.0049，偏离 > 1% 的格子 0 个。
+
+| 偏离最大的 8 格 | RV4 µs | RV5 µs | RV5/RV4 |
+|---|---|---|---|
+| qwen3_35a3_dense shared_gate_up bsfp8 M=128 | 5.207 | 5.233 | 1.0049 |
+| qwen3_35a3_dense shared_down mxfp8 M=2 | 1.270 | 1.267 | 0.9976 |
+| qwen3_35a3_dense shared_gate_up mxfp8 M=2 | 1.549 | 1.545 | 0.9977 |
+| qwen3_35a3_dense gdn_out_proj mxfp8 M=16 | 7.132 | 7.148 | 1.0023 |
+| qwen3_30a3_dense wo bsfp8 M=128 | 8.786 | 8.766 | 0.9977 |
+| qwen3_35a3_dense wo mxfp8 M=16 | 7.136 | 7.151 | 1.0022 |
+| qwen3_30a3_dense wqkv mxfp8 M=1 | 6.503 | 6.489 | 0.9979 |
+| qwen3_35a3_dense shared_gate_up mxfp8 M=64 | 4.688 | 4.678 | 0.9979 |
+
+#### 更早提交的 MoE 表（供对照）
+- RV5（1ffa72f：D2' 但没有 gather 触发，o5m，四个臂同一会话）：
+
+| 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
+|---|---|---|---|---|---|---|---|---|---|
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.592 | 24.672 | 27.005 | 25.636 | 1.095 | 1.039 | 0.949 | 0.929 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.679 | 22.640 | 24.192 | 23.661 | 1.069 | 1.045 | 0.978 | 0.999 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.342 | 58.566 | 60.804 | 59.866 | 1.038 | 1.022 | 0.985 | 0.930 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.630 | 85.389 | 88.805 | 87.175 | 1.040 | 1.021 | 0.982 | 0.962 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.168 | 106.486 | 109.944 | 108.611 | 1.032 | 1.020 | 0.988 | 0.927 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=32 | 164.567 | 149.953 | 153.693 | 151.719 | 1.025 | 1.012 | 0.987 | 0.922 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=64 | 191.737 | 175.372 | 178.278 | 176.409 | 1.017 | 1.006 | 0.990 | 0.920 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=128 | 198.576 | 179.608 | 183.044 | 180.851 | 1.019 | 1.007 | 0.988 | 0.911 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256 | 202.005 | 199.832 | 200.272 | 197.827 | 1.002 | 0.990 | 0.988 | 0.979 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.449 | 28.359 | 30.448 | 29.247 | 1.074 | 1.031 | 0.961 | 0.930 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.257 | 42.545 | 45.255 | 43.669 | 1.064 | 1.026 | 0.965 | 0.924 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.328 | 68.289 | 71.526 | 69.360 | 1.047 | 1.016 | 0.970 | 0.933 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=8 | 129.682 | 118.501 | 121.854 | 118.825 | 1.028 | 1.003 | 0.975 | 0.916 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=16 | 213.310 | 195.213 | 199.031 | 196.990 | 1.020 | 1.009 | 0.990 | 0.923 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=32 | 335.138 | 310.530 | 313.888 | 311.456 | 1.011 | 1.003 | 0.992 | 0.929 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=64 | 454.504 | 427.365 | 429.956 | 427.669 | 1.006 | 1.001 | 0.995 | 0.941 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=128 | 518.568 | 486.571 | 489.767 | 486.909 | 1.007 | 1.001 | 0.994 | 0.939 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=256 | 536.895 | 508.032 | 511.951 | 508.636 | 1.008 | 1.001 | 0.994 | 0.947 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.887 | 13.151 | 15.008 | 14.160 | 1.141 | 1.077 | 0.944 | 1.020 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.848 | 22.726 | 24.244 | 23.576 | 1.067 | 1.037 | 0.972 | 0.989 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.877 | 32.734 | 35.404 | 34.460 | 1.082 | 1.053 | 0.973 | 0.988 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.031 | 56.613 | 58.958 | 57.438 | 1.041 | 1.015 | 0.974 | 0.941 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=16 | 101.075 | 92.275 | 94.688 | 93.474 | 1.026 | 1.013 | 0.987 | 0.925 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=32 | 160.473 | 144.579 | 147.897 | 146.608 | 1.023 | 1.014 | 0.991 | 0.914 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=64 | 223.607 | 204.040 | 205.694 | 204.370 | 1.008 | 1.002 | 0.994 | 0.914 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=128 | 252.499 | 230.931 | 234.411 | 232.392 | 1.015 | 1.006 | 0.991 | 0.920 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=256 | 264.769 | 241.076 | 242.810 | 240.423 | 1.007 | 0.997 | 0.990 | 0.908 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=1 | 17.240 | 16.195 | 17.179 | 17.175 | 1.061 | 1.061 | 1.000 | 0.996 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=2 | 33.818 | 31.873 | 32.369 | 32.395 | 1.016 | 1.016 | 1.001 | 0.958 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=4 | 55.609 | 53.279 | 54.683 | 54.674 | 1.026 | 1.026 | 1.000 | 0.983 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=8 | 94.203 | 89.174 | 90.286 | 90.248 | 1.012 | 1.012 | 1.000 | 0.958 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=16 | 161.906 | 153.680 | 154.597 | 154.621 | 1.006 | 1.006 | 1.000 | 0.955 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=32 | 208.494 | 197.609 | 198.651 | 198.641 | 1.005 | 1.005 | 1.000 | 0.953 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=64 | 245.805 | 232.555 | 233.539 | 233.502 | 1.004 | 1.004 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=128 | 253.044 | 239.892 | 240.276 | 240.352 | 1.002 | 1.002 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=256 | 255.813 | 240.988 | 241.710 | 241.692 | 1.003 | 1.003 | 1.000 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=1 | 9.348 | 7.687 | 9.490 | 9.497 | 1.234 | 1.235 | 1.001 | 1.016 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=2 | 16.530 | 15.634 | 16.922 | 16.924 | 1.082 | 1.082 | 1.000 | 1.024 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=4 | 28.717 | 27.101 | 28.376 | 28.390 | 1.047 | 1.048 | 1.001 | 0.989 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=8 | 47.741 | 45.273 | 46.235 | 46.181 | 1.021 | 1.020 | 0.999 | 0.967 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=16 | 82.055 | 78.042 | 79.012 | 78.973 | 1.012 | 1.012 | 1.000 | 0.962 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=32 | 105.656 | 99.600 | 100.645 | 100.635 | 1.010 | 1.010 | 1.000 | 0.952 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=64 | 124.989 | 117.379 | 118.245 | 118.242 | 1.007 | 1.007 | 1.000 | 0.946 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=128 | 128.992 | 121.005 | 121.755 | 121.771 | 1.006 | 1.006 | 1.000 | 0.944 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=256 | 132.316 | 121.281 | 122.011 | 122.024 | 1.006 | 1.006 | 1.000 | 0.922 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=1 | 29.798 | 28.355 | 30.143 | 28.369 | 1.063 | 1.000 | 0.941 | 0.952 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=2 | 53.593 | 50.690 | 52.037 | 51.915 | 1.027 | 1.024 | 0.998 | 0.969 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=4 | 86.769 | 81.868 | 85.138 | 83.013 | 1.040 | 1.014 | 0.975 | 0.957 | 恢复到 ≤ bb8a72c |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=8 | 143.587 | 135.343 | 137.648 | 136.393 | 1.017 | 1.008 | 0.991 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=16 | 245.348 | 227.991 | 231.570 | 229.402 | 1.016 | 1.006 | 0.991 | 0.935 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=32 | 316.972 | 297.029 | 299.289 | 297.252 | 1.008 | 1.001 | 0.993 | 0.938 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=64 | 373.316 | 351.262 | 354.591 | 352.239 | 1.009 | 1.003 | 0.993 | 0.944 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=128 | 386.777 | 364.506 | 366.640 | 365.431 | 1.006 | 1.003 | 0.997 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=256 | 394.300 | 387.233 | 387.926 | 385.665 | 1.002 | 0.996 | 0.994 | 0.978 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.958 | 11.462 | 12.297 | 12.300 | 1.073 | 1.073 | 1.000 | 1.029 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.187 | 20.849 | 22.530 | 22.522 | 1.081 | 1.080 | 1.000 | 1.015 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.582 | 38.605 | 40.044 | 40.054 | 1.037 | 1.038 | 1.000 | 0.987 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=8 | 77.266 | 73.967 | 75.212 | 75.169 | 1.017 | 1.016 | 0.999 | 0.973 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=16 | 132.719 | 125.157 | 126.164 | 126.227 | 1.008 | 1.009 | 1.001 | 0.951 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=32 | 212.589 | 200.580 | 201.536 | 201.597 | 1.005 | 1.005 | 1.000 | 0.948 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=64 | 290.772 | 274.024 | 274.969 | 275.041 | 1.003 | 1.004 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=128 | 331.036 | 311.688 | 313.073 | 313.087 | 1.004 | 1.004 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=256 | 337.804 | 313.628 | 315.019 | 314.951 | 1.004 | 1.004 | 1.000 | 0.932 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=1 | 5.967 | 5.786 | 7.479 | 7.490 | 1.293 | 1.294 | 1.001 | 1.255 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=2 | 11.519 | 10.287 | 12.349 | 12.367 | 1.200 | 1.202 | 1.001 | 1.074 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=4 | 20.639 | 19.163 | 21.160 | 21.130 | 1.104 | 1.103 | 0.999 | 1.024 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=8 | 38.933 | 37.167 | 38.618 | 38.636 | 1.039 | 1.040 | 1.000 | 0.992 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=16 | 67.622 | 65.329 | 65.438 | 65.391 | 1.002 | 1.001 | 0.999 | 0.967 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=32 | 107.627 | 102.553 | 102.558 | 102.526 | 1.000 | 1.000 | 1.000 | 0.953 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=64 | 146.699 | 139.399 | 139.424 | 139.436 | 1.000 | 1.000 | 1.000 | 0.950 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=128 | 167.810 | 158.392 | 158.745 | 158.675 | 1.002 | 1.002 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=256 | 172.405 | 159.819 | 159.805 | 159.893 | 1.000 | 1.000 | 1.001 | 0.927 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=1 | 21.736 | 21.524 | 23.522 | 22.845 | 1.093 | 1.061 | 0.971 | 1.051 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=2 | 37.660 | 36.057 | 38.436 | 37.132 | 1.066 | 1.030 | 0.966 | 0.986 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=4 | 64.530 | 61.524 | 64.202 | 62.465 | 1.044 | 1.015 | 0.973 | 0.968 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=8 | 119.556 | 112.296 | 114.258 | 112.544 | 1.017 | 1.002 | 0.985 | 0.941 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=16 | 202.364 | 187.302 | 190.684 | 188.660 | 1.018 | 1.007 | 0.989 | 0.932 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=32 | 322.448 | 301.644 | 303.996 | 302.284 | 1.008 | 1.002 | 0.994 | 0.937 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=64 | 441.647 | 415.930 | 417.976 | 415.997 | 1.005 | 1.000 | 0.995 | 0.942 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=128 | 504.578 | 473.866 | 476.709 | 474.249 | 1.006 | 1.001 | 0.995 | 0.940 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=256 | 519.871 | 490.442 | 493.668 | 491.136 | 1.007 | 1.001 | 0.995 | 0.945 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.299 | 21.253 | 23.324 | 22.510 | 1.097 | 1.059 | 0.965 | 1.009 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.938 | 21.442 | 23.613 | 22.800 | 1.101 | 1.063 | 0.966 | 0.994 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.412 | 21.583 | 23.677 | 22.730 | 1.097 | 1.053 | 0.960 | 0.971 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=16 M=64 | 203.829 | 188.210 | 191.536 | 189.550 | 1.018 | 1.007 | 0.990 | 0.930 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.902 | 22.451 | 23.828 | 22.777 | 1.061 | 1.015 | 0.956 | 0.915 | 恢复到 ≤ bb8a72c |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.726 | 22.775 | 25.970 | 24.855 | 1.140 | 1.091 | 0.957 | 1.005 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.099 | 113.972 | 118.550 | 116.896 | 1.040 | 1.026 | 0.986 | 0.950 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=64 M=256 | 442.500 | 415.784 | 419.785 | 417.827 | 1.010 | 1.005 | 0.995 | 0.944 | — |
+
+- RV（7e55023，o2）：
+
 | 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
 |---|---|---|---|---|---|---|---|---|---|
 | qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.577 | 24.673 | 27.057 | 27.834 | 1.097 | 1.128 | 1.029 | 1.009 | 慢于 main；**未恢复** |
@@ -852,107 +1352,105 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
 | qwen3_30a3 fso_mxfp8_layer:layer  M=128 | 386.771 | 364.494 | 366.609 | 366.918 | 1.006 | 1.007 | 1.001 | 0.949 | — |
 | qwen3_30a3 fso_mxfp8_layer:layer  M=256 | 394.371 | 387.348 | 387.866 | 390.949 | 1.001 | 1.009 | 1.008 | 0.991 | — |
 
-#### mlp_fwd（Qwen3-4B MLP 块，完整 M 网格，o3m：A0 / B0 / RV）
+- RV2（e763f94，o4）：
+
 | 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
 |---|---|---|---|---|---|---|---|---|---|
-| qwen3_4b_mlp_fwd mlp  M=1 | — | 52.348 | 52.789 | 52.284 | 1.008 | 0.999 | 0.990 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=1 | — | 55.366 | 54.511 | 53.207 | 0.985 | 0.961 | 0.976 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=2 | — | 52.603 | 52.905 | 52.504 | 1.006 | 0.998 | 0.992 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=2 | — | 55.321 | 54.613 | 53.203 | 0.987 | 0.962 | 0.974 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=4 | — | 52.602 | 52.996 | 52.571 | 1.007 | 0.999 | 0.992 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=4 | — | 55.375 | 54.667 | 53.310 | 0.987 | 0.963 | 0.975 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=8 | — | 52.610 | 52.990 | 52.559 | 1.007 | 0.999 | 0.992 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=8 | — | 55.527 | 54.682 | 53.288 | 0.985 | 0.960 | 0.975 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=16 | — | 52.634 | 53.143 | 52.602 | 1.010 | 0.999 | 0.990 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=16 | — | 55.882 | 54.716 | 53.313 | 0.979 | 0.954 | 0.974 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=32 | — | 53.531 | 53.869 | 53.288 | 1.006 | 0.995 | 0.989 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=32 | — | 56.314 | 53.923 | 53.903 | 0.958 | 0.957 | 1.000 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=64 | — | 54.152 | 54.691 | 54.145 | 1.010 | 1.000 | 0.990 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=64 | — | 57.153 | 54.855 | 54.894 | 0.960 | 0.960 | 1.001 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=96 | — | 56.392 | 56.742 | 56.545 | 1.006 | 1.003 | 0.997 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=96 | — | 57.324 | 56.749 | 56.761 | 0.990 | 0.990 | 1.000 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=128 | — | 56.764 | 58.150 | 57.908 | 1.024 | 1.020 | 0.996 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=128 | — | 57.888 | 57.889 | 57.945 | 1.000 | 1.001 | 1.001 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=160 | — | 59.778 | 62.205 | 61.868 | 1.041 | 1.035 | 0.995 | — | **未恢复** |
-| qwen3_4b_mlp_fwd mlp  M=160 | — | 62.927 | 61.558 | 61.568 | 0.978 | 0.978 | 1.000 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=192 | — | 63.370 | 66.434 | 66.308 | 1.048 | 1.046 | 0.998 | — | **未恢复** |
-| qwen3_4b_mlp_fwd mlp  M=192 | — | 72.916 | 66.932 | 66.791 | 0.918 | 0.916 | 0.998 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=256 | — | 70.687 | 75.276 | 75.162 | 1.065 | 1.063 | 0.998 | — | **未恢复** |
-| qwen3_4b_mlp_fwd mlp  M=256 | — | 75.921 | 76.002 | 75.996 | 1.001 | 1.001 | 1.000 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=512 | — | 129.745 | 129.778 | 129.808 | 1.000 | 1.000 | 1.000 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=512 | — | 136.356 | 136.418 | 135.641 | 1.000 | 0.995 | 0.994 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=1024 | — | 248.905 | 248.958 | 243.600 | 1.000 | 0.979 | 0.978 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=1024 | — | 252.363 | 252.788 | 252.529 | 1.002 | 1.001 | 0.999 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=2048 | — | 512.165 | 512.242 | 514.414 | 1.000 | 1.004 | 1.004 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=2048 | — | 530.859 | 534.204 | 534.925 | 1.006 | 1.008 | 1.001 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=4096 | — | 1033.236 | 1034.374 | 1034.297 | 1.001 | 1.001 | 1.000 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=4096 | — | 1116.892 | 1107.318 | 1106.697 | 0.991 | 0.991 | 0.999 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=8192 | — | 2070.293 | 2078.889 | 2074.838 | 1.004 | 1.002 | 0.998 | — | — |
-| qwen3_4b_mlp_fwd mlp  M=8192 | — | 2303.000 | 2262.569 | 2260.641 | 0.982 | 0.982 | 0.999 | — | — |
-
-#### bench_abba_cliffs `sm120_llm_tp2`（`fso.dense.linear` 的 bf16 输入路径，o_tp2 / qkv_tp2；ab3：A = 0.3.0，B = RV，3 轮 A-B-B-A，判定是 harness 自己的）
-| point | 0.3.0 µs [CI95]（ab3 A） | RV µs [CI95]（ab3 B） | RV/0.3.0 | harness verdict | bb8a72c µs（ab1 A） | bdc58b3 µs（ab1 B） | RV/bb8a72c（跨 run） |
-|---|---|---|---|---|---|---|---|
-| llm_o_tp2_fso_today_M1 | 2.970 [2.965, 2.975] | 2.948 [2.941, 2.958] | 0.993 | PASS (v2_le_030) | 2.925 | 4.109 | 1.008 |
-| llm_o_tp2_fso_epi_M1 | 2.971 [2.965, 2.974] | 2.943 [2.932, 2.954] | 0.991 | PASS (v2_le_030) | 2.932 | 4.104 | 1.003 |
-| llm_o_tp2_fso_today_M2 | 3.035 [3.033, 3.041] | 2.969 [2.965, 2.973] | 0.978 | PASS (v2_le_030) | 2.953 | 4.225 | 1.006 |
-| llm_o_tp2_fso_epi_M2 | 3.037 [3.033, 3.040] | 2.973 [2.968, 2.985] | 0.979 | PASS (v2_le_030) | 2.957 | 4.216 | 1.006 |
-| llm_o_tp2_fso_today_M4 | 3.199 [3.194, 3.204] | 3.033 [3.023, 3.054] | 0.948 | PASS (v2_le_030) | 3.020 | 4.342 | 1.004 |
-| llm_o_tp2_fso_epi_M4 | 3.202 [3.194, 3.205] | 3.034 [3.029, 3.039] | 0.948 | PASS (v2_le_030) | 3.022 | 4.341 | 1.004 |
-| llm_qkv_tp2_fso_today_M1 | 3.889 [3.885, 3.895] | 3.602 [3.586, 3.610] | 0.926 | PASS (v2_le_030) | 3.587 | 4.797 | 1.004 |
-| llm_qkv_tp2_fso_today_M2 | 4.005 [4.001, 4.009] | 3.686 [3.670, 3.693] | 0.920 | PASS (v2_le_030) | 3.671 | 4.949 | 1.004 |
-
-（来源：`T5_measure/abba/pod/ab3_030_vs_RV/abba_sm120.json`、`ab1_bb8a72c_vs_bdc58b3/abba_sm120.json`，harness 原样）
-
-## 5. 没有恢复的（以及为什么）
-
-1. **MoE grouped GEMM 的 wait 前序言**（bb8a72c 时 host 传 `pdl = 2`）。
-   - 这条路径在 wait 之前读 `masked_m` / `blk0`，即 MoE routing kernel 写的每个专家的 token 数和块偏移，不是权重。
-   - 按这次"wait 前只允许读权重"的规则不能恢复。host 仍只传 0 / 1，kernel 里的 `pdl == 2` 分支不改。
-   - 结果：独立 grouped GEMM（官方 MoE 表的 `fso_mxfp8_grouped` 行）停在 bdc58b3 的水平；MoE layer 只回收了 glue / 量化提前触发的那部分（§4.3 的 MoE 表）。
-   - 要恢复，得用户允许"两跳以前的 routing 元数据"这一类读。S4 §4 例外 (b)：`masked_m` 由 routing 写；FC1 的直接前驱是量化 gather，它先 wait 再触发，所以 FC1 开始时 routing 一定已经完成。允许的话，只在 fso 自己的 MoE layer 里传 2，MoE 小 M 能回到 bb8a72c。
-   - 下表来自 T5 的 MoE probe（官方 MoE bench 原样，同卡正序 + 倒序）。pFM 是"smallm + 全部 DP / reduce + 量化 / glue 触发、不传 2"。它含 gather 的触发，所以在 MoE layer 小 M 上比本分支（RV2）略快，≤ 2.5%，见 §4.3 的变体表；pFM2 是在 pFM 上再传 2：
-
-| 行（T5 MoE probe，官方 MoE bench 原样） | 030 | A0 | B0 | pFM（不传 2） | pFM2（再加 grouped `pdl=2`） | pFM/030 | pFM2/030 |
-|---|---|---|---|---|---|---|---|
-| ep2_35 layer layer M=1 | 13.888 | 13.170 | 15.020 | 14.603 | 13.426 | 1.051 | 0.967 |
-| ep2_35 layer layer M=2 | 23.897 | 22.758 | 24.258 | 24.038 | 23.081 | 1.006 | 0.966 |
-| ep2_35 layer layer M=4 | 34.898 | 32.770 | 35.414 | 35.161 | 33.064 | 1.008 | 0.947 |
-| fso30 grouped gate_up M=1 | 17.224 | 16.188 | 17.179 | 17.180 | 16.189 | 0.997 | 0.940 |
-| fso30 grouped gate_up M=2 | 33.813 | 31.899 | 32.377 | 32.366 | 31.853 | 0.957 | 0.942 |
-| fso30 grouped down M=1 | 9.351 | 7.687 | 9.505 | 9.494 | 7.689 | 1.015 | 0.822 |
-| fso30 grouped down M=2 | 16.547 | 15.623 | 16.927 | 16.923 | 15.634 | 1.023 | 0.945 |
-| fso30 layer layer M=1 | 29.828 | 28.344 | 30.188 | 29.840 | 28.366 | 1.000 | 0.951 |
-| fso30 layer layer M=2 | 53.599 | 50.686 | 52.065 | 52.293 | 51.234 | 0.976 | 0.956 |
-| fso35 grouped gate_up M=1 | 11.959 | 11.465 | 12.298 | 12.313 | 11.479 | 1.030 | 0.960 |
-| fso35 grouped gate_up M=2 | 22.184 | 20.870 | 22.509 | 22.529 | 20.876 | 1.016 | 0.941 |
-| fso35 grouped gate_up M=4 | 40.589 | 38.650 | 40.031 | 40.071 | 38.579 | 0.987 | 0.950 |
-| fso35 grouped down M=1 | 5.970 | 5.791 | 7.493 | 7.495 | 5.799 | 1.255 | 0.971 |
-| fso35 grouped down M=2 | 11.533 | 10.308 | 12.365 | 12.365 | 10.291 | 1.072 | 0.892 |
-| fso35 grouped down M=4 | 20.652 | 19.172 | 21.154 | 21.145 | 19.145 | 1.024 | 0.927 |
-| fso35 layer layer M=1 | 21.760 | 21.539 | 23.523 | 22.941 | 21.873 | 1.054 | 1.005 |
-| fso35 layer layer M=2 | 37.650 | 36.016 | 38.441 | 38.063 | 36.432 | 1.011 | 0.968 |
-| fso35 layer layer M=4 | 64.498 | 61.472 | 64.232 | 63.778 | 61.626 | 0.989 | 0.955 |
-| padded35 layer layer M=8 bucket=8 | 22.311 | 21.265 | 23.313 | 23.258 | 21.591 | 1.042 | 0.968 |
-| padded35 layer layer M=32 bucket=32 | 22.960 | 21.468 | 23.625 | 23.444 | 21.971 | 1.021 | 0.957 |
-| padded35 layer layer M=64 bucket=64 | 23.428 | 21.559 | 23.672 | 23.593 | 22.493 | 1.007 | 0.960 |
-| padded35 layer layer M=128 bucket=128 | 24.919 | 22.485 | 23.830 | 23.600 | 22.666 | 0.947 | 0.910 |
-| padded35 layer layer M=256 bucket=256 | 24.765 | 22.821 | 25.990 | 25.606 | 24.050 | 1.034 | 0.971 |
-| padded35 layer layer M=512 bucket=512 | 25.466 | 23.918 | 26.375 | 25.942 | 24.023 | 1.019 | 0.943 |
-| shared35 layer_shared layer M=1 | 31.471 | 28.356 | 30.483 | 29.481 | 28.438 | 0.937 | 0.904 |
-| shared35 layer_shared layer M=2 | 47.250 | 42.542 | 45.294 | 44.476 | 42.646 | 0.941 | 0.903 |
-
-2. **`quantize_1x32_grouped_gather` 的提前触发**：见 §4.3 的变体表（e763f94）。
-3. **64x128 DP 和 split-K reduce 的提前触发**。bb8a72c 有这两处，本分支不恢复：o1 的官方表上，恢复了它们的原型（pS / pFM2）在若干 M = 32–256 的格子上比 main 慢 1–4%，违反"不许比 main 慢"（`~/fso-work/opt/specs/T5_measure/official/REGRESS_VS_B0.md`、`PER_KERNEL_EFFECT.md`）。
-4. **split-K 的 fp32 部分和**。这是 b0db612 有意的数值改动（单次舍入）。用户要求保留 b0db612 的其余改动，所以保留。代价：wo / gdn_out_proj / down 在 M = 128 / 256 仍比 bb8a72c 慢，但都比 0.3.0 快（§4.3 未达标表的 RV/030 列）。
-5. **Stream-K 大 M**（M = 1024）：不在 M ≤ 256 的范围，机制未定位（T5 规格 §8）。
-6. **bb8a72c 时就落后 0.3.0 的格子**，不是这次回退引入的：shared_down M=16、wo / gdn_out_proj M=64、4b wo M=32、gdn_in_proj M=192（T5 规格 §8）。
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.891 | 13.170 | 15.014 | 14.983 | 1.140 | 1.138 | 0.998 | 1.079 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.862 | 22.760 | 24.244 | 24.260 | 1.065 | 1.066 | 1.001 | 1.017 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.888 | 32.784 | 35.400 | 35.333 | 1.080 | 1.078 | 0.998 | 1.013 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.034 | 56.500 | 58.944 | 59.047 | 1.043 | 1.045 | 1.002 | 0.967 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=16 | 101.077 | 92.480 | 94.734 | 94.730 | 1.024 | 1.024 | 1.000 | 0.937 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=32 | 160.468 | 144.697 | 147.920 | 147.957 | 1.022 | 1.023 | 1.000 | 0.922 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=64 | 223.652 | 204.236 | 205.663 | 205.665 | 1.007 | 1.007 | 1.000 | 0.920 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=128 | 252.602 | 230.861 | 234.266 | 234.344 | 1.015 | 1.015 | 1.000 | 0.928 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=256 | 264.679 | 241.001 | 242.856 | 242.840 | 1.008 | 1.008 | 1.000 | 0.917 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.577 | 24.673 | 27.015 | 26.986 | 1.095 | 1.094 | 0.999 | 0.979 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.674 | 22.679 | 24.181 | 24.176 | 1.066 | 1.066 | 1.000 | 1.021 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.362 | 58.561 | 60.801 | 60.756 | 1.038 | 1.037 | 0.999 | 0.944 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.595 | 85.479 | 88.953 | 88.785 | 1.041 | 1.039 | 0.998 | 0.980 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.218 | 106.514 | 109.881 | 109.827 | 1.032 | 1.031 | 1.000 | 0.937 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=32 | 164.614 | 149.957 | 153.639 | 153.633 | 1.025 | 1.025 | 1.000 | 0.933 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=64 | 191.739 | 175.429 | 178.256 | 178.273 | 1.016 | 1.016 | 1.000 | 0.930 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=128 | 198.502 | 179.642 | 182.904 | 182.824 | 1.018 | 1.018 | 1.000 | 0.921 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256 | 202.089 | 199.885 | 200.330 | 200.142 | 1.002 | 1.001 | 0.999 | 0.990 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.306 | 21.260 | 23.317 | 23.348 | 1.097 | 1.098 | 1.001 | 1.047 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.929 | 21.440 | 23.620 | 23.546 | 1.102 | 1.098 | 0.997 | 1.027 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.421 | 21.607 | 23.684 | 23.576 | 1.096 | 1.091 | 0.995 | 1.007 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=16 M=64 | 203.803 | 188.182 | 191.523 | 191.485 | 1.018 | 1.018 | 1.000 | 0.940 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.898 | 22.484 | 23.828 | 23.655 | 1.060 | 1.052 | 0.993 | 0.950 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.742 | 22.791 | 25.996 | 25.878 | 1.141 | 1.135 | 0.995 | 1.046 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.118 | 114.011 | 118.605 | 118.511 | 1.040 | 1.039 | 0.999 | 0.963 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=64 M=256 | 442.559 | 415.862 | 419.790 | 419.779 | 1.009 | 1.009 | 1.000 | 0.949 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.442 | 28.353 | 30.479 | 29.978 | 1.075 | 1.057 | 0.984 | 0.953 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.262 | 42.546 | 45.306 | 44.828 | 1.065 | 1.054 | 0.989 | 0.949 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.351 | 68.314 | 71.566 | 71.105 | 1.048 | 1.041 | 0.994 | 0.956 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=8 | 129.632 | 118.540 | 121.868 | 121.277 | 1.028 | 1.023 | 0.995 | 0.936 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=16 | 213.321 | 195.132 | 199.010 | 198.732 | 1.020 | 1.018 | 0.999 | 0.932 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=32 | 335.121 | 310.560 | 313.916 | 313.481 | 1.011 | 1.009 | 0.999 | 0.935 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=64 | 454.520 | 427.281 | 430.007 | 429.438 | 1.006 | 1.005 | 0.999 | 0.945 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=128 | 518.585 | 486.614 | 489.899 | 489.318 | 1.007 | 1.006 | 0.999 | 0.944 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=256 | 536.912 | 507.872 | 511.902 | 511.253 | 1.008 | 1.007 | 0.999 | 0.952 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.958 | 11.464 | 12.305 | 12.305 | 1.073 | 1.073 | 1.000 | 1.029 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.190 | 20.871 | 22.509 | 22.532 | 1.078 | 1.080 | 1.001 | 1.015 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.575 | 38.613 | 40.067 | 40.043 | 1.038 | 1.037 | 0.999 | 0.987 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=8 | 77.280 | 73.948 | 75.165 | 75.204 | 1.016 | 1.017 | 1.001 | 0.973 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=16 | 132.821 | 125.157 | 126.208 | 126.182 | 1.008 | 1.008 | 1.000 | 0.950 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=32 | 212.640 | 200.517 | 201.492 | 201.551 | 1.005 | 1.005 | 1.000 | 0.948 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=64 | 290.853 | 274.081 | 274.967 | 275.065 | 1.003 | 1.004 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=128 | 331.002 | 311.689 | 313.038 | 313.077 | 1.004 | 1.004 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:gate_up  M=256 | 337.756 | 313.577 | 314.932 | 314.981 | 1.004 | 1.004 | 1.000 | 0.933 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=1 | 5.971 | 5.792 | 7.492 | 7.492 | 1.293 | 1.293 | 1.000 | 1.255 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=2 | 11.516 | 10.285 | 12.372 | 12.374 | 1.203 | 1.203 | 1.000 | 1.074 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=4 | 20.632 | 19.156 | 21.165 | 21.139 | 1.105 | 1.104 | 0.999 | 1.025 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=8 | 38.900 | 37.190 | 38.650 | 38.630 | 1.039 | 1.039 | 0.999 | 0.993 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=16 | 67.621 | 65.403 | 65.426 | 65.415 | 1.000 | 1.000 | 1.000 | 0.967 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=32 | 107.624 | 102.532 | 102.569 | 102.568 | 1.000 | 1.000 | 1.000 | 0.953 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=64 | 146.702 | 139.406 | 139.449 | 139.424 | 1.000 | 1.000 | 1.000 | 0.950 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=128 | 167.888 | 158.505 | 158.724 | 158.748 | 1.001 | 1.002 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_grouped:down  M=256 | 172.495 | 159.837 | 159.800 | 159.801 | 1.000 | 1.000 | 1.000 | 0.926 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=1 | 21.752 | 21.531 | 23.527 | 23.438 | 1.093 | 1.089 | 0.996 | 1.078 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=2 | 37.665 | 36.015 | 38.454 | 38.457 | 1.068 | 1.068 | 1.000 | 1.021 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=4 | 64.475 | 61.454 | 64.196 | 64.220 | 1.045 | 1.045 | 1.000 | 0.996 | **未恢复** |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=8 | 119.520 | 112.149 | 114.400 | 114.225 | 1.020 | 1.019 | 0.998 | 0.956 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=16 | 202.452 | 187.359 | 190.701 | 190.682 | 1.018 | 1.018 | 1.000 | 0.942 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=32 | 322.525 | 301.572 | 304.042 | 304.063 | 1.008 | 1.008 | 1.000 | 0.943 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=64 | 441.761 | 415.940 | 417.965 | 417.982 | 1.005 | 1.005 | 1.000 | 0.946 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=128 | 504.643 | 474.020 | 476.707 | 476.762 | 1.006 | 1.006 | 1.000 | 0.945 | — |
+| qwen3_35a3 fso_mxfp8_layer:layer  M=256 | 519.888 | 490.559 | 493.599 | 493.649 | 1.006 | 1.006 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=1 | 17.218 | 16.185 | 17.182 | 17.182 | 1.062 | 1.062 | 1.000 | 0.998 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=2 | 33.843 | 31.876 | 32.374 | 32.382 | 1.016 | 1.016 | 1.000 | 0.957 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=4 | 55.552 | 53.292 | 54.670 | 54.676 | 1.026 | 1.026 | 1.000 | 0.984 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=8 | 94.214 | 89.190 | 90.309 | 90.273 | 1.013 | 1.012 | 1.000 | 0.958 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=16 | 161.892 | 153.644 | 154.678 | 154.680 | 1.007 | 1.007 | 1.000 | 0.955 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=32 | 208.416 | 197.667 | 198.625 | 198.512 | 1.005 | 1.004 | 0.999 | 0.952 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=64 | 245.798 | 232.609 | 233.522 | 233.502 | 1.004 | 1.004 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=128 | 252.974 | 239.802 | 240.396 | 240.400 | 1.002 | 1.002 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_grouped:gate_up  M=256 | 255.817 | 240.947 | 241.656 | 241.621 | 1.003 | 1.003 | 1.000 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=1 | 9.340 | 7.688 | 9.482 | 9.509 | 1.233 | 1.237 | 1.003 | 1.018 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=2 | 16.525 | 15.624 | 16.925 | 16.924 | 1.083 | 1.083 | 1.000 | 1.024 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=4 | 28.728 | 27.138 | 28.387 | 28.373 | 1.046 | 1.046 | 1.000 | 0.988 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=8 | 47.711 | 45.260 | 46.262 | 46.245 | 1.022 | 1.022 | 1.000 | 0.969 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=16 | 81.977 | 78.089 | 78.995 | 79.002 | 1.012 | 1.012 | 1.000 | 0.964 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=32 | 105.639 | 99.703 | 100.587 | 100.608 | 1.009 | 1.009 | 1.000 | 0.952 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=64 | 124.918 | 117.534 | 118.124 | 118.249 | 1.005 | 1.006 | 1.001 | 0.947 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=128 | 128.863 | 121.006 | 121.834 | 121.790 | 1.007 | 1.006 | 1.000 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_grouped:down  M=256 | 132.262 | 121.163 | 121.984 | 122.008 | 1.007 | 1.007 | 1.000 | 0.922 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=1 | 29.838 | 28.339 | 30.171 | 30.121 | 1.065 | 1.063 | 0.998 | 1.009 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=2 | 53.585 | 50.705 | 52.084 | 52.027 | 1.027 | 1.026 | 0.999 | 0.971 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=4 | 86.762 | 81.840 | 85.196 | 85.222 | 1.041 | 1.041 | 1.000 | 0.982 | **未恢复** |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=8 | 143.567 | 135.321 | 137.745 | 137.674 | 1.018 | 1.017 | 0.999 | 0.959 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=16 | 245.296 | 227.913 | 231.520 | 231.555 | 1.016 | 1.016 | 1.000 | 0.944 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=32 | 316.877 | 297.019 | 299.324 | 299.300 | 1.008 | 1.008 | 1.000 | 0.945 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=64 | 373.423 | 351.373 | 354.509 | 354.635 | 1.009 | 1.009 | 1.000 | 0.950 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=128 | 386.771 | 364.494 | 366.600 | 366.474 | 1.006 | 1.005 | 1.000 | 0.948 | — |
+| qwen3_30a3 fso_mxfp8_layer:layer  M=256 | 394.371 | 387.348 | 387.904 | 387.762 | 1.001 | 1.001 | 1.000 | 0.983 | — |
 
 ## 附录：改动 kernel 的 wait 前 SASS 全表
 
 由 `runs/perf/t5_revert/prewait/hand_prewait_slice.py` 从本分支构建的 cubin 直接生成（`cuobjdump -sass`，CUDA 13.0），每条读、参数读、prefetch、分支后面标了类别和地址来源。
 
-<details><summary>展开：21 个改动 cubin 里每个函数在 wait 之前可能执行的全部 SASS 指令（1853 行；相同的函数体只列一次）</summary>
+<details><summary>展开：21 个改动 cubin 里每个函数在 wait 之前可能执行的全部 SASS 指令（1875 行；相同的函数体只列一次）</summary>
 
 ```text
 ## dense_mxfp8_bf16_16x128_sm120.cubin :: kernel_cutlass__dense_mxfp8_bf16_16x128_kernel_CopyAtom_ThrID10_TVLayoutSrc1102401_TVLayoutDst1102401_Valuetypei8_tensor00odiv1281110_CopyAtom_ThrID10_TVLayoutSrc1819201_TVLayoutDst181920_1
@@ -1428,23 +1926,23 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x03a0  IMAD.WIDE R8, R5.reuse, 0x8, R34
     0x03b0  LDG.E.NA.64.CONSTANT R110, desc[UR12][R36.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x03c0  IMAD.WIDE R2, R46, 0x8, R36
-    0x03d0  LDG.E.CONSTANT R34, desc[UR12][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03d0  LDG.E.CONSTANT R34, desc[UR12][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03e0  IMAD.WIDE R30, R5.reuse, 0x8, R8
-    0x03f0  LDG.E.CONSTANT R32, desc[UR12][R8.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03f0  LDG.E.CONSTANT R32, desc[UR12][R8.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0400  LDG.E.NA.64.CONSTANT R106, desc[UR12][R36.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0410  IMAD.WIDE R28, R5, 0x8, R30
-    0x0420  LDG.E.CONSTANT R30, desc[UR12][R30.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0420  LDG.E.CONSTANT R30, desc[UR12][R30.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0430  IMAD.WIDE R26, R5, 0x8, R28
     0x0440  LDG.E.NA.64.CONSTANT R98, desc[UR12][R36.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x0450  LDG.E.CONSTANT R28, desc[UR12][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0450  LDG.E.CONSTANT R28, desc[UR12][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0460  IMAD.WIDE R6, R5, 0x8, R26
-    0x0470  LDG.E.CONSTANT R26, desc[UR12][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0470  LDG.E.CONSTANT R26, desc[UR12][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0480  IMAD.WIDE R22, R5, 0x8, R6
-    0x0490  LDG.E.CONSTANT R24, desc[UR12][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0490  LDG.E.CONSTANT R24, desc[UR12][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x04a0  LDG.E.NA.64.CONSTANT R94, desc[UR12][R36.64+0x300]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x04b0  IMAD.WIDE R20, R5, 0x8, R22
-    0x04c0  LDG.E.CONSTANT R22, desc[UR12][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x04d0  LDG.E.CONSTANT R20, desc[UR12][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x04c0  LDG.E.CONSTANT R22, desc[UR12][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x04d0  LDG.E.CONSTANT R20, desc[UR12][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x04e0  LDG.E.NA.64.CONSTANT R90, desc[UR12][R36.64+0x400]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x04f0  LDG.E.NA.64.CONSTANT R86, desc[UR12][R36.64+0x500]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0500  LDG.E.NA.64.CONSTANT R82, desc[UR12][R36.64+0x600]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
@@ -1484,7 +1982,7 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0720  @P3 LEA.HI.X R13, R5.reuse, R35, R20, 0x5, P0
     0x0730  @P6 IMAD.WIDE R6, R5, 0x8, R18
     0x0740  @P4 IADD3 R15, PT, PT, R15, R4, RZ
-    0x0750  LDG.E.CONSTANT R34, desc[UR12][R18.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0750  LDG.E.CONSTANT R34, desc[UR12][R18.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0760  IMAD.WIDE R2, R46, 0x8, R36
     0x0770  @P6 LDG.E.CONSTANT R32, desc[UR12][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
     0x0780  @P5 LDG.E.CONSTANT R30, desc[UR12][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
@@ -1580,25 +2078,25 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0310  MOV R34, R6
     0x0320  @!P1 BRA 0x540
     0x0330  IMAD.WIDE R22, R103, 0x8, R26
-    0x0340  LDG.E.CONSTANT R25, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0340  LDG.E.CONSTANT R25, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0350  IMAD.WIDE R2, R9, 0x8, R34
     0x0360  LDG.E.NA.64.CONSTANT R80, desc[UR6][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0370  IMAD.WIDE R20, R103.reuse, 0x8, R22
     0x0380  LDG.E.NA.64.CONSTANT R76, desc[UR6][R34.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x0390  LDG.E.CONSTANT R23, desc[UR6][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0390  LDG.E.CONSTANT R23, desc[UR6][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03a0  IMAD.WIDE R32, R103, 0x8, R20
-    0x03b0  LDG.E.CONSTANT R21, desc[UR6][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03b0  LDG.E.CONSTANT R21, desc[UR6][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03c0  IMAD.WIDE R30, R103, 0x8, R32
-    0x03d0  LDG.E.CONSTANT R19, desc[UR6][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x03e0  LDG.E.CONSTANT R17, desc[UR6][R30.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03d0  LDG.E.CONSTANT R19, desc[UR6][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x03e0  LDG.E.CONSTANT R17, desc[UR6][R30.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03f0  IMAD.WIDE R28, R103, 0x8, R30
     0x0400  LDG.E.NA.64.CONSTANT R72, desc[UR6][R34.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0410  IMAD.WIDE R4, R103, 0x8, R28
-    0x0420  LDG.E.CONSTANT R15, desc[UR6][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x0430  LDG.E.CONSTANT R13, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0420  LDG.E.CONSTANT R15, desc[UR6][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x0430  LDG.E.CONSTANT R13, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0440  IMAD.WIDE R6, R103, 0x8, R4
     0x0450  LDG.E.NA.64.CONSTANT R68, desc[UR6][R34.64+0x300]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x0460  LDG.E.CONSTANT R11, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0460  LDG.E.CONSTANT R11, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0470  LDG.E.NA.64.CONSTANT R64, desc[UR6][R34.64+0x400]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0480  LDG.E.NA.64.CONSTANT R60, desc[UR6][R34.64+0x500]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0490  LDG.E.NA.64.CONSTANT R56, desc[UR6][R34.64+0x600]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
@@ -1621,7 +2119,7 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x05a0  MOV R32, R26.reuse
     0x05b0  MOV R33, R27
     0x05c0  LDG.E.NA.64.CONSTANT R80, desc[UR6][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x05d0  LDG.E.CONSTANT R25, desc[UR6][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x05d0  LDG.E.CONSTANT R25, desc[UR6][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x05e0  @P5 LEA R30, P0, R103, R26, 0x4
     0x05f0  @P4 IMAD R3, R8, 0x18, RZ
     0x0600  @P2 IMAD R2, R8.reuse, 0x28, RZ
@@ -1733,18 +2231,18 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0320  MOV R14, R12
     0x0330  @!P2 BRA 0x530
     0x0340  IMAD.WIDE R12, R0.reuse, 0x8, R16
-    0x0350  LDG.E.CONSTANT R31, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0350  LDG.E.CONSTANT R31, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0360  IMAD.WIDE R6, R9.reuse, 0x8, R14
-    0x0370  LDG.E.CONSTANT R29, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0370  LDG.E.CONSTANT R29, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0380  IMAD.WIDE R2, R0.reuse, 0x8, R12
-    0x0390  LDG.E.CONSTANT R37, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0390  LDG.E.CONSTANT R37, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03a0  IMAD.WIDE R4, R9.reuse, 0x8, R6
-    0x03b0  LDG.E.CONSTANT R35, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03b0  LDG.E.CONSTANT R35, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03c0  IMAD.WIDE R10, R0, 0x8, R2
-    0x03d0  LDG.E.CONSTANT R25, desc[UR6][R2.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x03e0  LDG.E.CONSTANT R27, desc[UR6][R12.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x03f0  LDG.E.CONSTANT R33, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x0400  LDG.E.CONSTANT R23, desc[UR6][R10.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03d0  LDG.E.CONSTANT R25, desc[UR6][R2.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x03e0  LDG.E.CONSTANT R27, desc[UR6][R12.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x03f0  LDG.E.CONSTANT R33, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x0400  LDG.E.CONSTANT R23, desc[UR6][R10.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0410  LDG.E.NA.64.CONSTANT R108, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0420  LDG.E.NA.64.CONSTANT R120, desc[UR6][R14.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0430  LDG.E.NA.64.CONSTANT R116, desc[UR6][R14.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
@@ -1766,12 +2264,12 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0530  ISETP.NE.U32.AND P0, PT, R161, 0x2, PT
     0x0540  @P0 BRA 0x660
     0x0550  IMAD.WIDE R6, R9.reuse, 0x8, R14
-    0x0560  LDG.E.CONSTANT R31, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0560  LDG.E.CONSTANT R31, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0570  IMAD.WIDE R10, R0, 0x8, R16
-    0x0580  LDG.E.CONSTANT R29, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0580  LDG.E.CONSTANT R29, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0590  IMAD.WIDE R4, R9.reuse, 0x8, R6
-    0x05a0  LDG.E.CONSTANT R37, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x05b0  LDG.E.CONSTANT R27, desc[UR6][R10.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x05a0  LDG.E.CONSTANT R37, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x05b0  LDG.E.CONSTANT R27, desc[UR6][R10.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x05c0  IMAD.WIDE R2, R9, 0x8, R4
     0x05d0  LDG.E.NA.64.CONSTANT R108, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x05e0  LDG.E.NA.64.CONSTANT R120, desc[UR6][R14.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
@@ -1785,8 +2283,8 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0660  ISETP.NE.U32.AND P2, PT, R161.reuse, 0x3, PT
     0x0670  ISETP.NE.U32.AND P3, PT, R161, 0x1, PT
     0x0680  IMAD.WIDE R6, R9.reuse, 0x8, R14
-    0x0690  LDG.E.CONSTANT R31, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x06a0  LDG.E.CONSTANT R29, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0690  LDG.E.CONSTANT R31, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x06a0  LDG.E.CONSTANT R29, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x06b0  IMAD.WIDE R4, R9, 0x8, R6
     0x06c0  LDG.E.NA.64.CONSTANT R108, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x06d0  @!P2 LEA R12, P0, R0.reuse, R16, 0x4
@@ -1892,25 +2390,25 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0390  MOV R34, R6
     0x03a0  @!P1 BRA 0x5c0
     0x03b0  IMAD.WIDE R28, R183, 0x8, R10
-    0x03c0  LDG.E.CONSTANT R31, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x03c0  LDG.E.CONSTANT R31, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x03d0  IMAD.WIDE R2, R127, 0x8, R34
     0x03e0  LDG.E.NA.64.CONSTANT R96, desc[UR6][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x03f0  IMAD.WIDE R26, R183.reuse, 0x8, R28
     0x0400  LDG.E.NA.64.CONSTANT R92, desc[UR6][R34.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x0410  LDG.E.CONSTANT R29, desc[UR6][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0410  LDG.E.CONSTANT R29, desc[UR6][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0420  IMAD.WIDE R14, R183, 0x8, R26
-    0x0430  LDG.E.CONSTANT R27, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0430  LDG.E.CONSTANT R27, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0440  IMAD.WIDE R12, R183, 0x8, R14
-    0x0450  LDG.E.CONSTANT R25, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x0460  LDG.E.CONSTANT R23, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0450  LDG.E.CONSTANT R25, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x0460  LDG.E.CONSTANT R23, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0470  IMAD.WIDE R8, R183, 0x8, R12
     0x0480  LDG.E.NA.64.CONSTANT R88, desc[UR6][R34.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0490  IMAD.WIDE R4, R183, 0x8, R8
-    0x04a0  LDG.E.CONSTANT R21, desc[UR6][R8.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
-    0x04b0  LDG.E.CONSTANT R19, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x04a0  LDG.E.CONSTANT R21, desc[UR6][R8.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
+    0x04b0  LDG.E.CONSTANT R19, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x04c0  IMAD.WIDE R6, R183, 0x8, R4
     0x04d0  LDG.E.NA.64.CONSTANT R84, desc[UR6][R34.64+0x300]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x04e0  LDG.E.CONSTANT R17, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x04e0  LDG.E.CONSTANT R17, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x04f0  LDG.E.NA.64.CONSTANT R80, desc[UR6][R34.64+0x400]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0500  LDG.E.NA.64.CONSTANT R76, desc[UR6][R34.64+0x500]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
     0x0510  LDG.E.NA.64.CONSTANT R72, desc[UR6][R34.64+0x600]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
@@ -1933,7 +2431,7 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0620  MOV R32, R10.reuse
     0x0630  MOV R33, R11
     0x0640  LDG.E.NA.64.CONSTANT R96, desc[UR6][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#1:T,P#8:I,SR)
-    0x0650  LDG.E.CONSTANT R31, desc[UR6][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,P#8:I,SR)
+    0x0650  LDG.E.CONSTANT R31, desc[UR6][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#7:I,SR)
     0x0660  @P5 LEA R14, P0, R183, R10, 0x4
     0x0670  @P4 IMAD R3, R24, 0x18, RZ
     0x0680  @P2 IMAD R2, R24.reuse, 0x28, RZ
@@ -2188,23 +2686,23 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x03a0  IMAD.WIDE R32, R61.reuse, 0x8, R34
     0x03b0  LDG.E.NA.64.CONSTANT R106, desc[UR16][R36.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x03c0  IMAD.WIDE R2, R110, 0x8, R36
-    0x03d0  LDG.E.CONSTANT R34, desc[UR16][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x03d0  LDG.E.CONSTANT R34, desc[UR16][R34.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x03e0  IMAD.WIDE R6, R61.reuse, 0x8, R32
     0x03f0  LDG.E.NA.64.CONSTANT R102, desc[UR16][R36.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x0400  LDG.E.CONSTANT R32, desc[UR16][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0400  LDG.E.CONSTANT R32, desc[UR16][R32.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0410  IMAD.WIDE R28, R61, 0x8, R6
-    0x0420  LDG.E.CONSTANT R30, desc[UR16][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0420  LDG.E.CONSTANT R30, desc[UR16][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0430  IMAD.WIDE R26, R61, 0x8, R28
     0x0440  LDG.E.NA.64.CONSTANT R94, desc[UR16][R36.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x0450  LDG.E.CONSTANT R28, desc[UR16][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0450  LDG.E.CONSTANT R28, desc[UR16][R28.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0460  IMAD.WIDE R4, R61, 0x8, R26
-    0x0470  LDG.E.CONSTANT R26, desc[UR16][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0470  LDG.E.CONSTANT R26, desc[UR16][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0480  IMAD.WIDE R22, R61, 0x8, R4
-    0x0490  LDG.E.CONSTANT R24, desc[UR16][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0490  LDG.E.CONSTANT R24, desc[UR16][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x04a0  LDG.E.NA.64.CONSTANT R90, desc[UR16][R36.64+0x300]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x04b0  IMAD.WIDE R20, R61, 0x8, R22
-    0x04c0  LDG.E.CONSTANT R22, desc[UR16][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x04d0  LDG.E.CONSTANT R20, desc[UR16][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x04c0  LDG.E.CONSTANT R22, desc[UR16][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x04d0  LDG.E.CONSTANT R20, desc[UR16][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x04e0  LDG.E.NA.64.CONSTANT R86, desc[UR16][R36.64+0x400]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x04f0  LDG.E.NA.64.CONSTANT R82, desc[UR16][R36.64+0x500]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0500  LDG.E.NA.64.CONSTANT R78, desc[UR16][R36.64+0x600]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
@@ -2244,7 +2742,7 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0720  @P3 LEA.HI.X R13, R61.reuse, R35, R20, 0x5, P0
     0x0730  @P6 IMAD.WIDE R6, R61, 0x8, R18
     0x0740  @P4 IADD3 R15, PT, PT, R15, R4, RZ
-    0x0750  LDG.E.CONSTANT R34, desc[UR16][R18.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0750  LDG.E.CONSTANT R34, desc[UR16][R18.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0760  IMAD.WIDE R2, R110, 0x8, R36
     0x0770  @P6 LDG.E.CONSTANT R32, desc[UR16][R6.64]   <- GLOBAL_READ_WEIGHT_MERGED (addr/guard <- DRV:0x358,P#2:T,P#3:T,P#8:I,P#9:I,SR)
     0x0780  @P5 LDG.E.CONSTANT R30, desc[UR16][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
@@ -2342,11 +2840,11 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0330  @!P1 BRA 0x550
     0x0340  IMAD.WIDE R12, R120.reuse, 0x8, R16
     0x0350  LDG.E.NA.64.CONSTANT R64, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x0360  LDG.E.CONSTANT R15, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0360  LDG.E.CONSTANT R15, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0370  IMAD.WIDE R10, R120, 0x8, R12
-    0x0380  LDG.E.CONSTANT R16, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0380  LDG.E.CONSTANT R16, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0390  IMAD.WIDE R8, R120, 0x8, R10
-    0x03a0  LDG.E.CONSTANT R14, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x03a0  LDG.E.CONSTANT R14, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x03b0  LDG.E.NA.64.CONSTANT R60, desc[UR6][R26.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x03c0  IMAD.WIDE R6, R120, 0x8, R8
     0x03d0  LDG.E.NA.64.CONSTANT R56, desc[UR6][R26.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
@@ -2354,15 +2852,15 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x03f0  LDG.E.NA.64.CONSTANT R52, desc[UR6][R26.64+0x300]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0400  LDG.E.NA.64.CONSTANT R48, desc[UR6][R26.64+0x400]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0410  IMAD.WIDE R2, R120, 0x8, R4
-    0x0420  LDG.E.CONSTANT R13, desc[UR6][R8.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0420  LDG.E.CONSTANT R13, desc[UR6][R8.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0430  IMAD.WIDE R120, R120, 0x8, R2
-    0x0440  LDG.E.CONSTANT R12, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x0450  LDG.E.CONSTANT R11, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0440  LDG.E.CONSTANT R12, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x0450  LDG.E.CONSTANT R11, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0460  LDG.E.NA.64.CONSTANT R44, desc[UR6][R26.64+0x500]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0470  LDG.E.NA.64.CONSTANT R40, desc[UR6][R26.64+0x600]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0480  LDG.E.NA.64.CONSTANT R36, desc[UR6][R26.64+0x700]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x0490  LDG.E.CONSTANT R9, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x04a0  LDG.E.CONSTANT R8, desc[UR6][R120.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0490  LDG.E.CONSTANT R9, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x04a0  LDG.E.CONSTANT R8, desc[UR6][R120.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x04b0  IMAD.WIDE R2, R146, 0x8, R26
     0x04c0  LDG.E.NA.64.CONSTANT R62, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x04d0  LDG.E.NA.64.CONSTANT R58, desc[UR6][R2.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
@@ -2396,7 +2894,7 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0690  @!P1 IMAD R0, R8, 0x30, RZ
     0x06a0  @!P1 IMAD.WIDE.U32 R6, R120.reuse, 0x30, R4
     0x06b0  @P2 IADD3 R3, PT, PT, R19, R2, RZ
-    0x06c0  LDG.E.CONSTANT R16, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x06c0  LDG.E.CONSTANT R16, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x06d0  @P2 MOV R2, R18
     0x06e0  @P3 LEA.HI.X R21, R120, R17, R8, 0x5, P0
     0x06f0  IMAD.WIDE R18, R146, 0x8, R26
@@ -2497,18 +2995,18 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0320  MOV R6, R10
     0x0330  @!P1 BRA 0x530
     0x0340  IMAD.WIDE R14, R0, 0x8, R16
-    0x0350  LDG.E.CONSTANT R24, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0350  LDG.E.CONSTANT R24, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0360  IMAD.WIDE R10, R8, 0x8, R6
-    0x0370  LDG.E.CONSTANT R23, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0370  LDG.E.CONSTANT R23, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0380  IMAD.WIDE R2, R0, 0x8, R14
-    0x0390  LDG.E.CONSTANT R27, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0390  LDG.E.CONSTANT R27, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x03a0  IMAD.WIDE R4, R8, 0x8, R10
-    0x03b0  LDG.E.CONSTANT R26, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x03b0  LDG.E.CONSTANT R26, desc[UR6][R2.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x03c0  IMAD.WIDE R12, R0, 0x8, R2
-    0x03d0  LDG.E.CONSTANT R21, desc[UR6][R2.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x03e0  LDG.E.CONSTANT R22, desc[UR6][R14.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x03f0  LDG.E.CONSTANT R25, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x0400  LDG.E.CONSTANT R20, desc[UR6][R12.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x03d0  LDG.E.CONSTANT R21, desc[UR6][R2.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x03e0  LDG.E.CONSTANT R22, desc[UR6][R14.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x03f0  LDG.E.CONSTANT R25, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x0400  LDG.E.CONSTANT R20, desc[UR6][R12.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0410  LDG.E.NA.64.CONSTANT R100, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0420  LDG.E.NA.64.CONSTANT R112, desc[UR6][R6.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0430  LDG.E.NA.64.CONSTANT R108, desc[UR6][R6.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
@@ -2530,12 +3028,12 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0530  ISETP.NE.U32.AND P0, PT, R154, 0x2, PT
     0x0540  @P0 BRA 0x660
     0x0550  IMAD.WIDE R10, R8, 0x8, R6
-    0x0560  LDG.E.CONSTANT R24, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0560  LDG.E.CONSTANT R24, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0570  IMAD.WIDE R12, R0, 0x8, R16
-    0x0580  LDG.E.CONSTANT R23, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0580  LDG.E.CONSTANT R23, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0590  IMAD.WIDE R4, R8.reuse, 0x8, R10
-    0x05a0  LDG.E.CONSTANT R27, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x05b0  LDG.E.CONSTANT R22, desc[UR6][R12.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x05a0  LDG.E.CONSTANT R27, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x05b0  LDG.E.CONSTANT R22, desc[UR6][R12.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x05c0  IMAD.WIDE R2, R8, 0x8, R4
     0x05d0  LDG.E.NA.64.CONSTANT R100, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x05e0  LDG.E.NA.64.CONSTANT R112, desc[UR6][R6.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
@@ -2549,8 +3047,8 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x0660  ISETP.NE.U32.AND P1, PT, R154.reuse, 0x3, PT
     0x0670  ISETP.NE.U32.AND P2, PT, R154, 0x1, PT
     0x0680  IMAD.WIDE R10, R8.reuse, 0x8, R6
-    0x0690  LDG.E.CONSTANT R24, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x06a0  LDG.E.CONSTANT R23, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0690  LDG.E.CONSTANT R24, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x06a0  LDG.E.CONSTANT R23, desc[UR6][R16.64+0x40]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x06b0  IMAD.WIDE R4, R8, 0x8, R10
     0x06c0  LDG.E.NA.64.CONSTANT R100, desc[UR6][R6.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x06d0  @!P1 LEA R12, P0, R0.reuse, R16, 0x4
@@ -2660,23 +3158,23 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x03d0  IMAD.WIDE R24, R175.reuse, 0x8, R26
     0x03e0  LDG.E.NA.64.CONSTANT R92, desc[UR6][R4.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x03f0  IMAD.WIDE R2, R172, 0x8, R4
-    0x0400  LDG.E.CONSTANT R26, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0400  LDG.E.CONSTANT R26, desc[UR6][R26.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0410  IMAD.WIDE R22, R175.reuse, 0x8, R24
     0x0420  LDG.E.NA.64.CONSTANT R88, desc[UR6][R4.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x0430  LDG.E.CONSTANT R24, desc[UR6][R24.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0430  LDG.E.CONSTANT R24, desc[UR6][R24.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0440  IMAD.WIDE R20, R175, 0x8, R22
-    0x0450  LDG.E.CONSTANT R22, desc[UR6][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0450  LDG.E.CONSTANT R22, desc[UR6][R22.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0460  IMAD.WIDE R18, R175, 0x8, R20
     0x0470  LDG.E.NA.64.CONSTANT R84, desc[UR6][R4.64+0x200]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x0480  LDG.E.CONSTANT R20, desc[UR6][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x0480  LDG.E.CONSTANT R20, desc[UR6][R20.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0490  IMAD.WIDE R16, R175, 0x8, R18
-    0x04a0  LDG.E.CONSTANT R18, desc[UR6][R18.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x04a0  LDG.E.CONSTANT R18, desc[UR6][R18.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x04b0  IMAD.WIDE R14, R175, 0x8, R16
     0x04c0  LDG.E.NA.64.CONSTANT R80, desc[UR6][R4.64+0x300]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
-    0x04d0  LDG.E.CONSTANT R16, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x04d0  LDG.E.CONSTANT R16, desc[UR6][R16.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x04e0  IMAD.WIDE R12, R175, 0x8, R14
-    0x04f0  LDG.E.CONSTANT R14, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
-    0x0500  LDG.E.CONSTANT R12, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x04f0  LDG.E.CONSTANT R14, desc[UR6][R14.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
+    0x0500  LDG.E.CONSTANT R12, desc[UR6][R12.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0510  LDG.E.NA.64.CONSTANT R76, desc[UR6][R4.64+0x400]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0520  LDG.E.NA.64.CONSTANT R72, desc[UR6][R4.64+0x500]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0530  LDG.E.NA.64.CONSTANT R68, desc[UR6][R4.64+0x600]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
@@ -2707,7 +3205,7 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
     0x06c0  @!P1 IMAD R14, R0, 0x30, RZ
     0x06d0  @P3 LEA R18, P0, R175.reuse, R26, 0x5
     0x06e0  @P4 IMAD.WIDE.U32 R8, R175.reuse, 0x18, R10.reuse
-    0x06f0  LDG.E.CONSTANT R26, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,P#9:I,SR)
+    0x06f0  LDG.E.CONSTANT R26, desc[UR6][R10.64]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#3:T,P#8:I,SR)
     0x0700  @P2 IMAD.WIDE.U32 R6, R175.reuse, 0x28, R10.reuse
     0x0710  @P6 LDG.E.NA.64.CONSTANT R88, desc[UR6][R4.64+0x100]   <- GLOBAL_READ_WEIGHT (addr/guard <- DRV:0x358,P#2:T,P#9:I,SR)
     0x0720  @!P1 IMAD.WIDE.U32 R2, R175, 0x30, R10
@@ -2946,6 +3444,38 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
 ## moe_combine_small_sm120.cubin :: kernel_cutlass_moe_combine_small_sm120_kernel_tensorptri64gmemalign16oi641_tensorptri32gmemoi641_tensorptrf32gmemoi641_tensorptri64gmemalign16oi641_tensorptri64gmemalign16oi641_tensorptrf_0
 - params (ordinal: offset/size): #0:0x0/16, #1:0x10/16, #2:0x20/16, #3:0x30/16, #4:0x40/16, #5:0x50/16, #6:0x60/4, #7:0x64/4, #8:0x68/4, #9:0x6c/4, #10:0x70/4, #11:0x74/4
 - allowed weight tensors: none; pdl param p+0x74(#11); converged True; EXIT reachable before a wait: no; verdict PASS
+- pre-wait instructions: identical (address and text) to the function listed just above
+
+## quantize_1x32_grouped_gather_sm120.cubin :: kernel_cutlass__quantize_1x32_grouped_gather_kernel_tensorptri64gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641__________1
+- params (ordinal: offset/size): #0:0x0/16, #1:0x10/16, #2:0x20/16, #3:0x30/16, #4:0x40/4, #5:0x44/4, #6:0x48/4, #7:0x4c/4, #8:0x50/4, #9:0x54/4, #10:0x58/4, #11:0x5c/4, #12:0x60/4
+- allowed weight tensors: none; pdl param p+0x60(#12); converged True; EXIT reachable before a wait: no; verdict PASS
+- pre-wait instructions (22, program order, guard shown):
+    0x0000  LDC R1, c[0x0][0x37c]   <- PARAM_READ (DRV:0x37c)
+    0x0010  S2R R25, SR_TID.X
+    0x0020  LDCU UR6, c[0x0][0x3e0]   <- PARAM_READ (P#12:I)
+    0x0030  LDC R16, c[0x0][0x370]   <- PARAM_READ (DRV:0x370)
+    0x0040  S2R R7, SR_CTAID.X
+    0x0050  LDCU UR7, c[0x0][0x3a0]   <- PARAM_READ (P#2:T)
+    0x0060  LDCU UR8, c[0x0][0x380]   <- PARAM_READ (P#0:T)
+    0x0070  LDC R0, c[0x0][0x3d0]   <- PARAM_READ (P#8:I)
+    0x0080  LDCU.64 UR4, c[0x0][0x3d8]   <- PARAM_READ (P#10:I)
+    0x0090  LDCU.64 UR12, c[0x0][0x358]   <- PARAM_READ (DRV:0x358)
+    0x00a0  UISETP.NE.U32.AND UP1, UPT, UR6, URZ, UPT
+    0x00b0  ULOP3.LUT UR7, UR7, 0x7, URZ, 0xc0, !UPT
+    0x00c0  SHF.L.U32 R16, R16, 0x3, RZ
+    0x00d0  ULOP3.LUT UP2, URZ, UR7, 0xf, UR8, 0xf8, !UPT
+    0x00e0  ULOP3.LUT UP2, URZ, URZ, URZ, URZ, 0xfc, UP2
+    0x00f0  SHF.R.U32.HI R2, RZ, 0x5, R25
+    0x0100  UISETP.NE.U32.AND UP0, UPT, UR5, URZ, UPT
+    0x0110  UISETP.EQ.U32.AND UP2, UPT, UR4, 0x2, !UP2
+    0x0120  IMAD R7, R7, 0x8, R2
+    0x0130  BRA.U !UP1, 0x170   <- BRANCH (pred <- P#12:I)
+    0x0140  ISETP.NE.U32.AND P0, PT, R25, RZ, PT
+    0x0150  ACQBULK
+
+## quantize_1x32_grouped_gather_sm120.cubin :: kernel_cutlass__quantize_1x32_grouped_gather_kernel_tensorptri64gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641__________0
+- params (ordinal: offset/size): #0:0x0/16, #1:0x10/16, #2:0x20/16, #3:0x30/16, #4:0x40/4, #5:0x44/4, #6:0x48/4, #7:0x4c/4, #8:0x50/4, #9:0x54/4, #10:0x58/4, #11:0x5c/4, #12:0x60/4
+- allowed weight tensors: none; pdl param p+0x60(#12); converged True; EXIT reachable before a wait: no; verdict PASS
 - pre-wait instructions: identical (address and text) to the function listed just above
 
 ## silu_chunk_mul_quantize_1x32_grouped_sm120.cubin :: kernel_cutlass__silu_chunk_mul_quantize_1x32_grouped_kernel_tensorptri64gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641_tensorptri32gmemoi641________1
