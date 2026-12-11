@@ -230,6 +230,28 @@ def _dense_normal_args(cute, cutlass):
 
 
 def _dense_swapab_args(cute, cutlass):
+    """Swap-AB (bb8a72c design): SX is the flat [K/128 * m_pad] fp32 activation-scale buffer."""
+    sm = cute.sym_int(divisibility=1)
+    sn = cute.sym_int(divisibility=8)
+    sk = cute.sym_int(divisibility=128)
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Float32, 16),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_2d_compact(cute, cutlass.BFloat16, sm, sn, (1, 0), 16),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_swapab_sxtma_args(cute, cutlass):
+    """Swap-AB per-stage SX TMA variant (cb8feed): SA is the 2D col-major [m_pad, K/128] fp32 view."""
     sm = cute.sym_int(divisibility=1)
     smp = cute.sym_int(divisibility=4)
     sn = cute.sym_int(divisibility=8)
@@ -813,7 +835,15 @@ SM90_DENSE_SPECS: tuple[KernelSpec, ...] = tuple(
         tuning_family="dense_smallm",
         route_fields=("splitk_max_s", "batch_invariant", "pdl_enabled"),
         reg_cap=cap,
-        make_fake_args=_dense_swapab_args,
+        make_fake_args=(
+            _dense_swapab_sxtma_args
+            if kname in (
+                "dense_bsfp8_gemm_swapab_64x40_s8_sm90",
+                "dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90",
+                "dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90",
+            )
+            else _dense_swapab_args
+        ),
     )
     for kname, cap in _SM90_DENSE_SWAPAB_LIST
 )

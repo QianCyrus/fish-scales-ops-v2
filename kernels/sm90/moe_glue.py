@@ -255,7 +255,7 @@ def _moe_topk_from_logits_u16_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))  # bb8a72c order: wait, then trigger dependents at once
 
     smem = cutlass.utils.SmemAllocator()
     s_v = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_ROUTER_WARPS * _MAX_GROUPS,)), byte_alignment=16)
@@ -316,7 +316,6 @@ def _moe_topk_from_logits_u16_sm90_kernel(
                 row_max,
             )
         token = token + token_stride
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -397,7 +396,7 @@ def _moe_topk_from_logits_f32_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))  # bb8a72c order: wait, then trigger dependents at once
 
     smem = cutlass.utils.SmemAllocator()
     s_v = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_ROUTER_WARPS * _MAX_GROUPS,)), byte_alignment=16)
@@ -456,7 +455,6 @@ def _moe_topk_from_logits_f32_sm90_kernel(
                 row_max,
             )
         token = token + token_stride
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -575,7 +573,7 @@ def _make_topk_reg_sm90(k_slots: int, is_f32: bool):
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        pdl_prologue(pdl, tidx, cutlass.Int32(0))
+        pdl_prologue(pdl, tidx, cutlass.Int32(1))  # bb8a72c order: wait, then trigger dependents at once
 
         smem = cutlass.utils.SmemAllocator()
         s_bv = smem.allocate_tensor(cutlass.Float32, cute.make_layout((_ROUTER_WARPS * 8,)), byte_alignment=16)
@@ -777,7 +775,6 @@ def _make_topk_reg_sm90(k_slots: int, is_f32: bool):
                     )
             gdim_step, _, _ = cute.arch.grid_dim()
             token = token + (gdim_step << cutlass.Int32(2))
-        # Independent warps require no CTA barrier; hardware PDL releases dependent grid on CTA exit.
 
     return _kernel
 

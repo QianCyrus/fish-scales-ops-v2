@@ -107,7 +107,7 @@ def _quantize_1x128_lanes_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))  # bb8a72c order: wait, then trigger dependents at once
 
     k_groups = K >> cutlass.Int32(7)
     m_pad64 = cutlass.Int64(m_pad)
@@ -168,7 +168,6 @@ def _quantize_1x128_lanes_sm90_kernel(
             if sub == cutlass.Int32(0):
                 scales_f32[scale_index] = div_rn_f32(cutlass.Float32(1.0), qs)
         g = g + stride
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
