@@ -389,6 +389,12 @@ def _sm100_identity_route_fixes(
     mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
     mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
 
+    # R2: mid-M narrow-N long-K (256 < M <= 640, N <= 2048, K >= 4096; wo / gdn_out 2048x4096 M=257..576, audio
+    # conv_out 1280x7680 M=385..640): the non-swap 2-SM 256x64 peak tile instead of the 2-SM 256x64 swap-AB
+    # persistent kernel (same grid).
+    if kname == "sm100_sp_256x64_c2x1_id" and 256 < M <= 640 and N <= 2048 and K >= 4096:
+        return "sm100_peak_256x64_c2x1_id", "peak", mac_2x1
+
     is_c2x2 = kname == "sm100_peak_256x256_c2x2_st_nm_id"
     # R5 / R4 leave the exact-wave 2x2 route alone at M <= 2048 (wqkv 6144x2560 M=2048: no evidence either way).
     if not (is_c2x2 and M <= 2048):
