@@ -454,15 +454,6 @@ def test_dense_k0_and_sm100_linear_fp8_misaligned_residual() -> None:
                     (m, n),
                 ),
                 (
-                    "linear_mxfp8_bf16x(K=0)",
-                    lambda: ops.linear_mxfp8_bf16x(
-                        torch.empty((m, 0), dtype=torch.bfloat16, device=dev),
-                        torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=dev),
-                        torch.empty((n, 0), dtype=torch.int32, device=dev),
-                    ),
-                    (m, n),
-                ),
-                (
                     "linear_mxfp8_quantized_raw(K=0)",
                     lambda: ops.linear_mxfp8_quantized_raw(
                         torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=dev),
@@ -473,6 +464,21 @@ def test_dense_k0_and_sm100_linear_fp8_misaligned_residual() -> None:
                     (m, n),
                 ),
             ]
+        )
+    if sm == 12:
+        # linear_mxfp8_bf16x is the sm_120 bf16-x entry. On sm_100/sm_103 it refuses every call with "the
+        # current device is not sm_120/sm_121" (contracts/0.3.0/arch_matrix_sm100.json records this), so
+        # there is no K == 0 path to test there.
+        k0_cases.append(
+            (
+                "linear_mxfp8_bf16x(K=0)",
+                lambda: ops.linear_mxfp8_bf16x(
+                    torch.empty((m, 0), dtype=torch.bfloat16, device=dev),
+                    torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=dev),
+                    torch.empty((n, 0), dtype=torch.int32, device=dev),
+                ),
+                (m, n),
+            )
         )
 
     for label, fn, exp_shape in k0_cases:
