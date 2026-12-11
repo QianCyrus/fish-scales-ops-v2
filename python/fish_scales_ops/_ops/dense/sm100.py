@@ -625,3 +625,9 @@ class DenseSM100(DenseBase):
         w_q, sw_f32 = quantize_128x128(w, True)
         sw = repack_fp8_wgt_scales(sw_f32, check=False)
         return self._launch_dense_mxfp8(x_q, w_q, sx, sw, None, None, 0, 0, 0, M, N, K, weights_ready=False)
+
+
+def select_dense_swiglu_route(sm_count: int, M: int, I: int, K: int, tuned: dict) -> tuple[bool, int, int]:
+    """S2 route of the fused dense SwiGLU gate/up kernel: sm_90 only (_ops/dense/sm90.py); never taken on this arch."""
+    del sm_count, M, I, K, tuned
+    return False, 0, 0

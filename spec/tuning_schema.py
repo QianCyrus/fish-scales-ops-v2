@@ -62,10 +62,15 @@ HOST_FAMILY_SELECT_KEYS: tuple[str, ...] = (
     "fused_combine_slab_bytes",
 )
 
+# dense_bsfp8 adds the host-side route threshold of the sm_90 dense SwiGLU (S2): the fused dual-box gate/up kernel
+# runs only when its tile count reaches swiglu_min_tiles_pct % of the SMs (fewer tiles cannot fill the HBM bandwidth).
+# The key lives in every tuned file's dense_bsfp8 section; only the sm_90a value is read.
+DENSE_BSFP8_ROUTE_FIELDS: tuple[str, ...] = DENSE_ROUTE_FIELDS + ("swiglu_min_tiles_pct",)
+
 FAMILY_FIELDS: dict[str, tuple[str, ...]] = {
     "dense_mxfp8": DENSE_ROUTE_FIELDS,
     "dense_smallm": DENSE_ROUTE_FIELDS,
-    "dense_bsfp8": DENSE_ROUTE_FIELDS,
+    "dense_bsfp8": DENSE_BSFP8_ROUTE_FIELDS,
     "quant": QUANT_ROUTE_FIELDS,
     "moe_grouped": MOE_ROUTE_FIELDS,
     "attention": ATTN_ROUTE_FIELDS,
@@ -89,6 +94,7 @@ FIELD_BOUNDS: dict[str, tuple[int, int | None]] = {
     "batch_invariant": (0, 1),
     "pdl_enabled": (0, 1),
     "force_route": (-1, None),
+    "swiglu_min_tiles_pct": (0, 100),
 }
 
 

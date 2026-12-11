@@ -47,7 +47,8 @@
       "raster_swizzle_log2": 3,
       "batch_invariant": 0,
       "force_route": -1,
-      "pdl_enabled": 1
+      "pdl_enabled": 1,
+      "swiglu_min_tiles_pct": 50
     },
     "moe_grouped": {
       "decode_m_gate": 64,
