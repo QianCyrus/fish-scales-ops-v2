@@ -979,7 +979,8 @@ def silu_form_for_m(M: int) -> int:
 
 def swiglu_trigger_mode() -> int:
     """PDL trigger of the fused kernel: FSO_SM90_SWIGLU_TRIGGER = 0 never (default), 1 right after the wait, 2 after
-    the producer's last TMA load; any other value is 0 with a one-time stderr line. Resolved once per process."""
+    the producer's last TMA load; any other value is 0 with a one-time stderr line. FSO_SM90_SWIGLU_WPREF=1 adds bit 2
+    (the producer issues its first stages' weight tiles before its wait). Resolved once per process."""
     global _SWIGLU_TRIGGER_RESOLVED
     if _SWIGLU_TRIGGER_RESOLVED is not None:
         return _SWIGLU_TRIGGER_RESOLVED
@@ -994,6 +995,8 @@ def swiglu_trigger_mode() -> int:
                 file=sys.stderr,
                 flush=True,
             )
+    if os.environ.get("FSO_SM90_SWIGLU_WPREF") == "1":
+        mode |= 4  # trigger bit 2: W prefetch before the producer's wait (A/B option, spec section 2.3)
     _SWIGLU_TRIGGER_RESOLVED = mode
     return mode
 

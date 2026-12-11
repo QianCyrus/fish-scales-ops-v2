@@ -127,7 +127,7 @@ def test_fused_bitwise_all_variants(n: int, k: int) -> None:
         for form in (0, 1):
             hq_ref, hs_ref, _ = ref_gate_up_swiglu_quant_sm90(xq, sx, w, sw, form)
             for bn in (16, 32):
-                for trig in (0, 1, 2):
+                for trig in (0, 1, 2, 4, 5, 6):
                     hq, hs = dsw._gate_up_swiglu_debug(xq, sx, w, sw, bn, form, trig)
                     assert _bits_equal(hq, hq_ref), f"hq N={n} M={m} BN={bn} form={form} trig={trig}"
                     assert _bits_equal(hs, hs_ref), f"hs N={n} M={m} BN={bn} form={form} trig={trig}"
@@ -159,7 +159,7 @@ def test_fused_pdl_off_equal_and_special_values() -> None:
             else:
                 os.environ["FSO_DISABLE_PDL"] = env
             try:
-                for trig in (0, 1, 2):
+                for trig in (0, 1, 2, 4, 5, 6):
                     outs.append(dsw._gate_up_swiglu_debug(xq, sx, w, sw, 16 if m <= 16 else 32, 0 if m < 32 else 1,
                                                           trig))
                 outs.append(ref_gate_up_swiglu_quant_sm90(xq, sx, w, sw)[:2])
@@ -182,7 +182,7 @@ def test_fused_cuda_graph_replay_and_down_chain() -> None:
         x = _x(m, k, 4000 + m)
         xq, sx = fso.dense.quantize_activation(x)
         bn, form = (16 if m <= 16 else 32), (0 if m < 32 else 1)
-        for trig in (0, 1, 2):
+        for trig in (0, 1, 2, 4, 5, 6):
             hq_e, hs_e = dsw._gate_up_swiglu_debug(xq, sx, w, sw, bn, form, trig)
             torch.cuda.synchronize()
             y_ref = linear_fp8(hq_e, dwd[0], hs_e, dwd[1])

@@ -151,14 +151,15 @@ def _gate_up_pair_debug(xq: torch.Tensor, sx: torch.Tensor, w: torch.Tensor, sw:
 def _gate_up_swiglu_debug(xq: torch.Tensor, sx: torch.Tensor, w: torch.Tensor, sw: torch.Tensor, block_n: int,
                           silu_form: int, trigger: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     """Debug: the fused kernel (dense_bsfp8_gemm_swapab_swiglu_128x{16,32}) with a forced BLOCK_N, SiLU form and PDL
-    trigger (0 never, 1 after the wait, 2 after the last TMA load), whatever the route would pick."""
+    trigger (0 never, 1 after the wait, 2 after the last TMA load; + 4 = W prefetch before the producer's wait),
+    whatever the route would pick."""
     from ._ops.dense import sm90 as _sm90
 
     op = "fish_scales_ops _dense_swiglu._gate_up_swiglu_debug"
     backend = _sm90_backend(xq, op)
     M, I, K = _check_gate_up(op, xq, sx, w, sw)
-    if block_n not in (16, 32) or silu_form not in (0, 1) or trigger not in (0, 1, 2):
-        raise ValueError(f"{op}: block_n in (16, 32), silu_form in (0, 1), trigger in (0, 1, 2)")
+    if block_n not in (16, 32) or silu_form not in (0, 1) or trigger not in (0, 1, 2, 4, 5, 6):
+        raise ValueError(f"{op}: block_n in (16, 32), silu_form in (0, 1), trigger in (0, 1, 2) [+ 4 = W prefetch]")
     if M == 0:
         return _empty_outputs(M, I, xq.device)
     return _sm90.launch_sm90_dense_swiglu(xq, sx, w, sw, M, I, K, backend.ctx, block_n, silu_form, trigger)

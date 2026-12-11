@@ -2969,10 +2969,19 @@ def make_dense_bsfp8_swapab_swiglu_sm90(
             )
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
-            # Every global operand / output access below is after this wait (weights included: no prefetch).
+            # trigger: bits 0-1 = PDL trigger position (0 none, 1 after the wait, 2 after the last TMA load); bit 2 =
+            # W prefetch (the producer issues the static weight tiles of its first NUM_STAGES k-blocks before its
+            # griddepcontrol.wait; X / SX, every output and every other warp stay after the wait).
+            trig_pos = trigger & cutlass.Int32(3)
+            w_pref = (trigger >> cutlass.Int32(2)) & cutlass.Int32(1)
             if pdl != cutlass.Int32(0):
-                pdl_wait_fence()
-                if trigger == cutlass.Int32(1):
+                defer_wait = cutlass.Int32(0)
+                if w_pref != cutlass.Int32(0):
+                    if warp_idx == cutlass.Int32(8):
+                        defer_wait = cutlass.Int32(1)
+                if defer_wait == cutlass.Int32(0):
+                    pdl_wait_fence()
+                if trig_pos == cutlass.Int32(1):
                     if tidx == cutlass.Int32(0):
                         pdl_launch_dependents_fence()
 
@@ -3005,6 +3014,27 @@ def make_dense_bsfp8_swapab_swiglu_sm90(
                     )
                     prod_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, NUM_STAGES)
                     blk_idx = bidx
+                    # W prefetch (pdl != 0 and trigger bit 2): the first block's first n_pre stages get their
+                    # barrier armed with the full tx count and the two weight tiles issued before the wait; their
+                    # X / SX tiles follow after the wait (pre_state walks the same stages again).
+                    n_pre = cutlass.Int32(0)
+                    if pdl != cutlass.Int32(0):
+                        if w_pref != cutlass.Int32(0):
+                            if blk_idx < total_blocks:
+                                n_pre = cutlass.min(kb_total, cutlass.Int32(NUM_STAGES))
+                                p_n_blk = blk_idx // n_blocks
+                                p_b_blk = blk_idx - p_n_blk * n_blocks
+                                pWg_t = tWgg[(None, p_b_blk, None)]
+                                pWu_t = tWug[(None, p_b_blk + n_blocks, None)]
+                                for kb in cutlass.range(n_pre, unroll=1):
+                                    pipe.producer_acquire(prod_state)
+                                    mbar_ptr = pipe.producer_get_barrier(prod_state)
+                                    st = prod_state.index
+                                    cute.copy(tma_w, pWg_t[(None, kb)], tWgs[(None, st)], tma_bar_ptr=mbar_ptr, cache_policy=w_cache_policy)
+                                    cute.copy(tma_w, pWu_t[(None, kb)], tWus[(None, st)], tma_bar_ptr=mbar_ptr, cache_policy=w_cache_policy)
+                                    prod_state.advance()
+                            pdl_wait_fence()
+                    pre_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, NUM_STAGES)
                     while blk_idx < total_blocks:
                         n_blk = blk_idx // n_blocks
                         b_blk = blk_idx - n_blk * n_blocks
@@ -3013,18 +3043,26 @@ def make_dense_bsfp8_swapab_swiglu_sm90(
                         tXg_t = tXgX[(None, n_blk, None)]
                         tSXg_t = tSXg[(None, n_blk, None)]
                         for kb in cutlass.range(kb_total, unroll=4):
-                            pipe.producer_acquire(prod_state)
-                            mbar_ptr = pipe.producer_get_barrier(prod_state)
-                            st = prod_state.index
-                            cute.copy(tma_w, tWg_t[(None, kb)], tWgs[(None, st)], tma_bar_ptr=mbar_ptr, cache_policy=w_cache_policy)
-                            cute.copy(tma_w, tWu_t[(None, kb)], tWus[(None, st)], tma_bar_ptr=mbar_ptr, cache_policy=w_cache_policy)
-                            cute.copy(tma_x, tXg_t[(None, kb)], tXsX[(None, st)], tma_bar_ptr=mbar_ptr)
-                            cute.copy(tma_sx, tSXg_t[(None, kb)], tSXs[(None, st)], tma_bar_ptr=mbar_ptr)
-                            pipe.producer_commit(prod_state)
-                            prod_state.advance()
+                            if kb < n_pre:
+                                mbar_ptr = pipe.producer_get_barrier(pre_state)
+                                st = pre_state.index
+                                cute.copy(tma_x, tXg_t[(None, kb)], tXsX[(None, st)], tma_bar_ptr=mbar_ptr)
+                                cute.copy(tma_sx, tSXg_t[(None, kb)], tSXs[(None, st)], tma_bar_ptr=mbar_ptr)
+                                pre_state.advance()
+                            else:
+                                pipe.producer_acquire(prod_state)
+                                mbar_ptr = pipe.producer_get_barrier(prod_state)
+                                st = prod_state.index
+                                cute.copy(tma_w, tWg_t[(None, kb)], tWgs[(None, st)], tma_bar_ptr=mbar_ptr, cache_policy=w_cache_policy)
+                                cute.copy(tma_w, tWu_t[(None, kb)], tWus[(None, st)], tma_bar_ptr=mbar_ptr, cache_policy=w_cache_policy)
+                                cute.copy(tma_x, tXg_t[(None, kb)], tXsX[(None, st)], tma_bar_ptr=mbar_ptr)
+                                cute.copy(tma_sx, tSXg_t[(None, kb)], tSXs[(None, st)], tma_bar_ptr=mbar_ptr)
+                                pipe.producer_commit(prod_state)
+                                prod_state.advance()
+                        n_pre = cutlass.Int32(0)
                         blk_idx = blk_idx + gdimx
                     if pdl != cutlass.Int32(0):
-                        if trigger == cutlass.Int32(2):
+                        if trig_pos == cutlass.Int32(2):
                             pdl_launch_dependents_fence()
                     pipe.producer_tail(prod_state)
             else:
