@@ -403,9 +403,8 @@ def ref_silu_mul_fp64(gu: torch.Tensor) -> torch.Tensor:
 
 
 def dequant_1x128_fp64(hq: torch.Tensor, hs: torch.Tensor) -> torch.Tensor:
-    """hq [M, I] e4m3 times its 1x128 fp32 scales (hs: contiguous [align4(M), I/128] over the [I/128][align4(M)]
-    storage) in float64."""
+    """hq [M, I] e4m3 times its 1x128 fp32 scales in float64; hs [align4(M), I/128] follows activation contract v1
+    (hs[m, j] is the scale of row m, group j; the M-fastest view fso.dense.quantize_activation returns)."""
     M, inter = hq.shape
-    m_pad = (M + 3) // 4 * 4
-    s = hs.reshape(-1).view(inter // 128, m_pad)[:, :M].t().to(torch.float64)  # [M, I/128]
+    s = hs[:M].to(torch.float64)  # [M, I/128]
     return (hq.to(torch.float64).reshape(M, inter // 128, 128) * s.unsqueeze(-1)).reshape(M, inter)

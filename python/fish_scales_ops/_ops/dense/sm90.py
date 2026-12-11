@@ -1030,8 +1030,10 @@ def launch_sm90_dense_swiglu(
     trigger: int,
     fused: bool = True,
 ):
-    """Fused: (hq [M, I] e4m3, hs [m_pad, I/128] f32 whose flat storage is the [I/128][m_pad] scales, as
-    quantize_1x128_contract lays them out). fused=False: the bf16 gate | up [M, 2I] of the same mainloop (debug)."""
+    """Fused: (hq [M, I] e4m3, hs [m_pad, I/128] f32 with strides (1, m_pad) over the [I/128][m_pad] scale storage,
+    the M-fastest view fso.dense.quantize_activation returns (activation contract v1: hs[m, j] is the scale of row m,
+    group j; fso.dense.linear(hq, w, x_scale=hs) accepts it). fused=False: the bf16 gate | up [M, 2I] of the same
+    mainloop (debug)."""
     dev = x_fp8.device
     m_pad = (M + 3) & ~3
     kb = K >> 7
@@ -1044,8 +1046,8 @@ def launch_sm90_dense_swiglu(
     if fused:
         kname = _SWIGLU_KERNELS[block_n]
         out = torch.empty((M, I), dtype=torch.float8_e4m3fn, device=dev)
-        hs = torch.empty((m_pad, n_blocks), dtype=torch.float32, device=dev)
-        sd = hs.view(-1)
+        sd = torch.empty((n_blocks * m_pad,), dtype=torch.float32, device=dev)
+        hs = sd.view(n_blocks, m_pad).t()
     else:
         kname = _SWIGLU_PAIR_KERNELS[block_n]
         out = torch.empty((M, 2 * I), dtype=torch.bfloat16, device=dev)
@@ -1068,12 +1070,14 @@ def launch_sm90_silu_mul_quantize_1x128(
     silu_form: int,
     ctx: DeviceContext,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """gu [M, 2I] bf16 (gate | up) -> (xq [M, I] e4m3, sx [m_pad, I/128] f32 over the [I/128][m_pad] storage)."""
+    """gu [M, 2I] bf16 (gate | up) -> (xq [M, I] e4m3, sx [m_pad, I/128] f32 with strides (1, m_pad) over the
+    [I/128][m_pad] storage: the M-fastest view of activation contract v1, as fso.dense.quantize_activation returns)."""
     dev = gu.device
     m_pad = (M + 3) & ~3
     k_groups = I >> 7
     xq = torch.empty((M, I), dtype=torch.float8_e4m3fn, device=dev)
-    sx = torch.empty((m_pad, k_groups), dtype=torch.float32, device=dev)
+    sx_flat = torch.empty((k_groups * m_pad,), dtype=torch.float32, device=dev)
+    sx = sx_flat.view(k_groups, m_pad).t()
     if M == 0:
         return xq, sx
     groups = m_pad * k_groups
@@ -1089,7 +1093,7 @@ def launch_sm90_silu_mul_quantize_1x128(
         get_kernel("silu_mul_quantize_1x128_sm90", 9)(
             gu.view(-1).view(torch.uint32),
             xq.view(-1).view(torch.uint32),
-            sx.view(-1),
+            sx_flat,
             M, I, m_pad, silu_form, half_warp, stream_ld, kg_mul, kg_slo, kg_shi, grid_x, pdl,
         )
     return xq, sx

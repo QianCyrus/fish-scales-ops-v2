@@ -6,7 +6,9 @@ Judged bit for bit against the unfused V2 path ("fused = plain GEMM + standalone
   - fused hq / hs == silu_mul_quantize_1x128(linear_fp8(...)) for every M of the spec's list, both BLOCK_N, both SiLU
     forms, the three PDL trigger modes, PDL on and FSO_DISABLE_PDL=1, special rows (NaN, +-Inf, zero, subnormal,
     large-magnitude), CUDA graph capture + 3 replays, and a fused -> dense down chain (PDL edge) vs a synchronized one;
-  - float64 error bounds are a sanity check only (section 6.2 item 3).
+  - float64 error bounds are a sanity check only (section 6.2 item 3);
+  - hs / the standalone sx follow activation contract v1 (the M-fastest view quantize_activation returns), so
+    fso.dense.linear(hq, w, x_scale=hs) accepts them.
 The standalone kernel's bit equality with keel's own sm_90 SiLU kernels is checked in keel (cross-backend script and
 fso_v2_check --ops silu_quant); the division fast path is verified exhaustively by divfast_exhaustive.cu (S2-A runs).
 """
@@ -69,9 +71,18 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 def _hs_tail_zero(hs: torch.Tensor, m: int) -> bool:
-    m_pad = (m + 3) // 4 * 4
-    s = hs.reshape(-1).view(-1, m_pad)
-    return m_pad == m or bool((s[:, m:] == 0).all())
+    """hs follows activation contract v1 (hs[r, j] = scale of row r, group j): rows [m, align4(m)) are 0."""
+    return bool((hs[m:] == 0).all())
+
+
+def _dweight(n: int, k: int):
+    key = ("dw", n, k)
+    if key not in _WCACHE:
+        g = torch.Generator(device="cuda")
+        g.manual_seed(n * 37 + k)
+        w = (torch.randn((n, k), generator=g, device="cuda") * (1.0 / math.sqrt(k))).to(torch.bfloat16)
+        _WCACHE[key] = fso.dense.prepare_weight(w, format="bsfp8")
+    return _WCACHE[key]
 
 
 def test_route_selection_pure() -> None:
@@ -247,3 +258,45 @@ def test_standalone_silu_forms_padding_and_bounds() -> None:
                     amax = amax.expand(-1, -1, 128).reshape(len(rows), -1)
                     err = (d64 - h64).abs()
                     assert bool((err <= (2.0 ** -4 + 2.0 ** -8) * h64.abs() + 2.0 ** -8 * amax + 1e-30).all())
+
+
+def _contract_ok(t: torch.Tensor, m: int, inter: int) -> bool:
+    m_pad = (m + 3) // 4 * 4
+    return (t.dtype == torch.float32 and tuple(t.shape) == (m_pad, inter // 128)
+            and (inter // 128 == 1 or tuple(t.stride()) == (1, m_pad)))
+
+
+def test_scales_follow_activation_contract() -> None:
+    """hs of gate_up_swiglu_quant (fused route M <= 32 and the linear_fp8 + standalone SiLU route above) and sx of the
+    standalone silu_mul_quantize_1x128 are the M-fastest view of activation contract v1 (what
+    fso.dense.quantize_activation returns): fso.dense.linear(hq, w, x_scale=hs) accepts them (its _check_x_scale) and
+    gives linear_fp8's bits for the same storage; hs[m, j] is the scale of row m, group j (dequant within the 1x128
+    bound of the fp64 reference)."""
+    dsw, _ = _sm90()
+    from fish_scales_ops._ops.dense import linear_fp8
+    n, k = SHAPES[0]
+    inter = n // 2
+    w, sw = _weight(n, k)
+    dw = _dweight(k, inter)
+    for m in (1, 3, 8, 17, 32, 33, 64):
+        xq, sx = fso.dense.quantize_activation(_x(m, k, 6000 + m, special=False))
+        hq, hs = dsw.gate_up_swiglu_quant(xq, sx, w, sw)
+        assert _contract_ok(hs, m, inter), f"gate_up hs M={m} shape={list(hs.shape)} stride={hs.stride()}"
+        y = fso.dense.linear(hq, dw, x_scale=hs)
+        assert _bits_equal(y, linear_fp8(hq, dw.weight, hs, dw.scale)), f"gate_up -> dense.linear M={m}"
+        _, hs_ref, gu = ref_gate_up_swiglu_quant_sm90(xq, sx, w, sw)
+        assert _bits_equal(hs, hs_ref)
+        h64 = ref_silu_mul_fp64(gu)
+        d64 = dequant_1x128_fp64(hq, hs)
+        amax = h64.abs().reshape(m, -1, 128).amax(dim=-1, keepdim=True).expand(-1, -1, 128).reshape(m, -1)
+        assert bool(((d64 - h64).abs() <= (2.0 ** -4 + 2.0 ** -8) * h64.abs() + 2.0 ** -8 * amax + 1e-30).all()), m
+    for inter2 in (9216, 512):
+        dw2 = _dweight(2560 if inter2 == 9216 else 2048, inter2)
+        for m in (1, 31, 32, 96):
+            g = torch.Generator(device="cuda")
+            g.manual_seed(7000 + inter2 + m)
+            gu = (torch.randn((m, 2 * inter2), generator=g, device="cuda") * 2.0).to(torch.bfloat16)
+            hq2, sx2 = dsw.silu_mul_quantize_1x128(gu)
+            assert _contract_ok(sx2, m, inter2), f"silu sx I={inter2} M={m} stride={sx2.stride()}"
+            y2 = fso.dense.linear(hq2, dw2, x_scale=sx2)
+            assert _bits_equal(y2, linear_fp8(hq2, dw2.weight, sx2, dw2.scale)), f"silu -> dense.linear I={inter2} M={m}"

@@ -12,9 +12,10 @@ launch by launch and bit by bit.
 - silu_mul_quantize_1x128(gu, silu_form=None): the standalone SiLU * up + 1x128 FP8 quantize of a bf16 gu [M, 2I].
 - _gate_up_pair_debug / _gate_up_swiglu_debug: the fused kernel's bf16 gate | up ("pair" variant) and the fused kernel
   with a forced BLOCK_N / SiLU form / PDL trigger, for the bit tests.
-hs (and sx of the standalone kernel) is a contiguous [align4(M), I/128] fp32 tensor whose flat storage is the
-[I/128][align4(M)] scale buffer (M fastest, rows >= M zero), the layout quantize_activation / quantize_1x128_contract
-return and fso.dense.linear(hq, w, x_scale=hs) reads.
+hs (and sx of the standalone kernel) is an fp32 [align4(M), I/128] tensor with strides (1, align4(M)) over the
+[I/128][align4(M)] scale buffer (M fastest, rows >= M zero): the view fso.dense.quantize_activation returns (activation
+contract v1 of sm_90: hs[m, j] is the scale of row m, group j), so fso.dense.linear(hq, w, x_scale=hs) accepts it and
+linear_fp8 reads it without a copy.
 """
 from __future__ import annotations
 
@@ -68,8 +69,9 @@ def _check_gate_up(op: str, xq: torch.Tensor, sx: torch.Tensor, w: torch.Tensor,
 
 
 def _empty_outputs(M: int, I: int, dev) -> tuple[torch.Tensor, torch.Tensor]:
+    m_pad = (M + 3) & ~3
     return (torch.empty((M, I), dtype=torch.float8_e4m3fn, device=dev),
-            torch.empty(((M + 3) & ~3, I // 128), dtype=torch.float32, device=dev))
+            torch.empty((I // 128 * m_pad,), dtype=torch.float32, device=dev).view(I // 128, m_pad).t())
 
 
 def gate_up_swiglu_quant(
@@ -80,7 +82,8 @@ def gate_up_swiglu_quant(
     *,
     weights_static: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """(hq [M, I] e4m3, hs [align4(M), I/128] fp32) of SiLU(x W_gate^T) * (x W_up^T), x = (xq, sx) pre-quantized.
+    """(hq [M, I] e4m3, hs [align4(M), I/128] fp32, M-fastest view) of SiLU(x W_gate^T) * (x W_up^T), x = (xq, sx)
+    pre-quantized.
 
     weights_static is accepted for the spec's interface; this build never reads weights before the PDL wait, so it
     changes nothing."""
