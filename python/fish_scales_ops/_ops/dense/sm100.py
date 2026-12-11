@@ -400,10 +400,16 @@ def _sm100_identity_route_fixes(
         wf_sp = wf_1 if k_blks >= 5 else (min(wf_1, 2) if k_blks >= 4 else 0)
         return "sm100_sp_128x64_id", "sp", wf_sp
 
-    # R2: mid-M narrow-N long-K (256 < M <= 640, N <= 2048, K >= 4096; wo / gdn_out 2048x4096 M=257..576, audio
+    # R2: mid-M narrow-N long-K (256 < M <= 640, N <= 2048, K >= 4096; wo / gdn_out 2048x4096 M=257..512, audio
     # conv_out 1280x7680 M=385..640): the non-swap 2-SM 256x64 peak tile instead of the 2-SM 256x64 swap-AB
-    # persistent kernel (same grid).
-    if kname == "sm100_sp_256x64_c2x1_id" and 256 < M <= 640 and N <= 2048 and K >= 4096:
+    # persistent kernel, only while its CTAs fit one wave (wo M=576: 192 CTAs = 2 waves, measured 1.2x slower).
+    if (
+        kname == "sm100_sp_256x64_c2x1_id"
+        and 256 < M <= 640
+        and N <= 2048
+        and K >= 4096
+        and ((M + 255) // 256) * ((N + 63) // 64) * 2 <= sm_count
+    ):
         return "sm100_peak_256x64_c2x1_id", "peak", mac_2x1
 
     # R3: ultra-short K (K <= 512) once 1-SM 128x128 needs more than two waves: 1-SM 128x256 while its tiles fit two
