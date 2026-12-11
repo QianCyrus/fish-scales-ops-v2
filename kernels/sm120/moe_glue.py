@@ -3283,6 +3283,8 @@ def _moe_combine_body(
     # start (bb8a72c behaviour). Safe before out_i64 is written: a dependent kernel launched with the PDL
     # attribute reads out_i64 only after its own griddepcontrol.wait, which waits for this whole grid to
     # complete and flush; launch_dependents only lets it be scheduled earlier.
+    # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     t0 = cutlass.Int32(0)

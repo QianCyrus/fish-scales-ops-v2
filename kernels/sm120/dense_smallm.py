@@ -7,6 +7,9 @@ Hardware-limit Swap-AB tensor-core GEMV / small-M kernels:
   preceding kernel; x, its scale, bias and residual are read and D is written only after the wait --
   the same contract as 0.3.0 smallm_tc.cuh), then griddepcontrol.launch_dependents right after the
   wait. Both are gated on pdl != 0 (pdl == 0: launched without the PDL attribute, no wait / trigger).
+  This relies on two invariants: no kernel that can write weights (quantize_1x32_packed, quantize_128x128,
+  repack_ue8m0_*) ever triggers early, and the host launches with pdl = 0 whenever the op itself had to
+  copy W or SW for the call (python/fish_scales_ops/_ops/dense/sm120.py).
 - Cross-tile-group ring prefetch overlapping next tile group's DRAM weights with reduction/store
 - Pipelined, 100% division-free, valid-row-only activation staging:
   - G2 bf16x: 4-lanes/block 128-bit coalesced ldg128_nc, 1-pass-ahead pipelined (4 rows/pass at
@@ -1659,6 +1662,8 @@ def _dense_smallm_bf16x_m8_rt1_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_bf16(
@@ -1687,6 +1692,8 @@ def _dense_smallm_bf16x_m8_rt1_kernel(
             )
             tg = tg_next
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
@@ -1829,6 +1836,8 @@ def _dense_smallm_prequant_m8_rt1_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_prequant(
@@ -1857,6 +1866,8 @@ def _dense_smallm_prequant_m8_rt1_kernel(
             )
             tg = tg_next
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
@@ -1999,6 +2010,8 @@ def _dense_smallm_bf16x_m8_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_bf16(
@@ -2027,6 +2040,8 @@ def _dense_smallm_bf16x_m8_kernel(
             )
             tg = tg_next
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
@@ -2169,6 +2184,8 @@ def _dense_smallm_prequant_m8_kernel(
             W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
             bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
         )
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
         _stage_x_prequant(
@@ -2197,6 +2214,8 @@ def _dense_smallm_prequant_m8_kernel(
             )
             tg = tg_next
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
         tg = bidx
         while tg < ntg:
@@ -2345,6 +2364,8 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
                 W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                 bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
             )
+            # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+            # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
             pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
             _stage_x_bf16(
@@ -2373,6 +2394,8 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
                 )
                 tg = tg_next
         else:
+            # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+            # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
             pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
             tg = bidx
             while tg < ntg:
@@ -2415,6 +2438,8 @@ def _dense_smallm_bf16x_m16_rt1_kernel(
                 )
                 tg = tg + gdim
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
 
@@ -2524,6 +2549,8 @@ def _dense_smallm_prequant_m16_rt1_kernel(
                 W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                 bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
             )
+            # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+            # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
             pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
             _stage_x_prequant(
@@ -2552,6 +2579,8 @@ def _dense_smallm_prequant_m16_rt1_kernel(
                 )
                 tg = tg_next
         else:
+            # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+            # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
             pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
             tg = bidx
             while tg < ntg:
@@ -2594,6 +2623,8 @@ def _dense_smallm_prequant_m16_rt1_kernel(
                 )
                 tg = tg + gdim
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
 
@@ -2704,6 +2735,8 @@ def _dense_smallm_bf16x_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_bf16(
@@ -2731,6 +2764,8 @@ def _dense_smallm_bf16x_kernel(
                     )
                     tg = tg_next
             else:
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
@@ -2785,6 +2820,8 @@ def _dense_smallm_bf16x_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_bf16(
@@ -2812,6 +2849,8 @@ def _dense_smallm_bf16x_kernel(
                     )
                     tg = tg_next
             else:
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
@@ -2854,6 +2893,8 @@ def _dense_smallm_bf16x_kernel(
                     )
                     tg = tg + gdim
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
 
@@ -2964,6 +3005,8 @@ def _dense_smallm_prequant_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_prequant(
@@ -2991,6 +3034,8 @@ def _dense_smallm_prequant_kernel(
                     )
                     tg = tg_next
             else:
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
@@ -3045,6 +3090,8 @@ def _dense_smallm_prequant_kernel(
                     W_u8, SW_i32, ra0, ra1, ra2, ra3, rws,
                     bidx, ntg, N, K, cutlass.Int32(0), j_valid, wk, lane,
                 )
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
                 _stage_x_prequant(
@@ -3072,6 +3119,8 @@ def _dense_smallm_prequant_kernel(
                     )
                     tg = tg_next
             else:
+                # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+                # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
                 pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
                 tg = bidx
                 while tg < ntg:
@@ -3114,6 +3163,8 @@ def _dense_smallm_prequant_kernel(
                     )
                     tg = tg + gdim
     else:
+        # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+        # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
         pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
 

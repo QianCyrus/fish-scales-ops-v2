@@ -299,6 +299,8 @@ def _quantize_1x32_fp32_kernel(
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule (CHANGELOG.md): standalone SM120 quantizers
     # wait for predecessors but do NOT early-release dependents before weight/scale writes finish.
+    # May produce weights: must stay release 0 (never trigger early) -- T5 invariant, dense_smallm reads
+    # W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
@@ -415,6 +417,8 @@ def _quantize_1x32_packed_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule: do NOT early-release dependents (safe for prepare_weight & raw quant->gemm).
+    # May produce weights: must stay release 0 (never trigger early) -- T5 invariant, dense_smallm reads
+    # W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
@@ -538,6 +542,8 @@ def _silu_chunk_mul_quantize_1x32_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
@@ -677,6 +683,8 @@ def _quantize_1x128_fp32_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
+    # May produce weights: must stay release 0 (never trigger early) -- T5 invariant, dense_smallm reads
+    # W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
@@ -809,6 +817,8 @@ def _quantize_1x128_packed_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # Match 0.3.0 Weight-Handle Rule: wait for predecessors, plain completion for dependents.
+    # May produce weights: must stay release 0 (never trigger early) -- T5 invariant, dense_smallm reads
+    # W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
 
     lane = tidx & cutlass.Int32(31)
@@ -945,6 +955,8 @@ def quantize_1x128_packed_sm120(
 # =============================================================================
 
 @cute.kernel
+# Weight producer: no PDL prologue and never griddepcontrol.launch_dependents (T5 invariant: dense_smallm
+# reads W / SW before its wait, so a kernel that may write them must not let its successor start early).
 def _quantize_128x128_kernel(
     w_u16: cute.Tensor,
     out_u8: cute.Tensor,
@@ -1049,6 +1061,8 @@ def quantize_128x128_sm120(
 # =============================================================================
 
 @cute.kernel
+# Weight producer: no PDL prologue and never griddepcontrol.launch_dependents (T5 invariant: dense_smallm
+# reads W / SW before its wait, so a kernel that may write them must not let its successor start early).
 def _repack_ue8m0_per_row_kernel(
     dst_i32: cute.Tensor,
     src_f32: cute.Tensor,
@@ -1109,6 +1123,8 @@ def repack_ue8m0_per_row_sm120(
 # =============================================================================
 
 @cute.kernel
+# Weight producer: no PDL prologue and never griddepcontrol.launch_dependents (T5 invariant: dense_smallm
+# reads W / SW before its wait, so a kernel that may write them must not let its successor start early).
 def _repack_ue8m0_expand_n_kernel(
     dst_i32: cute.Tensor,
     src_f32: cute.Tensor,
@@ -1565,6 +1581,8 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
+    # Early trigger (T5): this kernel writes activations only. Kernels that can write weights (quantize_1x32_packed,
+    # quantize_128x128, repack_ue8m0_*) must never trigger early: dense_smallm reads W / SW before its wait.
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)

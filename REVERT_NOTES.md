@@ -3,8 +3,9 @@
 - 分支 / 提交：`opt/revert-sm120-pdl`，基于 main `bdc58b3`。只在本地，没有推送。
   - `7e55023`：回退本身。
   - `e763f94`：去掉 `quantize_1x32_grouped_gather` 的提前触发（官方表上它让一格比 main 慢，§4.3），并改正 `moe_combine` 里过时的注释。
-  - 本文件单独提交。
-  - 下文 RV = 7e55023，RV2 = e763f94 = 分支当前的代码。
+  - `4afbd7c`：本文件第一版。
+  - 之后一个提交（与本版文件同一提交）：按独立审核（`~/fso-work/opt/reviews/T5RV_review_20261211T0436Z/REVIEW.md`，APPROVED）的建议 1、3、4：op 自己拷贝了 W / SW 时这次 smallm 不带 PDL，加测试；写明"可能产出权重的 kernel 不许提前触发"并在 SASS 上确认；补充说明。kernel 没变（.so 与 e763f94 逐字节相同）。
+  - 下文 RV = 7e55023，RV2 = e763f94，RV3 = 最新提交（= RV2 的 kernel + 上面的 host 改动）。
 - 背景与归因：`~/fso-work/opt/specs/T5-5090-regression.md`（T5 规格），原始数据 `~/fso-work/opt/specs/T5_measure/`。本分支的验证数据在 `runs/perf/t5_revert/`（不进 git，按仓库惯例）：构建日志、门禁日志、pre-wait 扫描、parity、bitcheck、官方 run_perf 的每一遍原样拷回的目录，以及生成下面表格的脚本 `runs/perf/t5_revert/make_revert_tables.py`。
 - 所有 GPU 测量都在 5090 pod 的卡 1（A1:00.0，UUID GPU-bc5c3881…），每条命令单独一次 `~/bin/gpulock … --gpus 1`；官方 harness 用 `--lock runs/perf/t5_revert/official/5090_gpu1_t5.lock.json`（`bench/env/5090.lock.json` 的拷贝，只换了卡和锁文件；默认 lock 永远落在 C1，不能用 `--gpus 1` 包它）。
 
@@ -16,6 +17,8 @@
 | `kernels/sm120/dense_mxfp8.py` | DP tile 16x64 / 16x128 / 32x64 / 64x64（bf16 与 quant 输出各 4 个）在 wait 之后立刻触发 | bb8a72c 的 `release_at_start=1` |
 | `kernels/sm120/quant.py` | `silu_chunk_mul_quantize_1x32`、`silu_chunk_mul_quantize_1x32_grouped` 在 wait 之后立刻触发。`quantize_1x32_grouped_gather` 7e55023 里也恢复了，e763f94 又去掉，原因见 §4.3 的 MoE 变体表 | bb8a72c（gather 除外） |
 | `kernels/sm120/moe_glue.py` | `moe_combine`（含 small 版）在 wait 之后立刻触发 | bb8a72c |
+| `python/fish_scales_ops/_ops/dense/sm120.py`（RV3） | `linear_mxfp8_raw` / `linear_mxfp8_bf16x` 如果为这次调用拷贝了 W（不连续）或 SW（布局不规范），这次 smallm launch 传 pdl = 0（§3） | 新增（审核建议 1） |
+| `tests/dense/test_sm120_weight_copy_pdl.py`（RV3） | 强制走这两条拷贝路径，PDL 开，eager + graph 重放，与不拷贝的结果逐位比较，并记录 smallm 实际收到的 pdl | 新增 |
 | `python/fish_scales_ops/_ops/dense/sm120.py` | bsfp8 单 launch 16x64 规则加 `k_blocks <= 32`：down K=9728 M ≤ 16 改走已有的窄 N 长 K split-K（32x64，S=4，160 个 CTA） | 修 R1（b0db612 新加的规则没有 K 上限） |
 
 保留 b0db612 的其余全部改动：WS-TMA 路由（bsfp8 大 M 明显变快）、越界 / 零维 / clobber / fence 修复，以及 host 侧按 `pdl != 0` 门控（`FSO_DISABLE_PDL=1` 时不带 PDL 属性、不 wait、不触发）。
@@ -157,6 +160,25 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 - **v1.2 的结果作为旁证**：S4 的 `prewait_paths.py` 1.2 原样拷贝（sha256 与 S4 归档一致，自检 33/33），白名单加 4 条 smallm 权重项（`prewait/allow_t5_entries.tsv`）。全部 232 个 sm_120a 函数里，与 bdc58b3 相比唯一变化的是这 16 个 smallm 函数，从 OK 变成 PREWAIT_MEM，gate PASS（`prewait/PREWAIT_SUMMARY.md`）。其余 4 个 gate_pdl1 FAIL、46 个 gate_pdl2 FAIL 与 bdc58b3 逐个相同：
   - 4 个是不带 PDL 启动的权重量化 / repack / p2p 自检；
   - 46 个是 MoE grouped 的 `pdl == 2` 分支，host 从不传 2，见 §5。
+- **op 自己拷贝权重的那一处（RV3）**：
+  - 问题：`linear_mxfp8_raw` / `linear_mxfp8_bf16x` 遇到不连续的 W 会执行 `w.contiguous()`，遇到不规范的 SW 会执行 `sw.t().contiguous().t()`（`_ops/dense/sm120.py` 的 `_validate_mxfp8_scales`）。这时紧挨着的前驱就是写 W / SW 的拷贝 kernel，wait 前读它们不安全。
+  - 修法：只要这次调用发生了拷贝，smallm 就以 pdl = 0 启动：不带 PDL 属性，不 wait，不触发，等拷贝完成才开始。路由、tile、kernel 都不变；bf16x 退到 raw 的路径也把这个标志带下去。DP / split-K kernel 本来就在 wait 之后才读 W，不受影响。
+  - 不规范的 SW 在公开 op 里会先被 `raw_flat_i32` 拒绝（ValueError），只有直接调 backend 方法才会走到那次拷贝，测试两种情况都覆盖了。
+- **跨 kernel 的不变量**：可能产出权重的 kernel（`quantize_1x32_packed`、`quantize_1x32_fp32`、`quantize_1x128_*`、`quantize_128x128`、`repack_ue8m0_*`）永远不许提前触发，因为 smallm 在 wait 前读 W / SW。
+  - 这一条已写在每个提前触发的位置（35 处）、这几个 kernel 的序言，以及 `dense_smallm.py` 的模块说明里。
+  - 今天的 SASS 里它们都没有 PREEXIT，本分支和 bdc58b3 一样（下表由 `make_revert_tables.py` 直接数 `cuobjdump -sass`）。`quantize_128x128` 和 repack 根本没有 PDL 序言，启动时也不带 PDL 属性。
+  - S4 的 sm120 白名单含量化 kernel，合入时必须把这几个排除。
+
+| kernel（可能产出权重） | 本分支：函数 / ACQBULK / PREEXIT | bdc58b3：函数 / ACQBULK / PREEXIT |
+|---|---|---|
+| `quantize_1x32_packed` | 2 / 2 / 0 | 2 / 2 / 0 |
+| `quantize_1x32_fp32` | 2 / 2 / 0 | 2 / 2 / 0 |
+| `quantize_128x128` | 1 / 0 / 0 | 1 / 0 / 0 |
+| `quantize_1x128_packed` | 2 / 2 / 0 | 2 / 2 / 0 |
+| `quantize_1x128_fp32` | 2 / 2 / 0 | 2 / 2 / 0 |
+| `repack_ue8m0_per_row` | 1 / 0 / 0 | 1 / 0 / 0 |
+| `repack_ue8m0_expand_n` | 1 / 0 / 0 | 1 / 0 / 0 |
+
 - **没有恢复的那一处 wait 前读**：MoE grouped kernel 的旧顺序（`pdl == 2` 分支）在 wait 之前读 `masked_m` / `blk0`（routing 的输出，不是权重），按"只允许读权重"的规则不恢复，host 仍然只传 0/1（§5）。
 
 ## 4. 验证
@@ -167,13 +189,23 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 - 门禁在两个提交上都跑了（`gates_revert.log`、`gates_rv2.log`），输出逐字相同。
 
 ### 4.2 正确性（GPU）
-`bench/verify_parity_030_vs_v2.py --fso-030-path ~/fso-030-kit/python --fso-v2-path <arm>`（0.3.0 kit 对 V2，同卡；命令与起止时间在 `rv/commands.txt`、`rv2/commands.txt`）：
+新测试（RV3，`tests/dense/test_sm120_weight_copy_pdl.py`）和 dense 正确性测试，结果取自 junit xml（`rv3/`）：
+
+| 运行（卡 3，各自一次 gpulock） | tests | failures | errors | skipped | 时间 s |
+|---|---|---|---|---|---|
+| 新测试，PDL 开 | 3 | 0 | 0 | 0 | 2.0 |
+| 新测试，`FSO_DISABLE_PDL=1` | 3 | 0 | 0 | 0 | 1.8 |
+| tests/dense/test_dense_correctness.py，PDL 开 | 7 | 0 | 0 | 0 | 10.8 |
+| 负对照：同一个新测试跑在 e763f94（没有这次修改，`v_negctl`）上，应当失败 | 3 | 3 | 0 | 0 | 2.0 |
+
+`bench/verify_parity_030_vs_v2.py --fso-030-path ~/fso-030-kit/python --fso-v2-path <arm>`（0.3.0 kit 对 V2，RV / B0 / RV2 在卡 1，RV3 在卡 3；命令与起止时间在 `rv/`、`rv2/`、`rv3/` 的 `commands.txt`）：
 
 | 臂 | 文件 | total | passed | failed | all_pass |
 |---|---|---|---|---|---|
 | RV | `rv/parity_RV_5090.json` | 219 | 219 | 0 | True |
 | B0 | `rv/parity_B0_5090.json` | 219 | 219 | 0 | True |
 | RV2 | `rv2/parity_RV2_5090.json` | 219 | 219 | 0 | True |
+| RV3 | `rv3/parity_RV3_5090.json` | 219 | 219 | 0 | True |
 
 输出逐位对照（参照 = B0 PDL 开；脚本：S4 的 `bitcheck.py` / `moe_bitcheck.py` 原样拷贝，T5 的 `t5_bitcheck_prequant.py`、`t5_bitcheck_bsfp8.py`；eager + CUDA graph 重放 3 次）：
 
@@ -185,6 +217,8 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | RV | 开 | 131 | 126/131 |
 | RV2 | 关 | 131 | 126/131 |
 | RV2 | 开 | 131 | 126/131 |
+| RV3 | 关 | 131 | 126/131 |
+| RV3 | 开 | 131 | 126/131 |
 
 与 B0 不同的用例（应当只有 R1 改路由的 bsfp8 down 2560×9728 M ≤ 16）：
 
@@ -210,6 +244,16 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | RV2 | on | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
 | RV2 | on | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
 | RV2 | on | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
+| RV3 | off | bsfp8_2560x9728 M=1 | 0.999314 | 0.999315 |
+| RV3 | off | bsfp8_2560x9728 M=2 | 0.999284 | 0.999286 |
+| RV3 | off | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
+| RV3 | off | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
+| RV3 | off | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
+| RV3 | on | bsfp8_2560x9728 M=1 | 0.999314 | 0.999315 |
+| RV3 | on | bsfp8_2560x9728 M=2 | 0.999284 | 0.999286 |
+| RV3 | on | bsfp8_2560x9728 M=4 | 0.999287 | 0.999289 |
+| RV3 | on | bsfp8_2560x9728 M=8 | 0.99929 | 0.999291 |
+| RV3 | on | bsfp8_2560x9728 M=16 | 0.999293 | 0.999294 |
 
 ### 4.3 性能（官方 harness）
 - 协议：`bench/run_perf.py`（bdc58b3 的 harness，未改）`--lock official/5090_gpu1_t5.lock.json`，每个格子一个新的 `--worker` 子进程，冷 L2 权重轮换，CUDA graph 重放。
@@ -246,10 +290,12 @@ b0db612 做 fix/sm120 审计时，把 sm120 每个 kernel 的 `griddepcontrol.wa
 | o4r_B0 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1732 | 150.8 | 0 |
 | o4r_RV2 | GPU-bc5c3881-1beb-8da3-df18-9d926612ceed 00000000:A1:00.0 | 1767 | 151.8 | 0 |
 
-- `official/nvsmi_apps.txt`：44 条起止记录，卡 1（GPU-bc5c3881…）上列出的计算进程 0 行
-- `rv/nvsmi_apps.txt`：12 条起止记录，卡 1（GPU-bc5c3881…）上列出的计算进程 0 行
-- `rv2/nvsmi_apps.txt`：6 条起止记录，卡 1（GPU-bc5c3881…）上列出的计算进程 0 行
+- `official/nvsmi_apps.txt`：44 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv/nvsmi_apps.txt`：12 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv2/nvsmi_apps.txt`：6 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
+- `rv3/nvsmi_apps.txt`：16 条起止记录，所测卡（卡 1 = GPU-bc5c3881…，rv3 为卡 3 = GPU-12f78813…）上列出的计算进程 0 行
 
+- **0.3.0 和 bb8a72c 的参照值是跨会话的**：表里的 030、A0 列取自 o1（2026-12-10 23:19 – 12-11 01:23Z），比 o2 早约 2 小时，比 o4 早约 3 小时；o2 / o4 里同时测了 B0，用它检查漂移（下一行），漂移不超过 0.5%。独立审核者在卡 3 上做了同一会话里交错的抽查（030 / B0 / RV2），结论相同（审核报告 §4.2）。
 - 漂移检查：B0(o2) / B0(o1)：323 格，中位数 1.0000，最小 0.9963，最大 1.0048；B0(o4) / B0(o1)：89 格，中位数 1.0000，最小 0.9981，最大 1.0016
 - 计数（M ≤ 256 的官方格子；"恢复"= RV ≤ bb8a72c × 1.02，"慢于 main"= RV > main × 1.02）：
 
@@ -697,41 +743,6 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
 #### MoE：7e55023 的数（o2，供对照）
 | 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |
 |---|---|---|---|---|---|---|---|---|---|
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.577 | 24.673 | 27.057 | 27.834 | 1.097 | 1.128 | 1.029 | 1.009 | 慢于 main；**未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.674 | 22.679 | 24.204 | 24.093 | 1.067 | 1.062 | 0.995 | 1.018 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.362 | 58.561 | 60.793 | 60.166 | 1.038 | 1.027 | 0.990 | 0.935 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.595 | 85.479 | 88.737 | 88.129 | 1.038 | 1.031 | 0.993 | 0.973 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.218 | 106.514 | 109.849 | 109.741 | 1.031 | 1.030 | 0.999 | 0.936 | **未恢复** |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=32 | 164.614 | 149.957 | 153.691 | 153.593 | 1.025 | 1.024 | 0.999 | 0.933 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=64 | 191.739 | 175.429 | 178.206 | 177.980 | 1.016 | 1.015 | 0.999 | 0.928 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=128 | 198.502 | 179.642 | 182.962 | 182.737 | 1.018 | 1.017 | 0.999 | 0.921 | — |
-| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256 | 202.089 | 199.885 | 200.320 | 203.507 | 1.002 | 1.018 | 1.016 | 1.007 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.442 | 28.353 | 30.477 | 29.455 | 1.075 | 1.039 | 0.966 | 0.937 | **未恢复** |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.262 | 42.546 | 45.280 | 44.440 | 1.064 | 1.044 | 0.981 | 0.940 | **未恢复** |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.351 | 68.314 | 71.542 | 70.665 | 1.047 | 1.034 | 0.988 | 0.950 | **未恢复** |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=8 | 129.632 | 118.540 | 121.849 | 121.050 | 1.028 | 1.021 | 0.993 | 0.934 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=16 | 213.321 | 195.132 | 199.012 | 198.570 | 1.020 | 1.018 | 0.998 | 0.931 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=32 | 335.121 | 310.560 | 313.953 | 313.079 | 1.011 | 1.008 | 0.997 | 0.934 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=64 | 454.520 | 427.281 | 429.925 | 429.625 | 1.006 | 1.005 | 0.999 | 0.945 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=128 | 518.585 | 486.614 | 489.935 | 489.516 | 1.007 | 1.006 | 0.999 | 0.944 | — |
-| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=256 | 536.912 | 507.872 | 511.945 | 511.822 | 1.008 | 1.008 | 1.000 | 0.953 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.891 | 13.170 | 15.023 | 14.602 | 1.141 | 1.109 | 0.972 | 1.051 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.862 | 22.760 | 24.251 | 24.028 | 1.066 | 1.056 | 0.991 | 1.007 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.888 | 32.784 | 35.385 | 35.145 | 1.079 | 1.072 | 0.993 | 1.007 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.034 | 56.500 | 58.935 | 58.809 | 1.043 | 1.041 | 0.998 | 0.964 | **未恢复** |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=16 | 101.077 | 92.480 | 94.711 | 94.326 | 1.024 | 1.020 | 0.996 | 0.933 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=32 | 160.468 | 144.697 | 147.917 | 147.685 | 1.022 | 1.021 | 0.998 | 0.920 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=64 | 223.652 | 204.236 | 205.712 | 206.132 | 1.007 | 1.009 | 1.002 | 0.922 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=128 | 252.602 | 230.861 | 234.378 | 234.095 | 1.015 | 1.014 | 0.999 | 0.927 | — |
-| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=256 | 264.679 | 241.001 | 242.868 | 243.758 | 1.008 | 1.011 | 1.004 | 0.921 | — |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.306 | 21.260 | 23.318 | 23.225 | 1.097 | 1.092 | 0.996 | 1.041 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.929 | 21.440 | 23.614 | 23.426 | 1.101 | 1.093 | 0.992 | 1.022 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.421 | 21.607 | 23.691 | 23.594 | 1.096 | 1.092 | 0.996 | 1.007 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=16 M=64 | 203.803 | 188.182 | 191.509 | 191.747 | 1.018 | 1.019 | 1.001 | 0.941 | — |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.898 | 22.484 | 23.830 | 23.581 | 1.060 | 1.049 | 0.990 | 0.947 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.742 | 22.791 | 25.977 | 25.584 | 1.140 | 1.123 | 0.985 | 1.034 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.118 | 114.011 | 118.447 | 117.927 | 1.039 | 1.034 | 0.996 | 0.958 | **未恢复** |
-| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=64 M=256 | 442.559 | 415.862 | 419.757 | 419.534 | 1.009 | 1.009 | 0.999 | 0.948 | — |
 | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=1 | 11.958 | 11.464 | 12.305 | 12.307 | 1.073 | 1.074 | 1.000 | 1.029 | **未恢复** |
 | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=2 | 22.190 | 20.871 | 22.523 | 22.528 | 1.079 | 1.079 | 1.000 | 1.015 | **未恢复** |
 | qwen3_35a3 fso_mxfp8_grouped:gate_up  M=4 | 40.575 | 38.613 | 40.058 | 40.041 | 1.037 | 1.037 | 1.000 | 0.987 | **未恢复** |
@@ -786,6 +797,41 @@ round-to-round spread: 216 (arm, row) groups, max 0.42 % (RV ('fso35', 'grouped'
 | qwen3_30a3 fso_mxfp8_layer:layer  M=64 | 373.423 | 351.373 | 354.600 | 354.322 | 1.009 | 1.008 | 0.999 | 0.949 | — |
 | qwen3_30a3 fso_mxfp8_layer:layer  M=128 | 386.771 | 364.494 | 366.609 | 366.918 | 1.006 | 1.007 | 1.001 | 0.949 | — |
 | qwen3_30a3 fso_mxfp8_layer:layer  M=256 | 394.371 | 387.348 | 387.866 | 390.949 | 1.001 | 1.009 | 1.008 | 0.991 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=1 | 27.577 | 24.673 | 27.057 | 27.834 | 1.097 | 1.128 | 1.029 | 1.009 | 慢于 main；**未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.674 | 22.679 | 24.204 | 24.093 | 1.067 | 1.062 | 0.995 | 1.018 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=4 | 64.362 | 58.561 | 60.793 | 60.166 | 1.038 | 1.027 | 0.990 | 0.935 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=8 | 90.595 | 85.479 | 88.737 | 88.129 | 1.038 | 1.031 | 0.993 | 0.973 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=16 | 117.218 | 106.514 | 109.849 | 109.741 | 1.031 | 1.030 | 0.999 | 0.936 | **未恢复** |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=32 | 164.614 | 149.957 | 153.691 | 153.593 | 1.025 | 1.024 | 0.999 | 0.933 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=64 | 191.739 | 175.429 | 178.206 | 177.980 | 1.016 | 1.015 | 0.999 | 0.928 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=128 | 198.502 | 179.642 | 182.962 | 182.737 | 1.018 | 1.017 | 0.999 | 0.921 | — |
+| qwen3_30a3_ep2 fso_mxfp8_layer:layer  M=256 | 202.089 | 199.885 | 200.320 | 203.507 | 1.002 | 1.018 | 1.016 | 1.007 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=1 | 31.442 | 28.353 | 30.477 | 29.455 | 1.075 | 1.039 | 0.966 | 0.937 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=2 | 47.262 | 42.546 | 45.280 | 44.440 | 1.064 | 1.044 | 0.981 | 0.940 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=4 | 74.351 | 68.314 | 71.542 | 70.665 | 1.047 | 1.034 | 0.988 | 0.950 | **未恢复** |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=8 | 129.632 | 118.540 | 121.849 | 121.050 | 1.028 | 1.021 | 0.993 | 0.934 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=16 | 213.321 | 195.132 | 199.012 | 198.570 | 1.020 | 1.018 | 0.998 | 0.931 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=32 | 335.121 | 310.560 | 313.953 | 313.079 | 1.011 | 1.008 | 0.997 | 0.934 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=64 | 454.520 | 427.281 | 429.925 | 429.625 | 1.006 | 1.005 | 0.999 | 0.945 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=128 | 518.585 | 486.614 | 489.935 | 489.516 | 1.007 | 1.006 | 0.999 | 0.944 | — |
+| qwen3_35a3_shared fso_mxfp8_layer_shared:layer  M=256 | 536.912 | 507.872 | 511.945 | 511.822 | 1.008 | 1.008 | 1.000 | 0.953 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=1 | 13.891 | 13.170 | 15.023 | 14.602 | 1.141 | 1.109 | 0.972 | 1.051 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=2 | 23.862 | 22.760 | 24.251 | 24.028 | 1.066 | 1.056 | 0.991 | 1.007 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=4 | 34.888 | 32.784 | 35.385 | 35.145 | 1.079 | 1.072 | 0.993 | 1.007 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=8 | 61.034 | 56.500 | 58.935 | 58.809 | 1.043 | 1.041 | 0.998 | 0.964 | **未恢复** |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=16 | 101.077 | 92.480 | 94.711 | 94.326 | 1.024 | 1.020 | 0.996 | 0.933 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=32 | 160.468 | 144.697 | 147.917 | 147.685 | 1.022 | 1.021 | 0.998 | 0.920 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=64 | 223.652 | 204.236 | 205.712 | 206.132 | 1.007 | 1.009 | 1.002 | 0.922 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=128 | 252.602 | 230.861 | 234.378 | 234.095 | 1.015 | 1.014 | 0.999 | 0.927 | — |
+| qwen3_35a3_ep2 fso_mxfp8_layer:layer  M=256 | 264.679 | 241.001 | 242.868 | 243.758 | 1.008 | 1.011 | 1.004 | 0.921 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=8,live=1 M=8 | 22.306 | 21.260 | 23.318 | 23.225 | 1.097 | 1.092 | 0.996 | 1.041 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=32,live=1 M=32 | 22.929 | 21.440 | 23.614 | 23.426 | 1.101 | 1.093 | 0.992 | 1.022 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=1 M=64 | 23.421 | 21.607 | 23.691 | 23.594 | 1.096 | 1.092 | 0.996 | 1.007 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=64,live=16 M=64 | 203.803 | 188.182 | 191.509 | 191.747 | 1.018 | 1.019 | 1.001 | 0.941 | — |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=128,live=1 M=128 | 24.898 | 22.484 | 23.830 | 23.581 | 1.060 | 1.049 | 0.990 | 0.947 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=1 M=256 | 24.742 | 22.791 | 25.977 | 25.584 | 1.140 | 1.123 | 0.985 | 1.034 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=8 M=256 | 123.118 | 114.011 | 118.447 | 117.927 | 1.039 | 1.034 | 0.996 | 0.958 | **未恢复** |
+| qwen3_35a3_padded fso_mxfp8_layer:layer bucket=256,live=64 M=256 | 442.559 | 415.862 | 419.757 | 419.534 | 1.009 | 1.009 | 0.999 | 0.948 | — |
 
 #### mlp_fwd（Qwen3-4B MLP 块，完整 M 网格，o3m：A0 / B0 / RV）
 | 行 | 030 | A0 (bb8a72c) | B0 (main) | RV (revert) | B0/A0 | RV/A0 | RV/B0 | RV/030 | 判定 |

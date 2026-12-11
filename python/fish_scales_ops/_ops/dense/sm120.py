@@ -562,13 +562,18 @@ class DenseSM120(DenseBase):
         M: int,
         N: int,
         K: int,
+        weights_copied: bool = False,
     ) -> torch.Tensor:
         dev = x_fp8.device
         m_pad = (M + 3) & ~3
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
         r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
-        pdl = dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
+        # The smallm kernels read W / SW before griddepcontrol.wait (weight-ring preload, see kernels/sm120/
+        # dense_smallm.py). If this call had to copy W or SW (non-contiguous W / non-canonical SW), the copy kernel
+        # is the immediate predecessor that writes them, so launch without PDL (pdl = 0: no attribute, no wait,
+        # no trigger) and the kernel starts only after the copy has completed.
+        pdl = 0 if weights_copied else dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
         plan = _plan_smallm_launch(M, N, K, self.sm_count)
         kname = _SMALLM_PREQUANT_KERNELS[plan.variant]
 
@@ -608,12 +613,14 @@ class DenseSM120(DenseBase):
         M: int,
         N: int,
         K: int,
+        weights_copied: bool = False,
     ) -> torch.Tensor:
         dev = x.device
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
         r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
-        pdl = dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
+        # See _launch_smallm_prequant: no PDL when W / SW were copied for this call (pre-wait weight reads).
+        pdl = 0 if weights_copied else dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
         plan = _plan_smallm_launch(M, N, K, self.sm_count)
         kname = _SMALLM_BF16X_KERNELS[plan.variant]
 
@@ -857,12 +864,15 @@ class DenseSM120(DenseBase):
         M: int,
         N: int,
         K: int,
+        *,
+        _weights_copied: bool = False,
     ) -> torch.Tensor:
         dev = x_fp8.device
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         if K == 0:
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+        sw_in = sw_int32
         sx_v, sw_int32 = _validate_mxfp8_scales(
             "fish_scales_ops::linear_mxfp8_raw", sx_int32, sw_int32, M, N, K
         )
@@ -870,10 +880,13 @@ class DenseSM120(DenseBase):
 
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        # W or SW copied by this op (or by the bf16x caller) -> no PDL for the smallm launch (pre-wait weight reads).
+        weights_copied = _weights_copied or (w_c is not w_fp8) or (sw_int32 is not sw_in)
 
         if select_dense_family(M, N, K, bf16x=False, quantized=False, ctx=self.ctx) == "sm120.smallm":
             return self._launch_smallm_prequant(
-                x_c, sx_int32, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+                x_c, sx_int32, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K,
+                weights_copied=weights_copied,
             )
 
         m_pad = (M + 3) & ~3
@@ -1037,19 +1050,24 @@ class DenseSM120(DenseBase):
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         if K == 0:
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+        sw_in = sw_int32
         _, sw_int32 = _validate_mxfp8_scales(op, None, sw_int32, M, N, K)
 
         w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        # W or SW copied by this op -> no PDL for the smallm launch (pre-wait weight reads), also on the raw fallback.
+        weights_copied = (w_c is not w_fp8) or (sw_int32 is not sw_in)
         x_vec16 = (x.data_ptr() % 16 == 0)
         if x_vec16 and select_dense_family(M, N, K, bf16x=True, quantized=False, ctx=self.ctx) == "sm120.smallm":
             return self._launch_smallm_bf16x(
-                x, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+                x, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K,
+                weights_copied=weights_copied,
             )
 
         # Quantize x (enforces 8B alignment contract via quantize_1x32_packed), then run linear_mxfp8_raw.
         x_q, sx = quantize_1x32_packed(x, True)
         return self.linear_mxfp8_raw(
-            x_q, w_c, sx, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+            x_q, w_c, sx, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K,
+            _weights_copied=weights_copied,
         )
 
     def linear_mxfp8_quantized_raw(
