@@ -389,6 +389,17 @@ def _sm100_identity_route_fixes(
     mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
     mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
 
+    # R1: 1-wave swap-AB band (128 < M <= 192, K <= 2560; wqkv 6144x2560 / 5120x2048 M=129..192): the 1-SM 128x64
+    # swap-AB tile instead of the 2-SM 256x64 one (same CTA count; 0.3.0's decode row uses this 1-SM 128x64 form).
+    # wf_stages as the cascade computes it for its 1-SM sp tile.
+    if kname == "sm100_sp_256x64_c2x1_id" and 128 < M <= 192 and K <= 2560:
+        tuning = get_tuning_table(10)
+        pdl = dense_pdl_flag(tuning["families"]["dense_smallm"])
+        wf_1 = 4 if (pdl and weights_ready) else 0
+        k_blks = K // 128
+        wf_sp = wf_1 if k_blks >= 5 else (min(wf_1, 2) if k_blks >= 4 else 0)
+        return "sm100_sp_128x64_id", "sp", wf_sp
+
     # R2: mid-M narrow-N long-K (256 < M <= 640, N <= 2048, K >= 4096; wo / gdn_out 2048x4096 M=257..576, audio
     # conv_out 1280x7680 M=385..640): the non-swap 2-SM 256x64 peak tile instead of the 2-SM 256x64 swap-AB
     # persistent kernel (same grid).
