@@ -513,6 +513,16 @@ SM90_QUANT_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_q1x128_lanes_args,
     ),
     KernelSpec(
+        name="quantize_1x128_lanes_late_sm90",
+        module="kernels.sm90.quant",
+        fn="quantize_1x128_lanes_late_sm90",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_q1x128_lanes_args,
+    ),
+    KernelSpec(
         name="quantize_1x128_fallback_sm90",
         module="kernels.sm90.quant",
         fn="quantize_1x128_fallback_sm90",
