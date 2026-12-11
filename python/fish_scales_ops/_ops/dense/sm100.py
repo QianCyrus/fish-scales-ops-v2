@@ -436,6 +436,14 @@ def _sm100_identity_route_fixes(
     if kname == "sm100_peak_256x128_c2x4_clc_nm_id":
         return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
 
+    # R7: single cells (official dense worker A/B, one cell each).
+    if kname == "sm100_peak_256x128_c2x1_st_sw4_id" and (M, N, K) == (4096, 2560, 9728):    # down M=4096
+        return "sm100_peak_256x128_c4x1_st_id", "peak", mac_4x1
+    if kname == "sm100_peak_256x128_c2x1_st_sw4_id" and (M, N, K) == (4096, 2560, 4096):    # wo M=4096
+        return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+    if kname == "sm100_peak_256x128_c2x1_st_id" and (M, N, K) == (256, 9216, 2048):         # wqkv_gated M=256
+        return "sm100_peak_128x128_c1x1_id", "peak", mac_1x1
+
     return kname, kind, extra
 
 
