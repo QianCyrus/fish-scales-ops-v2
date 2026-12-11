@@ -4039,13 +4039,15 @@ _RE_SPLITK2 = _re.compile(
 )
 
 
-# Swap-AB kernels built from the per-stage SX TMA factory (cb8feed): kernels that are new in cb8feed (64x40) or whose
-# cb8feed stage count (th_t128_c{5,6}_s7) only fits with the small per-stage SX buffer. Host: _ops/dense/sm90.py passes
+# Swap-AB kernels built from the per-stage SX TMA factory (cb8feed): kernels that are new in cb8feed (64x40), whose
+# cb8feed stage count (th_t128_c{5,6}_s7) only fits with the small per-stage SX buffer, or that measured faster in
+# the cb8feed design on H200 (th_t96_c3: wo / gdn_out_proj M=96, runs/perf/revert_sm90/OFFICIAL_SUMMARY.md). Host: _ops/dense/sm90.py passes
 # these the 2D col-major SA view; build/manifest_sm90.py gives them the 2D fake argument.
 _SXTMA_SWAPAB_NAMES = frozenset((
     "dense_bsfp8_gemm_swapab_64x40_s8_sm90",
     "dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90",
     "dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90",
+    "dense_bsfp8_gemm_swapab_splitk2_th_t96_c3_s8_sm90",
 ))
 
 

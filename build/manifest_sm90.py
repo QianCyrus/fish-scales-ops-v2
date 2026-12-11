@@ -841,6 +841,7 @@ SM90_DENSE_SPECS: tuple[KernelSpec, ...] = tuple(
                 "dense_bsfp8_gemm_swapab_64x40_s8_sm90",
                 "dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90",
                 "dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90",
+                "dense_bsfp8_gemm_swapab_splitk2_th_t96_c3_s8_sm90",
             )
             else _dense_swapab_args
         ),
