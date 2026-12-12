@@ -710,13 +710,20 @@ def _mxfp8_layer_plan(
     w13_interleaved: bool, fused_combine: bool,
     arch_major: int | None = None,
     fp4_weights: bool = False,
+    unique_experts_per_token: bool = False,
 ) -> _Mxfp8LayerPlan:
     ops = torch.ops.fish_scales_ops
     major = arch_major if arch_major is not None else current_device_ctx().sm_major
     rows = m * topk
-    # On sm_100, duplicate expert IDs within a token row can route up to M*topk pairs to one expert;
-    # sizing m_cap from rows ensures list_mode (and masked capacity) never silently truncate rows.
-    m_cap = ((rows + 3) // 4 * 4) if major == 10 else ((m + 3) // 4 * 4)
+    # On sm_100, external untrusted topk_ids (or many-to-one expert_map) can duplicate expert IDs
+    # within a token row (up to M*topk pairs per expert); keep conservative align_up(M*topk, 4).
+    # When row-uniqueness is guaranteed (internal top-k router with absent/injective expert_map,
+    # or explicit unique_experts_per_token=True), each expert receives <= M rows, keeping M <= 64
+    # on the lightweight with_tiles=False (list_mode=0) fast path.
+    if major == 10 and not unique_experts_per_token:
+        m_cap = (rows + 3) // 4 * 4
+    else:
+        m_cap = (m + 3) // 4 * 4
     expected_m = max(1, (rows + num_experts - 1) // num_experts)
     slot_exp = (expected_m + 1) if (fp4_weights and expected_m == 64) else expected_m
     max_active_groups = min(rows, num_experts)
@@ -821,6 +828,7 @@ def _moe_layer_transient_bytes_mxfp8(
     w13_interleaved: bool,
     fused_combine: bool = False,
     fp4_weights: bool = False,
+    unique_experts_per_token: bool = False,
 ) -> int:
     major = _require_grouped_arch()
     for name, v in (("tokens", tokens), ("num_experts", num_experts), ("topk", topk), ("hidden", hidden), ("inter", inter)):
@@ -835,7 +843,7 @@ def _moe_layer_transient_bytes_mxfp8(
         )
     plan = _mxfp8_layer_plan(
         tokens, topk, num_experts, 2 * inter, hidden, inter, w13_interleaved, fused_combine,
-        arch_major=major, fp4_weights=fp4_weights,
+        arch_major=major, fp4_weights=fp4_weights, unique_experts_per_token=unique_experts_per_token,
     )
     return _mxfp8_plan_bytes(plan, tokens, topk, num_experts, hidden, inter, arch_major=major)
 
@@ -859,6 +867,7 @@ def moe_layer_transient_bytes_mxfp8(
 def _moe_layer_mxfp8_compact(
     hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan, *,
     bias, bias_scale, out, join, w13_interleaved,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> torch.Tensor:
     ops = torch.ops.fish_scales_ops
     m = int(hidden.shape[0])
@@ -889,36 +898,50 @@ def _moe_layer_mxfp8_compact(
     else:
         dn = None if plan.scatter else region[: 2 * r * hsz].view(torch.bfloat16).view(1, r, hsz)
 
-    nk: list[int] = []
-    bases: list[torch.Tensor] = []
-    strides: list[int] = []
-    if plan.want_ps_fc1:
-        nk += [n_w, hsz]
-        if plan.fused_fc1:
-            bases += [hq, sh, dq]
-            strides += [hsz, 4 * hsz, inter]
-        else:
-            bases += [hq, sh, gu]
-            strides += [hsz, 4 * hsz, 2 * n_w]
-    if plan.want_ps_fc2:
-        nk += [hsz, inter]
-        bases += [dq, sd, dn]
-        strides += [inter, 4 * inter, 2 * hsz]
-
-    masked_m, blk0, slot_of_flat, slots, shapes, ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
-        ops.moe_build_routing_compact(
-            topk_ids, num_experts, plan.num_blocks, plan.want_slots, plan.scatter,
-            topk_w if plan.scatter else None, nk, bases if bases else None, strides, plan.want_tiles,
+    if num_token_non_padded is not None:
+        if not sm100:
+            raise NotImplementedError("num_token_non_padded requires SM100 compact MoE routing")
+        # SM100 compact prefill/slot GEMMs never consume problem_shapes/ptr_arrays, so bypass nk
+        # and always honor num_token_non_padded via SM100 build_routing_compact (even when expected_m > 64).
+        from .._ops.moe import get_moe_backend
+        masked_m, blk0, slot_of_flat, slots, _shapes, _ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
+            get_moe_backend(dev).build_routing_compact(
+                topk_ids, num_experts, plan.num_blocks, plan.want_slots, plan.scatter,
+                topk_w if plan.scatter else None, (), None, (), plan.want_tiles,
+                num_se=0, n_valid=num_token_non_padded,
+            )
         )
-    )
+        ps_fc1 = ptr_fc1 = ps_fc2 = ptr_fc2 = None
+    else:
+        nk: list[int] = []
+        bases: list[torch.Tensor] = []
+        strides: list[int] = []
+        if plan.want_ps_fc1:
+            nk += [n_w, hsz]
+            if plan.fused_fc1:
+                bases += [hq, sh, dq]
+                strides += [hsz, 4 * hsz, inter]
+            else:
+                bases += [hq, sh, gu]
+                strides += [hsz, 4 * hsz, 2 * n_w]
+        if plan.want_ps_fc2:
+            nk += [hsz, inter]
+            bases += [dq, sd, dn]
+            strides += [inter, 4 * inter, 2 * hsz]
+        masked_m, blk0, slot_of_flat, slots, shapes, ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
+            ops.moe_build_routing_compact(
+                topk_ids, num_experts, plan.num_blocks, plan.want_slots, plan.scatter,
+                topk_w if plan.scatter else None, nk, bases if bases else None, strides, plan.want_tiles,
+            )
+        )
+        ps_fc1 = shapes[0] if plan.want_ps_fc1 else None
+        ptr_fc1 = ptrs[0] if plan.want_ps_fc1 else None
+        i2 = 1 if plan.want_ps_fc1 else 0
+        ps_fc2 = shapes[i2] if plan.want_ps_fc2 else None
+        ptr_fc2 = ptrs[i2] if plan.want_ps_fc2 else None
     slot_to_expert = slots if plan.want_slots else None
     sched = slot_sched if plan.want_slots else None
     tiles = slot_tiles if plan.want_tiles else None
-    ps_fc1 = shapes[0] if plan.want_ps_fc1 else None
-    ptr_fc1 = ptrs[0] if plan.want_ps_fc1 else None
-    i2 = 1 if plan.want_ps_fc1 else 0
-    ps_fc2 = shapes[i2] if plan.want_ps_fc2 else None
-    ptr_fc2 = ptrs[i2] if plan.want_ps_fc2 else None
 
     # Launch order (D2', REVERT_NOTES.md): routing -> gather -> grouped FC1 -> [SiLU quant] -> [torch fill] -> grouped
     # FC2. The routing kernel is never a grouped GEMM's direct predecessor and the gather kernel waits for it before
@@ -992,6 +1015,8 @@ def _moe_layer_mxfp8(
     join=None,
     w13_interleaved: bool = False,
     fused_combine: bool = False,
+    unique_experts_per_token: bool = False,
+    num_token_non_padded: torch.Tensor | None = None,
 ) -> torch.Tensor:
     ops = torch.ops.fish_scales_ops
     m = int(hidden.shape[0])
@@ -1006,11 +1031,15 @@ def _moe_layer_mxfp8(
     plan = _mxfp8_layer_plan(
         m, topk, num_experts, n_w, hidden_size, inter, w13_interleaved, fused_combine,
         arch_major=major, fp4_weights=(w13_fp8.dtype == torch.uint8),
+        unique_experts_per_token=unique_experts_per_token,
     )
+    if num_token_non_padded is not None and not (major == 10 and plan.compact):
+        raise NotImplementedError("num_token_non_padded requires SM100 compact MoE routing")
     if plan.compact:
         return _moe_layer_mxfp8_compact(
             hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan,
             bias=bias, bias_scale=bias_scale, out=out, join=join, w13_interleaved=w13_interleaved,
+            num_token_non_padded=num_token_non_padded,
         )
     slot_to_expert = None
     ps_fc1 = None

@@ -106,6 +106,8 @@ class SharedExpert(Protocol):
 
     def run_combine_shared(self, *args, **kwargs) -> torch.Tensor: ...
 
+    def topk_build_routing_compact(self, *args, **kwargs) -> tuple[torch.Tensor, ...]: ...
+
 
 SharedExpertCapable = SharedExpert
 
