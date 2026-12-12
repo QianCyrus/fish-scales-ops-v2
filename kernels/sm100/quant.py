@@ -1058,6 +1058,127 @@ def _mul_bf16x2(a_u32: cutlass.Uint32, b_u32: cutlass.Uint32, *, loc=None, ip=No
     return cutlass.Uint32(res)
 
 
+@dsl_user_op
+def _decode_ue8m0(amax: cutlass.Float32, *, loc=None, ip=None):
+    """Power-of-two quantization after max(amax, 1e-10), including +inf."""
+    pair = llvm.StructType.get_literal([T.f32(), T.i32()])
+    res = llvm.inline_asm(
+        pair,
+        [cutlass.Float32(amax).ir_value(loc=loc, ip=ip)],
+        # 448 = 1.75 * 2^8. Adding 0x1fffff carries into the exponent iff
+        # the mantissa exceeds 0x600000. A floored, finite amax always gives
+        # a scale byte in [1,247]. +inf uses 254 and a subnormal reciprocal.
+        "{\n"
+        "  .reg .u32 x, b, r; .reg .pred finite;\n"
+        "  mov.b32 x, $2;\n"
+        "  setp.lt.u32 finite, x, 0x7f800000;\n"
+        "  add.u32 b, x, 0x1fffff;\n"
+        "  shr.u32 b, b, 23;\n"
+        "  sub.u32 b, b, 8;\n"
+        "  selp.u32 $1, b, 254, finite;\n"
+        "  sub.u32 r, 254, b;\n"
+        "  shl.b32 r, r, 23;\n"
+        "  selp.b32 r, r, 0x00400000, finite;\n"
+        "  mov.b32 $0, r;\n"
+        "}",
+        "=f,=r,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.kernel
+def _silu_chunk_mul_quantize_1x32_decode_kernel(
+    gu: cute.Tensor,
+    out: cute.Tensor,
+    out_sf: cute.Tensor,
+    M: cutlass.Int32,
+    inter: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    """One 128-column block and eight rows per CTA, for the first column of an MX scale atom."""
+    tid, _, _ = cute.arch.thread_idx()
+    kp, tile, _ = cute.arch.block_idx()
+    m = (tile << 3) + (tid >> 4)
+    j = tid & 15
+    # Each lane consumes eight consecutive BF16 pairs (gate, up). Keep address
+    # arithmetic independent of the upstream GEMM, then wait before any loads.
+    offset = cutlass.Int64(m) * cutlass.Int64(inter) + cutlass.Int64((kp << 6) + (j << 2))
+    pdl_prologue_gated(pdl, tid, cutlass.Int32(1))
+
+    g0, g1, g2, g3 = (cutlass.Uint32(0),) * 4
+    u0, u1, u2, u3 = (cutlass.Uint32(0),) * 4
+    if m < M:
+        gu_u32 = cute.recast_ptr(gu.iterator, dtype=cutlass.Uint32)
+        g0, g1, g2, g3 = _ldg_v4_u32(gu_u32 + offset)
+        u0, u1, u2, u3 = _ldg_v4_u32(gu_u32 + offset + cutlass.Int64(inter >> 1))
+
+    # The first CTA clears whole inactive rows while the two input loads are
+    # outstanding. The other CTAs never touch any byte belonging to these rows.
+    base = kp << 7
+    if tile == 0 and (tid >> 2) >= M:
+        out_sf[base + tid] = cutlass.Int32(0)
+
+    # Both half-warps participate even when the final row is unpaired.
+    if (m & ~1) < M:
+        h0 = silu2_mul_bf16x2(g0, u0)
+        h1 = silu2_mul_bf16x2(g1, u1)
+        h2 = silu2_mul_bf16x2(g2, u2)
+        h3 = silu2_mul_bf16x2(g3, u3)
+        ax = _abs_max_bf16x8_f32(h0, h1, h2, h3)
+        ax = fmax_f32(ax, shfl_bfly_f32(ax, cutlass.Int32(1)))
+        ax = fmax_f32(ax, shfl_bfly_f32(ax, cutlass.Int32(2)))
+        ax = fmax_f32(ax, u32_as_float(cutlass.Uint32(_FLOOR_F32_BITS)))
+        qs, scale = _decode_ue8m0(ax)
+        if m < M:
+            lo, hi = _fp8x8_from_bf16x8_scaled(h0, h1, h2, h3, qs)
+            dst = cute.make_tensor(
+                cute.recast_ptr(out.iterator, dtype=cutlass.Uint64),
+                cute.make_layout((cute.size(out) // 8,)),
+            )
+            dst[cutlass.Int64(m) * cutlass.Int64(inter >> 3) + cutlass.Int64((kp << 4) + j)] = (
+                cutlass.Uint64(lo) | (cutlass.Uint64(hi) << cutlass.Uint64(32))
+            )
+            # A half-warp covers exactly one 16-byte row of the scale atom.
+            # Map the four group leaders to the four live bytes, and siblings
+            # to the three padding words. Each warp writes one complete sector.
+            sf = cute.make_tensor(
+                cute.recast_ptr(out_sf.iterator, dtype=cutlass.Uint8),
+                cute.make_layout((cutlass.Int64(cute.size(out_sf)) * 4,)),
+            )
+            col = ((j & 3) << 2) + (j >> 2)
+            v = scale if (j & 3) == 0 else cutlass.Uint32(0)
+            sf[cutlass.Int64(base + (m << 2)) * 4 + col] = cutlass.Uint8(v)
+
+
+@cute.jit
+def silu_chunk_mul_quantize_1x32_decode_sm100(
+    gu: cute.Tensor,
+    out: cute.Tensor,
+    out_sf: cute.Tensor,
+    M: cutlass.Int32,
+    inter: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    grid = [inter >> 7, (M + 7) >> 3, 1]
+    if pdl != cutlass.Int32(0):
+        _silu_chunk_mul_quantize_1x32_decode_kernel(
+            gu, out, out_sf, M, inter, pdl
+        ).launch(grid=grid, block=[128, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _silu_chunk_mul_quantize_1x32_decode_kernel(
+            gu, out, out_sf, M, inter, pdl
+        ).launch(grid=grid, block=[128, 1, 1], stream=stream, use_pdl=False)
+
+
 @cute.kernel
 def _silu_chunk_mul_quantize_1x32_wide_kernel(
     gu_u32: cute.Tensor,

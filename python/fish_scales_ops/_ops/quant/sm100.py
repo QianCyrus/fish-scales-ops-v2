@@ -3,19 +3,37 @@ from __future__ import annotations
 
 import torch
 
-from ..._core.device_ctx import device_guard
+from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
-from ..._core.loader import get_kernel
+from ..._core.loader import get_kernel, get_tuning_table
 from ..._core.routing import quant_gather_scatter_mode
 from .._align import require_bf16_vector_aligned, require_out_aligned
 from .capabilities import BlackwellMXFP8QuantMixin
 from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid, require_contiguous_scale_2d
 
 
+def _silu_1x32_wide_plan(M: int, k_blocks: int, use_ue8m0: bool, max_decode_m: int) -> tuple[str, int | None]:
+    """The decode kernel owns its 2D grid. The general kernel takes a flat CTA count.
+
+    Each eight-row tile adds a CTA per 128 columns. The fourth such tile
+    reaches the wide kernel's entire padded CTA count.
+    """
+    # A column of the scale atom has 32 rows. A stale or malformed
+    # tuning table must never let the kernel write into the next atom.
+    if use_ue8m0 and type(max_decode_m) is int and 0 < M <= max_decode_m <= 32:
+        return "silu_chunk_mul_quantize_1x32_decode_sm100", None
+    return "silu_chunk_mul_quantize_1x32_wide_sm100", ((M + 127) >> 7) * 4 * k_blocks
+
+
 class QuantSM100(BlackwellMXFP8QuantMixin, QuantBase):
     """Blackwell datacenter (sm_100f / sm_103a) MXFP8 & BSFP8 quantization backend."""
 
     _ARCH_SUFFIX: str = "sm100"
+
+    def __init__(self, ctx: DeviceContext) -> None:
+        super().__init__(ctx)
+        host = get_tuning_table(ctx.sm_major)["host_family_select"]
+        self._silu_decode_max_m = host.get("silu_1x32_decode_max_m", 0)
 
     def _launch_1x32_packed(
         self,
@@ -113,23 +131,23 @@ class QuantSM100(BlackwellMXFP8QuantMixin, QuantBase):
         packed = torch.empty((total_words,), dtype=torch.int32, device=dev)
         if M > 0 and k_blocks_out > 0:
             if (gu_c.data_ptr() & 15) == 0 and (x_q.data_ptr() & 15) == 0 and total_words < (1 << 31):
-                grid_x = max(1, (total_words + 31) >> 5)
-                kp_mul, kp_slo, kp_shi = fast_divmod_u32_params(k_blocks_out)
+                name, grid_x = _silu_1x32_wide_plan(
+                    M, k_blocks_out, use_ue8m0, self._silu_decode_max_m
+                )
                 with device_guard(dev):
-                    get_kernel("silu_chunk_mul_quantize_1x32_wide_sm100", 10)(
-                        gu_c.view(-1).view(torch.uint32),
-                        x_q.view(-1).view(torch.uint32),
-                        packed,
-                        M,
-                        inter,
-                        m_pad,
-                        1 if use_ue8m0 else 0,
-                        kp_mul,
-                        kp_slo,
-                        kp_shi,
-                        grid_x,
-                        self.pdl,
-                    )
+                    kernel = get_kernel(name, 10)
+                    if grid_x is None:
+                        # Keep native BF16 and FP8 views for ordinary 2D inputs.
+                        gu = gu_c if gu_c.ndim == 2 else gu_c.view(M, 2 * inter)
+                        q = x_q if x_q.ndim == 2 else x_q.view(M, inter)
+                        kernel(gu, q, packed, M, inter, self.pdl)
+                    else:
+                        kernel(
+                            gu_c.view(-1).view(torch.uint32),
+                            x_q.view(-1).view(torch.uint32),
+                            packed, M, inter, m_pad, 1 if use_ue8m0 else 0,
+                            *fast_divmod_u32_params(k_blocks_out), grid_x, self.pdl,
+                        )
             else:
                 iters = 2 if ((k_blocks_out & 1) == 0) else 1
                 grid_x = fast_grid(m_pad * (k_blocks_out // iters), self.flat_cap, self.stride_cap)

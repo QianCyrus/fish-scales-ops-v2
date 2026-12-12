@@ -36,6 +36,20 @@ from build.manifest_moe import (
 _f1d = _fake_1d
 
 
+def _silu_1x32_decode_args(cute, cutlass):
+    from cutlass.cute.runtime import make_fake_compact_tensor
+
+    rows = cute.sym_int64()
+    i32 = cutlass.Int32(0)
+    return (
+        make_fake_compact_tensor(cutlass.BFloat16, (rows, cute.sym_int64()), stride_order=(1, 0), assumed_align=16),
+        make_fake_compact_tensor(cutlass.Float8E4M3FN, (rows, cute.sym_int64()), stride_order=(1, 0), assumed_align=16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
 def _quant_1x32_wide_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
@@ -485,6 +499,16 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("flat_max_waves", "stride_waves", "pdl_enabled"),
         reg_cap=64,
         make_fake_args=_quant_1x32_packed_args,
+    ),
+    KernelSpec(
+        name="silu_chunk_mul_quantize_1x32_decode_sm100",
+        module="kernels.sm100.quant",
+        fn="silu_chunk_mul_quantize_1x32_decode_sm100",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("pdl_enabled",),
+        reg_cap=32,
+        make_fake_args=_silu_1x32_decode_args,
     ),
     KernelSpec(
         name="silu_chunk_mul_quantize_1x32_wide_sm100",

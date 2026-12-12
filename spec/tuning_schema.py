@@ -64,6 +64,7 @@ HOST_FAMILY_SELECT_KEYS: tuple[str, ...] = (
 
 HOST_FAMILY_SELECT_OPTIONAL_KEYS: tuple[str, ...] = (
     "se_slot_max_expected_m",
+    "silu_1x32_decode_max_m",
 )
 
 # dense_bsfp8 adds the host-side route threshold of the sm_90 dense SwiGLU (S2): the fused dual-box gate/up kernel
@@ -144,6 +145,10 @@ def validate_tuning(
                 errors.append(
                     f"host_family_select.se_slot_max_expected_m must be non-negative int, got {se_exp!r}"
                 )
+        if "silu_1x32_decode_max_m" in host_select:
+            rows = host_select["silu_1x32_decode_max_m"]
+            if not isinstance(rows, int) or isinstance(rows, bool) or not 0 <= rows <= 32:
+                errors.append(f"host_family_select.silu_1x32_decode_max_m must be int in [0, 32], got {rows!r}")
         extra_hs = set(host_select) - set(HOST_FAMILY_SELECT_KEYS) - set(HOST_FAMILY_SELECT_OPTIONAL_KEYS)
         if extra_hs:
             errors.append(f"host_family_select has unknown keys: {sorted(extra_hs)}")

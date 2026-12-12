@@ -17,7 +17,7 @@ pytestmark = pytest.mark.cpu
 def test_sm100_dead_cubins_pruned_and_r6_folded_directly() -> None:
     specs = aot_build._load_arch_kernels("sm_100f")
     names = {s.name for s in specs}
-    assert len(specs) == 138, f"Expected 138 sm_100f kernels in Wave-2, got {len(specs)}"
+    assert len(specs) == 139, f"Expected 139 sm_100f kernels in Wave-2, got {len(specs)}"
     assert "repack_ue8m0_per_row_sm100" not in names
     assert "repack_ue8m0_atom128x4_sm100" in names
     assert "sm100_peak_256x128_c2x4_clc_nm_id" not in names
@@ -36,7 +36,7 @@ def test_gate7_3layer_passes_cleanly() -> None:
     assert ok, f"3-Layer Gate 7 failed:\n{msg}"
     assert "L1_static_dead=0" in msg
     assert "uncovered=0" in msg
-    assert "sm_100f: 138 manifest kernels" in msg
+    assert "sm_100f: 139 manifest kernels" in msg
     assert "sm_120a: 127 manifest kernels" in msg
 
 
