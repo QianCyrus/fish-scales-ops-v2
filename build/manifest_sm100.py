@@ -17,7 +17,6 @@ from build.manifest import (
     _quant_1x32_packed_args,
     _quant_1x128_fp32_args,
     _quant_128x128_args,
-    _repack_per_row_args,
     _silu_1x32_args,
     _silu_1x32_grouped_args,
 )
@@ -495,16 +494,6 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         route_fields=(),
         reg_cap=64,
         make_fake_args=_quant_128x128_args,
-    ),
-    KernelSpec(
-        name="repack_ue8m0_per_row_sm100",
-        module="kernels.sm100.quant",
-        fn="repack_ue8m0_per_row_sm100",
-        family="quant",
-        tuning_family="quant",
-        route_fields=(),
-        reg_cap=48,
-        make_fake_args=_repack_per_row_args,
     ),
     KernelSpec(
         name="repack_ue8m0_1x128_atom_sm100",
@@ -991,7 +980,6 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_sw4_id",
             "sm100_peak_256x128_k256_c2x1_sw4_id",
             "sm100_peak_256x128_c4x1_st_id",
-            "sm100_peak_256x128_c2x4_clc_nm_id",
             "sm100_peak_256x128_c2x1_st_epi", "sm100_peak_256x128_c2x1_st_bias",
             "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi", "sm100_peak_256x192_c2x1_bias",
             "sm100_peak_256x192_k256_c2x1_id", "sm100_peak_256x192_k256_c2x1_epi",

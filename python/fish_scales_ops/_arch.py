@@ -10,3 +10,8 @@ from ._core.device_ctx import get_device_ctx
 
 def sm_major(device=None) -> int:
     return get_device_ctx(device).sm_major
+
+
+def sm_version(device=None) -> tuple[int, int]:
+    ctx = get_device_ctx(device)
+    return (ctx.sm_major, ctx.sm_minor)

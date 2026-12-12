@@ -74,10 +74,17 @@ def decode(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """SM100/SM103 register-resident streaming GDN decode (FP32 or BF16 state, optional fused Gated-RMSNorm)."""
+    if out is not None:
+        torch.ops.fish_scales_ops_gdn.gdn_decode_out(
+            mixed_qkv, a, b, A_log, dt_bias, ssm_states, ssm_state_indices, float(scale),
+            z, norm_weight, float(norm_eps), bool(use_qk_l2norm),
+            int(a_col_off), int(b_col_off), int(z_col_off), int(pad_slot_id), out,
+        )
+        return out
     return torch.ops.fish_scales_ops_gdn.gdn_decode(
         mixed_qkv, a, b, A_log, dt_bias, ssm_states, ssm_state_indices, float(scale),
         z, norm_weight, float(norm_eps), bool(use_qk_l2norm),
-        int(a_col_off), int(b_col_off), int(z_col_off), int(pad_slot_id), out,
+        int(a_col_off), int(b_col_off), int(z_col_off), int(pad_slot_id),
     )
 
 
@@ -96,10 +103,16 @@ def conv1d_update(
     """SM100/SM103 128-bit coalesced causal Conv1D decode update (W=4, STATE_LEN=3, zero z/a/b copy)."""
     if qkv_dim is not None and int(qkv_dim) < 0:
         raise ValueError(f"gdn.conv1d_update: qkv_dim must be non-negative, got {qkv_dim}")
+    qdim = 0 if qkv_dim is None else int(qkv_dim)
+    if out is not None:
+        torch.ops.fish_scales_ops_gdn.gdn_conv1d_update_out(
+            mixed_qkvz, conv_state, conv_weight, conv_state_indices,
+            conv_bias, qdim, bool(silu_activation), int(pad_slot_id), out,
+        )
+        return out
     return torch.ops.fish_scales_ops_gdn.gdn_conv1d_update(
         mixed_qkvz, conv_state, conv_weight, conv_state_indices,
-        conv_bias, 0 if qkv_dim is None else int(qkv_dim),
-        bool(silu_activation), int(pad_slot_id), out,
+        conv_bias, qdim, bool(silu_activation), int(pad_slot_id),
     )
 
 

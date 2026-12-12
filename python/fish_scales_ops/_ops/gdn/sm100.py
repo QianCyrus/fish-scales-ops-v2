@@ -99,7 +99,11 @@ def validate_decode_inputs(
     ):
         raise ValueError(f"gdn.decode: ssm_states inner dims [HV, V, K] must be contiguous; got strides {ssm_states.stride()}")
     stride_state_slot = int(ssm_states.stride(0))
-    if dev.type != "meta":
+    if (
+        dev.type != "meta"
+        and not torch.compiler.is_compiling()
+        and not isinstance(ssm_states, torch._subclasses.fake_tensor.FakeTensor)
+    ):
         if (ssm_states.data_ptr() % 16) != 0 or ((stride_state_slot * ssm_states.element_size()) % 16) != 0:
             raise ValueError("gdn.decode: ssm_states slots must be 16-byte aligned")
 

@@ -5,13 +5,15 @@ Key invariants:
 - Never imports `cutlass` at runtime (loads bundled libcute_dsl_runtime.so with
   RTLD_GLOBAL, then calls tvm_ffi.load_module on libfso_kernels_<arch>.so).
 - Automatically routes to the active GPU's isolated AOT .so by compute
-  capability (`sm_major`: 9 -> sm_90a, 10 -> sm_100, 12 -> sm_120a) or symbol suffix.
+  capability (`sm_major`: 9 -> sm_90a, 10 -> sm_103a if present on (10, 3) else
+  sm_100f, 12 -> sm_120a) or symbol suffix.
 - Safe to call directly inside first-call CUDA Graph capture with zero eager
   warmup (verified in Phase 0, Stage B0, & Stage H0 PoCs).
 """
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import pathlib
 from typing import Any, Callable, Optional
@@ -45,6 +47,7 @@ _ARCH_FILES: dict[int, dict[str, str]] = {
 }
 
 _MODULES: dict[int, Any] = {}
+_MODULE_SO_NAMES: dict[int, str] = {}
 _METAS: dict[int, dict[str, Any]] = {}
 _TUNINGS: dict[int, dict[str, Any]] = {}
 _RT_HANDLE: Optional[ctypes.CDLL] = None
@@ -90,8 +93,10 @@ def _load_runtime_library() -> None:
         ) from exc
 
 
-def _resolve_sm100_artifact(spec: dict[str, str], key: str) -> pathlib.Path:
-    """Prefer dedicated sm_103a build artifacts on B300 when present; fall back to sm_100f."""
+def _resolve_sm100_artifact(
+    spec: dict[str, str], key: str, device: Any = None
+) -> pathlib.Path:
+    """Prefer dedicated sm_103a build artifacts on B300 ((10, 3)) when present; fall back to sm_100f."""
     default_path = _LIB_DIR / spec[key]
     if key not in ("so", "meta"):
         return default_path
@@ -99,14 +104,60 @@ def _resolve_sm100_artifact(spec: dict[str, str], key: str) -> pathlib.Path:
     alt_path = _LIB_DIR / alt_name
     if not alt_path.exists():
         return default_path
-    try:
-        from .._arch import sm_version
+    from .._arch import sm_version
 
-        if sm_version() == (10, 3):
-            return alt_path
-    except Exception:
-        pass
+    if sm_version(device) == (10, 3):
+        return alt_path
     return default_path
+
+
+def _file_sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_packaged_bundle_seal(arch_major: Optional[int] = None) -> tuple[bool, str]:
+    """Verify packaged `_lib` bundle seal across kernels_meta*.json, .so, and tuned_*.json."""
+    maj = _resolve_arch_major(arch_major)
+    spec = _arch_spec(maj)
+    meta_path = _resolve_sm100_artifact(spec, "meta") if maj == 10 else (_LIB_DIR / spec["meta"])
+    if not meta_path.is_file():
+        return False, f"missing metadata {meta_path}"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"invalid metadata {meta_path}: {exc}"
+    seal = meta.get("bundle_seal")
+    bver = meta.get("bundle_version")
+    arch = meta.get("arch")
+    so_file = meta.get("so_file")
+    so_sha_exp = meta.get("so_sha256")
+    tuned_file = meta.get("tuned_file")
+    tuned_sha_exp = meta.get("tuned_sha256")
+    link_key = meta.get("link_key")
+    if not all((bver == 1, seal, arch, so_file, so_sha_exp, tuned_file, tuned_sha_exp, link_key)):
+        return False, f"{meta_path.name}: missing bundle seal fields"
+    so_p = _LIB_DIR / str(so_file)
+    tuned_p = _LIB_DIR / str(tuned_file)
+    if not so_p.is_file() or not tuned_p.is_file():
+        return False, f"{meta_path.name}: missing sealed file ({so_p.name} or {tuned_p.name})"
+    so_sha_act = _file_sha256(so_p)
+    tuned_sha_act = _file_sha256(tuned_p)
+    if so_sha_act != so_sha_exp:
+        return False, f"{meta_path.name}: .so SHA-256 mismatch for {so_file}"
+    if tuned_sha_act != tuned_sha_exp:
+        return False, f"{meta_path.name}: tuned SHA-256 mismatch for {tuned_file}"
+    payload = f"v{bver}|{arch}|{so_file}|{so_sha_act}|{tuned_file}|{tuned_sha_act}|{link_key}"
+    recomputed = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    if recomputed != seal:
+        return False, f"{meta_path.name}: bundle_seal mismatch"
+    return True, f"{meta_path.name}: sealed ({seal[:12]})"
 
 
 def get_kernels_meta(arch_major: Optional[int] = None) -> dict[str, Any]:
@@ -156,6 +207,7 @@ def _ensure_module(arch_major: int) -> Any:
 
     mod = tvm_ffi.load_module(str(so_path))
     _MODULES[arch_major] = mod
+    _MODULE_SO_NAMES[arch_major] = so_path.name
     return mod
 
 
@@ -169,7 +221,7 @@ def get_kernel(name: str, arch_major: Optional[int] = None) -> Callable[..., Any
     mod = _ensure_module(maj)
     fn = mod.get_function(name)
     if fn is None:
-        so_name = _arch_spec(maj)["so"]
+        so_name = _MODULE_SO_NAMES.get(maj) or _arch_spec(maj)["so"]
         raise RuntimeError(f"fish_scales_ops: AOT kernel symbol {name!r} not found in {so_name}")
     _FN_CACHE[key] = fn
     return fn

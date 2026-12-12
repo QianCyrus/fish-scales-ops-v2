@@ -5,8 +5,8 @@ Compiles every kernel declared in the target arch manifest in parallel into its
 own PIC object file (.o) + .cubin + .ptx using content-hash caching, links them
 into python/fish_scales_ops/_lib/libfso_kernels_<family>.so, bundles
 libcute_dsl_runtime.so (zero `import cutlass` at runtime), emits
-kernels_meta*.json, copies tuned/<family>.json, and generates
-python/fish_scales_ops/include/fso/activation_contract.h.
+kernels_meta*.json, copies tuned/<family>.json, seals the bundle atomically, and
+generates python/fish_scales_ops/include/fso/activation_contract.h.
 
 Usage:
     CUDA_VISIBLE_DEVICES="" python3 build/aot_build.py [--arch sm_90a|sm_100f|sm_103a|sm_120a] [--jobs 8] [--force] [--family quant]
@@ -14,10 +14,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
+import functools
 import hashlib
 import importlib
 import importlib.metadata
+import inspect
 import json
 import multiprocessing as mp
 import os
@@ -26,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import traceback
 from typing import Any
@@ -39,6 +43,8 @@ from spec.quant_contract import write_activation_contract_h  # noqa: E402
 ARCH = "sm_120a"
 LIB_DIR = ROOT / "python" / "fish_scales_ops" / "_lib"
 HEADER_PATH = ROOT / "python" / "fish_scales_ops" / "include" / "fso" / "activation_contract.h"
+BUNDLE_VERSION = 1
+CACHE_ISO_VERSION = 3
 
 _ARCH_CONFIGS: dict[str, dict[str, Any]] = {
     "sm_120a": {
@@ -80,7 +86,18 @@ _ARCH_CONFIGS: dict[str, dict[str, Any]] = {
 }
 
 
-def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
+def _file_sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stage_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> pathlib.Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_str)
@@ -90,6 +107,30 @@ def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> No
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp_path, mode)
+        return tmp_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _stage_copy_file(src: pathlib.Path, dst: pathlib.Path) -> pathlib.Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_str)
+    try:
+        shutil.copy2(src, tmp_path)
+        with tmp_path.open("rb") as fh:
+            os.fsync(fh.fileno())
+        return tmp_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_bytes(dst: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
+    tmp_path = _stage_bytes(dst, data, mode=mode)
+    try:
         os.replace(tmp_path, dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -101,12 +142,8 @@ def _atomic_write_text(dst: pathlib.Path, text: str, mode: int = 0o644) -> None:
 
 
 def _atomic_copy_file(src: pathlib.Path, dst: pathlib.Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
-    os.close(fd)
-    tmp_path = pathlib.Path(tmp_str)
+    tmp_path = _stage_copy_file(src, dst)
     try:
-        shutil.copy2(src, tmp_path)
         os.replace(tmp_path, dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -118,9 +155,38 @@ def _dsl_version_fast() -> str:
     try:
         return importlib.metadata.version("nvidia-cutlass-dsl")
     except importlib.metadata.PackageNotFoundError:
-        import cutlass
+        try:
+            import cutlass
 
-        return str(cutlass.__version__)
+            return str(cutlass.__version__)
+        except Exception:
+            return "cutlass:unavailable"
+
+
+def _compile_options(arch: str) -> str:
+    return f"--gpu-arch {arch} --enable-tvm-ffi --keep-ptx --keep-cubin"
+
+
+@functools.lru_cache(maxsize=1)
+def _ptxas_version_fast() -> str:
+    """Resolve ptxas/CUDA toolkit release signature for build cache keys."""
+    ptxas = shutil.which("ptxas")
+    if ptxas is None:
+        cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+        cand = pathlib.Path(cuda_home) / "bin" / "ptxas"
+        if cand.exists():
+            ptxas = str(cand)
+    if ptxas is None:
+        return "ptxas:unavailable"
+    try:
+        res = subprocess.run([ptxas, "--version"], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            return f"ptxas:rc={res.returncode}"
+        lines = [ln.strip() for ln in (res.stdout + "\n" + res.stderr).splitlines() if ln.strip()]
+        sig_lines = [ln for ln in lines if ("release " in ln.lower() or ln.startswith("Build "))]
+        return " | ".join(sig_lines) if sig_lines else " | ".join(lines[-2:])
+    except Exception:
+        return "ptxas:error"
 
 
 def _load_arch_kernels(arch: str):
@@ -129,62 +195,320 @@ def _load_arch_kernels(arch: str):
     return getattr(mod, cfg["manifest_attr"])
 
 
-def _source_hash(arch: str, spec_name: str, module_name: str, extra_files: list[pathlib.Path]) -> str:
-    cfg = _ARCH_CONFIGS[arch]
+def _resolve_module_path(module_name: str, root: pathlib.Path) -> pathlib.Path | None:
+    rel = pathlib.Path(*module_name.split("."))
+    py_file = root / rel.with_suffix(".py")
+    if py_file.is_file():
+        return py_file
+    pkg_init = root / rel / "__init__.py"
+    if pkg_init.is_file():
+        return pkg_init
+    return None
+
+
+def _resolve_import_target(
+    cur_module: str, is_pkg: bool, level: int, mod_name: str | None
+) -> str | None:
+    if level == 0:
+        return mod_name
+    parts = cur_module.split(".")
+    base = parts if is_pkg else parts[:-1]
+    up = level - 1
+    if up > len(base):
+        return None
+    prefix = base[: len(base) - up] if up > 0 else base
+    if mod_name:
+        prefix = prefix + mod_name.split(".")
+    return ".".join(prefix) if prefix else None
+
+
+@functools.lru_cache(maxsize=512)
+def _cached_ast_imports(
+    path_str: str, mtime_ns: int, size: int, cur_mod: str, is_pkg: bool
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    del mtime_ns, size
+    path = pathlib.Path(path_str)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=path_str)
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith(("kernels", "spec")):
+                    out.append((alias.name, ()))
+        elif isinstance(node, ast.ImportFrom):
+            base_target = _resolve_import_target(cur_mod, is_pkg, node.level, node.module)
+            if base_target and base_target.startswith(("kernels", "spec")):
+                names = tuple(a.name for a in node.names if a.name != "*")
+                out.append((base_target, names))
+    return tuple(out)
+
+
+def _kernel_dependency_files(
+    module_name: str, root: pathlib.Path | None = None
+) -> tuple[pathlib.Path, ...]:
+    """Discover the exact transitive in-repo Python dependency files of `module_name` via AST."""
+    base_root = ROOT if root is None else root
+    visited_mods: set[str] = set()
+    files: set[pathlib.Path] = set()
+    queue: list[str] = [module_name]
+
+    while queue:
+        cur = queue.pop()
+        if cur in visited_mods:
+            continue
+        visited_mods.add(cur)
+        path = _resolve_module_path(cur, base_root)
+        if path is None:
+            continue
+        files.add(path)
+        is_pkg = path.name == "__init__.py"
+        try:
+            st = path.stat()
+            imps = _cached_ast_imports(str(path), st.st_mtime_ns, st.st_size, cur, is_pkg)
+        except Exception:
+            continue
+        for base_target, names in imps:
+            queue.append(base_target)
+            for nm in names:
+                sub_mod = f"{base_target}.{nm}"
+                if _resolve_module_path(sub_mod, base_root) is not None:
+                    queue.append(sub_mod)
+
+    return tuple(sorted(files))
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_ast_module_defs(
+    path_str: str, root_str: str, mtime_ns: int, size: int
+) -> tuple[dict[str, tuple[str, tuple[str, ...]]], dict[str, tuple[str, str]]]:
+    """Return cached top-level symbol `(ast_dump, referenced_names)` and imported aliases."""
+    del mtime_ns, size
+    py_path = pathlib.Path(path_str)
+    base_root = pathlib.Path(root_str)
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=path_str)
+    defs: dict[str, tuple[str, tuple[str, ...]]] = {}
+    imports: dict[str, tuple[str, str]] = {}
+    for node in tree.body:
+        names_bound: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names_bound.append(node.name)
+        elif isinstance(node, ast.Assign):
+            names_bound.extend(tgt.id for tgt in node.targets if isinstance(tgt, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names_bound.append(node.target.id)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod_name = node.module
+            if node.level > 0 and py_path.is_relative_to(base_root):
+                rel_parts = py_path.relative_to(base_root).with_suffix("").parts
+                cur_mod = ".".join(rel_parts)
+                resolved = _resolve_import_target(cur_mod, py_path.name == "__init__.py", node.level, node.module)
+                if resolved:
+                    mod_name = resolved
+            if mod_name.startswith(("build.", "spec.", "kernels.")):
+                for alias in node.names:
+                    if alias.name != "*":
+                        as_name = alias.asname or alias.name
+                        imports[as_name] = (mod_name, alias.name)
+        if names_bound:
+            dumped = ast.dump(node, include_attributes=False)
+            refs = tuple(sorted({n.id for n in ast.walk(node) if isinstance(n, ast.Name)}))
+            for nm in names_bound:
+                defs[nm] = (dumped, refs)
+    return defs, imports
+
+
+def _spec_manifest_fingerprint(spec: Any, root: pathlib.Path | None = None) -> bytes:
+    """Hash ONLY this kernel spec descriptor + its `make_fake_args` closure & referenced helpers.
+
+    Editing an unrelated manifest (e.g. `manifest_attn.py` when hashing a Dense GEMM kernel) or
+    an unrelated entry in the same manifest file will NOT alter this fingerprint.
+    """
+    base_root = ROOT if root is None else root
     h = hashlib.sha256()
-    h.update(f"{arch}:{spec_name}:{module_name}".encode())
-    files = list(extra_files)
-    mod_path = ROOT / (module_name.replace(".", "/") + ".py")
-    if mod_path.exists():
-        files.append(mod_path)
-    for cdir in cfg["common_dirs"]:
-        if cdir.exists():
-            for common in sorted(cdir.glob("common*.py")):
-                files.append(common)
-            if cdir.name == "common":
-                for common in sorted(cdir.glob("*.py")):
-                    files.append(common)
-    # Cross-module kernel dependencies imported by sm_100 manifests/kernels.
-    if arch in ("sm_100f", "sm_103a"):
-        for dep in (
-            ROOT / "kernels" / "sm120" / "moe_glue.py",
-            ROOT / "kernels" / "sm100" / "epi_math_f32x2.py",
-            ROOT / "kernels" / "sm100" / "quant.py",
-        ):
-            if dep.exists():
-                files.append(dep)
-        vendor_dir = ROOT / "kernels" / "sm100" / "_vendor"
-        if vendor_dir.exists():
-            for vp in sorted(vendor_dir.rglob("*.py")):
-                files.append(vp)
-    for manifest_file in sorted((ROOT / "build").glob("manifest*.py")):
-        files.append(manifest_file)
-    quant_contract_py = ROOT / "spec" / "quant_contract.py"
-    if quant_contract_py.exists():
-        files.append(quant_contract_py)
-    for p in sorted(set(files)):
-        h.update(str(p.relative_to(ROOT)).encode())
+    desc = {
+        "name": getattr(spec, "name", ""),
+        "module": getattr(spec, "module", ""),
+        "fn": getattr(spec, "fn", ""),
+        "family": getattr(spec, "family", ""),
+        "tuning_family": getattr(spec, "tuning_family", None),
+        "route_fields": list(getattr(spec, "route_fields", ())),
+        "reg_cap": getattr(spec, "reg_cap", 0),
+        "workspace_formula": getattr(spec, "workspace_formula", "0"),
+    }
+    h.update(json.dumps(desc, sort_keys=True).encode("utf-8"))
+
+    mk = getattr(spec, "make_fake_args", None)
+    if callable(mk):
+        mod_name = getattr(mk, "__module__", "")
+        fn_name = getattr(mk, "__name__", "")
+        h.update(f"|fake_args:{mod_name}.{fn_name}".encode("utf-8"))
+        # Walk transitive helper definitions starting from (mod_name, fn_name) inside repo files.
+        seen_syms: set[tuple[str, str]] = set()
+        queue: list[tuple[str, str]] = [(mod_name, fn_name)]
+        fallback_src = False
+
+        while queue:
+            cur_mod, cur_sym = queue.pop()
+            key = (cur_mod, cur_sym)
+            if key in seen_syms:
+                continue
+            seen_syms.add(key)
+            mod_path = _resolve_module_path(cur_mod, base_root) if cur_mod else None
+            if mod_path is None:
+                if cur_mod == mod_name and cur_sym == fn_name:
+                    fallback_src = True
+                continue
+            try:
+                st = mod_path.stat()
+                defs, imports = _cached_ast_module_defs(str(mod_path), str(base_root), st.st_mtime_ns, st.st_size)
+            except Exception:
+                if cur_mod == mod_name and cur_sym == fn_name:
+                    fallback_src = True
+                continue
+            entry = defs.get(cur_sym)
+            if entry is None:
+                if cur_mod == mod_name and cur_sym == fn_name:
+                    fallback_src = True
+                continue
+            dumped, refs = entry
+            h.update(f"\n@{cur_mod}.{cur_sym}\n".encode("utf-8"))
+            h.update(dumped.encode("utf-8"))
+            for ref in refs:
+                if ref in defs:
+                    queue.append((cur_mod, ref))
+                elif ref in imports:
+                    queue.append(imports[ref])
+
+        if fallback_src:
+            try:
+                src = textwrap.dedent(inspect.getsource(mk))
+                h.update(b"\n@inspect_src\n" + src.encode("utf-8"))
+            except Exception:
+                code_obj = getattr(mk, "__code__", None)
+                if code_obj is not None:
+                    h.update(code_obj.co_code)
+                    h.update(repr(code_obj.co_consts).encode("utf-8"))
+    return h.digest()
+
+
+def _source_hash(
+    arch: str,
+    spec_name: str,
+    module_name: str,
+    extra_files: list[pathlib.Path] | tuple[pathlib.Path, ...] = (),
+    *,
+    spec: Any | None = None,
+    compile_opts: str | None = None,
+    dsl_ver: str | None = None,
+    ptxas_ver: str | None = None,
+    root: pathlib.Path | None = None,
+) -> str:
+    """Compute per-kernel content hash over actual kernel dependencies, spec, and toolchain."""
+    base_root = ROOT if root is None else root
+    opts = _compile_options(arch) if compile_opts is None else compile_opts
+    dsl = _dsl_version_fast() if dsl_ver is None else dsl_ver
+    ptx = _ptxas_version_fast() if ptxas_ver is None else ptxas_ver
+
+    h = hashlib.sha256()
+    h.update(f"arch={arch}|name={spec_name}|mod={module_name}|opts={opts}|dsl={dsl}|ptxas={ptx}".encode("utf-8"))
+
+    if spec is not None:
+        h.update(b"|spec=")
+        h.update(_spec_manifest_fingerprint(spec, root=base_root))
+
+    dep_files = set(_kernel_dependency_files(module_name, root=base_root))
+    for ef in extra_files:
+        p = pathlib.Path(ef)
+        if p.is_file():
+            dep_files.add(p)
+
+    for p in sorted(dep_files):
+        rel = str(p.relative_to(base_root)) if p.is_relative_to(base_root) else str(p)
+        h.update(b"\0FILE:" + rel.encode("utf-8") + b"\0")
         h.update(p.read_bytes())
-    return h.hexdigest()[:16]
+
+    return h.hexdigest()[:24]
 
 
-def _compute_cache_tag(arch: str, spec: Any, dsl_ver: str) -> str:
-    return _source_hash(arch, spec.name, spec.module, []) + f":dsl={dsl_ver}:iso=2"
+def _compute_cache_tag(
+    arch: str,
+    spec: Any,
+    dsl_ver: str,
+    *,
+    ptxas_ver: str | None = None,
+    compile_opts: str | None = None,
+    root: pathlib.Path | None = None,
+) -> str:
+    digest = _source_hash(
+        arch,
+        spec.name,
+        spec.module,
+        (),
+        spec=spec,
+        compile_opts=compile_opts,
+        dsl_ver=dsl_ver,
+        ptxas_ver=ptxas_ver,
+        root=root,
+    )
+    return f"{digest}:dsl={dsl_ver}:iso={CACHE_ISO_VERSION}"
 
 
-def _check_cached_kernel(build_dir: pathlib.Path, arch: str, spec: Any, dsl_ver: str) -> dict[str, Any] | None:
+def _write_cache_sentinel(
+    hash_path: pathlib.Path, cache_tag: str, obj_sha256: str, cubin_sha256: str
+) -> None:
+    payload = {
+        "schema_version": 2,
+        "cache_tag": cache_tag,
+        "obj_sha256": obj_sha256,
+        "cubin_sha256": cubin_sha256,
+    }
+    _atomic_write_text(hash_path, json.dumps(payload, sort_keys=True) + "\n")
+
+
+def _read_cache_sentinel(hash_path: pathlib.Path) -> dict[str, str] | None:
+    if not hash_path.is_file():
+        return None
+    try:
+        data = json.loads(hash_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema_version") != 2:
+        return None
+    tag = data.get("cache_tag")
+    obj_sha = data.get("obj_sha256")
+    cubin_sha = data.get("cubin_sha256")
+    if not (isinstance(tag, str) and isinstance(obj_sha, str) and isinstance(cubin_sha, str)):
+        return None
+    return {"cache_tag": tag, "obj_sha256": obj_sha, "cubin_sha256": cubin_sha}
+
+
+def _check_cached_kernel(
+    build_dir: pathlib.Path,
+    arch: str,
+    spec: Any,
+    dsl_ver: str,
+    *,
+    ptxas_ver: str | None = None,
+    compile_opts: str | None = None,
+    root: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
     """Pure-Python cache check executed BEFORE spawning any `cutlass` worker."""
     obj_path = build_dir / f"{spec.name}.o"
     cubin_path = build_dir / f"{spec.name}.cubin"
     hash_path = build_dir / f"{spec.name}.sha256"
-    if not (obj_path.exists() and cubin_path.exists() and hash_path.exists()):
+    if not (obj_path.is_file() and cubin_path.is_file() and hash_path.is_file()):
         return None
-    expected = _compute_cache_tag(arch, spec, dsl_ver)
-    try:
-        recorded = hash_path.read_text(encoding="utf-8").strip()
-    except OSError:
+    sentinel = _read_cache_sentinel(hash_path)
+    if sentinel is None:
         return None
-    if recorded != expected:
+    expected = _compute_cache_tag(
+        arch, spec, dsl_ver, ptxas_ver=ptxas_ver, compile_opts=compile_opts, root=root
+    )
+    if sentinel["cache_tag"] != expected:
+        return None
+    actual_obj_sha = _file_sha256(obj_path)
+    actual_cubin_sha = _file_sha256(cubin_path)
+    if actual_obj_sha != sentinel["obj_sha256"] or actual_cubin_sha != sentinel["cubin_sha256"]:
         return None
     return {
         "name": spec.name,
@@ -193,6 +517,8 @@ def _check_cached_kernel(build_dir: pathlib.Path, arch: str, spec: Any, dsl_ver:
         "obj": str(obj_path),
         "cubin": str(cubin_path),
         "hash": expected,
+        "obj_sha256": actual_obj_sha,
+        "cubin_sha256": actual_cubin_sha,
     }
 
 
@@ -233,15 +559,21 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
         hash_path = out_dir / f"{spec.name}.sha256"
 
         dsl_ver = _dsl_version_fast()
+        ptxas_ver = _ptxas_version_fast()
+        opts = _compile_options(arch)
         if not force:
-            hit = _check_cached_kernel(out_dir, arch, spec, dsl_ver)
+            hit = _check_cached_kernel(
+                out_dir, arch, spec, dsl_ver, ptxas_ver=ptxas_ver, compile_opts=opts
+            )
             if hit is not None:
                 return hit
 
         import cutlass
         import cutlass.cute as cute
 
-        src_hash = _compute_cache_tag(arch, spec, str(cutlass.__version__))
+        src_hash = _compute_cache_tag(
+            arch, spec, str(cutlass.__version__), ptxas_ver=ptxas_ver, compile_opts=opts
+        )
         # Invalidate hash sentinel BEFORE rewriting artifacts so interrupted builds never corrupt cache.
         hash_path.unlink(missing_ok=True)
 
@@ -256,7 +588,6 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
             fn.__name__ = spec.name
             fn.__qualname__ = spec.name
         fake_args = spec.make_fake_args(cute, cutlass)
-        opts = f"--gpu-arch {arch} --enable-tvm-ffi --keep-ptx --keep-cubin"
         compiled = cute.compile(fn, *fake_args, options=opts)
 
         fd_obj, tmp_obj_str = tempfile.mkstemp(dir=str(out_dir), prefix=f".{spec.name}.", suffix=".o.tmp")
@@ -284,7 +615,9 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
             else:
                 _atomic_write_text(ptx_path, str(ptx_text))
 
-        _atomic_write_text(hash_path, src_hash + "\n")
+        obj_sha = _file_sha256(obj_path)
+        cubin_sha = _file_sha256(cubin_path)
+        _write_cache_sentinel(hash_path, src_hash, obj_sha, cubin_sha)
         elapsed = time.perf_counter() - t0
         return {
             "name": spec.name,
@@ -293,6 +626,8 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
             "obj": str(obj_path),
             "cubin": str(cubin_path),
             "hash": src_hash,
+            "obj_sha256": obj_sha,
+            "cubin_sha256": cubin_sha,
         }
     except Exception as exc:
         raise RuntimeError(f"Failed compiling {spec_name}: {exc}\n{traceback.format_exc()}") from None
@@ -301,7 +636,142 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _run_link(arch: str, obj_paths: list[str], so_path: pathlib.Path, lib_dir: pathlib.Path) -> dict[str, Any]:
+def _compute_linker_flags(lib_dir: pathlib.Path, link_libs: list[str]) -> list[str]:
+    rpaths = ["-Wl,-rpath,$ORIGIN"]
+    seen_dirs = {str(lib_dir)}
+    for lib_str in link_libs:
+        d = str(pathlib.Path(lib_str).parent)
+        if d not in seen_dirs:
+            rpaths.append(f"-Wl,-rpath,{d}")
+            seen_dirs.add(d)
+    return ["gcc", "-shared"] + rpaths
+
+
+def _compute_link_key(
+    arch: str,
+    link_specs: list[Any],
+    by_name: dict[str, dict[str, Any]],
+    linker_flags: list[str],
+    runtime_lib_hashes: dict[str, str],
+) -> str:
+    """Compute a content SHA-256 link key over ALL input .o/.cubin bytes + linker flags."""
+    h = hashlib.sha256()
+    header = {
+        "arch": arch,
+        "linker_flags": list(linker_flags),
+        "runtime_lib_hashes": dict(sorted(runtime_lib_hashes.items())),
+    }
+    h.update(json.dumps(header, sort_keys=True).encode("utf-8"))
+    for s in sorted(link_specs, key=lambda item: item.name):
+        rec = by_name[s.name]
+        obj_p = pathlib.Path(rec["obj"])
+        cubin_p = pathlib.Path(rec["cubin"])
+        obj_sha = rec.get("obj_sha256") or _file_sha256(obj_p)
+        cubin_sha = rec.get("cubin_sha256") or _file_sha256(cubin_p)
+        rec["obj_sha256"] = obj_sha
+        rec["cubin_sha256"] = cubin_sha
+        entry = f"\n{s.name}|{rec['hash']}|{obj_sha}|{cubin_sha}"
+        h.update(entry.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _compute_bundle_seal(
+    arch: str,
+    so_file: str,
+    so_sha256: str,
+    tuned_file: str,
+    tuned_sha256: str,
+    link_key: str,
+    *,
+    bundle_version: int = BUNDLE_VERSION,
+) -> str:
+    payload = (
+        f"v{bundle_version}|{arch}|{so_file}|{so_sha256}|"
+        f"{tuned_file}|{tuned_sha256}|{link_key}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def verify_bundle_seal(
+    lib_dir: pathlib.Path,
+    arch: str,
+    *,
+    meta_path: pathlib.Path | None = None,
+    tuned_path: pathlib.Path | None = None,
+) -> tuple[bool, str]:
+    """Verify atomic bundle integrity across kernels_meta*.json, .so, and tuned_*.json."""
+    cfg = _ARCH_CONFIGS.get(arch)
+    if cfg is None:
+        return False, f"unknown arch {arch!r}"
+    mp = meta_path if meta_path is not None else (lib_dir / cfg["meta_name"])
+    if not mp.is_file():
+        return False, f"missing metadata file {mp}"
+    try:
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"unreadable metadata {mp}: {exc}"
+
+    if meta.get("arch") != arch:
+        return False, f"{mp.name}: arch mismatch ({meta.get('arch')!r} != {arch!r})"
+    bver = meta.get("bundle_version")
+    seal = meta.get("bundle_seal")
+    so_file = meta.get("so_file")
+    so_sha_exp = meta.get("so_sha256")
+    tuned_file = meta.get("tuned_file")
+    tuned_sha_exp = meta.get("tuned_sha256")
+    link_key = meta.get("link_key")
+    if not all(
+        (
+            bver == BUNDLE_VERSION,
+            isinstance(seal, str) and len(seal) == 64,
+            isinstance(so_file, str) and so_file,
+            isinstance(so_sha_exp, str) and len(so_sha_exp) == 64,
+            isinstance(tuned_file, str) and tuned_file,
+            isinstance(tuned_sha_exp, str) and len(tuned_sha_exp) == 64,
+            isinstance(link_key, str) and len(link_key) == 64,
+        )
+    ):
+        return False, f"{mp.name}: incomplete or missing bundle seal fields"
+
+    so_p = lib_dir / so_file
+    if not so_p.is_file():
+        return False, f"{mp.name}: missing shared library {so_p}"
+    so_sha_act = _file_sha256(so_p)
+    if so_sha_act != so_sha_exp:
+        return False, (
+            f"{mp.name}: .so SHA-256 mismatch for {so_file} "
+            f"(expected {so_sha_exp[:12]}, actual {so_sha_act[:12]})"
+        )
+
+    tp = tuned_path if tuned_path is not None else (lib_dir / tuned_file)
+    if not tp.is_file():
+        return False, f"{mp.name}: missing tuned file {tp}"
+    tuned_sha_act = _file_sha256(tp)
+    if tuned_sha_act != tuned_sha_exp:
+        return False, (
+            f"{mp.name}: tuned JSON SHA-256 mismatch for {tp.name} "
+            f"(expected {tuned_sha_exp[:12]}, actual {tuned_sha_act[:12]})"
+        )
+
+    recomputed = _compute_bundle_seal(
+        arch, so_file, so_sha_act, tuned_file, tuned_sha_act, link_key, bundle_version=bver
+    )
+    if recomputed != seal:
+        return False, (
+            f"{mp.name}: bundle_seal mismatch "
+            f"(expected {seal[:12]}, recomputed {recomputed[:12]})"
+        )
+    return True, f"{mp.name}: bundle seal verified ({seal[:12]})"
+
+
+def _run_link(
+    arch: str,
+    obj_paths: list[str],
+    so_path: pathlib.Path,
+    lib_dir: pathlib.Path,
+    *,
+    stage_only: bool = False,
+) -> dict[str, Any]:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["CUTE_DSL_ARCH"] = arch
     os.environ["CUTE_DSL_NO_CACHE"] = "1"
@@ -311,6 +781,7 @@ def _run_link(arch: str, obj_paths: list[str], so_path: pathlib.Path, lib_dir: p
     runtime_libs = cute.runtime.find_runtime_libraries(enable_tvm_ffi=True)
     bundled: list[str] = []
     link_libs: list[str] = []
+    runtime_lib_hashes: dict[str, str] = {}
     lib_dir.mkdir(parents=True, exist_ok=True)
     for lib_str in runtime_libs:
         p = pathlib.Path(lib_str)
@@ -320,16 +791,14 @@ def _run_link(arch: str, obj_paths: list[str], so_path: pathlib.Path, lib_dir: p
                 _atomic_copy_file(p, dst)
             bundled.append(dst.name)
             link_libs.append(str(dst))
+            runtime_lib_hashes[dst.name] = _file_sha256(dst)
         else:
             link_libs.append(str(p))
+            if p.is_file():
+                runtime_lib_hashes[p.name] = _file_sha256(p)
 
-    rpaths = ["-Wl,-rpath,$ORIGIN"]
-    seen_dirs = {str(lib_dir)}
-    for lib_str in link_libs:
-        d = str(pathlib.Path(lib_str).parent)
-        if d not in seen_dirs:
-            rpaths.append(f"-Wl,-rpath,{d}")
-            seen_dirs.add(d)
+    linker_flags = _compute_linker_flags(lib_dir, link_libs)
+    rpaths = linker_flags[2:]
 
     fd_so, tmp_so_str = tempfile.mkstemp(dir=str(so_path.parent), prefix=f".{so_path.name}.", suffix=".tmp")
     os.close(fd_so)
@@ -338,16 +807,81 @@ def _run_link(arch: str, obj_paths: list[str], so_path: pathlib.Path, lib_dir: p
         cmd = ["gcc", "-shared", "-o", str(tmp_so)] + obj_paths + link_libs + rpaths
         subprocess.run(cmd, check=True)
         os.chmod(tmp_so, 0o755)
-        os.replace(tmp_so, so_path)
+        with tmp_so.open("rb") as fh:
+            os.fsync(fh.fileno())
+        so_bytes = tmp_so.stat().st_size
+        so_sha256 = _file_sha256(tmp_so)
+        if not stage_only:
+            os.replace(tmp_so, so_path)
+            staged_so = None
+        else:
+            staged_so = tmp_so
     except BaseException:
         tmp_so.unlink(missing_ok=True)
         raise
     return {
         "so_path": str(so_path),
-        "so_bytes": so_path.stat().st_size,
+        "staged_so": staged_so,
+        "so_bytes": so_bytes,
+        "so_sha256": so_sha256,
         "bundled_libs": bundled,
+        "linker_flags": linker_flags,
+        "runtime_lib_hashes": runtime_lib_hashes,
         "cutlass_dsl_version": str(cutlass.__version__),
     }
+
+
+def _validate_link_objects(
+    arch: str,
+    link_specs: list[Any],
+    by_name: dict[str, dict[str, Any]],
+    build_dir: pathlib.Path,
+    dsl_ver: str,
+    *,
+    ptxas_ver: str | None = None,
+    compile_opts: str | None = None,
+    root: pathlib.Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Enforce full cache-tag & content SHA-256 validation for EVERY object entering a link.
+
+    Refuses to link any missing, untagged, stale, or corrupted .o/.cubin object.
+    """
+    validated: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for s in link_specs:
+        hit = _check_cached_kernel(
+            build_dir,
+            arch,
+            s,
+            dsl_ver,
+            ptxas_ver=ptxas_ver,
+            compile_opts=compile_opts,
+            root=root,
+        )
+        if hit is None:
+            obj_p = build_dir / f"{s.name}.o"
+            hash_p = build_dir / f"{s.name}.sha256"
+            if not obj_p.is_file():
+                reason = "missing .o"
+            elif not hash_p.is_file():
+                reason = "missing .sha256 cache tag (untagged object)"
+            else:
+                reason = "stale or corrupted cache tag / artifact hash"
+            errors.append(f"{s.name}: {reason}")
+            continue
+        rec = dict(by_name.get(s.name, hit))
+        rec["obj"] = hit["obj"]
+        rec["cubin"] = hit["cubin"]
+        rec["hash"] = hit["hash"]
+        rec["obj_sha256"] = hit["obj_sha256"]
+        rec["cubin_sha256"] = hit["cubin_sha256"]
+        validated[s.name] = rec
+    if errors:
+        raise RuntimeError(
+            f"[aot_build] Refusing {arch} link due to invalid/stale/untagged objects "
+            f"({len(errors)}): " + "; ".join(errors[:10])
+        )
+    return validated
 
 
 def _resolve_link_targets(
@@ -358,48 +892,91 @@ def _resolve_link_targets(
     compiled_results: list[dict[str, Any]],
     build_dir: pathlib.Path,
     family: str | None,
+    *,
+    lib_dir: pathlib.Path | None = None,
+    dsl_ver: str | None = None,
+    ptxas_ver: str | None = None,
+    compile_opts: str | None = None,
+    validate_cache: bool = False,
+    root: pathlib.Path | None = None,
 ) -> tuple[list[Any], dict[str, dict[str, Any]], pathlib.Path, pathlib.Path]:
-    """Resolve full vs family-isolated link targets so `--family` NEVER clobbers full-arch outputs."""
-    by_name = {r["name"]: r for r in compiled_results}
-    if family is None:
-        return all_specs, by_name, LIB_DIR / cfg["so_name"], LIB_DIR / cfg["meta_name"]
+    """Resolve canonical full-arch vs isolated `--family` link targets.
 
-    # Check whether every non-target kernel in `all_specs` already has built .o + .cubin in `build_dir`.
-    can_link_full = True
-    for s in all_specs:
-        if s.name in by_name:
-            continue
-        obj_p = build_dir / f"{s.name}.o"
-        cubin_p = build_dir / f"{s.name}.cubin"
-        hash_p = build_dir / f"{s.name}.sha256"
-        if obj_p.exists() and cubin_p.exists():
-            rec_hash = hash_p.read_text(encoding="utf-8").strip() if hash_p.exists() else "preexisting"
-            by_name[s.name] = {
-                "name": s.name,
-                "cached": True,
-                "elapsed_s": 0.0,
-                "obj": str(obj_p),
-                "cubin": str(cubin_p),
-                "hash": rec_hash,
-            }
-        else:
-            can_link_full = False
-            break
+    When `family` is passed, ALWAYS writes isolated `<so_stem>_<family>.so` and
+    `<meta_stem>_<family>.json` containing only `target_specs`, NEVER linking stale
+    sibling `.o` objects into or clobbering canonical `libfso_kernels_<arch>.so`.
+    """
+    out_lib_dir = LIB_DIR if lib_dir is None else lib_dir
+    by_name = {r["name"]: dict(r) for r in compiled_results}
 
-    if can_link_full:
-        return all_specs, by_name, LIB_DIR / cfg["so_name"], LIB_DIR / cfg["meta_name"]
+    if family is not None:
+        so_stem = pathlib.Path(cfg["so_name"]).stem
+        meta_stem = pathlib.Path(cfg["meta_name"]).stem
+        fam_so = out_lib_dir / f"{so_stem}_{family}.so"
+        fam_meta = out_lib_dir / f"{meta_stem}_{family}.json"
+        print(
+            f"[aot_build] Isolated --family={family!r} build ({len(target_specs)} kernel(s)): "
+            f"writing {fam_so.name} + {fam_meta.name} without touching canonical {cfg['so_name']}",
+            flush=True,
+        )
+        fam_by_name = {s.name: by_name[s.name] for s in target_specs}
+        if validate_cache:
+            dv = _dsl_version_fast() if dsl_ver is None else dsl_ver
+            fam_by_name = _validate_link_objects(
+                arch,
+                target_specs,
+                fam_by_name,
+                build_dir,
+                dv,
+                ptxas_ver=ptxas_ver,
+                compile_opts=compile_opts,
+                root=root,
+            )
+        return target_specs, fam_by_name, fam_so, fam_meta
 
-    so_stem = pathlib.Path(cfg["so_name"]).stem
-    meta_stem = pathlib.Path(cfg["meta_name"]).stem
-    fam_so = LIB_DIR / f"{so_stem}_{family}.so"
-    fam_meta = LIB_DIR / f"{meta_stem}_{family}.json"
-    rel_bdir = build_dir.relative_to(ROOT) if build_dir.is_relative_to(ROOT) else build_dir
-    print(
-        f"[aot_build] Partial --family={family!r} build (other families not yet compiled in {rel_bdir}): "
-        f"writing isolated {fam_so.name} + {fam_meta.name} without clobbering {cfg['so_name']}",
-        flush=True,
-    )
-    return target_specs, {s.name: by_name[s.name] for s in target_specs}, fam_so, fam_meta
+    missing = [s.name for s in all_specs if s.name not in by_name]
+    if missing:
+        raise RuntimeError(
+            f"[aot_build] Canonical {arch} link missing {len(missing)} compiled kernel(s): {missing[:10]}"
+        )
+    if validate_cache:
+        dv = _dsl_version_fast() if dsl_ver is None else dsl_ver
+        by_name = _validate_link_objects(
+            arch,
+            all_specs,
+            by_name,
+            build_dir,
+            dv,
+            ptxas_ver=ptxas_ver,
+            compile_opts=compile_opts,
+            root=root,
+        )
+    return all_specs, by_name, out_lib_dir / cfg["so_name"], out_lib_dir / cfg["meta_name"]
+
+
+def _cached_runtime_link_context(
+    lib_dir: pathlib.Path, prev_meta: dict[str, Any] | None
+) -> tuple[list[str], dict[str, str], list[str]] | None:
+    """Resolve bundled runtime library hashes & linker flags without importing cutlass."""
+    if prev_meta is None:
+        return None
+    bundled = list(prev_meta.get("bundled_libs", []))
+    prev_flags = prev_meta.get("linker_flags")
+    prev_rt_hashes = prev_meta.get("runtime_lib_hashes")
+    if not bundled or not isinstance(prev_flags, list) or not isinstance(prev_rt_hashes, dict):
+        return None
+    cur_hashes: dict[str, str] = {}
+    for bname in bundled:
+        bp = lib_dir / bname
+        if not bp.is_file():
+            return None
+        cur_hashes[bname] = _file_sha256(bp)
+    # Any non-bundled runtime libs recorded in prev_meta must keep matching flags; if only
+    # bundled libs were recorded, cur_hashes matches prev_rt_hashes exactly.
+    for lib_name, old_sha in prev_rt_hashes.items():
+        if lib_name not in cur_hashes:
+            cur_hashes[lib_name] = str(old_sha)
+    return [str(f) for f in prev_flags], cur_hashes, bundled
 
 
 def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str | None = None) -> int:
@@ -422,13 +999,17 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
 
     os.environ["CUTE_DSL_NO_CACHE"] = "1"
     dsl_ver = _dsl_version_fast()
+    ptxas_ver = _ptxas_version_fast()
+    compile_opts = _compile_options(arch)
     results: list[dict[str, Any]] = []
     uncached_specs: list[Any] = []
     if force:
         uncached_specs = list(specs)
     else:
         for s in specs:
-            hit = _check_cached_kernel(build_dir, arch, s, dsl_ver)
+            hit = _check_cached_kernel(
+                build_dir, arch, s, dsl_ver, ptxas_ver=ptxas_ver, compile_opts=compile_opts
+            )
             if hit is not None:
                 results.append(hit)
                 print(f"  {s.name:44s} [CACHED]", flush=True)
@@ -457,75 +1038,154 @@ def build_all(arch: str = ARCH, jobs: int = 8, force: bool = False, family: str 
 
     shutil.rmtree(build_dir / ".work", ignore_errors=True)
     link_specs, by_name, so_path, meta_path = _resolve_link_targets(
-        arch, cfg, all_specs, specs, results, build_dir, family
+        arch,
+        cfg,
+        all_specs,
+        specs,
+        results,
+        build_dir,
+        family,
+        dsl_ver=dsl_ver,
+        ptxas_ver=ptxas_ver,
+        compile_opts=compile_opts,
+        validate_cache=True,
     )
 
-    need_relink = bool(uncached_specs) or force or not so_path.exists() or not meta_path.exists()
+    tuned_src = cfg["tuned_src"]
+    tuned_dst_name = cfg["tuned_dst"]
+    tuned_dst_path = LIB_DIR / tuned_dst_name
+    tuned_sha256 = _file_sha256(tuned_src)
+
     prev_meta: dict[str, Any] | None = None
-    if not need_relink:
+    if meta_path.is_file():
         try:
             prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_meta = None
+
+    need_relink = bool(uncached_specs) or force or not so_path.is_file() or prev_meta is None
+    link_key = ""
+    linker_flags: list[str] = []
+    runtime_lib_hashes: dict[str, str] = {}
+    if not need_relink:
+        rt_ctx = _cached_runtime_link_context(LIB_DIR, prev_meta)
+        if rt_ctx is None:
+            need_relink = True
+        else:
+            linker_flags, runtime_lib_hashes, _ = rt_ctx
+            link_key = _compute_link_key(arch, link_specs, by_name, linker_flags, runtime_lib_hashes)
+            so_sha_actual = _file_sha256(so_path)
             if (
                 prev_meta.get("arch") != arch
                 or prev_meta.get("so_file") != so_path.name
+                or prev_meta.get("link_key") != link_key
+                or prev_meta.get("so_sha256") != so_sha_actual
                 or set(prev_meta.get("kernels", {}).keys()) != {s.name for s in link_specs}
             ):
                 need_relink = True
-        except Exception:
-            need_relink = True
 
-    if need_relink:
-        obj_paths = [by_name[s.name]["obj"] for s in sorted(link_specs, key=lambda s: s.name)]
-        link_info = _run_link(arch, obj_paths, so_path, LIB_DIR)
-    else:
-        if prev_meta is None:
-            raise RuntimeError(f"Expected cached metadata from {meta_path}")
-        link_info = {
-            "so_path": str(so_path),
-            "so_bytes": so_path.stat().st_size,
-            "bundled_libs": list(prev_meta.get("bundled_libs", ["libcute_dsl_runtime.so"])),
-            "cutlass_dsl_version": dsl_ver,
-        }
-
-    # Copy tuned/<arch>.json and license notices into _lib/ atomically for wheel packaging
-    _atomic_copy_file(cfg["tuned_src"], LIB_DIR / cfg["tuned_dst"])
-    root_license = ROOT / "LICENSE"
-    if root_license.exists():
-        _atomic_copy_file(root_license, LIB_DIR / "LICENSE.txt")
-    vendor_bsd_license = ROOT / "kernels" / "sm100" / "_vendor" / "flashinfer_sm100_blockscaled" / "LICENSE"
-    if vendor_bsd_license.exists():
-        _atomic_copy_file(vendor_bsd_license, LIB_DIR / "THIRD_PARTY_LICENSE_NVIDIA_BSD3.txt")
-
-    # Emit kernels_meta*.json atomically
-    meta = {
-        "schema_version": 1,
-        "arch": arch,
-        "so_file": so_path.name,
-        "so_bytes": link_info["so_bytes"],
-        "bundled_libs": link_info["bundled_libs"],
-        "cutlass_dsl_version": link_info["cutlass_dsl_version"],
-        "kernels": {
-            s.name: {
-                "module": s.module,
-                "fn": s.fn,
-                "family": s.family,
-                "tuning_family": s.tuning_family,
-                "route_fields": list(s.route_fields),
-                "reg_cap": s.reg_cap,
-                "workspace_formula": s.workspace_formula,
-                "obj": str(pathlib.Path(by_name[s.name]["obj"]).relative_to(ROOT)),
-                "cubin": str(pathlib.Path(by_name[s.name]["cubin"]).relative_to(ROOT)),
-                "hash": by_name[s.name]["hash"],
+    staged_files: list[tuple[pathlib.Path, pathlib.Path]] = []
+    try:
+        if need_relink:
+            obj_paths = [by_name[s.name]["obj"] for s in sorted(link_specs, key=lambda s: s.name)]
+            link_info = _run_link(arch, obj_paths, so_path, LIB_DIR, stage_only=True)
+            linker_flags = link_info["linker_flags"]
+            runtime_lib_hashes = link_info["runtime_lib_hashes"]
+            link_key = _compute_link_key(arch, link_specs, by_name, linker_flags, runtime_lib_hashes)
+            staged_files.append((link_info["staged_so"], so_path))
+        else:
+            assert prev_meta is not None
+            link_info = {
+                "so_path": str(so_path),
+                "so_bytes": so_path.stat().st_size,
+                "so_sha256": _file_sha256(so_path),
+                "bundled_libs": list(prev_meta.get("bundled_libs", ["libcute_dsl_runtime.so"])),
+                "linker_flags": linker_flags,
+                "runtime_lib_hashes": runtime_lib_hashes,
+                "cutlass_dsl_version": dsl_ver,
             }
-            for s in link_specs
-        },
-    }
-    _atomic_write_text(meta_path, json.dumps(meta, indent=2, sort_keys=True) + "\n")
+
+        # Stage tuned JSON + license notices for canonical full-arch builds (never clobber on --family)
+        if family is None:
+            staged_files.append((_stage_copy_file(tuned_src, tuned_dst_path), tuned_dst_path))
+            root_license = ROOT / "LICENSE"
+            if root_license.exists():
+                staged_files.append((_stage_copy_file(root_license, LIB_DIR / "LICENSE.txt"), LIB_DIR / "LICENSE.txt"))
+            vendor_bsd_license = ROOT / "kernels" / "sm100" / "_vendor" / "flashinfer_sm100_blockscaled" / "LICENSE"
+            if vendor_bsd_license.exists():
+                staged_files.append(
+                    (
+                        _stage_copy_file(vendor_bsd_license, LIB_DIR / "THIRD_PARTY_LICENSE_NVIDIA_BSD3.txt"),
+                        LIB_DIR / "THIRD_PARTY_LICENSE_NVIDIA_BSD3.txt",
+                    )
+                )
+
+        bundle_seal = _compute_bundle_seal(
+            arch,
+            so_path.name,
+            link_info["so_sha256"],
+            tuned_dst_name,
+            tuned_sha256,
+            link_key,
+        )
+
+        meta = {
+            "schema_version": 1,
+            "bundle_version": BUNDLE_VERSION,
+            "bundle_seal": bundle_seal,
+            "arch": arch,
+            "family_filter": family,
+            "so_file": so_path.name,
+            "so_bytes": link_info["so_bytes"],
+            "so_sha256": link_info["so_sha256"],
+            "tuned_file": tuned_dst_name,
+            "tuned_sha256": tuned_sha256,
+            "link_key": link_key,
+            "linker_flags": linker_flags,
+            "runtime_lib_hashes": runtime_lib_hashes,
+            "compile_options": compile_opts,
+            "ptxas_version": ptxas_ver,
+            "bundled_libs": link_info["bundled_libs"],
+            "cutlass_dsl_version": link_info["cutlass_dsl_version"],
+            "kernels": {
+                s.name: {
+                    "module": s.module,
+                    "fn": s.fn,
+                    "family": s.family,
+                    "tuning_family": s.tuning_family,
+                    "route_fields": list(s.route_fields),
+                    "reg_cap": s.reg_cap,
+                    "workspace_formula": s.workspace_formula,
+                    "obj": str(pathlib.Path(by_name[s.name]["obj"]).relative_to(ROOT)),
+                    "cubin": str(pathlib.Path(by_name[s.name]["cubin"]).relative_to(ROOT)),
+                    "hash": by_name[s.name]["hash"],
+                    "obj_sha256": by_name[s.name]["obj_sha256"],
+                    "cubin_sha256": by_name[s.name]["cubin_sha256"],
+                }
+                for s in link_specs
+            },
+        }
+        staged_meta = _stage_bytes(meta_path, (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        staged_files.append((staged_meta, meta_path))
+
+        # Commit staged artifacts together (.so + tuned JSON + sealed metadata last).
+        for tmp_p, dst_p in staged_files:
+            os.replace(tmp_p, dst_p)
+    except BaseException:
+        for tmp_p, _ in staged_files:
+            tmp_p.unlink(missing_ok=True)
+        raise
+
+    if family is None:
+        seal_ok, seal_msg = verify_bundle_seal(LIB_DIR, arch, meta_path=meta_path, tuned_path=tuned_dst_path)
+        if not seal_ok:
+            raise RuntimeError(f"[aot_build] Post-publish bundle seal verification failed: {seal_msg}")
 
     elapsed_total = time.perf_counter() - t_total
     print(
         f"[aot_build] Linked {so_path.relative_to(ROOT)} "
-        f"({link_info['so_bytes'] / 1024:.1f} KiB, {len(link_specs)} kernels) in {elapsed_total:.2f}s"
+        f"({link_info['so_bytes'] / 1024:.1f} KiB, {len(link_specs)} kernels, seal={bundle_seal[:12]}) "
+        f"in {elapsed_total:.2f}s"
     )
     return 0
 
