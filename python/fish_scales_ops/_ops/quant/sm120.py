@@ -5,10 +5,11 @@ import torch
 
 from ..._core.device_ctx import device_guard
 from ..._core.loader import get_kernel
-from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid
+from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid, require_contiguous_scale_2d
+from .capabilities import BlackwellMXFP8QuantMixin
 
 
-class QuantSM120(QuantBase):
+class QuantSM120(BlackwellMXFP8QuantMixin, QuantBase):
     """Blackwell (sm_120a / sm_121) MXFP8 & BSFP8 quantization backend."""
 
     _ARCH_SUFFIX: str = "sm120"
@@ -120,6 +121,31 @@ class QuantSM120(QuantBase):
                     self.pdl,
                 )
         return x_q, packed
+
+    def repack_mxfp8_scales(self, scales_f32: torch.Tensor) -> torch.Tensor:
+        require_contiguous_scale_2d(scales_f32, "fish_scales_ops::repack_mxfp8_scales", "scales_f32")
+        m_pad = int(scales_f32.shape[0])
+        k_blocks_in = int(scales_f32.shape[1])
+        if m_pad % 4 != 0:
+            raise RuntimeError("scales.size(0) must be a multiple of 4")
+        if k_blocks_in % 4 != 0:
+            raise RuntimeError("K/32 must be a multiple of 4 (= K%128 == 0)")
+
+        k_blocks_out = k_blocks_in // 4
+        packed = torch.empty_strided((m_pad, k_blocks_out), (1, m_pad), dtype=torch.int32, device=scales_f32.device)
+        if m_pad > 0 and k_blocks_out > 0:
+            total = m_pad * k_blocks_out
+            grid_x = min(ceil_div(total, 256), self.sm_count * 24)
+            with device_guard(scales_f32.device):
+                get_kernel("repack_ue8m0_per_row_sm120", 12)(
+                    packed.t().reshape(-1),
+                    scales_f32.reshape(-1),
+                    m_pad,
+                    k_blocks_in,
+                    k_blocks_out,
+                    grid_x,
+                )
+        return packed
 
     def repack_fp8_act_scales(self, sx_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
         m_pad = int(sx_f32.shape[0])

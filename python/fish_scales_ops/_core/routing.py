@@ -8,17 +8,29 @@ Host responsibilities are strictly bounded to:
 
 All shape- and data-dependent decisions (split-K, scatter vs pair, tile scheduling)
 are parameterized via tuned/<arch>.json and executed inside AOT kernels.
+
+Strict dependency rule: `_core` NEVER imports `_ops`. Per-architecture dense family
+selectors register themselves via `register_dense_family_selector(sm_major, fn)`
+from `_ops/dense/registry.py`.
 """
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from .config import get_config, log_stderr
 from .device_ctx import DeviceContext
 from .loader import get_tuning_table
 
 _BI_FORCE_WARNED = False
+
+DenseFamilySelector = Callable[[int, int, int, bool, bool, DeviceContext], str]
+_DENSE_FAMILY_SELECTORS: dict[int, DenseFamilySelector] = {}
+
+
+def register_dense_family_selector(sm_major: int, selector: DenseFamilySelector) -> None:
+    """Register a per-architecture dense family selector without `_core -> _ops` imports."""
+    _DENSE_FAMILY_SELECTORS[int(sm_major)] = selector
 
 
 def resolve_force_and_bi(
@@ -104,21 +116,12 @@ def quant_gather_scatter_mode(
 
 
 def select_dense_family(m: int, n: int, k: int, bf16x: bool, quantized: bool, ctx: DeviceContext) -> str:
-    """Single allowed host family selector: small-M decode kernel vs general dense GEMM."""
-    if quantized:
-        return "sm120.mxfp8"
-    cfg = get_config()
-    tuning = get_tuning_table(ctx.sm_major)
-    bi, _ = resolve_force_and_bi(tuning["families"]["dense_mxfp8"], arch_major=ctx.sm_major)
-    if bi != 0 or cfg.has_cascade_force or cfg.smallm_route == "off":
-        return "sm120.mxfp8"
-    host_sel = tuning["host_family_select"]
-    m_max = int(host_sel["smallm_m_max"])
-    if m < 1 or m > m_max:
-        return "sm120.mxfp8"
-    if cfg.smallm_route == "on":
-        return "sm120.smallm"
-    from .._ops.dense import sm120_smallm_rules_impl
-
-    r = sm120_smallm_rules_impl(m, n, k, max(1, ctx.sm_count))
-    return "sm120.smallm" if r[1 if bf16x else 0] else "sm120.mxfp8"
+    """Arch-aware host family selector delegating to the registered `Backend.plan()` selector."""
+    selector = _DENSE_FAMILY_SELECTORS.get(ctx.sm_major)
+    if selector is not None:
+        return selector(m, n, k, bf16x, quantized, ctx)
+    if ctx.sm_major == 9:
+        return "sm90.normal"
+    if ctx.sm_major == 10:
+        return "sm100.cascade"
+    return "sm120.mxfp8"

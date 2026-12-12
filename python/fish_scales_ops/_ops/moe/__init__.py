@@ -1,13 +1,13 @@
-"""MoE raw ops & host query ops unified under Base + per-arch subclasses.
+"""MoE raw ops & host query ops unified under narrow MoEBase + capability protocols.
 
-Dispatches lazily per device via `ArchDispatcher` (`{9: MoESM90, 10: MoESM100, 12: MoESM120}`)
+Dispatches lazily per device via `_ops/moe/registry.py` (`{9: MoESM90, 10: MoESM100, 12: MoESM120}`)
 with zero CUDA calls at import time (Gate 3 clean-import safe).
 """
 from __future__ import annotations
 
 import torch
 
-from ..._core.device_ctx import ArchDispatcher, current_device_ctx
+from ..._core.device_ctx import current_device_ctx
 from .base import (
     _MAX_GROUPS,
     MoEBase,
@@ -19,28 +19,59 @@ from .base import (
     _validate_compact_common,
     _validate_masked_common,
 )
-from .sm100 import (
+from .capabilities import (
+    CompactRouting,
+    CompactRoutingMixin,
+    FusedCombine,
+    SharedExpert,
+    SharedExpertCapable,
+    SlotRouting,
+    SortedRouting,
+)
+from .registry import (
+    _DISPATCHER,
+    MoESM90,
     MoESM100,
+    MoESM120,
+    build_moe_dispatcher,
+    get_moe_backend,
+)
+from .sm100 import (
     _parse_grouped_slot_knob,
     _sm100_prefill_tile_n,
     _sm100_slot_route_decision,
 )
 from .sm120 import (
-    MoESM120,
     _grouped_grid_x,
     _pick_decode_wide,
     _resolve_moe_grouped_route,
 )
-from .sm90 import MoESM90
-
-_DISPATCHER = ArchDispatcher("moe", {9: MoESM90, 10: MoESM100, 12: MoESM120})
 
 
-def get_moe_backend(device=None, op_name: str | None = None) -> MoEBase:
-    """Return the lazy per-device MoE backend instance for `device`."""
-    if device is None:
-        device = current_device_ctx().device_index
-    return _DISPATCHER.get(device, op_name)
+def _require_compact(backend: MoEBase, op: str) -> CompactRouting:
+    if not isinstance(backend, CompactRouting):
+        raise NotImplementedError(
+            f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {backend.ctx.arch_label}"
+        )
+    return backend
+
+
+def _require_fused_combine(backend: MoEBase, op: str) -> FusedCombine:
+    if not isinstance(backend, FusedCombine):
+        raise NotImplementedError(f"{op}: requires sm_120/sm_121, got {backend.ctx.arch_label}")
+    return backend
+
+
+def _require_slot_routing(backend: MoEBase, op: str) -> SlotRouting:
+    if not isinstance(backend, SlotRouting):
+        raise NotImplementedError(f"{op} is sm_100/sm_103 only, got {backend.ctx.arch_label}")
+    return backend
+
+
+def _require_sorted_routing(backend: MoEBase, op: str) -> SortedRouting:
+    if not isinstance(backend, SortedRouting):
+        raise NotImplementedError(f"{op} is the sm_90 (H200) grouped path, got {backend.ctx.arch_label}")
+    return backend
 
 
 # -----------------------------------------------------------------------------
@@ -51,7 +82,10 @@ def mxfp8_grouped_swiglu_available(n_w: int, k: int) -> bool:
     ctx = current_device_ctx()
     if ctx.sm_major not in (10, 12):
         return False
-    return _DISPATCHER.get(ctx.device_index).swiglu_available(int(n_w), int(k))
+    backend = _DISPATCHER.get(ctx.device_index)
+    if not isinstance(backend, CompactRouting):
+        return False
+    return backend.swiglu_available(int(n_w), int(k))
 
 
 def mxfp8_grouped_swiglu_fused_route(
@@ -79,7 +113,10 @@ def mxfp8_grouped_slot_possible(
     ctx = current_device_ctx()
     if ctx.sm_major != 10:
         return False
-    return _DISPATCHER.get(ctx.device_index).slot_possible(
+    backend = _DISPATCHER.get(ctx.device_index)
+    if not isinstance(backend, SlotRouting):
+        return False
+    return backend.slot_possible(
         int(m_cap), int(n_w), int(k), int(num_groups), int(max_active_groups),
         bool(fused_swiglu), bool(compact), int(expected_m),
     )
@@ -98,7 +135,10 @@ def mxfp8_grouped_problem_shapes_consumed(
     ctx = current_device_ctx()
     if ctx.sm_major != 10:
         return False
-    return _DISPATCHER.get(ctx.device_index).problem_shapes_consumed(
+    backend = _DISPATCHER.get(ctx.device_index)
+    if not isinstance(backend, SlotRouting):
+        return False
+    return backend.problem_shapes_consumed(
         int(m_cap), int(n_w), int(k), int(num_groups), int(max_active_groups),
         bool(fused_swiglu), bool(compact), int(expected_m),
     )
@@ -183,7 +223,8 @@ def moe_build_routing_compact(
         raise RuntimeError("topk_ids must be contiguous")
     if num_groups < 1 or num_groups > _MAX_GROUPS:
         raise RuntimeError(f"num_groups must be in [1, {_MAX_GROUPS}]")
-    backend: MoEBase = _DISPATCHER.get(topk_ids.device, "fish_scales_ops::moe_build_routing_compact")
+    op = "fish_scales_ops::moe_build_routing_compact"
+    backend = _require_compact(_DISPATCHER.get(topk_ids.device, op), op)
     return backend.build_routing_compact(
         topk_ids, num_groups, num_blocks, with_slots, with_row_map,
         topk_w, problem_shapes_nk, ptr_bases, ptr_strides, with_tiles,
@@ -270,7 +311,8 @@ def linear_mxfp8_grouped_masked(
     slot_to_expert: torch.Tensor | None = None,
     problem_shapes: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "fish_scales_ops::linear_mxfp8_grouped_masked")
+    op = "fish_scales_ops::linear_mxfp8_grouped_masked"
+    backend = _require_compact(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_mxfp8_grouped_masked(
         a_fp8, w_fp8, sa_int32, sw_int32, masked_m, expected_m,
         max_active_groups, slot_to_expert, problem_shapes,
@@ -288,7 +330,8 @@ def linear_mxfp8_grouped_masked_swiglu(
     slot_to_expert: torch.Tensor | None = None,
     problem_shapes: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "fish_scales_ops::linear_mxfp8_grouped_masked_swiglu")
+    op = "fish_scales_ops::linear_mxfp8_grouped_masked_swiglu"
+    backend = _require_compact(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_mxfp8_grouped_masked_swiglu(
         a_fp8, w13_fp8, sa_int32, sw13_int32, masked_m, expected_m,
         max_active_groups, slot_to_expert, problem_shapes,
@@ -307,7 +350,8 @@ def linear_mxfp8_grouped_masked_combine(
     expected_m: int,
     max_active_groups: int = 0,
 ) -> torch.Tensor:
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "fish_scales_ops::linear_mxfp8_grouped_masked_combine")
+    op = "fish_scales_ops::linear_mxfp8_grouped_masked_combine"
+    backend = _require_fused_combine(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_mxfp8_grouped_masked_combine(
         a_fp8, w2_fp8, sa_int32, sw2_int32, masked_m, row_map, weight_of_slot,
         out, expected_m, max_active_groups,
@@ -331,7 +375,8 @@ def linear_mxfp8_grouped_compact(
     slot_sched: torch.Tensor | None = None,
     slot_tiles: torch.Tensor | None = None,
 ) -> None:
-    backend: MoEBase = _DISPATCHER.get(a.device, "linear_mxfp8_grouped_compact")
+    op = "linear_mxfp8_grouped_compact"
+    backend = _require_compact(_DISPATCHER.get(a.device, op), op)
     backend.linear_mxfp8_grouped_compact(
         a, b, sa, sb, masked_m, blk0, m_cap, expected_m, max_active_groups,
         slot_to_expert, problem_shapes, ptr_arrays, d, slot_sched, slot_tiles,
@@ -356,7 +401,8 @@ def linear_mxfp8_grouped_compact_swiglu(
     slot_sched: torch.Tensor | None = None,
     slot_tiles: torch.Tensor | None = None,
 ) -> None:
-    backend: MoEBase = _DISPATCHER.get(a.device, "linear_mxfp8_grouped_compact_swiglu")
+    op = "linear_mxfp8_grouped_compact_swiglu"
+    backend = _require_compact(_DISPATCHER.get(a.device, op), op)
     backend.linear_mxfp8_grouped_compact_swiglu(
         a, b, sa, sb, masked_m, blk0, m_cap, expected_m, max_active_groups,
         slot_to_expert, problem_shapes, ptr_arrays, dq, sd, slot_sched, slot_tiles,
@@ -377,7 +423,8 @@ def linear_mxfp8_grouped_compact_combine(
     max_active_groups: int,
     out: torch.Tensor,
 ) -> None:
-    backend: MoEBase = _DISPATCHER.get(a.device, "linear_mxfp8_grouped_compact_combine")
+    op = "linear_mxfp8_grouped_compact_combine"
+    backend = _require_fused_combine(_DISPATCHER.get(a.device, op), op)
     backend.linear_mxfp8_grouped_compact_combine(
         a, b, sa, sb, masked_m, blk0, row_map, weight_of_slot, m_cap, expected_m, max_active_groups, out,
     )
@@ -402,7 +449,8 @@ def linear_mxfp8_grouped_compact_fc1_fc2(
     dn: torch.Tensor,
     slot_tiles: torch.Tensor | None = None,
 ) -> None:
-    backend: MoEBase = _DISPATCHER.get(a.device, "linear_mxfp8_grouped_compact_fc1_fc2")
+    op = "linear_mxfp8_grouped_compact_fc1_fc2"
+    backend = _require_slot_routing(_DISPATCHER.get(a.device, op), op)
     backend.linear_mxfp8_grouped_compact_fc1_fc2(
         a, w13, sa, sw13, w2, sw2, masked_m, blk0, m_cap, expected_m, max_active_groups,
         slot_to_expert, slot_sched, dq, sd, dn, slot_tiles,
@@ -414,57 +462,73 @@ def linear_mxfp8_grouped_compact_fc1_fc2(
 # -----------------------------------------------------------------------------
 
 def linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, expected_m):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_masked")
+    op = "linear_fp8_grouped_masked"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_masked(a_fp8, w_fp8, sa, sw, masked_m, int(expected_m))
 
 
 def linear_fp8_grouped_contiguous(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m, out=None):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_contiguous")
+    op = "linear_fp8_grouped_contiguous"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_contiguous(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m), out=out,
     )
 
 
 def linear_fp8_grouped_contiguous_2wg(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_contiguous_2wg")
+    op = "linear_fp8_grouped_contiguous_2wg"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_contiguous_2wg(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m),
     )
 
 
 def linear_fp8_grouped_contiguous_swapab(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m, out=None):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_contiguous_swapab")
+    op = "linear_fp8_grouped_contiguous_swapab"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_contiguous_swapab(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m), out=out,
     )
 
 
 def linear_fp8_grouped_contiguous_swapab_pair(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_contiguous_swapab_pair")
+    op = "linear_fp8_grouped_contiguous_swapab_pair"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_contiguous_swapab_pair(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m),
     )
 
 
 def linear_fp8_grouped_contiguous_swapab_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_n, expected_m):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_contiguous_swapab_swiglu")
+    op = "linear_fp8_grouped_contiguous_swapab_swiglu"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_contiguous_swapab_swiglu(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_n), int(expected_m),
     )
 
 
 def linear_fp8_grouped_contiguous_swiglu(a_fp8, w_fp8, sa, sw, sorted_expert_ids, block_m, expected_m):
-    backend: MoEBase = _DISPATCHER.get(a_fp8.device, "linear_fp8_grouped_contiguous_swiglu")
+    op = "linear_fp8_grouped_contiguous_swiglu"
+    backend = _require_sorted_routing(_DISPATCHER.get(a_fp8.device, op), op)
     return backend.linear_fp8_grouped_contiguous_swiglu(
         a_fp8, w_fp8, sa, sw, sorted_expert_ids, int(block_m), int(expected_m),
     )
 
 
 __all__ = [
+    "_DISPATCHER",
     "MoEBase",
     "MoESM90",
     "MoESM100",
     "MoESM120",
+    "CompactRouting",
+    "CompactRoutingMixin",
+    "SortedRouting",
+    "SlotRouting",
+    "SharedExpert",
+    "SharedExpertCapable",
+    "FusedCombine",
+    "build_moe_dispatcher",
     "get_moe_backend",
     "mxfp8_grouped_problem_shapes_consumed",
     "mxfp8_grouped_slot_possible",

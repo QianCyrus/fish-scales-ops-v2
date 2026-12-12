@@ -20,7 +20,8 @@ from ..._core.loader import get_tuning_table
 from ..quant.base import QuantBase
 from . import get_moe_backend
 from .base import _COMPACT_TILE_MAX_BLOCKS, _MAX_GROUPS
-from .sm100 import MoESM100, _sm100_slot_route_decision
+from .capabilities import SharedExpertCapable
+from .sm100 import _sm100_slot_route_decision
 
 _REGION_ALIGN = 1024
 _SLOT_TOKEN_TILE = 64
@@ -257,7 +258,7 @@ def _moe_layer_shared_cuda(
     fp4_weights = w13.dtype == torch.uint8
 
     moe_backend = get_moe_backend(dev)
-    if not isinstance(moe_backend, MoESM100):
+    if not isinstance(moe_backend, SharedExpertCapable) or not moe_backend.supports_shared_expert:
         raise NotImplementedError("fish_scales_ops_moe::moe_layer_shared requires MoESM100 backend")
     quant_backend = QuantBase.for_device(dev, "fish_scales_ops_moe::moe_layer_shared")
 

@@ -5,26 +5,31 @@ from typing import Optional
 
 import torch
 
-from ..._core.device_ctx import ArchDispatcher
 from .._align import require_bf16_vector_aligned, require_tma_aligned
 from ..quant import quantize_1x32_packed
 from .base import (
     DenseBase,
     _validate_dense_epilogue,
-    jit_compiler_sm90,
-    mxfp8_dense_route_sm120,
     mxfp8_dense_smallm_route_sm120,
     raw_flat_i32,
     sm120_smallm_rules_impl,
     zero_k_dense_bf16,
 )
-from .sm90 import DenseSM90
-from .sm100 import DenseSM100
-from .sm120 import DenseSM120
-
-DenseBase._DISPATCHER = ArchDispatcher(
-    "dense",
-    {9: DenseSM90, 10: DenseSM100, 12: DenseSM120},
+from .capabilities import (
+    DenseBF16XCapable,
+    DenseMXFP8Capable,
+    DensePlannable,
+    DenseQXCapable,
+    DenseRMSNormCapable,
+)
+from .registry import (
+    DENSE_DISPATCHER,
+    DenseSM90,
+    DenseSM100,
+    DenseSM120,
+    jit_compiler_sm90,
+    mxfp8_dense_route_sm120,
+    plan_dense,
 )
 
 
@@ -107,7 +112,7 @@ def linear_mxfp8_raw(
             require_tma_aligned(sw_int32, op, "sw_int32")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
-    if backend.sm_major not in (10, 12):
+    if not isinstance(backend, DenseMXFP8Capable):
         raise backend._require_blackwell_error(op)
     dev = x_fp8.device
     if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
@@ -146,8 +151,11 @@ def linear_mxfp8_bf16x(
     if not (x.is_cuda and w_fp8.is_cuda and sw_int32.is_cuda):
         raise RuntimeError("linear_mxfp8_bf16x: x / w / sw must be on CUDA")
     backend = DenseBase.for_device(x.device, op)
-    if backend.sm_major != 12:
-        return backend.linear_mxfp8_bf16x(x, w_fp8, sw_int32, bias, residual, act)
+    if not isinstance(backend, DenseBF16XCapable):
+        raise RuntimeError(
+            "linear_mxfp8_bf16x: the current device is not sm_120/sm_121 (it is the bf16-x entry of the sm_120 dense "
+            "MXFP8 GEMM; other architectures quantize with quantize_1x32_packed and call linear_mxfp8_raw)"
+        )
     if x.dtype != torch.bfloat16:
         raise RuntimeError(f"linear_mxfp8_bf16x: x must be bf16, got {x.dtype}")
     if w_fp8.dtype != torch.float8_e4m3fn:
@@ -239,7 +247,7 @@ def linear_mxfp8_rmsnorm_raw(
     if int(w_fp8.shape[1]) != K or K % 128 != 0 or N % 128 != 0:
         raise RuntimeError(f"{op}: invalid shapes x [{M}, {K}], w [{N}, {int(w_fp8.shape[1])}]")
     backend = DenseBase.for_device(x_fp8.device, op)
-    if backend.sm_major != 12 or M == 0:
+    if not isinstance(backend, DenseRMSNormCapable) or M == 0:
         return False
     dev = x_fp8.device
     require_tma_aligned(x_fp8, op, "x_fp8")
@@ -276,7 +284,7 @@ def linear_mxfp8_bf16x_rmsnorm(
     if int(w_fp8.shape[1]) != K or K % 128 != 0 or N % 128 != 0:
         raise RuntimeError(f"{op}: invalid shapes x [{M}, {K}], w [{N}, {int(w_fp8.shape[1])}]")
     backend = DenseBase.for_device(x.device, op)
-    if backend.sm_major != 12 or M == 0:
+    if not isinstance(backend, DenseRMSNormCapable) or M == 0:
         return False
     require_bf16_vector_aligned(x, M, K, 8, op, "x")
     require_tma_aligned(w_fp8, op, "w_fp8")
@@ -337,7 +345,7 @@ def linear_mxfp8_quantized_raw(
             require_tma_aligned(sw_int32, op, "sw_int32")
 
     has_bias, _, act_code = _validate_dense_epilogue(op, bias, None, act, M, N, x_fp8.device)
-    if backend.sm_major not in (10, 12):
+    if not isinstance(backend, DenseMXFP8Capable):
         raise backend._require_blackwell_error(op)
     dev = x_fp8.device
     if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
@@ -489,6 +497,16 @@ def linear_qx(
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         return zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+    if not isinstance(backend, DenseQXCapable):
+        if backend.sm_major == 10:
+            raise RuntimeError(
+                "linear_qx (runner path) is not available on sm_100/sm_103; use quantize_1x128_fp8_packed + "
+                "linear_fp8 with UE8M0 weight scales (repack_fp8_wgt_scales) instead"
+            )
+        raise NotImplementedError(
+            f"{op}: MXFP8/BSFP8 AOT dense kernels require sm_90 or sm_120/sm_121; "
+            f"this device is {backend.ctx.arch_label}"
+        )
     return backend.linear_qx(x_bf16, w_fp8, sw, bias, residual, act)
 
 
@@ -510,7 +528,14 @@ def linear_bf16(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 __all__ = [
+    "DENSE_DISPATCHER",
     "DenseBase",
+    "DenseBF16XCapable",
+    "DenseMXFP8Capable",
+    "DensePlannable",
+    "DenseQXCapable",
+    "DenseRMSNormCapable",
+    "plan_dense",
     "DenseSM90",
     "DenseSM100",
     "DenseSM120",

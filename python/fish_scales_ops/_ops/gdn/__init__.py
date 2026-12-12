@@ -1,23 +1,15 @@
-"""SM100 GDN op dispatcher and lazy torch.library registration (separate namespace)."""
+"""GDN op dispatcher and lazy torch.library registration (separate namespace)."""
 from __future__ import annotations
 
 from typing import Optional
 
 import torch
 
-from ..._arch import sm_major
 from .base import GdnBase
-from .sm100 import GdnSM100
+from .capabilities import GdnConv1DCapable, GdnDecodeCapable
+from .registry import _GDN_DISPATCH, GdnSM100, get_gdn_backend
 
-_GdnImpl: GdnBase = GdnBase()
-_SM100 = GdnSM100()
 _GDN_LIB: torch.library.Library | None = None
-
-
-def _impl(device: torch.device | None = None) -> GdnBase:
-    if sm_major(device) == 10:
-        return _SM100
-    return _GdnImpl
 
 
 def _decode_cuda(
@@ -38,7 +30,8 @@ def _decode_cuda(
     z_col_off: int = 0,
     pad_slot_id: int = -1,
 ) -> torch.Tensor:
-    return _impl(mixed_qkv.device).decode(
+    backend = _GDN_DISPATCH.get(mixed_qkv.device, "fish_scales_ops.gdn.decode")
+    return backend.decode(
         mixed_qkv, a, b, A_log, dt_bias, ssm_states, ssm_state_indices, scale,
         z=z, norm_weight=norm_weight, norm_eps=norm_eps, use_qk_l2norm=use_qk_l2norm,
         a_col_off=a_col_off, b_col_off=b_col_off, z_col_off=z_col_off,
@@ -88,7 +81,8 @@ def _decode_out_cuda(
     pad_slot_id: int,
     out: torch.Tensor,
 ) -> None:
-    _impl(mixed_qkv.device).decode(
+    backend = _GDN_DISPATCH.get(mixed_qkv.device, "fish_scales_ops.gdn.decode")
+    backend.decode(
         mixed_qkv, a, b, A_log, dt_bias, ssm_states, ssm_state_indices, scale,
         z=z, norm_weight=norm_weight, norm_eps=norm_eps, use_qk_l2norm=use_qk_l2norm,
         a_col_off=a_col_off, b_col_off=b_col_off, z_col_off=z_col_off,
@@ -128,7 +122,8 @@ def _conv1d_update_cuda(
     silu_activation: bool = True,
     pad_slot_id: int = -1,
 ) -> torch.Tensor:
-    return _impl(mixed_qkvz.device).conv1d_update(
+    backend = _GDN_DISPATCH.get(mixed_qkvz.device, "fish_scales_ops.gdn.conv1d_update")
+    return backend.conv1d_update(
         mixed_qkvz, conv_state, conv_weight, conv_state_indices,
         conv_bias=conv_bias,
         qkv_dim=qkv_dim if qkv_dim > 0 else None,
@@ -163,7 +158,8 @@ def _conv1d_update_out_cuda(
     pad_slot_id: int,
     out: torch.Tensor,
 ) -> None:
-    _impl(mixed_qkvz.device).conv1d_update(
+    backend = _GDN_DISPATCH.get(mixed_qkvz.device, "fish_scales_ops.gdn.conv1d_update")
+    backend.conv1d_update(
         mixed_qkvz, conv_state, conv_weight, conv_state_indices,
         conv_bias=conv_bias,
         qkv_dim=qkv_dim if qkv_dim > 0 else None,
@@ -228,3 +224,14 @@ def register_gdn_ops() -> None:
     lib.impl("gdn_conv1d_update_out", _conv1d_update_out_cuda, "CUDA")
     lib.impl("gdn_conv1d_update_out", _conv1d_update_out_fake, "Meta")
     _GDN_LIB = lib
+
+
+__all__ = [
+    "_GDN_DISPATCH",
+    "GdnBase",
+    "GdnConv1DCapable",
+    "GdnDecodeCapable",
+    "GdnSM100",
+    "get_gdn_backend",
+    "register_gdn_ops",
+]

@@ -1,16 +1,25 @@
-"""Architecture-agnostic base contract for GDN ops."""
+"""Narrow architecture-agnostic base contract for GDN ops."""
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from typing import Optional
 
 import torch
 
+from ..._core.device_ctx import DeviceContext
 
-class GdnBase:
-    """Base contract for SM100+ GDN decode & causal Conv1D kernels."""
 
-    __slots__ = ()
+class GdnBase(ABC):
+    """Base contract for architecture-dispatched GDN decode & causal Conv1D kernels."""
 
+    __slots__ = ("ctx", "sm_count", "sm_major")
+
+    def __init__(self, ctx: DeviceContext) -> None:
+        self.ctx = ctx
+        self.sm_count = max(1, ctx.sm_count)
+        self.sm_major = ctx.sm_major
+
+    @abstractmethod
     def decode(
         self,
         mixed_qkv: torch.Tensor,
@@ -32,8 +41,9 @@ class GdnBase:
         pad_slot_id: int = -1,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        raise NotImplementedError("fish_scales_ops.gdn.decode requires SM100/SM103 (Blackwell datacenter).")
+        """Launch fused GDN recurrent decode."""
 
+    @abstractmethod
     def conv1d_update(
         self,
         mixed_qkvz: torch.Tensor,
@@ -47,4 +57,4 @@ class GdnBase:
         pad_slot_id: int = -1,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        raise NotImplementedError("fish_scales_ops.gdn.conv1d_update requires SM100/SM103 (Blackwell datacenter).")
+        """Launch causal Conv1D state update."""

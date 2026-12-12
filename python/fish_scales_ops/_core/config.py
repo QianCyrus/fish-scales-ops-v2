@@ -99,15 +99,12 @@ class RuntimeConfig:
 
     @property
     def has_cascade_force(self) -> bool:
-        return any(
-            x is not None
-            for x in (
-                self.force_tile,
-                self.force_ksplit,
-                self.force_smallm,
-                self.force_min_blocks,
-                self.force_sched_group,
-            )
+        return (
+            self.force_tile is not None
+            or self.force_ksplit is not None
+            or self.force_smallm is not None
+            or self.force_min_blocks is not None
+            or self.force_sched_group is not None
         )
 
 

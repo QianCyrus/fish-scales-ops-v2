@@ -1,14 +1,19 @@
 """SM120 (RTX 5090 / sm_120a) MXFP8 attention AOT kernel launchers."""
 from __future__ import annotations
 
-from typing import Any, Callable
+import math
+import os
+from typing import Any, Callable, Optional
 
 import torch
 
 from ..._core.config import get_config
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.loader import get_kernel, get_tuning_table
-from .base import DecodeBase, PagedPrefillBase, PrefillBase
+from ..._core.plan import LaunchPlan, cached_planner
+from ..._core.routing import resolve_force_and_bi
+from .base import _SUPPORTED_D, DecodeBase, PagedPrefillBase, PrefillBase
+from .capabilities import decode_paged_workspace_spec
 
 _RAW_STREAM_FN = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
@@ -235,6 +240,128 @@ class PagedPrefillSM120(PagedPrefillBase):
             )
 
 
+
+@cached_planner(maxsize=4096)
+def _plan_sm120_decode_paged_cached(
+    B: int,
+    H_q: int,
+    H_kv: int,
+    D: int,
+    max_blocks: Optional[int],
+    kv_split_k: Optional[int],
+    page_size: int,
+    sm_count: int,
+    sm_minor: int,
+    target_waves: int,
+    bi: int,
+    force: int,
+    pdl: int,
+) -> LaunchPlan:
+    """Pure scalar-keyed cached SM120 paged-decode LaunchPlan with honest split-K WorkspaceSpec."""
+    if D not in _SUPPORTED_D:
+        raise NotImplementedError(f"mxfp8_decode_paged: unsupported head_dim={D}")
+    if H_kv <= 0 or (H_q % H_kv) != 0:
+        raise ValueError(f"mxfp8_decode_paged: H_q ({H_q}) must be a positive multiple of H_kv ({H_kv})")
+    gqa_group = H_q // H_kv
+    if gqa_group > 64:
+        raise NotImplementedError(f"gqa_group={gqa_group} > 64 exceeds kernel M-row capacity (kBr=64)")
+
+    sm = max(1, sm_count)
+    if kv_split_k is not None:
+        ns = int(kv_split_k)
+        if ns < 1:
+            raise ValueError(f"kv_split_k must be >= 1, got {ns}")
+    elif bi != 0:
+        ns = 1
+    elif force >= 1:
+        ns = int(force)
+    else:
+        work_units = max(B * H_kv, 1)
+        if work_units * 4 >= sm * 3:
+            ns = 1
+        else:
+            target = max(max(1, target_waves) * sm // work_units, 1)
+            is_d256 = D == 256
+            s_cap = 32 if is_d256 else 64
+            if max_blocks is not None and max_blocks > 0:
+                mb = int(max_blocks)
+                k_factor = 4 if is_d256 else 8
+                s_red = max(1, math.isqrt(k_factor * mb))
+                s_cap = min(s_cap, mb, s_red)
+            elif is_d256:
+                s_cap = 16
+            target = min(target, s_cap)
+            ns = 1
+            while ns * 2 <= target:
+                ns *= 2
+
+    grid_x = max(1, B * H_kv * ((gqa_group + 15) >> 4))
+    ws = decode_paged_workspace_spec(B, H_q, D, ns)
+    arch = "sm_121a" if sm_minor >= 1 else "sm_120a"
+    return LaunchPlan(
+        arch=arch,
+        op_family="sm120.attention.decode_paged",
+        kernel_id=f"mxfp8_decode_paged_d{D}_sm120",
+        grid=(grid_x, ns, 1),
+        cluster=(1, 1, 1),
+        tile=(64, 32, D),
+        split_k=ns,
+        input_layout="mxfp8_paged_kv",
+        output_layout="bf16_bhd",
+        workspace=ws,
+        pdl=bool(pdl),
+        weights_ready=True,
+        epilogue="identity",
+        extra=(
+            ("has_sync", 2 if ns > 1 else 0),
+            ("target_counter", ns if ns > 1 else 1),
+            ("page_size", int(page_size)),
+            ("gqa_group", gqa_group),
+        ),
+    )
+
+
+def plan_sm120_decode_paged(
+    B: int,
+    H_q: int,
+    H_kv: int,
+    D: int,
+    *,
+    ctx: DeviceContext,
+    max_blocks: Optional[int] = None,
+    kv_split_k: Optional[int] = None,
+    page_size: int = 32,
+) -> LaunchPlan:
+    """Return the cached SM120 paged-decode LaunchPlan including honest split-K workspace bytes."""
+    attn_cfg = get_tuning_table(12)["families"]["attention"]
+    raw_split = os.environ.get("FSO_ATTN_DECODE_SPLIT")
+    env_split = -1
+    if raw_split:
+        try:
+            v = int(raw_split)
+            if v >= 1:
+                env_split = v
+        except ValueError:
+            pass
+    bi, force = resolve_force_and_bi(attn_cfg, force_override=env_split, arch_major=ctx.sm_major)
+    tuned_pdl = int(attn_cfg.get("pdl_enabled", 1)) != 0
+    pdl = 1 if (tuned_pdl and get_config().pdl_enabled) else 0
+    return _plan_sm120_decode_paged_cached(
+        int(B),
+        int(H_q),
+        int(H_kv),
+        int(D),
+        None if max_blocks is None else int(max_blocks),
+        None if kv_split_k is None else int(kv_split_k),
+        int(page_size),
+        max(1, int(ctx.sm_count)),
+        int(ctx.sm_minor),
+        max(1, int(attn_cfg["decode_split_target_waves"])),
+        int(bi),
+        int(force),
+        int(pdl),
+    )
+
 class DecodeSM120(DecodeBase):
     """SM120 AOT paged-KV single-token MXFP8 decode."""
 
@@ -256,6 +383,28 @@ class DecodeSM120(DecodeBase):
             fn = get_kernel(f"mxfp8_decode_paged_d{D}_sm120", 12)
             self._fns[D] = fn
         return fn
+
+    def plan(
+        self,
+        B: int,
+        H_q: int,
+        H_kv: int,
+        D: int,
+        *,
+        max_blocks: Optional[int] = None,
+        kv_split_k: Optional[int] = None,
+        page_size: int = 32,
+    ) -> LaunchPlan:
+        return plan_sm120_decode_paged(
+            B,
+            H_q,
+            H_kv,
+            D,
+            ctx=self.ctx,
+            max_blocks=max_blocks,
+            kv_split_k=kv_split_k,
+            page_size=page_size,
+        )
 
     def _launch(
         self,

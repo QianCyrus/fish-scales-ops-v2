@@ -1,15 +1,21 @@
-"""Shared DenseBase class, validation, split-K math, host queries, and lazy ArchDispatcher."""
+"""Narrow DenseBase contract, shared validation, split-K math, and pure small-M rules.
+
+Strict dependency rule: `base.py` NEVER imports per-arch subclasses (`sm90`, `sm100`, `sm120`).
+Subclasses are wired once in `_ops/dense/registry.py`.
+"""
 from __future__ import annotations
 
 import functools
 import math
+from abc import ABC, abstractmethod
 from typing import NamedTuple, Optional
 
 import torch
 
 from ..._core.config import get_config, log_stderr
 from ..._core.device_ctx import ArchDispatcher, DeviceContext, current_device_ctx, device_guard
-from ..._core.loader import get_tuning_table, has_aot_library
+from ..._core.loader import get_tuning_table
+from ..._core.plan import LaunchPlan
 from ..._core.routing import resolve_force_and_bi
 from .._align import require_bf16_vector_aligned, require_tma_aligned
 
@@ -365,42 +371,14 @@ def mxfp8_dense_smallm_route_sm120(M: int, N: int, K: int, bf16x: bool) -> list[
     return [use, nc, rt, wk, cj, layout_smem, launch_smem, grid, r[2], r[3]]
 
 
-def mxfp8_dense_route_sm120(M: int, N: int, K: int) -> list[int]:
-    ctx = current_device_ctx()
-    if ctx.sm_major != 12:
-        raise RuntimeError("mxfp8_dense_route_sm120: the current device is not sm_120/sm_121")
-    if M < 0 or N <= 0 or K <= 0:
-        raise RuntimeError(f"mxfp8_dense_route_sm120: M >= 0, N > 0, K > 0, got {M}, {N}, {K}")
-    if M == 0 or K < 128:
-        return [64, 64, 4, 2, 0, 1, 0, 0]
-    from .sm120 import plan_hybrid_sk, plan_mxfp8_dense
+class DenseBase(ABC):
+    """Narrow shared base contract for per-architecture dense GEMM launchers.
 
-    tm, tn, stages, min_blocks, split_k, _, _ = plan_mxfp8_dense(M, N, K, ctx)
-    if split_k > 1:
-        scratch = split_k * M * N * 4
-    elif tm in (256, 128) and tn == 128:
-        cfg = get_config()
-        fam_cfg = get_tuning_table(ctx.sm_major)["families"]["dense_mxfp8"]
-        bi, force = resolve_force_and_bi(fam_cfg, force_override=parse_force_ksplit(), arch_major=ctx.sm_major)
-        tiles = ((M + tm - 1) // tm) * max(1, N // tn)
-        _, sk_tiles, grid_x = plan_hybrid_sk(
-            tiles, K // 128, max(1, ctx.sm_count), bi, cfg.disable_streamk or (force == 1)
-        )
-        scratch = grid_x * (131072 if tm == 256 else 65536) if sk_tiles > 0 else 0
-    else:
-        scratch = 0
-    # [tile_m, tile_n, stages, min_blocks, sched_group, k_split, smallm, scratch_bytes]
-    return [tm, tn, stages, min_blocks, 0, split_k, 0, scratch]
-
-
-def jit_compiler_sm90() -> str:
-    if current_device_ctx().sm_major == 9 or has_aot_library(9):
-        return "CuTe-DSL AOT (sm_90a, TVM-FFI; zero runtime JIT)"
-    raise RuntimeError("sm_90 AOT kernel library is not built in this copy of fish_scales_ops")
-
-
-class DenseBase:
-    """Base class for per-architecture dense GEMM launchers and lazy ArchDispatcher."""
+    Holds device context, shared validation, and universal abstract contracts
+    (`plan`, `linear_fp8`, `linear_bf16`). Architecture-specific capabilities
+    (`DenseMXFP8Capable`, `DenseBF16XCapable`, `DenseRMSNormCapable`,
+    `DenseQXCapable`) are implemented only by subclasses that genuinely support them.
+    """
 
     _DISPATCHER: Optional[ArchDispatcher] = None
 
@@ -413,15 +391,9 @@ class DenseBase:
     def for_device(cls, device: torch.device, op: str) -> "DenseBase":
         dispatcher = cls._DISPATCHER
         if dispatcher is None:
-            from .sm90 import DenseSM90
-            from .sm100 import DenseSM100
-            from .sm120 import DenseSM120
-
-            dispatcher = ArchDispatcher(
-                "dense",
-                {9: DenseSM90, 10: DenseSM100, 12: DenseSM120},
+            raise RuntimeError(
+                f"{op}: DenseBase._DISPATCHER is not initialized; import fish_scales_ops._ops.dense.registry first"
             )
-            cls._DISPATCHER = dispatcher
         return dispatcher.get(device, op_name=op)
 
     def _require_blackwell_error(self, op: str) -> NotImplementedError:
@@ -472,52 +444,24 @@ class DenseBase:
         has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_bf16.device)
         return M, N, K, has_bias, has_res, act_code
 
-    def linear_mxfp8_raw(
+    @abstractmethod
+    def plan(
         self,
-        x_fp8: torch.Tensor,
-        w_fp8: torch.Tensor,
-        sx_int32: torch.Tensor,
-        sw_int32: torch.Tensor,
-        bias: Optional[torch.Tensor],
-        residual: Optional[torch.Tensor],
-        has_bias: int,
-        has_res: int,
-        act_code: int,
         M: int,
         N: int,
         K: int,
-    ) -> torch.Tensor:
-        raise self._require_blackwell_error("fish_scales_ops::linear_mxfp8_raw")
+        *,
+        dtype: str = "mxfp8",
+        has_bias: bool = False,
+        has_res: bool = False,
+        act_code: int = 0,
+        quantized: bool = False,
+        bf16x: bool = False,
+        weights_ready: bool = True,
+    ) -> LaunchPlan:
+        """Return the canonical immutable LaunchPlan for this shape and epilogue."""
 
-    def linear_mxfp8_bf16x(
-        self,
-        x: torch.Tensor,
-        w_fp8: torch.Tensor,
-        sw_int32: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-        residual: Optional[torch.Tensor] = None,
-        act: int = 0,
-    ) -> torch.Tensor:
-        raise RuntimeError(
-            "linear_mxfp8_bf16x: the current device is not sm_120/sm_121 (it is the bf16-x entry of the sm_120 dense "
-            "MXFP8 GEMM; other architectures quantize with quantize_1x32_packed and call linear_mxfp8_raw)"
-        )
-
-    def linear_mxfp8_quantized_raw(
-        self,
-        x_fp8: torch.Tensor,
-        w_fp8: torch.Tensor,
-        sx_int32: torch.Tensor,
-        sw_int32: torch.Tensor,
-        bias: Optional[torch.Tensor],
-        has_bias: int,
-        act_code: int,
-        M: int,
-        N: int,
-        K: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise self._require_blackwell_error("fish_scales_ops::linear_mxfp8_quantized_raw")
-
+    @abstractmethod
     def linear_fp8(
         self,
         x_fp8: torch.Tensor,
@@ -533,22 +477,9 @@ class DenseBase:
         N: int,
         K: int,
     ) -> torch.Tensor:
-        raise self._require_blackwell_error("fish_scales_ops::linear_fp8")
+        """Launch block-scaled FP8 dense GEMM."""
 
-    def linear_qx(
-        self,
-        x_bf16: torch.Tensor,
-        w_fp8: torch.Tensor,
-        sw: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-        residual: Optional[torch.Tensor] = None,
-        act: int = 0,
-    ) -> torch.Tensor:
-        raise NotImplementedError(
-            f"fish_scales_ops::linear_qx: MXFP8/BSFP8 AOT dense kernels require sm_120/sm_121; "
-            f"this device is {self.ctx.arch_label}"
-        )
-
+    @abstractmethod
     def linear_bf16(
         self,
         x: torch.Tensor,
@@ -557,4 +488,4 @@ class DenseBase:
         N: int,
         K: int,
     ) -> torch.Tensor:
-        raise self._require_blackwell_error("fish_scales_ops::linear_bf16")
+        """Launch BF16 dense GEMM."""

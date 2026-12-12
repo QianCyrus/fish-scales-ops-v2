@@ -1,11 +1,12 @@
 """Shared validation, alignment guards, output allocation, and ArchDispatcher for MXFP8 attention raw ops."""
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from typing import Optional
 
 import torch
 
-from ..._core.device_ctx import ArchDispatcher, DeviceContext
+from ..._core.device_ctx import DeviceContext
 
 _LOG2E = 1.4426950408889634
 _BC_BY_D = {32: 128, 64: 64, 128: 64, 256: 32}
@@ -82,17 +83,25 @@ def _finalize_out(
     return out
 
 
-class PrefillBase:
-    """Base class for contiguous MXFP8 attention prefill ops."""
+class AttentionBase(ABC):
+    """Narrow shared lifecycle base for all MXFP8 attention op families."""
 
     __slots__ = ("ctx", "sm_count", "sm_major")
-    _op_name: str = "mxfp8_attn_fwd"
+    _op_name: str = "attention"
     _supported: bool = True
 
     def __init__(self, ctx: DeviceContext) -> None:
         self.ctx = ctx
         self.sm_count = max(1, ctx.sm_count)
         self.sm_major = ctx.sm_major
+
+
+class PrefillBase(AttentionBase):
+    """Base class for contiguous MXFP8 attention prefill ops."""
+
+    __slots__ = ()
+    _op_name: str = "mxfp8_attn_fwd"
+    _supported: bool = True
 
     @staticmethod
     def validate_inputs(
@@ -213,6 +222,7 @@ class PrefillBase:
         )
         return _finalize_out(o, out, needs_copy)
 
+    @abstractmethod
     def _launch(
         self,
         q_c: torch.Tensor,
@@ -233,20 +243,15 @@ class PrefillBase:
         D: int,
         dev: torch.device,
     ) -> None:
-        raise NotImplementedError
+        """Architecture-specific kernel launch hook."""
 
 
-class PagedPrefillBase:
+class PagedPrefillBase(AttentionBase):
     """Base class for paged-KV ragged MXFP8 attention prefill/extend ops."""
 
-    __slots__ = ("ctx", "sm_count", "sm_major")
+    __slots__ = ()
     _op_name: str = "mxfp8_attn_fwd_paged"
     _supported: bool = True
-
-    def __init__(self, ctx: DeviceContext) -> None:
-        self.ctx = ctx
-        self.sm_count = max(1, ctx.sm_count)
-        self.sm_major = ctx.sm_major
 
     @staticmethod
     def validate_inputs(
@@ -538,6 +543,7 @@ class PagedPrefillBase:
         )
         return _finalize_out(o, out, needs_copy)
 
+    @abstractmethod
     def _launch(
         self,
         q_ptr: int,
@@ -562,20 +568,15 @@ class PagedPrefillBase:
         D: int,
         dev: torch.device,
     ) -> None:
-        raise NotImplementedError
+        """Architecture-specific kernel launch hook."""
 
 
-class DecodeBase:
+class DecodeBase(AttentionBase):
     """Base class for paged-KV single-token MXFP8 decode ops (with pre-validated plan fast path)."""
 
-    __slots__ = ("ctx", "sm_count", "sm_major")
+    __slots__ = ()
     _op_name: str = "mxfp8_decode_paged"
     _supported: bool = True
-
-    def __init__(self, ctx: DeviceContext) -> None:
-        self.ctx = ctx
-        self.sm_count = max(1, ctx.sm_count)
-        self.sm_major = ctx.sm_major
 
     @staticmethod
     def validate_inputs(
@@ -952,6 +953,7 @@ class DecodeBase:
                 l_partial.copy_(lp_c.view_as(l_partial))
         return _finalize_out(o, out, needs_copy)
 
+    @abstractmethod
     def _launch(
         self,
         q_ptr: int,
@@ -980,130 +982,6 @@ class DecodeBase:
         D: int,
         dev: torch.device,
     ) -> None:
-        raise NotImplementedError
+        """Architecture-specific kernel launch hook."""
 
 
-# Import per-arch subclasses after base definitions to avoid circular imports while keeping
-# ArchDispatcher construction zero-CUDA at module import time.
-from .sm90 import DecodeSM90, PagedPrefillSM90, PrefillSM90  # noqa: E402
-from .sm100 import DecodeSM100, PagedPrefillSM100, PrefillSM100  # noqa: E402
-from .sm120 import DecodeSM120, PagedPrefillSM120, PrefillSM120  # noqa: E402
-
-_PREFILL_DISPATCH = ArchDispatcher(
-    "mxfp8_attn_fwd",
-    {12: PrefillSM120, 10: PrefillSM100, 9: PrefillSM90},
-    err_cls=RuntimeError,
-)
-_PAGED_PREFILL_DISPATCH = ArchDispatcher(
-    "mxfp8_attn_fwd_paged",
-    {12: PagedPrefillSM120, 10: PagedPrefillSM100, 9: PagedPrefillSM90},
-    err_cls=RuntimeError,
-)
-_DECODE_DISPATCH = ArchDispatcher(
-    "mxfp8_decode_paged",
-    {12: DecodeSM120, 10: DecodeSM100, 9: DecodeSM90},
-    err_cls=RuntimeError,
-)
-
-
-def get_prefill_op(device) -> PrefillBase:
-    return _PREFILL_DISPATCH.get(device, "mxfp8_attn_fwd")
-
-
-def get_paged_prefill_op(device) -> PagedPrefillBase:
-    return _PAGED_PREFILL_DISPATCH.get(device, "mxfp8_attn_fwd_paged")
-
-
-def get_decode_op(device) -> DecodeBase:
-    return _DECODE_DISPATCH.get(device, "mxfp8_decode_paged")
-
-
-def mxfp8_attn_fwd(
-    q_fp8: torch.Tensor,
-    q_scales: torch.Tensor,
-    k_fp8: torch.Tensor,
-    k_scales: torch.Tensor,
-    v_fp8: torch.Tensor,
-    v_scales: torch.Tensor,
-    softmax_scale: float,
-    causal: bool,
-) -> torch.Tensor:
-    if not (q_fp8.is_cuda and k_fp8.is_cuda and v_fp8.is_cuda):
-        raise RuntimeError("q/k/v must be CUDA tensors")
-    return _PREFILL_DISPATCH.get(q_fp8.device, "mxfp8_attn_fwd")(
-        q_fp8, q_scales, k_fp8, k_scales, v_fp8, v_scales, softmax_scale, causal
-    )
-
-
-def mxfp8_attn_fwd_paged(
-    q_fp8: torch.Tensor,
-    q_scales: torch.Tensor,
-    k_pool: torch.Tensor,
-    k_chan_scale: torch.Tensor,
-    v_pool: torch.Tensor,
-    v_chan_scale: torch.Tensor,
-    qo_indptr: torch.Tensor,
-    paged_kv_indices: torch.Tensor,
-    paged_kv_indptr: torch.Tensor,
-    paged_kv_last_page_len: torch.Tensor,
-    work_units: torch.Tensor,
-    total_work: int,
-    causal: bool,
-    softmax_scale: float,
-) -> torch.Tensor:
-    if not (q_fp8.is_cuda and k_pool.is_cuda and v_pool.is_cuda):
-        raise RuntimeError("q / k_pool / v_pool must be CUDA")
-    return _PAGED_PREFILL_DISPATCH.get(q_fp8.device, "mxfp8_attn_fwd_paged")(
-        q_fp8,
-        q_scales,
-        k_pool,
-        k_chan_scale,
-        v_pool,
-        v_chan_scale,
-        qo_indptr,
-        paged_kv_indices,
-        paged_kv_indptr,
-        paged_kv_last_page_len,
-        work_units,
-        total_work,
-        causal,
-        softmax_scale,
-    )
-
-
-def mxfp8_decode_paged(
-    q_fp8: torch.Tensor,
-    q_scales: torch.Tensor,
-    k_pool: torch.Tensor,
-    k_chan_scale: torch.Tensor,
-    v_pool: torch.Tensor,
-    v_chan_scale: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_lens: torch.Tensor,
-    m_partial: torch.Tensor,
-    l_partial: torch.Tensor,
-    o_partial: torch.Tensor,
-    sync_counter: torch.Tensor,
-    num_splits: int,
-    target_counter: int,
-    softmax_scale: float,
-) -> torch.Tensor:
-    if not (q_fp8.is_cuda and k_pool.is_cuda and v_pool.is_cuda):
-        raise RuntimeError("q / k_pool / v_pool must be CUDA")
-    return _DECODE_DISPATCH.get(q_fp8.device, "mxfp8_decode_paged")(
-        q_fp8,
-        q_scales,
-        k_pool,
-        k_chan_scale,
-        v_pool,
-        v_chan_scale,
-        block_table,
-        seq_lens,
-        m_partial,
-        l_partial,
-        o_partial,
-        sync_counter,
-        num_splits,
-        target_counter,
-        softmax_scale,
-    )

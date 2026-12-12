@@ -23,6 +23,12 @@ from ..._core.config import get_config, log_stderr
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel, get_tuning_table
+from ..._core.plan import (
+    ZERO_WORKSPACE,
+    LaunchPlan,
+    cached_planner,
+    epilogue_label,
+)
 from ..._core.routing import quant_pdl_flag
 from .._align import require_bf16_vector_aligned
 from ..quant import quantize_1x128_contract, quantize_128x128
@@ -710,49 +716,40 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
     return best
 
 
-def launch_sm90_dense_fp8(
-    x_fp8: torch.Tensor,
-    w_fp8: torch.Tensor,
-    sx: torch.Tensor,
-    sw: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    residual: Optional[torch.Tensor],
-    has_bias: int,
-    has_res: int,
-    act_code: int,
+@cached_planner(maxsize=4096)
+def _plan_sm90_dense_cached(
     M: int,
     N: int,
     K: int,
-    ctx: DeviceContext,
-) -> torch.Tensor:
-    if (N & 7) != 0:
-        raise ValueError(
-            f"fish_scales_ops::linear_fp8 (sm_90): N = {N} must be a multiple of 8 "
-            "(16-byte TMA output row stride alignment)"
-        )
-    dev = x_fp8.device
-    sms = max(1, ctx.sm_count)
-    m_pad = (M + 3) & ~3
-    kb = K >> 7
-
-    sa_col, sx_flat = _sm90_sa_views(sx, m_pad, kb)
-    sw_flat = sw.contiguous().view(-1)
-    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
-    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
-    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
-
-    cfg = get_config()
-    tuning = get_tuning_table(9)
-    smallm_m_max = int(tuning["host_family_select"]["smallm_m_max"])
-    smallm_cfg = tuning["families"]["dense_smallm"]
-    bsfp8_cfg = tuning["families"]["dense_bsfp8"]
-    pdl_smallm = dense_pdl_flag(smallm_cfg)
-    pdl_bsfp8 = dense_pdl_flag(bsfp8_cfg)
-
-    mode = _sm90_splitk_mode()
-    forced_s = _sm90_splitk_s_override()
-    swap_overridden = (cfg.sm90_swap_max_m > 0) or (cfg.sm90_swap_bn > 0)
-    cap1, cap2 = ctx.sm90_cluster_caps()
+    has_bias: bool,
+    has_res: bool,
+    act_code: int,
+    mode: str,
+    forced_s: int,
+    sm90_swap_max_m: int,
+    sm90_swap_bn: int,
+    static_cfg: tuple,
+) -> LaunchPlan:
+    """Pure scalar-keyed cached SM90 LaunchPlan builder (single source of truth)."""
+    (
+        sms,
+        cap1_items,
+        cap2_items,
+        smallm_m_max,
+        bsfp8_min_kb,
+        bsfp8_max_s,
+        bsfp8_swz_log2,
+        smallm_min_kb,
+        smallm_max_s,
+        smallm_ratio_num,
+        smallm_ratio_den,
+        pdl_smallm,
+        pdl_bsfp8,
+    ) = static_cfg
+    cap1 = dict(cap1_items)
+    cap2 = dict(cap2_items)
+    swap_overridden = (sm90_swap_max_m > 0) or (sm90_swap_bn > 0)
+    epi = epilogue_label(has_bias, has_res, act_code, quantized=False)
 
     # 1) 2-WG in-cluster DSMEM split-K (56 < M <= smallm_m_max, kb >= dense_bsfp8.splitk_min_k_blocks)
     pick2 = _pick_splitk2(
@@ -765,22 +762,32 @@ def launch_sm90_dense_fp8(
         forced_s,
         swap_overridden,
         smallm_m_max=smallm_m_max,
-        min_kb=int(bsfp8_cfg["splitk_min_k_blocks"]),
-        max_s=int(bsfp8_cfg["splitk_max_s"]),
+        min_kb=bsfp8_min_kb,
+        max_s=bsfp8_max_s,
     )
     if pick2 is not None:
         kname, bw, splits = pick2
         tiles_w = (N + bw - 1) // bw
         grid_x = tiles_w * splits
-        log_stderr(f"sm90.dense route=splitk2 k={kname} M={M} N={N} K={K} grid={grid_x}")
-        with device_guard(dev):
-            get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
-                M, N, K, m_pad, grid_x,
-                1, 0, 0, 0,
-                has_bias, has_res, act_code, pdl_smallm,
-            )
-        return y
+        return LaunchPlan(
+            arch="sm_90a",
+            op_family="sm90.splitk2",
+            kernel_id=kname,
+            grid=(grid_x, 1, 1),
+            cluster=(1, splits, 1),
+            tile=(128, bw, 128),
+            split_k=splits,
+            input_layout="bsfp8_1x128_fp32_mfastest",
+            output_layout="bf16_row_major",
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_smallm),
+            weights_ready=True,
+            epilogue=epi,
+            extra=(
+                ("route", "splitk2"),
+                ("pdl_flag", pdl_smallm),
+            ),
+        )
 
     # 2) 1-WG in-cluster DSMEM split-K (M <= 64)
     pick1 = _pick_splitk1(
@@ -793,28 +800,38 @@ def launch_sm90_dense_fp8(
         mode,
         forced_s,
         swap_overridden,
-        min_kb=int(smallm_cfg["splitk_min_k_blocks"]),
-        max_s=int(smallm_cfg["splitk_max_s"]),
-        ratio_num=int(smallm_cfg["splitk_tile_ratio_num"]),
-        ratio_den=max(1, int(smallm_cfg["splitk_tile_ratio_den"])),
+        min_kb=smallm_min_kb,
+        max_s=smallm_max_s,
+        ratio_num=smallm_ratio_num,
+        ratio_den=smallm_ratio_den,
     )
     if pick1 is not None:
         kname, bw, splits = pick1
         tiles_w = (N + bw - 1) // bw
         grid_x = tiles_w * splits
-        log_stderr(f"sm90.dense route=splitk1 k={kname} M={M} N={N} K={K} grid={grid_x}")
-        with device_guard(dev):
-            get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
-                M, N, K, m_pad, grid_x,
-                1, 0, 0, 0,
-                has_bias, has_res, act_code, pdl_smallm,
-            )
-        return y
+        return LaunchPlan(
+            arch="sm_90a",
+            op_family="sm90.splitk1",
+            kernel_id=kname,
+            grid=(grid_x, 1, 1),
+            cluster=(1, splits, 1),
+            tile=(64, bw, 128),
+            split_k=splits,
+            input_layout="bsfp8_1x128_fp32_mfastest",
+            output_layout="bf16_row_major",
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_smallm),
+            weights_ready=True,
+            epilogue=epi,
+            extra=(
+                ("route", "splitk1"),
+                ("pdl_flag", pdl_smallm),
+            ),
+        )
 
     # 3) Non-split-K persistent multi-tile Swap-AB (C=1; bitwise identical to Normal WGMMA)
     pick_sw = _pick_swapab_c1(
-        M, N, K, sms, cfg.sm90_swap_max_m, cfg.sm90_swap_bn, smallm_m_max=smallm_m_max
+        M, N, K, sms, sm90_swap_max_m, sm90_swap_bn, smallm_m_max=smallm_m_max
     )
     if pick_sw is not None:
         kname, bw, bt = pick_sw
@@ -824,21 +841,35 @@ def launch_sm90_dense_fp8(
         max_ctas = (sms * 2) if (bw == 64 and bt <= 32) else sms
         grid_x = min(total_tiles, max_ctas)
         tt_mul, tt_sh1, tt_sh2 = fast_divmod_u32_params(tiles_t)
-        log_stderr(f"sm90.dense route=swapab k={kname} M={M} N={N} K={K} grid={grid_x}")
-        with device_guard(dev):
-            get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
-                M, N, K, m_pad, grid_x,
-                tiles_t, tt_mul, tt_sh1, tt_sh2,
-                has_bias, has_res, act_code, pdl_smallm,
-            )
-        return y
+        return LaunchPlan(
+            arch="sm_90a",
+            op_family="sm90.swapab",
+            kernel_id=kname,
+            grid=(grid_x, 1, 1),
+            cluster=(1, 1, 1),
+            tile=(bt, bw, 128),
+            split_k=1,
+            input_layout="bsfp8_1x128_fp32_mfastest",
+            output_layout="bf16_row_major",
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_smallm),
+            weights_ready=True,
+            epilogue=epi,
+            extra=(
+                ("route", "swapab"),
+                ("pdl_flag", pdl_smallm),
+                ("tiles_t", tiles_t),
+                ("tt_mul", tt_mul),
+                ("tt_sh1", tt_sh1),
+                ("tt_sh2", tt_sh2),
+            ),
+        )
 
     # 4) Normal persistent warp-specialized WGMMA
     kname, bm, bn, cm, cn = _pick_normal_cached(M, N, K, sms)
-    if (has_bias | has_res | act_code) == 0:
+    if not (has_bias or has_res or act_code):
         kname = _NOEPI_MAP.get(kname, kname)
-    elif has_res == 0 and act_code != 0:
+    elif (not has_res) and act_code != 0:
         kname = _BGELU_MAP.get(kname, kname)
     csize = cm * cn
     tiles_m_raw = (M + bm - 1) // bm
@@ -860,7 +891,7 @@ def launch_sm90_dense_fp8(
     else:
         # Exact DeepGEMM v2 scheduler/gemm.cuh get_num_1d_blocks_per_group():
         # pick 8 or 16 blocks along the grouped axis to minimize L2 working set.
-        base_swz = 1 << max(0, int(bsfp8_cfg.get("raster_swizzle_log2", 3)))
+        base_swz = 1 << max(0, bsfp8_swz_log2)
         if group_on_n:
             u8 = base_swz * bn + ((sms + base_swz - 1) // base_swz) * bm
             u16 = (2 * base_swz) * bn + ((sms + 2 * base_swz - 1) // (2 * base_swz)) * bm
@@ -879,6 +910,162 @@ def launch_sm90_dense_fp8(
     grp_mul, grp_sh1, grp_sh2 = fast_divmod_u32_params(grp_tiles)
     last_mul, last_sh1, last_sh2 = fast_divmod_u32_params(last_w)
 
+    return LaunchPlan(
+        arch="sm_90a",
+        op_family="sm90.normal",
+        kernel_id=kname,
+        grid=(grid_x, 1, 1),
+        cluster=(cm, cn, 1),
+        tile=(bm, bn, 128),
+        split_k=1,
+        input_layout="bsfp8_1x128_fp32_mfastest",
+        output_layout="bf16_row_major",
+        workspace=ZERO_WORKSPACE,
+        pdl=bool(pdl_bsfp8),
+        weights_ready=True,
+        epilogue=epi,
+        extra=(
+            ("route", "normal"),
+            ("pdl_flag", pdl_bsfp8),
+            ("swz_log2", swz_log2),
+            ("grp_tiles", grp_tiles),
+            ("grp_mul", grp_mul),
+            ("grp_sh1", grp_sh1),
+            ("grp_sh2", grp_sh2),
+            ("last_w", last_w),
+            ("last_mul", last_mul),
+            ("last_sh1", last_sh1),
+            ("last_sh2", last_sh2),
+        ),
+    )
+
+
+def plan_sm90_dense(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    ctx: DeviceContext,
+    has_bias: bool = False,
+    has_res: bool = False,
+    act_code: int = 0,
+) -> LaunchPlan:
+    """Return the cached SM90 LaunchPlan for (M, N, K, epilogue)."""
+    cfg = get_config()
+    tuning = get_tuning_table(9)
+    smallm_m_max = int(tuning["host_family_select"]["smallm_m_max"])
+    smallm_cfg = tuning["families"]["dense_smallm"]
+    bsfp8_cfg = tuning["families"]["dense_bsfp8"]
+    cap1, cap2 = ctx.sm90_cluster_caps()
+    static_cfg = (
+        max(1, int(ctx.sm_count)),
+        tuple(sorted(cap1.items())),
+        tuple(sorted(cap2.items())),
+        smallm_m_max,
+        int(bsfp8_cfg["splitk_min_k_blocks"]),
+        int(bsfp8_cfg["splitk_max_s"]),
+        int(bsfp8_cfg.get("raster_swizzle_log2", 3)),
+        int(smallm_cfg["splitk_min_k_blocks"]),
+        int(smallm_cfg["splitk_max_s"]),
+        int(smallm_cfg["splitk_tile_ratio_num"]),
+        max(1, int(smallm_cfg["splitk_tile_ratio_den"])),
+        dense_pdl_flag(smallm_cfg),
+        dense_pdl_flag(bsfp8_cfg),
+    )
+    return _plan_sm90_dense_cached(
+        int(M),
+        int(N),
+        int(K),
+        bool(has_bias),
+        bool(has_res),
+        int(act_code),
+        _sm90_splitk_mode(),
+        _sm90_splitk_s_override(),
+        int(cfg.sm90_swap_max_m),
+        int(cfg.sm90_swap_bn),
+        static_cfg,
+    )
+
+
+def launch_sm90_dense_fp8(
+    x_fp8: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sx: torch.Tensor,
+    sw: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    residual: Optional[torch.Tensor],
+    has_bias: int,
+    has_res: int,
+    act_code: int,
+    M: int,
+    N: int,
+    K: int,
+    ctx: DeviceContext,
+) -> torch.Tensor:
+    if (N & 7) != 0:
+        raise ValueError(
+            f"fish_scales_ops::linear_fp8 (sm_90): N = {N} must be a multiple of 8 "
+            "(16-byte TMA output row stride alignment)"
+        )
+    dev = x_fp8.device
+    m_pad = (M + 3) & ~3
+    kb = K >> 7
+
+    sa_col, sx_flat = _sm90_sa_views(sx, m_pad, kb)
+    sw_flat = sw.contiguous().view(-1)
+    b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
+    r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
+    y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+
+    lp = plan_sm90_dense(
+        M,
+        N,
+        K,
+        ctx=ctx,
+        has_bias=(has_bias != 0),
+        has_res=(has_res != 0),
+        act_code=act_code,
+    )
+    kname = lp.kernel_id
+    grid_x = lp.grid[0]
+    route = lp.extra[0][1]
+    pdl_flag = lp.extra[1][1]
+
+    if route in ("splitk2", "splitk1"):
+        log_stderr(f"sm90.dense route={route} k={kname} M={M} N={N} K={K} grid={grid_x}")
+        with device_guard(dev):
+            get_kernel(kname, 9)(
+                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
+                M, N, K, m_pad, grid_x,
+                1, 0, 0, 0,
+                has_bias, has_res, act_code, pdl_flag,
+            )
+        return y
+
+    if route == "swapab":
+        tiles_t = lp.extra[2][1]
+        tt_mul = lp.extra[3][1]
+        tt_sh1 = lp.extra[4][1]
+        tt_sh2 = lp.extra[5][1]
+        log_stderr(f"sm90.dense route=swapab k={kname} M={M} N={N} K={K} grid={grid_x}")
+        with device_guard(dev):
+            get_kernel(kname, 9)(
+                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
+                M, N, K, m_pad, grid_x,
+                tiles_t, tt_mul, tt_sh1, tt_sh2,
+                has_bias, has_res, act_code, pdl_flag,
+            )
+        return y
+
+    swz_log2 = lp.extra[2][1]
+    grp_tiles = lp.extra[3][1]
+    grp_mul = lp.extra[4][1]
+    grp_sh1 = lp.extra[5][1]
+    grp_sh2 = lp.extra[6][1]
+    last_w = lp.extra[7][1]
+    last_mul = lp.extra[8][1]
+    last_sh1 = lp.extra[9][1]
+    last_sh2 = lp.extra[10][1]
     log_stderr(f"sm90.dense route=normal k={kname} M={M} N={N} K={K} grid={grid_x} swz={swz_log2}")
     with device_guard(dev):
         get_kernel(kname, 9)(
@@ -886,13 +1073,68 @@ def launch_sm90_dense_fp8(
             M, N, K, grid_x, swz_log2,
             grp_tiles, grp_mul, grp_sh1, grp_sh2,
             last_w, last_mul, last_sh1, last_sh2,
-            has_bias, has_res, act_code, pdl_bsfp8,
+            has_bias, has_res, act_code, pdl_flag,
         )
     return y
 
 
 class DenseSM90(DenseBase):
     """Hopper (sm_90a) dense block-FP8 GEMM launcher."""
+
+    def __init__(self, ctx: DeviceContext) -> None:
+        super().__init__(ctx)
+        tuning = get_tuning_table(9)
+        smallm_m_max = int(tuning["host_family_select"]["smallm_m_max"])
+        smallm_cfg = tuning["families"]["dense_smallm"]
+        bsfp8_cfg = tuning["families"]["dense_bsfp8"]
+        cap1, cap2 = ctx.sm90_cluster_caps()
+        pdl_sm = 1 if int(smallm_cfg.get("pdl_enabled", 1)) != 0 else 0
+        pdl_bs = 1 if int(bsfp8_cfg.get("pdl_enabled", 1)) != 0 else 0
+        base_fields = (
+            max(1, int(ctx.sm_count)),
+            tuple(sorted(cap1.items())),
+            tuple(sorted(cap2.items())),
+            smallm_m_max,
+            int(bsfp8_cfg["splitk_min_k_blocks"]),
+            int(bsfp8_cfg["splitk_max_s"]),
+            int(bsfp8_cfg.get("raster_swizzle_log2", 3)),
+            int(smallm_cfg["splitk_min_k_blocks"]),
+            int(smallm_cfg["splitk_max_s"]),
+            int(smallm_cfg["splitk_tile_ratio_num"]),
+            max(1, int(smallm_cfg["splitk_tile_ratio_den"])),
+        )
+        self._static_pdl_on = base_fields + (pdl_sm, pdl_bs)
+        self._static_pdl_off = base_fields + (0, 0)
+
+    def plan(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        *,
+        dtype: str = "bsfp8",
+        has_bias: bool = False,
+        has_res: bool = False,
+        act_code: int = 0,
+        quantized: bool = False,
+        bf16x: bool = False,
+        weights_ready: bool = True,
+    ) -> LaunchPlan:
+        del dtype, quantized, bf16x, weights_ready
+        cfg = get_config()
+        return _plan_sm90_dense_cached(
+            M,
+            N,
+            K,
+            has_bias,
+            has_res,
+            act_code,
+            _sm90_splitk_mode(),
+            _sm90_splitk_s_override(),
+            cfg.sm90_swap_max_m,
+            cfg.sm90_swap_bn,
+            self._static_pdl_on if cfg.pdl_enabled else self._static_pdl_off,
+        )
 
     def linear_fp8(
         self,

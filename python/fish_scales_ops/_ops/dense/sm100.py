@@ -2,14 +2,22 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Optional
 
 import torch
 
 from ..._core.buffers import dummy_bf16_1d, dummy_bf16_2d
-from ..._core.config import log_stderr
+from ..._core.config import get_config, log_stderr
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.loader import get_kernel, get_tuning_table
+from ..._core.plan import (
+    ZERO_WORKSPACE,
+    LaunchPlan,
+    arch_tag,
+    cached_planner,
+    epilogue_label,
+)
 from .._align import require_bf16_vector_aligned
 from ..quant import (
     quantize_1x32_packed,
@@ -486,10 +494,10 @@ def _sm100_pick_dense_kernel(
 def _sm100_pick_qout_kernel(M: int, N: int, sm_count: int) -> tuple[str, bool]:
     """Select the SM100 fused quantized-output GEMM kernel -> (kname, use_2sm)."""
     sms = max(1, sm_count)
-    ctas_q128x64 = ((M + 127) // 128) * (N // 64)
-    ctas_q256x128 = ((M + 255) // 256) * (N // 128) * 2
-    ctas_q128x128 = ((M + 127) // 128) * (N // 128)
-    ctas_q128x192 = ((M + 127) // 128) * ((N + 191) // 192)
+    ctas_q128x64 = ((M + 127) // 128) * max(1, N // 64)
+    ctas_q256x128 = ((M + 255) // 256) * max(1, N // 128) * 2
+    ctas_q128x128 = ((M + 127) // 128) * max(1, N // 128)
+    ctas_q128x192 = ((M + 127) // 128) * max(1, (N + 191) // 192)
 
     if ctas_q128x64 <= sms:
         return "sm100_qout_128x64_c1x1", False
@@ -502,8 +510,186 @@ def _sm100_pick_qout_kernel(M: int, N: int, sm_count: int) -> tuple[str, bool]:
     return "sm100_qout_256x128_c2x1", True
 
 
+_SM100_TILE_RE = re.compile(r"_(?:sk|sp|peak|qout)_(\d+)x(\d+)")
+_SM100_CLUSTER_RE = re.compile(r"_c(\d+)x(\d+)")
+_SM100_SPLITK_RE = re.compile(r"_s(\d+)_")
+
+
+def _parse_sm100_kernel_meta(
+    kname: str, kind: str
+) -> tuple[tuple[int, int, int], tuple[int, int, int], int]:
+    """Parse (tile=(bm, bn, bk), cluster=(cm, cn, 1), split_k) from canonical SM100 kernel_id."""
+    tm_m = _SM100_TILE_RE.search(kname)
+    d0, d1 = (int(tm_m.group(1)), int(tm_m.group(2))) if tm_m else (128, 128)
+    bk = 256 if "_k256_" in kname else 128
+    if kind in ("sk", "sp"):
+        # Swap-AB kernels name (N_tile x M_tile): report canonical (M_tile, N_tile, K_tile).
+        tile = (d1, d0, bk)
+    else:
+        tile = (d0, d1, bk)
+
+    split_k = 1
+    if kind == "sk":
+        sm_sk = _SM100_SPLITK_RE.search(kname)
+        split_k = int(sm_sk.group(1)) if sm_sk else 2
+        cluster = (1, split_k, 1)
+    else:
+        cm_m = _SM100_CLUSTER_RE.search(kname)
+        cluster = (int(cm_m.group(1)), int(cm_m.group(2)), 1) if cm_m else (1, 1, 1)
+    return tile, cluster, split_k
+
+
+@cached_planner(maxsize=4096)
+def _plan_sm100_dense_cached(
+    M: int,
+    N: int,
+    K: int,
+    has_bias: bool,
+    has_res: bool,
+    act_code: int,
+    quantized: bool,
+    weights_ready: bool,
+    sm_count: int,
+    sm_minor: int,
+    pdl_smallm: int,
+    pdl_mxfp8: int,
+    decode_m_max: int,
+    dtype: str,
+) -> LaunchPlan:
+    """Pure scalar-keyed cached SM100/SM103 LaunchPlan builder (single source of truth)."""
+    sm = max(1, sm_count)
+    arch = "sm_103a" if sm_minor >= 3 else "sm_100f"
+    epi = epilogue_label(has_bias, has_res, act_code, quantized=quantized)
+    in_layout = "mxfp8_1x32_ue8m0_tcgen05" if dtype == "mxfp8" else f"{dtype}_tcgen05"
+
+    if quantized:
+        kname, use_2sm = _sm100_pick_qout_kernel(M, N, sm)
+        mac = max(1, sm // 2) if use_2sm else sm
+        pdl_qout = (2 if (weights_ready and K >= 512) else 1) if pdl_mxfp8 else 0
+        tile, cluster, split_k = _parse_sm100_kernel_meta(kname, "qout")
+        grid_x = mac * (cluster[0] * cluster[1])
+        return LaunchPlan(
+            arch=arch,
+            op_family="sm100.cascade",
+            kernel_id=kname,
+            grid=(grid_x, 1, 1),
+            cluster=cluster,
+            tile=tile,
+            split_k=split_k,
+            input_layout=in_layout,
+            output_layout="mxfp8_1x32_ue8m0_tcgen05",
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_qout),
+            weights_ready=bool(weights_ready),
+            epilogue=epi,
+            extra=(
+                ("kind", "qout"),
+                ("mac", mac),
+                ("pdl_flag", pdl_qout),
+                ("route_tier", "sm100.cascade"),
+            ),
+        )
+
+    # Delegate directly to the canonical SM100 selector using a lightweight DeviceContext.
+    ctx = DeviceContext(0, 10, sm_minor, sm, 232448, arch)
+    has_epi = has_bias or has_res or (act_code != 0)
+    kname, kind, extra = _sm100_pick_dense_kernel(
+        M,
+        N,
+        K,
+        has_epi,
+        ctx,
+        has_res=has_res,
+        act_code=act_code,
+        weights_ready=weights_ready,
+    )
+    tile, cluster, split_k = _parse_sm100_kernel_meta(kname, kind)
+    route_tier = "sm100.decode" if kind in ("sk", "sp") else "sm100.cascade"
+
+    if kind == "sk":
+        bm, bn, _ = tile
+        grid_x = max(1, (M + bm - 1) // bm) * max(1, (N + bn - 1) // bn) * split_k
+        mac = sm
+        pdl_val = pdl_smallm
+    elif kind == "sp":
+        mac = max(1, sm // 2) if "_c2x1_" in kname else sm
+        grid_x = mac * (cluster[0] * cluster[1])
+        pdl_val = pdl_smallm
+    else:
+        mac = extra
+        grid_x = mac * (cluster[0] * cluster[1])
+        pdl_val = (2 if (weights_ready and K >= 512) else 1) if pdl_mxfp8 else 0
+
+    return LaunchPlan(
+        arch=arch,
+        op_family=route_tier,
+        kernel_id=kname,
+        grid=(grid_x, 1, 1),
+        cluster=cluster,
+        tile=tile,
+        split_k=split_k,
+        input_layout=in_layout,
+        output_layout="bf16_row_major",
+        workspace=ZERO_WORKSPACE,
+        pdl=bool(pdl_val),
+        weights_ready=bool(weights_ready),
+        epilogue=epi,
+        extra=(
+            ("kind", kind),
+            ("launch_extra", extra),
+            ("mac", mac),
+            ("pdl_flag", pdl_val),
+            ("route_tier", route_tier),
+        ),
+    )
+
+
+def plan_sm100_dense(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    ctx: DeviceContext,
+    dtype: str = "mxfp8",
+    has_bias: bool = False,
+    has_res: bool = False,
+    act_code: int = 0,
+    quantized: bool = False,
+    weights_ready: bool = True,
+) -> LaunchPlan:
+    """Return the cached SM100/SM103 LaunchPlan for (M, N, K, epilogue, weights_ready)."""
+    tuning = get_tuning_table(10)
+    pdl_smallm = dense_pdl_flag(tuning["families"]["dense_smallm"])
+    pdl_mxfp8 = dense_pdl_flag(tuning["families"]["dense_mxfp8"])
+    decode_m_max = int(tuning["host_family_select"].get("smallm_m_max", 128))
+    return _plan_sm100_dense_cached(
+        int(M),
+        int(N),
+        int(K),
+        bool(has_bias),
+        bool(has_res),
+        int(act_code),
+        bool(quantized),
+        bool(weights_ready),
+        max(1, int(ctx.sm_count)),
+        int(ctx.sm_minor),
+        int(pdl_smallm),
+        int(pdl_mxfp8),
+        int(decode_m_max),
+        str(dtype),
+    )
+
 class DenseSM100(DenseBase):
     """Blackwell datacenter (sm_100f / sm_103a) dense MXFP8 / BSFP8 GEMM launcher."""
+
+    def __init__(self, ctx: DeviceContext) -> None:
+        super().__init__(ctx)
+        tuning = get_tuning_table(10)
+        fams = tuning["families"]
+        self._tuned_pdl_sm = 1 if int(fams["dense_smallm"].get("pdl_enabled", 1)) != 0 else 0
+        self._tuned_pdl_mx = 1 if int(fams["dense_mxfp8"].get("pdl_enabled", 1)) != 0 else 0
+        self._decode_m_max = int(tuning["host_family_select"].get("smallm_m_max", 128))
+        self._sm_minor = int(ctx.sm_minor)
 
     def _require_residual_aligned16(
         self, op: str, residual: Optional[torch.Tensor], M: int, N: int
@@ -513,6 +699,38 @@ class DenseSM100(DenseBase):
                 f"{op} ({self.ctx.arch_label}): residual rows must be 16-byte aligned "
                 f"(got ptr%16={residual.data_ptr() % 16})"
             )
+
+    def plan(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        *,
+        dtype: str = "mxfp8",
+        has_bias: bool = False,
+        has_res: bool = False,
+        act_code: int = 0,
+        quantized: bool = False,
+        bf16x: bool = False,
+        weights_ready: bool = True,
+    ) -> LaunchPlan:
+        pdl_on = get_config().pdl_enabled
+        return _plan_sm100_dense_cached(
+            M,
+            N,
+            K,
+            has_bias,
+            has_res,
+            act_code,
+            quantized,
+            weights_ready,
+            self.sm_count,
+            self._sm_minor,
+            self._tuned_pdl_sm if pdl_on else 0,
+            self._tuned_pdl_mx if pdl_on else 0,
+            self._decode_m_max,
+            dtype,
+        )
 
     def _launch_dense_mxfp8(
         self,
@@ -535,28 +753,35 @@ class DenseSM100(DenseBase):
         dev = x_fp8.device
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         has_epi = (has_bias != 0) or (has_res != 0) or (act_code != 0)
-        kname, kind, extra = _sm100_pick_dense_kernel(
-            M, N, K, has_epi, self.ctx,
-            has_res=(has_res != 0), act_code=act_code, weights_ready=weights_ready,
+        lp = self.plan(
+            M,
+            N,
+            K,
+            has_bias=(has_bias != 0),
+            has_res=(has_res != 0),
+            act_code=act_code,
+            quantized=False,
+            weights_ready=weights_ready,
         )
-        fam_key = "dense_smallm" if kind in ("sk", "sp") else "dense_mxfp8"
-        pdl = dense_pdl_flag(get_tuning_table(10)["families"][fam_key])
-        pdl_peak = (2 if (weights_ready and K >= 512) else 1) if pdl else 0
+        kname = lp.kernel_id
+        kind = lp.extra[0][1]
+        extra = lp.extra[1][1]
+        mac = lp.extra[2][1]
+        pdl_val = lp.extra[3][1]
         sfx_u8 = raw_flat_i32(sx_int32).view(torch.uint8)
         sfw_u8 = raw_flat_i32(sw_int32).view(torch.uint8)
         b_t = bias if bias is not None else dummy_bf16_1d(dev)
         r_t = residual if residual is not None else dummy_bf16_2d(dev)
         fn = get_kernel(kname, 10)
-        log_stderr(f"sm100 dense route={kname} kind={kind} M={M} N={N} K={K} epi={int(has_epi)} pdl={pdl}")
+        log_stderr(f"sm100 dense route={kname} kind={kind} M={M} N={N} K={K} epi={int(has_epi)} pdl={int(lp.pdl)}")
 
         with device_guard(dev):
             if kind == "sk":
-                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, pdl)
+                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, pdl_val)
             elif kind == "sp":
-                mac = max(1, self.sm_count // 2) if "_c2x1_" in kname else self.sm_count
-                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, mac, pdl)
+                fn(w_fp8, x_fp8, y, sfw_u8, sfx_u8, b_t, r_t, has_bias, has_res, act_code, extra, mac, pdl_val)
             else:
-                fn(x_fp8, w_fp8, y, sfx_u8, sfw_u8, b_t, r_t, has_bias, has_res, act_code, extra, pdl_peak)
+                fn(x_fp8, w_fp8, y, sfx_u8, sfw_u8, b_t, r_t, has_bias, has_res, act_code, extra, pdl_val)
         return y
 
     def _launch_dense_mxfp8_qout(
@@ -581,17 +806,24 @@ class DenseSM100(DenseBase):
         if M == 0 or N == 0:
             return xq, sq
 
-        sm_count = max(1, self.sm_count)
-        kname, use_2sm = _sm100_pick_qout_kernel(M, N, sm_count)
-        mac = max(1, sm_count // 2) if use_2sm else sm_count
-        pdl = dense_pdl_flag(get_tuning_table(10)["families"]["dense_mxfp8"])
-        # pdl_qout == 2 enables pre-wait TMA prefetch of W/SW in bs_gemm.py (QOUT); disable when W/SW were just copied.
-        pdl_qout = (2 if (weights_ready and K >= 512) else 1) if pdl else 0
+        lp = self.plan(
+            M,
+            N,
+            K,
+            has_bias=(has_bias != 0),
+            has_res=False,
+            act_code=act_code,
+            quantized=True,
+            weights_ready=weights_ready,
+        )
+        kname = lp.kernel_id
+        mac = lp.extra[1][1]
+        pdl_qout = lp.extra[2][1]
         sfx_u8 = raw_flat_i32(sx_int32).view(torch.uint8)
         sfw_u8 = raw_flat_i32(sw_int32).view(torch.uint8)
         b_t = bias if bias is not None else dummy_bf16_1d(dev)
         fn = get_kernel(kname, 10)
-        log_stderr(f"sm100 dense_qout route={kname} M={M} N={N} K={K} pdl={pdl}")
+        log_stderr(f"sm100 dense_qout route={kname} M={M} N={N} K={K} pdl={int(lp.pdl)}")
 
         with device_guard(dev):
             fn(x_fp8, w_fp8, xq.view(torch.uint32).reshape(-1), sq, sfx_u8, sfw_u8, b_t, has_bias, act_code, mac, pdl_qout)
@@ -717,20 +949,6 @@ class DenseSM100(DenseBase):
         return self._launch_dense_mxfp8(
             x_fp8, w_c, sx_use, sw_use, bias, residual, has_bias, has_res, act_code, M, N, K,
             weights_ready=(w_c is w_fp8) and sw_ready,
-        )
-
-    def linear_qx(
-        self,
-        x_bf16: torch.Tensor,
-        w_fp8: torch.Tensor,
-        sw: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-        residual: Optional[torch.Tensor] = None,
-        act: int = 0,
-    ) -> torch.Tensor:
-        raise RuntimeError(
-            "linear_qx (runner path) is not available on sm_100/sm_103; use quantize_1x128_fp8_packed + "
-            "linear_fp8 with UE8M0 weight scales (repack_fp8_wgt_scales) instead"
         )
 
     def linear_bf16(

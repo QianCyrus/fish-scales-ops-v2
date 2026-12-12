@@ -8,10 +8,11 @@ from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel
 from ..._core.routing import quant_gather_scatter_mode
 from .._align import require_bf16_vector_aligned, require_out_aligned
+from .capabilities import BlackwellMXFP8QuantMixin
 from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid
 
 
-class QuantSM100(QuantBase):
+class QuantSM100(BlackwellMXFP8QuantMixin, QuantBase):
     """Blackwell datacenter (sm_100f / sm_103a) MXFP8 & BSFP8 quantization backend."""
 
     _ARCH_SUFFIX: str = "sm100"
@@ -391,7 +392,6 @@ class QuantSM100(QuantBase):
                 x, slot_of_flat, topk, num_groups, m_cap, use_ue8m0, x_q, packed, op_name,
             )
             return
-        self._require_blackwell(op_name)
         if num_groups != 1:
             raise ValueError(f"{op_name}: shared-expert gather requires compact layout (num_groups=1), got {num_groups}")
         if blk0 is None or masked_m is None or int(se_expert0) < 0:
