@@ -43,7 +43,11 @@ from kernels.common.quant_math import (
     unpack_bf16x2_to_f32_pair,
     unpack_u64_to_u32_pair,
 )
-from kernels.common.sync import pdl_prologue_gated
+from kernels.common.sync import (
+    pdl_launch_dependents_fence,
+    pdl_prologue_gated,
+    pdl_wait_fence,
+)
 
 _THREADS = 256
 _WARPS = _THREADS // 32
@@ -184,6 +188,104 @@ def _stg_v4_u32_addr(
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def _ldg_nc_u32_off(
+    addr: cutlass.Uint64,
+    offset: cutlass.Constexpr[int] = 0,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Uint32:
+    """32-bit read-only global load (LDG.E.NC) with compile-time byte offset and side effects."""
+    asm = (
+        "ld.global.nc.u32 $0, [$1];"
+        if offset == 0
+        else f"ld.global.nc.u32 $0, [$1 + {int(offset)}];"
+    )
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint64(addr).ir_value(loc=loc, ip=ip)],
+        asm,
+        "=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _stg_cs_v4_u32_addr(
+    addr: cutlass.Uint64,
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Single 128-bit streaming global store (STG.E.CS.128) to 64-bit byte address."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Uint64(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _pack_4exp_u32(
+    u0: cutlass.Uint32,
+    u1: cutlass.Uint32,
+    u2: cutlass.Uint32,
+    u3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Uint32:
+    """Pack IEEE-754 exponent bytes (bits [30:23]) from 4 u32 words little-endian via add + prmt."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            cutlass.Uint32(u0).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(u1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(u2).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(u3).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b32 t0, t1, t2, t3, lo, hi;\n"
+        "  add.u32 t0, $1, $1;\n"
+        "  add.u32 t1, $2, $2;\n"
+        "  add.u32 t2, $3, $3;\n"
+        "  add.u32 t3, $4, $4;\n"
+        "  prmt.b32 lo, t0, t1, 0x0073;\n"
+        "  prmt.b32 hi, t2, t3, 0x0073;\n"
+        "  prmt.b32 $0, lo, hi, 0x5410;\n"
+        "}",
+        "=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
 
 
 @dsl_user_op
@@ -1747,8 +1849,218 @@ def quantize_128x128_sm100(
 
 
 # =============================================================================
-# 9. Scale Repacks (SM100 1x128 & 128x128 atom)
+# 9. Scale Repacks (SM100 128x4 MXFP8 atom + 1x128 & 128x128 FP8 atom)
 # =============================================================================
+
+_REPACK_ATOM_THREADS = 128  # 4 warps/CTA -> 4 atoms/CTA; 16 CTAs/SM = 64 warps/SM (100% occ, 50% CTA slots for PDL)
+_REPACK_ATOM_WARPS = _REPACK_ATOM_THREADS // 32
+
+
+@cute.kernel
+def _repack_ue8m0_atom128x4_kernel(
+    dst: cute.Tensor,
+    src: cute.Tensor,
+    m_in: cutlass.Int32,
+    m_blocks: cutlass.Int32,
+    k_blocks_in: cutlass.Int32,
+    k_blocks_out: cutlass.Int32,
+    mb_mul: cutlass.Int32,
+    mb_slo: cutlass.Int32,
+    mb_shi: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    """Single-pass warp-per-atom MXFP8 scale repack into SM100 128x4 (SWIZZLE_32_4_4) layout.
+
+    Each warp (32 lanes, lane = r32 in [0..31]) owns one 128x4 atom tile (m_blk, kp):
+      - Reads 16 coalesced 128B warp segments from K-major src[kb * m_in + m] via LDG.E.NC.
+      - Packs 4 consecutive K/32 IEEE-754 exponents into little-endian u32 via add+prmt.
+      - Zero-pads any out-of-bounds m >= m_in or kb >= k_blocks_in slots in-kernel.
+      - Writes 512 contiguous bytes (16 full 32B sectors) in a single STG.E.CS.128.
+      - Zero SMEM, zero shuffles, zero IDIV (Granlund-Montgomery fast_divmod_u32), safe late PDL.
+    """
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    gdim, _, _ = cute.arch.grid_dim()
+    if pdl != cutlass.Int32(0):
+        pdl_wait_fence()
+
+    if m_blocks > cutlass.Int32(0) and k_blocks_out > cutlass.Int32(0):
+        lane = tidx & cutlass.Int32(31)
+        warp = tidx >> cutlass.Int32(5)
+        total_atoms_u = cutlass.Uint32(m_blocks) * cutlass.Uint32(k_blocks_out)
+        stride_u = cutlass.Uint32(gdim * cutlass.Int32(_REPACK_ATOM_WARPS))
+        atom_u = cutlass.Uint32(bidx * cutlass.Int32(_REPACK_ATOM_WARPS) + warp)
+
+        src_base = cutlass.Uint64(src.iterator.toint())
+        dst_base = cutlass.Uint64(dst.iterator.toint())
+        m_in_64 = cutlass.Uint64(m_in)
+        m_in_bytes = m_in_64 << cutlass.Uint64(2)
+        k_out_64 = cutlass.Uint64(k_blocks_out)
+        lane_16b = cutlass.Uint64(lane) << cutlass.Uint64(4)
+        lane_64 = cutlass.Uint64(lane)
+
+        while atom_u < total_atoms_u:
+            # m_blk fastest -> adjacent warps stream contiguously across K-major src (80% of traffic).
+            kp, m_blk = _fast_divmod_u32(
+                cutlass.Int32(atom_u), m_blocks, mb_mul, mb_slo, mb_shi
+            )
+            m_base = m_blk << cutlass.Int32(7)
+            kb_base = kp << cutlass.Int32(2)
+
+            p0 = src_base + (
+                (cutlass.Uint64(kb_base) * m_in_64 + cutlass.Uint64(m_base) + lane_64)
+                << cutlass.Uint64(2)
+            )
+            p1 = p0 + m_in_bytes
+            p2 = p1 + m_in_bytes
+            p3 = p2 + m_in_bytes
+
+            w0 = cutlass.Uint32(0)
+            w1 = cutlass.Uint32(0)
+            w2 = cutlass.Uint32(0)
+            w3 = cutlass.Uint32(0)
+
+            if (m_base + cutlass.Int32(128) <= m_in) and (kb_base + cutlass.Int32(4) <= k_blocks_in):
+                # Interior fast path (warp-uniform): issue all 16 coalesced 128B loads for max MLP.
+                a0 = _ldg_nc_u32_off(p0, 0)
+                b0 = _ldg_nc_u32_off(p0, 128)
+                c0 = _ldg_nc_u32_off(p0, 256)
+                d0 = _ldg_nc_u32_off(p0, 384)
+
+                a1 = _ldg_nc_u32_off(p1, 0)
+                b1 = _ldg_nc_u32_off(p1, 128)
+                c1 = _ldg_nc_u32_off(p1, 256)
+                d1 = _ldg_nc_u32_off(p1, 384)
+
+                a2 = _ldg_nc_u32_off(p2, 0)
+                b2 = _ldg_nc_u32_off(p2, 128)
+                c2 = _ldg_nc_u32_off(p2, 256)
+                d2 = _ldg_nc_u32_off(p2, 384)
+
+                a3 = _ldg_nc_u32_off(p3, 0)
+                b3 = _ldg_nc_u32_off(p3, 128)
+                c3 = _ldg_nc_u32_off(p3, 256)
+                d3 = _ldg_nc_u32_off(p3, 384)
+
+                w0 = _pack_4exp_u32(a0, a1, a2, a3)
+                w1 = _pack_4exp_u32(b0, b1, b2, b3)
+                w2 = _pack_4exp_u32(c0, c1, c2, c3)
+                w3 = _pack_4exp_u32(d0, d1, d2, d3)
+            else:
+                # Boundary atom path: strictly guard every read and zero-pad OOB M/K_sf slots.
+                k0_ok = kb_base < k_blocks_in
+                k1_ok = (kb_base + cutlass.Int32(1)) < k_blocks_in
+                k2_ok = (kb_base + cutlass.Int32(2)) < k_blocks_in
+                k3_ok = (kb_base + cutlass.Int32(3)) < k_blocks_in
+                m0 = m_base + lane
+
+                if m0 < m_in:
+                    u0 = cutlass.Uint32(0)
+                    u1 = cutlass.Uint32(0)
+                    u2 = cutlass.Uint32(0)
+                    u3 = cutlass.Uint32(0)
+                    if k0_ok:
+                        u0 = _ldg_nc_u32_off(p0, 0)
+                    if k1_ok:
+                        u1 = _ldg_nc_u32_off(p1, 0)
+                    if k2_ok:
+                        u2 = _ldg_nc_u32_off(p2, 0)
+                    if k3_ok:
+                        u3 = _ldg_nc_u32_off(p3, 0)
+                    w0 = _pack_4exp_u32(u0, u1, u2, u3)
+
+                if (m0 + cutlass.Int32(32)) < m_in:
+                    u0 = cutlass.Uint32(0)
+                    u1 = cutlass.Uint32(0)
+                    u2 = cutlass.Uint32(0)
+                    u3 = cutlass.Uint32(0)
+                    if k0_ok:
+                        u0 = _ldg_nc_u32_off(p0, 128)
+                    if k1_ok:
+                        u1 = _ldg_nc_u32_off(p1, 128)
+                    if k2_ok:
+                        u2 = _ldg_nc_u32_off(p2, 128)
+                    if k3_ok:
+                        u3 = _ldg_nc_u32_off(p3, 128)
+                    w1 = _pack_4exp_u32(u0, u1, u2, u3)
+
+                if (m0 + cutlass.Int32(64)) < m_in:
+                    u0 = cutlass.Uint32(0)
+                    u1 = cutlass.Uint32(0)
+                    u2 = cutlass.Uint32(0)
+                    u3 = cutlass.Uint32(0)
+                    if k0_ok:
+                        u0 = _ldg_nc_u32_off(p0, 256)
+                    if k1_ok:
+                        u1 = _ldg_nc_u32_off(p1, 256)
+                    if k2_ok:
+                        u2 = _ldg_nc_u32_off(p2, 256)
+                    if k3_ok:
+                        u3 = _ldg_nc_u32_off(p3, 256)
+                    w2 = _pack_4exp_u32(u0, u1, u2, u3)
+
+                if (m0 + cutlass.Int32(96)) < m_in:
+                    u0 = cutlass.Uint32(0)
+                    u1 = cutlass.Uint32(0)
+                    u2 = cutlass.Uint32(0)
+                    u3 = cutlass.Uint32(0)
+                    if k0_ok:
+                        u0 = _ldg_nc_u32_off(p0, 384)
+                    if k1_ok:
+                        u1 = _ldg_nc_u32_off(p1, 384)
+                    if k2_ok:
+                        u2 = _ldg_nc_u32_off(p2, 384)
+                    if k3_ok:
+                        u3 = _ldg_nc_u32_off(p3, 384)
+                    w3 = _pack_4exp_u32(u0, u1, u2, u3)
+
+            dst_atom = cutlass.Uint64(m_blk) * k_out_64 + cutlass.Uint64(kp)
+            dst_addr = dst_base + (dst_atom << cutlass.Uint64(9)) + lane_16b
+            _stg_cs_v4_u32_addr(dst_addr, w0, w1, w2, w3)
+
+            atom_u = atom_u + stride_u
+
+    if pdl != cutlass.Int32(0):
+        cute.arch.barrier()
+        if tidx == cutlass.Int32(0):
+            pdl_launch_dependents_fence()
+
+
+@cute.jit
+def repack_ue8m0_atom128x4_sm100(
+    dst: cute.Tensor,
+    src: cute.Tensor,
+    m_in: cutlass.Int32,
+    m_blocks: cutlass.Int32,
+    k_blocks_in: cutlass.Int32,
+    k_blocks_out: cutlass.Int32,
+    mb_mul: cutlass.Int32,
+    mb_slo: cutlass.Int32,
+    mb_shi: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    if pdl != cutlass.Int32(0):
+        _repack_ue8m0_atom128x4_kernel(
+            dst, src, m_in, m_blocks, k_blocks_in, k_blocks_out,
+            mb_mul, mb_slo, mb_shi, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_REPACK_ATOM_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _repack_ue8m0_atom128x4_kernel(
+            dst, src, m_in, m_blocks, k_blocks_in, k_blocks_out,
+            mb_mul, mb_slo, mb_shi, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_REPACK_ATOM_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
 
 
 @cute.kernel
