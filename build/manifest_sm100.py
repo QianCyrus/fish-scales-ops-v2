@@ -17,7 +17,6 @@ from build.manifest import (
     _quant_1x32_packed_args,
     _quant_1x128_fp32_args,
     _quant_128x128_args,
-    _repack_per_row_args,
     _silu_1x32_args,
     _silu_1x32_grouped_args,
 )
@@ -190,6 +189,16 @@ def _sm100_moe_prefill_swiglu_u8_args(cute, cutlass):
         _f1d(cute, cutlass.Int32, 4),          # mMaskedM
         _f1d(cute, cutlass.Int32, 4),          # mBlk0
         i32, i32, i32, i32, i32, i64, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _repack_atom128x4_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int32, 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -497,14 +506,14 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_quant_128x128_args,
     ),
     KernelSpec(
-        name="repack_ue8m0_per_row_sm100",
+        name="repack_ue8m0_atom128x4_sm100",
         module="kernels.sm100.quant",
-        fn="repack_ue8m0_per_row_sm100",
+        fn="repack_ue8m0_atom128x4_sm100",
         family="quant",
         tuning_family="quant",
-        route_fields=(),
+        route_fields=("pdl_enabled",),
         reg_cap=48,
-        make_fake_args=_repack_per_row_args,
+        make_fake_args=_repack_atom128x4_args,
     ),
     KernelSpec(
         name="repack_ue8m0_1x128_atom_sm100",

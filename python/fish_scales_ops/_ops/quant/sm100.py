@@ -8,7 +8,7 @@ from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel
 from ..._core.routing import quant_gather_scatter_mode
 from .._align import require_bf16_vector_aligned, require_out_aligned
-from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid
+from .base import QuantBase, ceil_div, check_scales_are_ue8m0, fast_grid, require_contiguous_scale_2d
 
 
 class QuantSM100(QuantBase):
@@ -233,6 +233,8 @@ class QuantSM100(QuantBase):
         return x_q, packed
 
     def repack_mxfp8_scales(self, scales_f32: torch.Tensor) -> torch.Tensor:
+        self._require_blackwell("fish_scales_ops::repack_mxfp8_scales")
+        require_contiguous_scale_2d(scales_f32, "fish_scales_ops::repack_mxfp8_scales", "scales_f32")
         m_pad4 = int(scales_f32.shape[0])
         k_blocks_in = int(scales_f32.shape[1])
         if m_pad4 % 4 != 0:
@@ -240,31 +242,32 @@ class QuantSM100(QuantBase):
         if k_blocks_in % 4 != 0:
             raise RuntimeError("K/32 must be a multiple of 4 (= K%128 == 0)")
 
-        k_blocks_out = k_blocks_in // 4
-        m_pad128 = ceil_div(m_pad4, 128) * 128
+        k_blocks_out = k_blocks_in >> 2
+        m_blocks = ceil_div(m_pad4, 128)
+        m_pad128 = m_blocks << 7
         dev = scales_f32.device
-        if m_pad4 == 0 or k_blocks_out == 0:
-            return torch.empty((m_pad128 * k_blocks_out,), dtype=torch.int32, device=dev)
-
-        with device_guard(dev):
-            # quantize_1x32 stores FP32 scales physically in [k_blocks_in, m_pad4] order.
-            s_km = scales_f32.contiguous().view(torch.int32).reshape(k_blocks_out, 4, m_pad4)
-            exp_u8 = torch.bitwise_and(torch.bitwise_right_shift(s_km, 23), 0xFF).to(torch.uint8)
-            # Pack 4 consecutive K/32 UE8M0 bytes into little-endian int32 -> [m_pad4, k_blocks_out].
-            words_mk = exp_u8.permute(2, 0, 1).contiguous().view(torch.int32).squeeze(-1)
-            if m_pad4 < m_pad128:
-                words_pad = torch.zeros((m_pad128, k_blocks_out), dtype=torch.int32, device=dev)
-                words_pad[:m_pad4].copy_(words_mk)
-            else:
-                words_pad = words_mk
-            # Scatter [m_blocks, r4=4, r32=32, kp] -> SM100 128x4 atom [m_blocks, kp, r32, r4] flat.
-            m_blocks = m_pad128 >> 7
-            return (
-                words_pad.view(m_blocks, 4, 32, k_blocks_out)
-                .permute(0, 3, 2, 1)
-                .contiguous()
-                .reshape(-1)
-            )
+        packed = torch.empty((m_pad128 * k_blocks_out,), dtype=torch.int32, device=dev)
+        if m_pad4 > 0 and k_blocks_out > 0:
+            total_atoms = m_blocks * k_blocks_out
+            # 4 warps/CTA (128 threads, REG=32) -> 4 atoms/CTA; cap at 32 CTAs/SM for persistent stride.
+            ctas = ceil_div(total_atoms, 4)
+            grid_x = min(ctas, self.sm_count * 32)
+            mb_mul, mb_slo, mb_shi = fast_divmod_u32_params(m_blocks)
+            with device_guard(dev):
+                get_kernel("repack_ue8m0_atom128x4_sm100", 10)(
+                    packed,
+                    scales_f32.reshape(-1),
+                    m_pad4,
+                    m_blocks,
+                    k_blocks_in,
+                    k_blocks_out,
+                    mb_mul,
+                    mb_slo,
+                    mb_shi,
+                    grid_x,
+                    self.pdl,
+                )
+        return packed
 
     def repack_fp8_act_scales(self, sx_f32: torch.Tensor, check: bool = True) -> torch.Tensor:
         m_pad = int(sx_f32.shape[0])
