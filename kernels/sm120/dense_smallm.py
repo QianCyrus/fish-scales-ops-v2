@@ -44,6 +44,7 @@ import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from kernels.sm120.dense_views import smallm_prequant_views
 from kernels.common.epilogue import (
     add_rn_f32,
     apply_dense_epilogue,
@@ -1950,6 +1951,7 @@ def dense_smallm_prequant_m8_rt1_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    X_u8, W_u8, SX_i32, SW_i32, D_u16 = smallm_prequant_views(X_u8, W_u8, SX_i32, SW_i32, D_u16)
     if pdl != cutlass.Int32(0):
         _dense_smallm_prequant_m8_rt1_kernel(
             X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
@@ -2302,6 +2304,7 @@ def dense_smallm_prequant_m8_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    X_u8, W_u8, SX_i32, SW_i32, D_u16 = smallm_prequant_views(X_u8, W_u8, SX_i32, SW_i32, D_u16)
     if pdl != cutlass.Int32(0):
         _dense_smallm_prequant_m8_kernel(
             X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
@@ -2678,6 +2681,7 @@ def dense_smallm_prequant_m16_rt1_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    X_u8, W_u8, SX_i32, SW_i32, D_u16 = smallm_prequant_views(X_u8, W_u8, SX_i32, SW_i32, D_u16)
     if pdl != cutlass.Int32(0):
         _dense_smallm_prequant_m16_rt1_kernel(
             X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
@@ -3228,6 +3232,7 @@ def dense_smallm_prequant_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    X_u8, W_u8, SX_i32, SW_i32, D_u16 = smallm_prequant_views(X_u8, W_u8, SX_i32, SW_i32, D_u16)
     if pdl != cutlass.Int32(0):
         _dense_smallm_prequant_kernel(
             X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,
@@ -3806,6 +3811,7 @@ def dense_smallm_prequant_m16_rt2_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    X_u8, W_u8, SX_i32, SW_i32, D_u16 = smallm_prequant_views(X_u8, W_u8, SX_i32, SW_i32, D_u16)
     if pdl != cutlass.Int32(0):
         _dense_smallm_prequant_m16_rt2_kernel(
             X_u8, SX_i32, W_u8, SW_i32, bias_u16, res_u16, D_u16,

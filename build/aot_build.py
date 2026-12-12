@@ -496,7 +496,7 @@ def _hash_canonical_value(
 
 
 def _spec_manifest_fingerprint(spec: Any, root: pathlib.Path | None = None) -> bytes:
-    """Hash ONLY this kernel spec descriptor + its `make_fake_args` closure/partial graph & referenced helpers.
+    """Hash ONLY this kernel spec descriptor + its argument factories, closures and referenced helpers.
 
     Editing an unrelated manifest (e.g. `manifest_attn.py` when hashing a Dense GEMM kernel) or
     an unrelated entry in the same manifest file will NOT alter this fingerprint.
@@ -558,6 +558,10 @@ def _spec_manifest_fingerprint(spec: Any, root: pathlib.Path | None = None) -> b
                     sym_queue.append(imports[ref])
 
     _enqueue_callable(mk)
+    adapter = getattr(spec, "tvm_ffi_adapter", None)
+    if adapter is not None:
+        h.update(b"|tvm_ffi_adapter")
+        _enqueue_callable(adapter)
     is_root = True
     while fn_queue:
         fn = fn_queue.popleft()
@@ -903,6 +907,8 @@ def _compile_one_worker(args_tuple: tuple[str, str, str, bool]) -> dict[str, Any
             fn.__name__ = spec.name
             fn.__qualname__ = spec.name
         fake_args = spec.make_fake_args(cute, cutlass)
+        if spec.tvm_ffi_adapter is not None:
+            fake_args = spec.tvm_ffi_adapter(cute, cutlass, fake_args)
         compiled = cute.compile(fn, *fake_args, options=opts)
 
         fd_obj, tmp_obj_str = tempfile.mkstemp(dir=str(out_dir), prefix=f".{spec.name}.", suffix=".o.tmp")

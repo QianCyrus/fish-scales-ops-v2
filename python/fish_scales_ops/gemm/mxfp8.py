@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import torch
 
@@ -56,6 +57,12 @@ def _require_weight_aligned(op: str, name: str, t: torch.Tensor) -> None:
         )
 
 
+@functools.lru_cache(maxsize=32)
+def _is_sm120_device(index: int) -> bool:
+    """Only cache immutable capability by CUDA ordinal, never a tensor or a stream."""
+    return get_device_ctx(index).sm_major == 12
+
+
 def linear_mxfp8(
     x_fp8: torch.Tensor,
     w_fp8: torch.Tensor,
@@ -77,6 +84,14 @@ def linear_mxfp8(
     non-canonical or 1-D strided ``sw``) is handled automatically by disabling pre-wait PDL weight prefetch
     (``weights_ready=False`` on sm_100 / sm_103; no PDL on sm_120 / sm_121).
     """
+    # A contiguous plain call can keep the physical inputs intact. Leave
+    # alignment failures and other architectures to the detailed checks below.
+    if (
+        bias is None and residual is None and activation is None
+        and x_fp8.is_cuda and _is_sm120_device(x_fp8.get_device()) and x_fp8.is_contiguous()
+        and x_fp8.numel() and not ((x_fp8.data_ptr() | w_fp8.data_ptr() | sx.data_ptr() | sw.data_ptr()) & 15)
+    ):
+        return torch.ops.fish_scales_ops.linear_mxfp8_raw(x_fp8, w_fp8, sx, sw)
     major = _require_mxfp8_arch(x_fp8)
     _require_prequant_aligned("linear_mxfp8", "x_fp8", x_fp8)
     _require_prequant_aligned("linear_mxfp8", "sx", sx)

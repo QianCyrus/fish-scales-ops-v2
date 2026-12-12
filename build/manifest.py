@@ -8,7 +8,8 @@ Each entry declares:
 - tuning_family: section name in tuned/sm120a.json (or None)
 - route_fields: required keys from tuned/sm120a.json[tuning_family]
 - reg_cap: maximum register budget enforced by build/gates.py (cuobjdump -res-usage)
-- make_fake_args: callable(cute, cutlass) returning tuple of compile-time fake args
+- make_fake_args: native argument factory, also used by the plain-C exporter
+- tvm_ffi_adapter: optional physical input mapping for the Python binding only
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ class KernelSpec:
     reg_cap: int
     make_fake_args: Callable[[Any, Any], tuple[Any, ...]]
     workspace_formula: str = "0"
+    tvm_ffi_adapter: Callable[[Any, Any, tuple[Any, ...]], tuple[Any, ...]] | None = None
 
 
 def _fake_1d(cute, dtype, align_bytes: int):

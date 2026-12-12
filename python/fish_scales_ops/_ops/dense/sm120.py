@@ -1,6 +1,7 @@
 """SM120/SM121 (RTX 5090 / RTX PRO 6000) CuTe-DSL AOT Dense MXFP8, BSFP8, Small-M & BF16 launchers."""
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 from typing import Optional
@@ -105,6 +106,39 @@ _BSFP8_SPLITK_KERNELS: dict[tuple[int, int], str] = {
     (96, 128): "dense_bsfp8_splitk_96x128_sm120",
     (128, 128): "dense_bsfp8_splitk_128x128_sm120",
 }
+
+
+def _packed_scale_matrix(
+    t: torch.Tensor, rows: int, kb: int, name: str, *, allow_copy: bool,
+) -> torch.Tensor:
+    """Accept exactly raw_flat_i32 storage order, exposing two axes to the host wrapper.
+
+    Singleton axes of a contiguous tensor may have arbitrary strides. For a
+    non-contiguous matrix, a compact transpose must have strides (1, rows).
+    Only direct backend callers may request a non-canonical matrix copy.
+    """
+    if t.dtype != torch.int32 or t.layout != torch.strided:
+        raise ValueError(f"{name} must be a strided int32 tensor")
+    compact = t.is_contiguous() or (t.ndim == 2 and t.stride() == (1, t.size(0)))
+    if not compact and not (allow_copy and t.ndim == 2 and t.size(1) == kb and t.size(0) >= rows):
+        raw_flat_i32(t)  # preserve the public layout diagnostic
+    words = t.numel()
+    if words < rows * kb:
+        raise ValueError(
+            f"fish_scales_ops::linear_mxfp8_raw: {name} has {words} int32 words, "
+            f"below required minimum {rows * kb}"
+        )
+
+    # Shape and pitch alone cannot prove the backing storage still spans the
+    # entire view. Check both packed operands before handing them to the host
+    # wrapper. For a private strided copy include the gaps before reading it.
+    span = words if compact else 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+    offset = t.storage_offset()
+    if offset < 0 or (offset + span) * t.element_size() > t.untyped_storage().nbytes():
+        raise ValueError(f"{name} view exceeds its backing storage")
+    if not compact:
+        return t.t().contiguous().t()
+    return t if t.ndim == 2 else t.view(-1, 1)
 
 
 def _validate_mxfp8_scales(
@@ -443,7 +477,9 @@ def decode_sk_cta_range(
     return iter_start, iter_end, base_eff, extra_eff
 
 
-def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, int, int, int, int, int, int]:
+def plan_mxfp8_dense(
+    M: int, N: int, K: int, ctx: DeviceContext, *, plain_prequant: bool = False,
+) -> tuple[int, int, int, int, int, int, int]:
     """Parameterized SM120 MXFP8 dense tile & split-K planner reading tuned/sm120a.json.
 
     Returns (tile_m, tile_n, stages, min_blocks, split_k, swizzle_log2, pdl).
@@ -612,6 +648,16 @@ def plan_mxfp8_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[int, i
     if (M >= 256 and tiles_128x64 * ratio_den >= sm_count * ratio_num) or (M >= 128 and tiles_64 > sm_count):
         return 128, 64, 2, 1, 1, swizzle_log2, pdl
     if (M >= 128 and tiles_64 * ratio_den >= sm_count * ratio_num) or (M >= 64 and tiles_32 > sm_count):
+        return 64, 64, 4, 2, 1, swizzle_log2, pdl
+
+    # Both SM120 BF16-output DP kernels (32x64 BK64 and 64x64) fit two CTAs
+    # per SM. With exactly two row tiles, merging them adds no M padding.
+    # Only merge if it eliminates the second wave.
+    if (
+        plain_prequant and ctx.sm_minor == 0 and 32 < M < 64
+        and tiles_64 <= 2 * sm_count < tiles_32
+        and bi == 0 and force < 0 and not cfg.has_cascade_force
+    ):
         return 64, 64, 4, 2, 1, swizzle_log2, pdl
 
     # Under-filled mid/small M: single-launch 32x64 (6-stage K=128 1-CTA/SM when tiles_32 <= sm_count,
@@ -854,6 +900,7 @@ def _plan_sm120_dense_cached(
     smallm_route: str,
     disable_streamk: bool,
     static_cfg: tuple[int, ...],
+    from_bf16x: bool,
 ) -> LaunchPlan:
     """Pure scalar-keyed cached SM120/SM121 LaunchPlan builder (single source of truth)."""
     (
@@ -1061,7 +1108,11 @@ def _plan_sm120_dense_cached(
             ),
         )
 
-    tm, tn, stages, min_blocks, split_k, swizzle_log2, pdl_v = plan_mxfp8_dense(M, N, K, ctx)
+    # A BF16 input can reach the prequantized launcher via a separate
+    # quantization step. Retain its original tiling in that case too.
+    tm, tn, stages, min_blocks, split_k, swizzle_log2, pdl_v = plan_mxfp8_dense(
+        M, N, K, ctx, plain_prequant=not (bf16x or from_bf16x or quantized or has_bias or has_res or act_code),
+    )
     out_layout = "mxfp8_1x32_ue8m0_colmajor" if quantized else "bf16_row_major"
     if split_k == 1:
         tm_eff = 128 if (quantized and tm == 256) else tm
@@ -1233,7 +1284,9 @@ def plan_sm120_dense(
         str(cfg.smallm_route),
         bool(cfg.disable_streamk),
         static_cfg,
+        False,  # No preceding BF16 fallback in the standalone planner.
     )
+
 
 class DenseSM120(DenseBase):
     """Blackwell (sm_120a / sm_121) dense MXFP8, small-M decode, BSFP8, and BF16 launchers."""
@@ -1271,6 +1324,7 @@ class DenseSM120(DenseBase):
         quantized: bool = False,
         bf16x: bool = False,
         weights_ready: bool = True,
+        _from_bf16x: bool = False,
     ) -> LaunchPlan:
         cfg = get_config()
         if cfg.force_ksplit is not None:
@@ -1295,59 +1349,8 @@ class DenseSM120(DenseBase):
             cfg.smallm_route,
             cfg.disable_streamk,
             self._static_pdl_on if cfg.pdl_enabled else self._static_pdl_off,
+            _from_bf16x,
         )
-
-    def _launch_smallm_prequant(
-        self,
-        x_fp8: torch.Tensor,
-        sx_int32: torch.Tensor,
-        w_fp8: torch.Tensor,
-        sw_int32: torch.Tensor,
-        bias: Optional[torch.Tensor],
-        residual: Optional[torch.Tensor],
-        has_bias: int,
-        has_res: int,
-        act_code: int,
-        M: int,
-        N: int,
-        K: int,
-        weights_copied: bool = False,
-    ) -> torch.Tensor:
-        dev = x_fp8.device
-        m_pad = (M + 3) & ~3
-        y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
-        b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
-        r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
-        # The smallm kernels read W / SW before griddepcontrol.wait (weight-ring preload, see kernels/sm120/
-        # dense_smallm.py). If this call had to copy W or SW (non-contiguous W / non-canonical SW), the copy kernel
-        # is the immediate predecessor that writes them, so launch without PDL (pdl = 0: no attribute, no wait,
-        # no trigger) and the kernel starts only after the copy has completed.
-        pdl = 0 if weights_copied else dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
-        plan = _plan_smallm_launch(M, N, K, self.sm_count)
-        kname = _SMALLM_PREQUANT_KERNELS[plan.variant]
-
-        with device_guard(dev):
-            common_args = (
-                x_fp8.view(torch.uint8).view(-1),
-                raw_flat_i32(sx_int32),
-                w_fp8.view(torch.uint8).view(-1),
-                raw_flat_i32(sw_int32),
-                b_u16,
-                r_u16,
-                y.view(torch.uint16).view(-1),
-                M,
-                N,
-                K,
-                m_pad,
-                has_bias,
-                has_res,
-                act_code,
-            )
-            if plan.variant.startswith("m8"):
-                get_kernel(kname, 12)(*common_args, plan.grid_x, pdl)
-            else:
-                get_kernel(kname, 12)(*common_args, plan.grid_x, plan.grid_y, pdl)
-        return y
 
     def _launch_smallm_bf16x(
         self,
@@ -1368,7 +1371,7 @@ class DenseSM120(DenseBase):
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
         r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
-        # See _launch_smallm_prequant: no PDL when W / SW were copied for this call (pre-wait weight reads).
+        # No PDL when W / SW were copied for this call (pre-wait weight reads).
         pdl = 0 if weights_copied else dense_pdl_flag(get_tuning_table(12)["families"]["dense_smallm"])
         plan = _plan_smallm_launch(M, N, K, self.sm_count)
         kname = _SMALLM_BF16X_KERNELS[plan.variant]
@@ -1615,154 +1618,86 @@ class DenseSM120(DenseBase):
         K: int,
         *,
         _weights_copied: bool = False,
+        _from_bf16x: bool = False,
+        _strict_scales: bool = False,
     ) -> torch.Tensor:
         dev = x_fp8.device
         if M == 0 or N == 0:
             return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         if K == 0:
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
-        sw_in = sw_int32
-        sx_v, sw_int32 = _validate_mxfp8_scales(
-            "fish_scales_ops::linear_mxfp8_raw", sx_int32, sw_int32, M, N, K
-        )
-        sx_int32 = sx_v if sx_v is not None else sx_int32
-
-        x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
-        w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
-        # W or SW copied by this op (or by the bf16x caller) -> no PDL for the smallm launch (pre-wait weight reads).
-        weights_copied = _weights_copied or (w_c is not w_fp8) or (sw_int32 is not sw_in)
-
-        if select_dense_family(M, N, K, bf16x=False, quantized=False, ctx=self.ctx) == "sm120.smallm":
-            return self._launch_smallm_prequant(
-                x_c, sx_int32, w_c, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K,
-                weights_copied=weights_copied,
-            )
-
         m_pad = (M + 3) & ~3
-        y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        kb = K >> 7
+        sx = _packed_scale_matrix(sx_int32, m_pad, kb, "sx_int32", allow_copy=not _strict_scales)
+        sw = _packed_scale_matrix(sw_int32, N, kb, "sw_int32", allow_copy=not _strict_scales)
+        x = x_fp8.contiguous()
+        # A singleton row can be contiguous with any pitch. TMA still needs
+        # the canonical K-byte pitch, even when that stride is never traversed.
+        if M == 1 and x.stride(0) != K:
+            x = x.view(1, K)
+        w = w_fp8.contiguous()
+        # Small-M prefetches W/SW before griddepcontrol.wait. A copy by this
+        # call (or the BF16-x caller) must disable PDL. A rank-only view is safe.
+        weights_ready = not _weights_copied and w is w_fp8 and (
+            sw is sw_int32 or sw.data_ptr() == sw_int32.data_ptr()
+        )
+        plan = self.plan(
+            M, N, K, has_bias=bool(has_bias), has_res=bool(has_res),
+            act_code=act_code, weights_ready=weights_ready, _from_bf16x=_from_bf16x,
+        )
+        y = x.new_empty((M, N), dtype=torch.bfloat16)
         b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
-        r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
+        r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else (
+            b_u16 if bias is None else dummy_u16(dev)
+        )
 
-        tm, tn, _, min_blocks, split_k, swizzle_log2, pdl = plan_mxfp8_dense(M, N, K, self.ctx)
-
-        with device_guard(dev):
-            if split_k == 1:
-                tiles_m = (M + tm - 1) // tm
-                tiles_n = N // tn
-                if tm in (256, 128) and tn == 128:
-                    cfg = get_config()
-                    fam_cfg = get_tuning_table(12)["families"]["dense_mxfp8"]
-                    bi, force = resolve_force_and_bi(
-                        fam_cfg, force_override=parse_force_ksplit(), arch_major=12
-                    )
-                    dp_tiles, sk_tiles, grid_x = plan_hybrid_sk(
-                        tiles_m * tiles_n, K // 128, self.sm_count, bi, cfg.disable_streamk or (force == 1)
-                    )
-                    if tm == 256:
-                        kname = "dense_mxfp8_bf16_256x128_sm120"
-                        slot_bytes = 131072
-                    else:
-                        kname = "dense_mxfp8_bf16_sm120"
-                        slot_bytes = 65536
-                    if sk_tiles > 0:
-                        partials = alloc_workspace(grid_x * slot_bytes, dev).view(torch.float32)
-                        flags = streamk_flags_i32(dev, grid_x)
-                        sk_p0, sk_p1, sk_p2, sk_p3 = plan_sk_boundary_split(sk_tiles, K // 128, grid_x)
-                    else:
-                        partials = dummy_f32(dev)
-                        flags = dummy_i32(dev)
-                        sk_p0 = sk_p1 = sk_p2 = sk_p3 = 0
-                    get_kernel(kname, 12)(
-                        x_c.view(torch.uint8).view(M, K),
-                        w_c.view(torch.uint8).view(N, K),
-                        raw_flat_i32(sx_int32),
-                        raw_flat_i32(sw_int32),
-                        b_u16,
-                        r_u16,
-                        y.view(torch.uint16).view(-1),
-                        partials,
-                        flags,
-                        M,
-                        N,
-                        K,
-                        m_pad,
-                        has_bias,
-                        has_res,
-                        act_code,
-                        swizzle_log2,
-                        dp_tiles,
-                        sk_tiles,
-                        sk_p0,
-                        sk_p1,
-                        sk_p2,
-                        sk_p3,
-                        grid_x,
-                        pdl,
-                    )
+        # TVM-FFI reads the current stream at each launch. Only switch devices
+        # when needed, including during capture on a non-current device.
+        same_device = dev.type == "cuda" and torch.cuda.current_device() == dev.index
+        with contextlib.nullcontext() if same_device else device_guard(dev):
+            grid_x = plan.grid[0]
+            pdl = int(plan.pdl)
+            launch = get_kernel(plan.kernel_id, 12)
+            if plan.op_family == "sm120.smallm":
+                args = (x, sx, w, sw, b_u16, r_u16, y, M, N, K, m_pad, has_bias, has_res, act_code)
+                if plan.get_extra("variant").startswith("m8"):
+                    launch(*args, grid_x, pdl)
                 else:
-                    grid_x = tiles_m * tiles_n
-                    kname = (
-                        "dense_mxfp8_bf16_32x64_bk128_sm120"
-                        if (tm == 32 and tn == 64 and min_blocks == 1)
-                        else _MXFP8_DP_BF16_KERNELS[(tm, tn)]
-                    )
-                    get_kernel(kname, 12)(
-                        x_c.view(torch.uint8).view(M, K),
-                        w_c.view(torch.uint8).view(N, K),
-                        raw_flat_i32(sx_int32),
-                        raw_flat_i32(sw_int32),
-                        b_u16,
-                        r_u16,
-                        y.view(torch.uint16).view(-1),
-                        M,
-                        N,
-                        K,
-                        m_pad,
-                        has_bias,
-                        has_res,
-                        act_code,
-                        swizzle_log2,
-                        grid_x,
-                        pdl,
-                    )
-            else:
-                tiles_m = (M + tm - 1) // tm
-                tiles_n = N // tn
-                grid_x = tiles_m * tiles_n
-                sk_kname = _MXFP8_SPLITK_KERNELS[(tm, tn)]
-                partials = alloc_workspace(split_k * M * N * 4, dev).view(torch.float32)
-                red_kname = "dense_splitk_reduce_bf16_sm120"
-                get_kernel(sk_kname, 12)(
-                    x_c.view(torch.uint8).view(M, K),
-                    w_c.view(torch.uint8).view(N, K),
-                    raw_flat_i32(sx_int32),
-                    raw_flat_i32(sw_int32),
-                    partials,
-                    M,
-                    N,
-                    K,
-                    m_pad,
-                    split_k,
-                    swizzle_log2,
-                    grid_x,
-                    pdl,
+                    launch(*args, grid_x, plan.grid[1], pdl)
+                return y
+
+            swizzle = plan.get_extra("swizzle_log2")
+            if plan.split_k > 1:
+                # Split-K and its reducer share the flat ABI with other paths.
+                partials = alloc_workspace(plan.workspace.size_bytes, dev).view(torch.float32)
+                launch(
+                    x.view(torch.uint8), w.view(torch.uint8), raw_flat_i32(sx), raw_flat_i32(sw),
+                    partials, M, N, K, m_pad, plan.split_k, swizzle, grid_x, pdl,
                 )
                 elems_per_thread = 8 if (N % 8 == 0) else (2 if (N % 2 == 0) else 1)
                 red_work = (M * N + elems_per_thread - 1) // elems_per_thread
                 red_ctas = min(max(1, (red_work + 255) // 256), self.sm_count * 16)
-                get_kernel(red_kname, 12)(
-                    partials,
-                    b_u16,
-                    r_u16,
-                    y.view(torch.uint16).view(-1),
-                    M,
-                    N,
-                    split_k,
-                    has_bias,
-                    has_res,
-                    act_code,
-                    red_ctas,
-                    pdl,
+                get_kernel(plan.get_extra("reduce_kernel"), 12)(
+                    partials, b_u16, r_u16, y.view(torch.uint16).view(-1),
+                    M, N, plan.split_k, has_bias, has_res, act_code, red_ctas, pdl,
+                )
+            elif plan.get_extra("sk_tiles") is None:
+                launch(
+                    x, w, sx, sw, b_u16, r_u16, y, M, N, K, m_pad,
+                    has_bias, has_res, act_code, swizzle, grid_x, pdl,
+                )
+            else:
+                params = plan.extra_dict()
+                if params["sk_tiles"] > 0:
+                    partials = alloc_workspace(plan.workspace.size_bytes, dev).view(torch.float32)
+                    flags = streamk_flags_i32(dev, grid_x)
+                else:
+                    partials = dummy_f32(dev)
+                    flags = dummy_i32(dev)
+                launch(
+                    x, w, sx, sw, b_u16, r_u16, y, partials, flags, M, N, K, m_pad,
+                    has_bias, has_res, act_code, swizzle, params["dp_tiles"], params["sk_tiles"],
+                    params["sk_p0"], params["sk_p1"], params["sk_p2"], params["sk_p3"], grid_x, pdl,
                 )
         return y
 
@@ -1826,7 +1761,7 @@ class DenseSM120(DenseBase):
         x_q, sx = quantize_1x32_packed(x, True)
         return self.linear_mxfp8_raw(
             x_q, w_c, sx, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K,
-            _weights_copied=weights_copied,
+            _weights_copied=weights_copied, _from_bf16x=True,
         )
 
     def linear_mxfp8_rmsnorm(

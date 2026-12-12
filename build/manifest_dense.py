@@ -10,6 +10,34 @@ def _fake_2d_rowmajor(cute, dtype, dim0, dim1, align_bytes: int):
     )
 
 
+def _mxfp8_bf16_tvm_args(cute, cutlass, native):
+    """Pass physical PyTorch matrices while preserving the plain-C export ABI.
+
+    DP has two native TMA matrices, small-M has only flat buffers. Reuse the
+    native M/N/K symbols when present and keep all auxiliary arguments intact.
+    """
+    smallm = len(native[0].shape) == 1
+    if smallm:
+        m, n, k = cute.sym_int(), cute.sym_int(), cute.sym_int()
+    else:
+        m, k = native[0].shape
+        n = native[1].shape[0]
+
+    def scale():
+        # Both packed orientations, including singleton axes, are checked in
+        # Python before host code reinterprets the buffer in storage order.
+        return cute.runtime.make_fake_tensor(
+            cutlass.Int32, (cute.sym_int64(), cute.sym_int64()), (cute.sym_int64(), cute.sym_int64()),
+            assumed_align=4 if smallm else 16,
+        )
+
+    x = _fake_2d_rowmajor(cute, cutlass.Float8E4M3FN, m, k, 16)
+    w = _fake_2d_rowmajor(cute, cutlass.Float8E4M3FN, n, k, 16)
+    out = _fake_2d_rowmajor(cute, cutlass.BFloat16, m, n, 2)
+    inputs = (x, scale(), w, scale()) if smallm else (x, w, scale(), scale())
+    return (*inputs, *native[4:6], out, *native[7:])
+
+
 def _dense_mxfp8_bf16_sk_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     m_sym = cute.sym_int()
@@ -372,6 +400,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "batch_invariant", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_sk_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
         workspace_formula="sm_count * 65536",
     ),
     KernelSpec(
@@ -383,6 +412,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "batch_invariant", "pdl_enabled"),
         reg_cap=255,
         make_fake_args=_dense_mxfp8_bf16_sk_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
         workspace_formula="sm_count * 131072",
     ),
     KernelSpec(
@@ -445,6 +475,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_bf16_160x128_sm120",
@@ -455,6 +486,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=224,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_quant_160x128_sm120",
@@ -475,6 +507,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_quant_96x128_sm120",
@@ -495,6 +528,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_quant_64x128_sm120",
@@ -515,6 +549,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_quant_32x128_sm120",
@@ -535,6 +570,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_quant_16x128_sm120",
@@ -555,6 +591,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=128,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_bf16_32x64_sm120",
@@ -565,6 +602,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=128,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_bf16_32x64_bk128_sm120",
@@ -575,6 +613,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=128,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_bf16_16x64_sm120",
@@ -585,6 +624,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("raster_swizzle_log2", "pdl_enabled"),
         reg_cap=168,
         make_fake_args=_dense_mxfp8_bf16_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_mxfp8_quant_16x64_sm120",
@@ -757,6 +797,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=224,
         make_fake_args=_dense_smallm_prequant_m8_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_smallm_bf16x_m8_sm120",
@@ -777,6 +818,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=224,
         make_fake_args=_dense_smallm_prequant_m8_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_smallm_bf16x_m16_rt1_sm120",
@@ -797,6 +839,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=128,
         make_fake_args=_dense_smallm_prequant_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_smallm_bf16x_m16_rt2_sm120",
@@ -817,6 +860,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=224,
         make_fake_args=_dense_smallm_prequant_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     KernelSpec(
         name="dense_smallm_bf16x_sm120",
@@ -837,6 +881,7 @@ DENSE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=224,
         make_fake_args=_dense_smallm_prequant_args,
+        tvm_ffi_adapter=_mxfp8_bf16_tvm_args,
     ),
     # Block-FP8 (1x128 x 128x128) + BF16 dense GEMM kernels
     KernelSpec(
