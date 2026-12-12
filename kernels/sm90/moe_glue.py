@@ -901,7 +901,7 @@ def _moe_build_routing_sm90_kernel(
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS + 1,)), byte_alignment=16)
@@ -964,7 +964,6 @@ def _moe_build_routing_sm90_kernel(
 
     if has_slots != cutlass.Int32(0):
         _emit_slot_list_warp0(slot_to_expert, s_cnt, num_groups, tidx)
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -1082,7 +1081,7 @@ def _moe_build_routing_multi_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS + 1,)), byte_alignment=16)
@@ -1189,7 +1188,6 @@ def _moe_build_routing_multi_sm90_kernel(
             g_scratch[num_groups] = cutlass.Int32(0)
         if has_slots != cutlass.Int32(0):
             _emit_slot_list_warp0(slot_to_expert, s_base, num_groups, tidx)
-        pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -1298,7 +1296,7 @@ def _moe_build_sorted_sm90_kernel(
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     smem = cutlass.utils.SmemAllocator()
     s_cnt = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_MAX_GROUPS + 1,)), byte_alignment=16)
@@ -1372,7 +1370,6 @@ def _moe_build_sorted_sm90_kernel(
         else:
             flat_to_sorted[i2] = cutlass.Int32(-1)
         i2 = i2 + cutlass.Int32(_ROUTING_THREADS)
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -1739,8 +1736,12 @@ def _moe_combine_sm90_kernel(
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
 
-    # Order every routing & dn read strictly behind preceding stream kernels
+    # Order every routing & dn read strictly behind preceding stream kernels.
+    # Fire early PREEXIT only for M <= 512 (latency-bound); at M > 512 combine saturates HBM
+    # for 10-75 us so firing early causes SM/L2/HBM contention with downstream GEMMs / next layer.
     pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    if pdl != cutlass.Int32(0) and tidx == cutlass.Int32(0) and M <= cutlass.Int32(512):
+        cute.arch.griddepcontrol_launch_dependents()
 
     num_hvec = H >> cutlass.Int32(3)  # 8 bf16 = 4 uint32 = 16 bytes
     num_hvec_i64 = cutlass.Int64(num_hvec)
