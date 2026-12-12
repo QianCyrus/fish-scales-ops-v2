@@ -2579,7 +2579,6 @@ sm100_peak_256x128_c2x1_st_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc
 sm100_peak_256x128_c2x1_st_sw4_id = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x128_c2x1_st_sw4_id")
 sm100_peak_256x128_k256_c2x1_sw4_id = make_peak_gemm_entry((256, 128), (2, 1), mma_inst_tile_k=8, use_clc=False, use_tma_store=True, swizzle_size=4, name="sm100_peak_256x128_k256_c2x1_sw4_id")
 sm100_peak_256x128_c4x1_st_id = make_peak_gemm_entry((256, 128), (4, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x128_c4x1_st_id")
-sm100_peak_256x128_c2x4_clc_nm_id = make_peak_gemm_entry((256, 128), (2, 4), use_clc=True, use_tma_store=True, swizzle_size=1, raster_along_m=False, name="sm100_peak_256x128_c2x4_clc_nm_id")
 sm100_peak_256x128_c2x1_st_epi = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, name="sm100_peak_256x128_c2x1_st_epi")
 sm100_peak_256x128_c2x1_st_bias = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, with_residual=False, name="sm100_peak_256x128_c2x1_st_bias")
 sm100_peak_256x192_c2x1_id = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, name="sm100_peak_256x192_c2x1_id")

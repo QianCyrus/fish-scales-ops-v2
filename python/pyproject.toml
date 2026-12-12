@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fish-scales-ops"
 version = "0.4.0"
-description = "CuTe-DSL AOT block-scaled FP8 / MXFP8 dense GEMM, MoE layer, Flash Attention, and P2P comm kernels for sm_90 / sm_100 / sm_103 / sm_120 / sm_121."
+description = "CuTe-DSL AOT block-scaled FP8 / MXFP8 dense GEMM, MoE layer, Flash Attention, GDN, and P2P comm kernels for sm_90 / sm_100 / sm_103 / sm_120 / sm_121."
 requires-python = ">=3.10"
 dependencies = ["torch>=2.11", "apache-tvm-ffi>=0.1.11"]
 license = "Apache-2.0 AND BSD-3-Clause"
@@ -28,6 +28,7 @@ packages = [
     "fish_scales_ops.compat",
     "fish_scales_ops.gemm",
     "fish_scales_ops.moe",
+    "fish_scales_ops.moe_shared",
     "fish_scales_ops.attention",
     "fish_scales_ops.attention.backends",
     "fish_scales_ops.comm",

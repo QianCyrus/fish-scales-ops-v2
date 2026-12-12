@@ -1747,55 +1747,8 @@ def quantize_128x128_sm100(
 
 
 # =============================================================================
-# 9. Scale Repacks (legacy per-row K-major + SM100 1x128 & 128x128 atom)
+# 9. Scale Repacks (SM100 1x128 & 128x128 atom)
 # =============================================================================
-
-@cute.kernel
-def _repack_ue8m0_per_row_kernel(
-    dst: cute.Tensor,
-    src: cute.Tensor,
-    m_pad: cutlass.Int32,
-    k_blocks_in: cutlass.Int32,
-    k_blocks_out: cutlass.Int32,
-):
-    tidx, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
-    gdim, _, _ = cute.arch.grid_dim()
-    m_pad_u = cutlass.Uint32(m_pad)
-    total_u = m_pad_u * cutlass.Uint32(k_blocks_out)
-    stride_u = cutlass.Uint32(gdim * cutlass.Int32(_THREADS))
-    idx_u = cutlass.Uint32(bidx * cutlass.Int32(_THREADS) + tidx)
-
-    while idx_u < total_u:
-        kp_u = idx_u // m_pad_u
-        m = cutlass.Int32(idx_u - kp_u * m_pad_u)
-        kp = cutlass.Int32(kp_u)
-        packed = cutlass.Uint32(0)
-        for j in cutlass.range_constexpr(4):
-            kb = (kp << cutlass.Int32(2)) + cutlass.Int32(j)
-            if kb < k_blocks_in:
-                fb = float_as_u32(src[cutlass.Int64(kb) * cutlass.Int64(m_pad) + cutlass.Int64(m)])
-                exp_b = (fb >> cutlass.Uint32(23)) & cutlass.Uint32(0xFF)
-                packed = packed | (exp_b << cutlass.Uint32(j * 8))
-        dst[cutlass.Int64(idx_u)] = cutlass.Int32(packed)
-        idx_u = idx_u + stride_u
-
-
-@cute.jit
-def repack_ue8m0_per_row_sm100(
-    dst: cute.Tensor,
-    src: cute.Tensor,
-    m_pad: cutlass.Int32,
-    k_blocks_in: cutlass.Int32,
-    k_blocks_out: cutlass.Int32,
-    grid_x: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _repack_ue8m0_per_row_kernel(dst, src, m_pad, k_blocks_in, k_blocks_out).launch(
-        grid=[grid_x, 1, 1],
-        block=[_THREADS, 1, 1],
-        stream=stream,
-    )
 
 
 @cute.kernel

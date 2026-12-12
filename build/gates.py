@@ -8,7 +8,8 @@ Runs without any GPU lock:
   Gate 4: Tuning table (tuned/<arch>.json) schema + provenance + alignment with kernels_meta*.json
   Gate 5: Host-routing AST lint on _core/routing.py (no shape-threshold dispatch sprawl)
   Gate 6: Binary inspection (cuobjdump -res-usage on every .cubin: STACK=0, LOCAL=0, REG<=cap)
-  Gate 7: Manifest reachability (every AOT kernel in sm_90a / sm_100f / sm_120a is routed in _ops/)
+  Gate 7: 3-Layer Manifest Reachability (L1 static AST + L2 dynamic dispatch sweeps +
+          L3 explicit justification/completeness check — zero dead or shadowed cubins)
 """
 from __future__ import annotations
 
@@ -371,6 +372,10 @@ def gate_binary_cubins() -> tuple[bool, str]:
             so_file = meta.get("so_file")
             if not so_file or not (LIB_DIR / str(so_file)).exists():
                 failures.append(f"{meta_path.name}: linked shared library {so_file!r} missing under {LIB_DIR}")
+            else:
+                seal_ok, seal_msg = aot_build.verify_bundle_seal(LIB_DIR, arch, meta_path=meta_path)
+                if not seal_ok:
+                    failures.append(f"{meta_path.name}: {seal_msg}")
 
             dense_hashes: dict[str, list[str]] = {}
             for kname, kinfo in sorted(meta_kernels.items()):
@@ -586,18 +591,376 @@ def _kernel_reachable_for_arch(
     return any(p.match(kname) is not None for p in fstr_patterns)
 
 
-def _current_git_branch() -> str:
-    try:
-        r = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            timeout=5,
+_GATE7_ALLOWED_CATEGORIES: frozenset[str] = frozenset(
+    (
+        "direct_1to1_op",
+        "alignment_or_dtype_fallback",
+        "moe_glue_or_grouped_variant",
+        "env_or_tuning_override",
+    )
+)
+
+# Layer 3 explicit categorization for non-auto-swept kernels (direct 1:1 ops, alignment/dtype
+# fallbacks, MoE glue kernels, and explicit env-override routes).
+# Production dense dispatch kernels on sm_90a / sm_100f MUST be proven by Layer 2 dynamic sweeps
+# and are forbidden from appearing here.
+_GATE7_LAYER3_JUSTIFICATIONS: dict[str, dict[str, tuple[str, str]]] = {
+    "sm_90a": {
+        # Quantization (12): direct 1:1 / alignment / late-store / sorted-gather ops
+        "quantize_1x128_lanes_sm90": ("direct_1to1_op", "Primary SM90 1x128 activation quantizer"),
+        "quantize_1x128_lanes_late_sm90": ("alignment_or_dtype_fallback", "Late-store 1x128 variant for large K/M"),
+        "quantize_1x128_fallback_sm90": ("alignment_or_dtype_fallback", "Fallback 1x128 quantizer for unaligned/tail K"),
+        "quantize_1x128_fallback_lanes_sm90": ("alignment_or_dtype_fallback", "Lane-vectorized fallback for partial K"),
+        "quantize_128x128_sm90": ("direct_1to1_op", "SM90 128x128 block-FP8 weight quantizer"),
+        "quantize_1x128_grouped_gather_sm90": ("direct_1to1_op", "MoE grouped gather + 1x128 quantizer"),
+        "silu_chunk_mul_quantize_1x128_grouped_sm90": ("direct_1to1_op", "MoE grouped SwiGLU + 1x128 quantizer"),
+        "quantize_1x128_sorted_gather_pair_sm90": ("moe_glue_or_grouped_variant", "Sorted MoE pair-gather 1x128 quantizer"),
+        "quantize_1x128_sorted_gather_token_sm90": ("moe_glue_or_grouped_variant", "Sorted MoE token-gather 1x128 quantizer"),
+        "quantize_1x128_sorted_gather_token_late_sm90": ("moe_glue_or_grouped_variant", "Sorted MoE late-store token-gather quantizer"),
+        "silu_chunk_mul_quantize_1x128_sorted_sm90": ("direct_1to1_op", "Sorted MoE SwiGLU + 1x128 quantizer"),
+        "silu_mul_quantize_1x128_sm90": ("direct_1to1_op", "Dense SwiGLU pair-output 1x128 quantizer"),
+        # MoE glue (11): dtype/reg-bucket router, routing builder, sorted builder, combine
+        "moe_topk_from_logits_u16_sm90": ("alignment_or_dtype_fallback", "BF16/FP16 top-k router (E > 256)"),
+        "moe_topk_from_logits_f32_sm90": ("alignment_or_dtype_fallback", "FP32 top-k router (E > 256)"),
+        "moe_topk_from_logits_u16_reg128_sm90": ("moe_glue_or_grouped_variant", "BF16/FP16 register top-k router (E <= 128)"),
+        "moe_topk_from_logits_f32_reg128_sm90": ("moe_glue_or_grouped_variant", "FP32 register top-k router (E <= 128)"),
+        "moe_topk_from_logits_u16_reg256_sm90": ("moe_glue_or_grouped_variant", "BF16/FP16 register top-k router (128 < E <= 256)"),
+        "moe_topk_from_logits_f32_reg256_sm90": ("moe_glue_or_grouped_variant", "FP32 register top-k router (128 < E <= 256)"),
+        "moe_build_routing_sm90": ("direct_1to1_op", "Single-CTA MoE routing histogram/prefix builder"),
+        "moe_build_routing_multi_sm90": ("moe_glue_or_grouped_variant", "Multi-CTA MoE routing builder for large M*topk"),
+        "moe_build_sorted_sm90": ("direct_1to1_op", "Sorted MoE token permutation builder"),
+        "moe_build_sorted_private_sm90": ("moe_glue_or_grouped_variant", "Private-histogram sorted builder for small E"),
+        "moe_combine_sm90": ("direct_1to1_op", "SM90 MoE weighted scatter-add combine"),
+    },
+    "sm_100f": {
+        # Quantization (16): direct 1:1 / wide-vs-narrow pointer-alignment / shared-expert gather
+        "quantize_1x32_fp32_sm100": ("direct_1to1_op", "SM100 1x32 FP32-scale activation quantizer"),
+        "quantize_1x32_packed_wide_sm100": ("direct_1to1_op", "16B-aligned vectorized 1x32 packed UE8M0 quantizer"),
+        "quantize_1x32_packed_narrow_sm100": ("alignment_or_dtype_fallback", "Unaligned/large-grid fallback 1x32 packed quantizer"),
+        "silu_chunk_mul_quantize_1x32_wide_sm100": ("direct_1to1_op", "16B-aligned fused SwiGLU + 1x32 packed quantizer"),
+        "silu_chunk_mul_quantize_1x32_narrow_sm100": ("alignment_or_dtype_fallback", "Unaligned fallback fused SwiGLU + 1x32 quantizer"),
+        "quantize_1x128_lanes_sm100": ("direct_1to1_op", "16B-aligned vectorized 1x128 FP32-scale quantizer"),
+        "quantize_1x128_fp32_sm100": ("alignment_or_dtype_fallback", "Unaligned/fallback 1x128 FP32-scale quantizer"),
+        "quantize_1x128_packed_sm100": ("direct_1to1_op", "SM100 1x128 packed atom-scale quantizer"),
+        "quantize_128x128_sm100": ("direct_1to1_op", "SM100 128x128 block-FP8 weight quantizer"),
+        "repack_ue8m0_1x128_atom_sm100": ("direct_1to1_op", "SM100 1x128 activation scale -> 128x4 atom repacker"),
+        "repack_ue8m0_128x128_atom_sm100": ("direct_1to1_op", "SM100 128x128 weight scale -> 128x4 atom repacker"),
+        "quantize_1x32_grouped_gather_wide_sm100": ("direct_1to1_op", "16B-aligned MoE grouped gather + 1x32 quantizer"),
+        "quantize_1x32_grouped_gather_sm100": ("alignment_or_dtype_fallback", "Unaligned/non-UE8M0 fallback MoE gather quantizer"),
+        "quantize_1x32_grouped_gather_wide_se_sm100": ("moe_glue_or_grouped_variant", "16B-aligned shared-expert MoE gather quantizer"),
+        "quantize_1x32_grouped_gather_se_sm100": ("alignment_or_dtype_fallback", "Fallback shared-expert MoE gather quantizer"),
+        "silu_chunk_mul_quantize_1x32_grouped_sm100": ("direct_1to1_op", "MoE grouped SwiGLU + 1x32 packed quantizer"),
+        # MoE glue (22): router, compact/cluster/SE routing builders, sorted builder, slot-tiles, combine
+        "moe_topk_from_logits_u16_sm100": ("alignment_or_dtype_fallback", "BF16/FP16 top-k router (E > 256)"),
+        "moe_topk_from_logits_f32_sm100": ("alignment_or_dtype_fallback", "FP32 top-k router (E > 256)"),
+        "moe_topk_from_logits_u16_reg128_sm100": ("moe_glue_or_grouped_variant", "BF16/FP16 register top-k router (E <= 128)"),
+        "moe_topk_from_logits_f32_reg128_sm100": ("moe_glue_or_grouped_variant", "FP32 register top-k router (E <= 128)"),
+        "moe_topk_from_logits_u16_reg256_sm100": ("moe_glue_or_grouped_variant", "BF16/FP16 register top-k router (128 < E <= 256)"),
+        "moe_topk_from_logits_f32_reg256_sm100": ("moe_glue_or_grouped_variant", "FP32 register top-k router (128 < E <= 256)"),
+        "moe_build_routing_sm100": ("direct_1to1_op", "Single-CTA MoE routing builder"),
+        "moe_build_routing_multi_sm100": ("moe_glue_or_grouped_variant", "Multi-CTA MoE routing builder"),
+        "moe_build_routing_compact_small_sm100": ("moe_glue_or_grouped_variant", "Small-batch compact routing builder"),
+        "moe_build_routing_compact_small_pdl_sm100": ("moe_glue_or_grouped_variant", "PDL-pipelined small-batch compact routing builder"),
+        "moe_build_routing_compact_t256_sm100": ("moe_glue_or_grouped_variant", "256-thread compact routing builder"),
+        "moe_build_routing_compact_sm100": ("moe_glue_or_grouped_variant", "General compact routing builder"),
+        "moe_build_routing_compact_cluster8_sm100": ("moe_glue_or_grouped_variant", "8-CTA DSMEM cluster compact routing builder"),
+        "moe_build_sorted_sm100": ("direct_1to1_op", "Sorted MoE routing builder"),
+        "moe_combine_sm100": ("direct_1to1_op", "SM100 zero-SMEM MoE combine"),
+        "moe_build_routing_compact_small_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert small-batch compact routing builder"),
+        "moe_build_routing_compact_small_pdl_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert PDL small-batch compact routing builder"),
+        "moe_build_routing_compact_t256_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert 256-thread compact routing builder"),
+        "moe_build_routing_compact_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert general compact routing builder"),
+        "moe_build_routing_compact_cluster8_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert 8-CTA DSMEM cluster compact routing"),
+        "moe_combine_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert gated MoE combine"),
+        "moe_build_slot_tiles_sm100": ("direct_1to1_op", "Slot-tile descriptor builder for SM100 persistent MoE"),
+    },
+    "sm_120a": {
+        # Dense direct / non-TMA fallback (3)
+        "dense_bf16_sm120": ("direct_1to1_op", "SM120 native BF16 dense GEMM (`linear_bf16`)"),
+        "dense_bsfp8_sm120": ("alignment_or_dtype_fallback", "Non-TMA fallback BSFP8 GEMM when N%64!=0 or unaligned"),
+        "dense_bsfp8_splitk_sm120": ("alignment_or_dtype_fallback", "Non-TMA fallback BSFP8 Split-K GEMM"),
+        # MoE mid32 force-tile variants (4)
+        "moe_grouped_bf16_mid32_sm120": ("env_or_tuning_override", "32x128 MoE grouped BF16 route via FSO_MOE_FORCE_TILE"),
+        "moe_grouped_bf16_mid32x64s3_sm120": ("env_or_tuning_override", "32x64 s3 MoE grouped BF16 route via FSO_MOE_FORCE_TILE"),
+        "moe_grouped_swiglu_mid32_sm120": ("env_or_tuning_override", "32x128 MoE grouped SwiGLU route via FSO_MOE_FORCE_TILE"),
+        "moe_grouped_combine_mid32_sm120": ("env_or_tuning_override", "32x128 MoE grouped combine route via FSO_MOE_FORCE_TILE"),
+        # MoE glue (13)
+        "moe_topk_from_logits_u16_sm120": ("alignment_or_dtype_fallback", "BF16/FP16 top-k router (E > 256)"),
+        "moe_topk_from_logits_f32_sm120": ("alignment_or_dtype_fallback", "FP32 top-k router (E > 256)"),
+        "moe_topk_from_logits_u16_reg256_sm120": ("moe_glue_or_grouped_variant", "BF16/FP16 zero-SMEM reg256 top-k router"),
+        "moe_topk_from_logits_f32_reg256_sm120": ("moe_glue_or_grouped_variant", "FP32 zero-SMEM reg256 top-k router"),
+        "moe_build_routing_sm120": ("direct_1to1_op", "Single-CTA MoE routing builder"),
+        "moe_build_routing_multi_sm120": ("moe_glue_or_grouped_variant", "Multi-CTA MoE routing builder"),
+        "moe_build_routing_compact_small_sm120": ("moe_glue_or_grouped_variant", "Small-batch compact routing builder"),
+        "moe_build_routing_compact_cta256_sm120": ("moe_glue_or_grouped_variant", "256-thread compact routing builder"),
+        "moe_build_routing_compact_sm120": ("moe_glue_or_grouped_variant", "General compact routing builder"),
+        "moe_build_routing_compact_cluster_sm120": ("moe_glue_or_grouped_variant", "Cluster compact routing builder"),
+        "moe_build_sorted_sm120": ("direct_1to1_op", "Sorted MoE routing builder"),
+        "moe_combine_small_sm120": ("moe_glue_or_grouped_variant", "Small-batch MoE combine"),
+        "moe_combine_sm120": ("direct_1to1_op", "General SM120 MoE combine"),
+        # Quantization (10)
+        "quantize_1x32_fp32_sm120": ("direct_1to1_op", "SM120 1x32 FP32-scale activation quantizer"),
+        "quantize_1x32_packed_sm120": ("direct_1to1_op", "SM120 1x32 packed UE8M0 quantizer"),
+        "silu_chunk_mul_quantize_1x32_sm120": ("direct_1to1_op", "SM120 fused SwiGLU + 1x32 packed quantizer"),
+        "quantize_1x128_fp32_sm120": ("direct_1to1_op", "SM120 1x128 FP32-scale activation quantizer"),
+        "quantize_1x128_packed_sm120": ("direct_1to1_op", "SM120 1x128 packed UE8M0 quantizer"),
+        "quantize_128x128_sm120": ("direct_1to1_op", "SM120 128x128 block-FP8 weight quantizer"),
+        "repack_ue8m0_per_row_sm120": ("direct_1to1_op", "SM120 per-row UE8M0 scale repacker"),
+        "repack_ue8m0_expand_n_sm120": ("direct_1to1_op", "SM120 128x128 weight-scale N-expander"),
+        "quantize_1x32_grouped_gather_sm120": ("direct_1to1_op", "SM120 MoE grouped gather + 1x32 quantizer"),
+        "silu_chunk_mul_quantize_1x32_grouped_sm120": ("direct_1to1_op", "SM120 MoE grouped SwiGLU + 1x32 quantizer"),
+        # P2P Comm (5)
+        "p2p_selftest_sm120": ("direct_1to1_op", "2-GPU PCIe P2P connectivity & latency selftest"),
+        "p2p_allreduce_sm120": ("direct_1to1_op", "2-GPU PCIe P2P all_reduce / reduce_scatter"),
+        "p2p_allreduce_rmsnorm_sm120": ("direct_1to1_op", "2-GPU PCIe P2P all_reduce + fused residual/RMSNorm"),
+        "moe_combine_p2p_sm120": ("direct_1to1_op", "2-GPU fused MoE combine + P2P all_reduce"),
+        "moe_combine_p2p_rmsnorm_sm120": ("direct_1to1_op", "2-GPU fused MoE combine + P2P all_reduce + RMSNorm"),
+    },
+}
+
+
+def _gate7_dynamic_sweep_sm90() -> set[str]:
+    """Layer 2 dynamic CPU routing sweep over SM90 dense & MoE GEMM selectors."""
+    if str(PYTHON_DIR) not in sys.path:
+        sys.path.insert(0, str(PYTHON_DIR))
+    from fish_scales_ops._core.device_ctx import DeviceContext
+    from fish_scales_ops._core.loader import get_tuning_table
+    from fish_scales_ops._ops.dense import sm90 as d90
+    from fish_scales_ops._ops.moe import sm90 as m90
+
+    reached: set[str] = set()
+    t90 = get_tuning_table(9)
+    ctx_h200 = DeviceContext(0, 9, 0, 132, 232448, "NVIDIA H200")
+    cap1, cap2 = ctx_h200.sm90_cluster_caps()
+
+    Ms = (1, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 60, 64, 72, 80, 96, 104, 112, 128, 136, 160, 192, 256, 384, 512, 533, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 16384)
+    Ns = (128, 192, 256, 320, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 2880, 3072, 3584, 3776, 4096, 4224, 5120, 6144, 7168, 8192, 9216, 10240, 12288, 16384, 20480, 24576, 28672)
+    Ks = (128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192, 9728, 12288, 16384, 24576, 32768, 49152)
+
+    for M in Ms:
+        for N in Ns:
+            for K in Ks:
+                p2 = d90._pick_splitk2(M, N, K, 132, cap1, "rule", 0, False, 128, 32, 6)
+                if p2 is not None:
+                    reached.add(p2[0])
+                    continue
+                p1 = d90._pick_splitk1(M, N, K, 132, cap1, cap2, "rule", 0, False, 4, 4, 3, 4)
+                if p1 is not None:
+                    reached.add(p1[0])
+                    continue
+                pc = d90._pick_swapab_c1(M, N, K, 132, 0, 0, 128)
+                if pc is not None:
+                    reached.add(pc[0])
+                    continue
+                rn = d90._pick_normal_cached(M, N, K, 132)
+                kn = rn[0]
+                reached.add(kn)
+                if kn in d90._NOEPI_MAP:
+                    reached.add(d90._NOEPI_MAP[kn])
+                if kn in d90._BGELU_MAP:
+                    reached.add(d90._BGELU_MAP[kn])
+
+    # H100 PCIe (114 SMs) normal tile regime (e.g. 128x64_c2x1_s8) & swap_max_m=128 override (64x64)
+    for M in (256, 1024, 4096, 8192):
+        for N in (128, 192, 256, 512):
+            kn = d90._pick_normal_cached(M, N, 1024, 114)[0]
+            reached.add(kn)
+            if kn in d90._NOEPI_MAP:
+                reached.add(d90._NOEPI_MAP[kn])
+    for K in (4096, 32768):
+        pc_ov = d90._pick_swapab_c1(112, 2880, K, 132, 128, 0, 128)
+        if pc_ov is not None:
+            reached.add(pc_ov[0])
+
+    # SM90 dense SwiGLU route
+    for M in (1, 16, 17, 32):
+        ok, bt, _ = d90.select_dense_swiglu_route(132, M, 9728, 4096, t90)
+        if ok:
+            reached.add(f"dense_bsfp8_gemm_swapab_swiglu_128x{bt}_s4_sm90")
+            reached.add(f"dense_bsfp8_gemm_swapab_pair_128x{bt}_s4_sm90")
+
+    # SM90 MoE grouped GEMM routes (masked, contig, 2wg, swapab, pair, swiglu + split)
+    reached.update(
+        (
+            "moe_grouped_masked_64x128_s8_sm90",
+            "moe_grouped_masked_128x128_s5_sm90",
+            "moe_grouped_contig_64x128_s8_sm90",
+            "moe_contig_2wg_64x128_s4_sm90",
+            "moe_contig_2wg_swiglu_64x128_s5_sm90",
         )
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
+    )
+    for bn in (16, 32, 64):
+        for ctas in (1, 2):
+            if (bn, ctas) in m90._SWAPAB_KERNELS:
+                reached.add(m90._SWAPAB_KERNELS[(bn, ctas)])
+            if (bn, ctas) in m90._SWAPAB_SWIGLU_KERNELS:
+                reached.add(m90._SWAPAB_SWIGLU_KERNELS[(bn, ctas)])
+        if bn in m90._SWAPAB_PAIR_KERNELS:
+            reached.add(m90._SWAPAB_PAIR_KERNELS[bn])
+        for p_max, inter in ((8, 512), (32, 1024), (128, 2048)):
+            if m90._use_swapab_split(p_max, inter, bn, 132) and bn in m90._SWAPAB_SPLIT_KERNELS:
+                reached.add(m90._SWAPAB_SPLIT_KERNELS[bn])
+
+    return reached
+
+
+def _gate7_dynamic_sweep_sm100() -> set[str]:
+    """Layer 2 dynamic CPU routing sweep over SM100 dense, qout, MoE GEMM, and GDN selectors."""
+    if str(PYTHON_DIR) not in sys.path:
+        sys.path.insert(0, str(PYTHON_DIR))
+    from fish_scales_ops._core.device_ctx import DeviceContext
+    from fish_scales_ops._ops.dense import sm100 as d100
+    from fish_scales_ops._ops.moe import sm100 as m100
+
+    reached: set[str] = set()
+    ctxs = (
+        DeviceContext(0, 10, 3, 148, 232448, "NVIDIA B300"),
+        DeviceContext(0, 10, 0, 132, 232448, "NVIDIA B200"),
+    )
+    Ms = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 16640)
+    Ns = (128, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192, 9216, 10240, 12288, 16384, 20480)
+    Ks = (128, 256, 512, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192, 9728, 12288, 16384)
+
+    for ctx in ctxs:
+        for M in Ms:
+            for N in Ns:
+                qkn, _ = d100._sm100_pick_qout_kernel(M, N, ctx.sm_count)
+                reached.add(qkn)
+                for K in Ks:
+                    for epi, res, act in ((False, False, 0), (True, False, 0), (True, True, 0), (True, False, 1)):
+                        kn, _, _ = d100._sm100_pick_dense_kernel(
+                            M, N, K, epi, ctx, has_res=res, act_code=act
+                        )
+                        reached.add(kn)
+
+    # SM100 MoE GEMM dispatch (slot vs prefill + fused FC1+FC2, MXFP8 & MXFP4)
+    for fp4 in (False, True):
+        wsuf = "_fp4" if fp4 else ""
+        reached.add(f"sm100_moe_fused_fc1_fc2{wsuf}")
+        for fused_sw in (False, True):
+            for m_cap, exp_m, n_w in (
+                (16, 4, 1024),
+                (64, 16, 2048),
+                (256, 128, 128 * 3),
+                (256, 128, 128 * 5),
+                (256, 128, 2048),
+            ):
+                dec = m100._sm100_slot_route_decision(
+                    m_cap, n_w, 2048, 64, 32, fused_sw, True, exp_m, 148, fp4_weights=fp4
+                )
+                if dec == "slot":
+                    reached.add(f"sm100_moe_slot_{'swiglu' if fused_sw else 'plain'}{wsuf}")
+                elif dec == "cascade":
+                    tn = m100._sm100_prefill_tile_n(n_w, 2048, m_cap, exp_m)
+                    reached.add(f"sm100_moe_prefill_128x{tn}_{'swiglu' if fused_sw else 'plain'}{wsuf}")
+
+    # SM100 GDN decode & conv1d dispatch (state_bf16 x fused_rmsnorm x B <= 16 c4 split)
+    reached.add("sm100_gdn_conv1d_update")
+    for state_bf16 in (False, True):
+        dt = "bf16" if state_bf16 else "fp32"
+        reached.add(f"sm100_gdn_decode_{dt}_plain")
+        for B in (4, 64):
+            use_c4 = B <= 16
+            reached.add(f"sm100_gdn_decode_{dt}_rmsnorm{'_c4' if use_c4 else ''}")
+
+    return reached
+
+
+def _gate7_dynamic_sweep_sm120() -> set[str]:
+    """Layer 2 dynamic CPU routing sweep over SM120 dense, MoE grouped, and attention selectors."""
+    if str(PYTHON_DIR) not in sys.path:
+        sys.path.insert(0, str(PYTHON_DIR))
+    from fish_scales_ops._core.device_ctx import DeviceContext
+    from fish_scales_ops._ops.dense import base as dbase, sm120 as d120
+    from fish_scales_ops._ops.moe import sm120 as m120
+
+    reached: set[str] = set()
+    ctx = DeviceContext(0, 12, 0, 170, 101376, "NVIDIA GeForce RTX 5090")
+
+    Ms = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 144, 160, 192, 256, 384, 512, 768, 1024, 2048, 4096, 8192)
+    Ns = (128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192, 9216, 10240, 12288, 16384)
+    Ks = (128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 6144, 8192, 9728, 12288, 16384)
+
+    for M in Ms:
+        for N in Ns:
+            for K in Ks:
+                tm, tn, _, min_blocks, sk_mxfp8, _, _ = d120.plan_mxfp8_dense(M, N, K, ctx)
+                if sk_mxfp8 > 1:
+                    reached.add(d120._MXFP8_SPLITK_KERNELS[(tm, tn)])
+                    reached.add("dense_splitk_reduce_bf16_sm120")
+                    reached.add("dense_splitk_reduce_bf16p_sm120")
+                    reached.add("dense_splitk_reduce_quant_sm120")
+                    if d120.select_dense_norm_route_sm120(M, N, K, True, True, ctx):
+                        reached.add("dense_splitk_reduce_rmsnorm_sm120")
+                else:
+                    if (tm, tn) in d120._MXFP8_DP_BF16_KERNELS:
+                        if tm == 32 and tn == 64 and min_blocks == 1:
+                            reached.add("dense_mxfp8_bf16_32x64_bk128_sm120")
+                            reached.add("dense_mxfp8_quant_32x64_bk128_sm120")
+                        else:
+                            reached.add(d120._MXFP8_DP_BF16_KERNELS[(tm, tn)])
+                            reached.add(d120._MXFP8_DP_QUANT_KERNELS[(tm, tn)])
+                    elif (tm, tn) == (256, 128):
+                        reached.add("dense_mxfp8_bf16_256x128_sm120")
+                    else:
+                        reached.add("dense_mxfp8_bf16_sm120")
+                        reached.add("dense_mxfp8_quant_sm120")
+
+                tm2, tn2, sk2, _ = d120.plan_bsfp8_tma_dense(M, N, K, ctx)
+                if sk2 > 1:
+                    reached.add(d120._BSFP8_SPLITK_KERNELS[(tm2, tn2)])
+                elif (tm2, tn2) in d120._BSFP8_DP_KERNELS:
+                    reached.add(d120._BSFP8_DP_KERNELS[(tm2, tn2)])
+                elif (tm2, tn2) == (256, 128):
+                    reached.add("dense_bsfp8_256x128_sm120")
+                else:
+                    reached.add("dense_bsfp8_128x128_sm120")
+
+                if M <= 64:
+                    plan = dbase._plan_smallm_launch(M, N, K, ctx.sm_count)
+                    reached.add(d120._SMALLM_BF16X_KERNELS[plan.variant])
+                    reached.add(d120._SMALLM_PREQUANT_KERNELS[plan.variant])
+
+    # SM120 MoE grouped routes
+    for m_cap, exp_m, n, mag in (
+        (4, 2, 2048, 8),
+        (8, 4, 2048, 32),
+        (16, 8, 2048, 32),
+        (64, 64, 2048, 32),
+        (192, 192, 2048, 32),
+        (512, 512, 2048, 32),
+    ):
+        route, _, _, _ = m120._resolve_moe_grouped_route(m_cap, exp_m, 64, mag)
+        for is_sw, rmap in (
+            (False, m120._BF16_3D_ROUTES),
+            (True, m120._SWIGLU_3D_ROUTES),
+            (False, m120._COMBINE_3D_ROUTES),
+        ):
+            r_eff = m120._pick_decode_wide(route, m_cap, n, mag, ctx.sm_count, is_sw)
+            if r_eff == "prefill":
+                if rmap is m120._BF16_3D_ROUTES:
+                    reached.update(("moe_grouped_compact_bf16_sm120", "moe_grouped_masked_bf16_sm120"))
+                elif rmap is m120._SWIGLU_3D_ROUTES:
+                    reached.update(("moe_grouped_compact_swiglu_sm120", "moe_grouped_masked_swiglu_sm120"))
+                else:
+                    reached.update(("moe_grouped_compact_combine_sm120", "moe_grouped_masked_combine_sm120"))
+            else:
+                reached.add(rmap[r_eff][0])
+
+    # SM120 MXFP8 Attention (D in {32, 64, 128, 256} across prefill, paged prefill, paged decode)
+    for d in (32, 64, 128, 256):
+        reached.add(f"mxfp8_attn_fwd_d{d}_sm120")
+        reached.add(f"mxfp8_attn_paged_d{d}_sm120")
+        reached.add(f"mxfp8_decode_paged_d{d}_sm120")
+
+    return reached
+
+
+_GATE7_DYNAMIC_SWEEPS = {
+    "sm_90a": _gate7_dynamic_sweep_sm90,
+    "sm_100f": _gate7_dynamic_sweep_sm100,
+    "sm_120a": _gate7_dynamic_sweep_sm120,
+}
 
 
 def gate_manifest_reachability(
@@ -605,42 +968,68 @@ def gate_manifest_reachability(
     *,
     strict: bool | None = None,
 ) -> tuple[bool, str]:
-    """Ensure zero dead / unrouted AOT cubins exist in any architecture manifest."""
+    """3-Layer Gate 7: L1 Static AST + L2 Dynamic Dispatch Sweeps + L3 Justification Completeness."""
+    del strict  # Always strictly enforced; zero dead-cubin exemptions permitted.
     import build.aot_build as aot_build
 
     pkg_root = fso_pkg_dir if fso_pkg_dir is not None else (PYTHON_DIR / "fish_scales_ops")
-    enforce_strict = (
-        bool(strict)
-        if strict is not None
-        else (
-            os.environ.get("FSO_GATE7_STRICT") == "1"
-            or _current_git_branch() != "fix/core-gates-bounds-compliance-docs"
-        )
-    )
-    pending_branch_b = {("sm_100f", "repack_ue8m0_per_row_sm100")}
+    run_dynamic = fso_pkg_dir is None
 
     lines: list[str] = []
-    dead_all: list[str] = []
+    failures: list[str] = []
     for arch in ("sm_90a", "sm_100f", "sm_120a"):
         specs = aot_build._load_arch_kernels(arch)
+        spec_names = {s.name for s in specs}
+
+        # Layer 1: Static Reachability (AST literals & closed-enum f-strings)
         exact_literals, fstr_patterns = _collect_arch_reachability(pkg_root, arch)
-        raw_dead = [
+        l1_dead = [
             s.name
             for s in specs
             if not _kernel_reachable_for_arch(s.name, exact_literals, fstr_patterns)
         ]
-        if not enforce_strict:
-            warned = [n for n in raw_dead if (arch, n) in pending_branch_b]
-            dead = [n for n in raw_dead if (arch, n) not in pending_branch_b]
-        else:
-            warned = []
-            dead = raw_dead
-        lines.append(f"  {arch}: {len(specs)} manifest kernels, {len(dead)} unreachable")
-        for w in warned:
-            lines.append(f"  [WARN pending Branch B removal] {arch}:{w}")
-        dead_all.extend(f"{arch}:{name}" for name in dead)
-    if dead_all:
-        return False, "\n".join(lines) + "\nUNREACHABLE: " + ", ".join(dead_all)
+        if l1_dead:
+            failures.extend(f"L1_STATIC:{arch}:{name}" for name in l1_dead)
+
+        if not run_dynamic:
+            lines.append(f"  {arch}: {len(specs)} manifest kernels, L1_dead={len(l1_dead)}")
+            continue
+
+        # Layer 2: Dynamic Dispatch Reachability (CPU routing sweeps)
+        l2_reached = _GATE7_DYNAMIC_SWEEPS[arch]() & spec_names
+
+        # Layer 3: Justification / Manifest Completeness Check
+        l3_table = _GATE7_LAYER3_JUSTIFICATIONS.get(arch, {})
+        l3_names = set(l3_table.keys())
+
+        # Validate every Layer 3 entry: valid category, non-empty reason, exists in manifest,
+        # and no SM90/SM100 dense selector kernels hiding in Layer 3.
+        dense_names = {s.name for s in specs if s.family == "dense"}
+        for kname, (cat, reason) in sorted(l3_table.items()):
+            if kname not in spec_names:
+                failures.append(f"L3_STALE:{arch}:{kname}")
+            if cat not in _GATE7_ALLOWED_CATEGORIES or not reason.strip():
+                failures.append(f"L3_INVALID_META:{arch}:{kname}")
+            if arch in ("sm_90a", "sm_100f") and kname in dense_names:
+                failures.append(f"L3_FORBIDDEN_DENSE:{arch}:{kname}")
+            if kname in l2_reached:
+                failures.append(f"L3_REDUNDANT:{arch}:{kname}")
+
+        # Any manifest kernel NOT reached by Layer 2 AND NOT explicitly justified in Layer 3 fails!
+        l2_l3_uncovered = sorted(spec_names - l2_reached - l3_names)
+        if l2_l3_uncovered:
+            failures.extend(f"L2_SHADOWED_OR_UNCOVERED:{arch}:{name}" for name in l2_l3_uncovered)
+
+        lines.append(
+            f"  {arch}: {len(specs)} manifest kernels | "
+            f"L1_static_dead={len(l1_dead)} | "
+            f"L2_dynamic_reached={len(l2_reached)}/{len(specs)} | "
+            f"L3_justified={len(l3_names & spec_names)} | "
+            f"uncovered={len(l2_l3_uncovered)}"
+        )
+
+    if failures:
+        return False, "\n".join(lines) + "\nUNREACHABLE / GATE7 FAILURES: " + ", ".join(failures)
     return True, "\n".join(lines)
 
 

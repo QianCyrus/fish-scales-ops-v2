@@ -360,7 +360,8 @@ def _sm100_pick_dense_kernel_base(
             and waves_128_2x4 <= 3
             and _sm100_clc_clusters(M, N, 128, 128, 2, 4, 1, False) <= 65535
         ):
-            return "sm100_peak_256x128_c2x4_clc_nm_id", "peak", mac_2x4_clc
+            # R6 folded directly into base cascade: 2-SM 256x192 beats 8-CTA 2x4 CLC on these long-K cells.
+            return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
 
     # Unified 74-slot (148-SM) wave-cost selector across full-width BN >= 128 2-SM c(2, 1) tiles
     m_cl = (M + 255) // 256
@@ -450,10 +451,6 @@ def _sm100_identity_route_fixes(
         if is_c2x2 and N >= 4096:
             return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
 
-    # R6: long-K 2x4 CLC (8-CTA clusters: 16 resident = 128 SMs; down 2560x9728 M=2048): the 2-SM 256x192 tile.
-    if kname == "sm100_peak_256x128_c2x4_clc_nm_id":
-        return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
-
     # R7: single cells (official dense worker A/B, one cell each).
     if kname == "sm100_peak_256x128_c2x1_st_sw4_id" and (M, N, K) == (4096, 2560, 9728):    # down M=4096
         return "sm100_peak_256x128_c4x1_st_id", "peak", mac_4x1
@@ -484,6 +481,25 @@ def _sm100_pick_dense_kernel(
     if has_epi:
         return kname, kind, extra
     return _sm100_identity_route_fixes(M, N, K, max(1, ctx.sm_count), kname, kind, extra, weights_ready)
+
+
+def _sm100_pick_qout_kernel(M: int, N: int, sm_count: int) -> tuple[str, bool]:
+    """Select the SM100 fused quantized-output GEMM kernel -> (kname, use_2sm)."""
+    sms = max(1, sm_count)
+    ctas_q128x64 = ((M + 127) // 128) * (N // 64)
+    ctas_q256x128 = ((M + 255) // 256) * (N // 128) * 2
+    ctas_q128x128 = ((M + 127) // 128) * (N // 128)
+    ctas_q128x192 = ((M + 127) // 128) * ((N + 191) // 192)
+
+    if ctas_q128x64 <= sms:
+        return "sm100_qout_128x64_c1x1", False
+    if M > 128 and ctas_q256x128 <= sms:
+        return "sm100_qout_256x128_c2x1", True
+    if ctas_q128x128 <= sms:
+        return "sm100_qout_128x128_c1x1", False
+    if ctas_q128x192 <= sms:
+        return "sm100_qout_128x192_c1x1", False
+    return "sm100_qout_256x128_c2x1", True
 
 
 class DenseSM100(DenseBase):
@@ -566,21 +582,7 @@ class DenseSM100(DenseBase):
             return xq, sq
 
         sm_count = max(1, self.sm_count)
-        ctas_q128x64 = ((M + 127) // 128) * (N // 64)
-        ctas_q256x128 = ((M + 255) // 256) * (N // 128) * 2
-        ctas_q128x128 = ((M + 127) // 128) * (N // 128)
-        ctas_q128x192 = ((M + 127) // 128) * ((N + 191) // 192)
-
-        if ctas_q128x64 <= sm_count:
-            kname, use_2sm = "sm100_qout_128x64_c1x1", False
-        elif M > 128 and ctas_q256x128 <= sm_count:
-            kname, use_2sm = "sm100_qout_256x128_c2x1", True
-        elif ctas_q128x128 <= sm_count:
-            kname, use_2sm = "sm100_qout_128x128_c1x1", False
-        elif ctas_q128x192 <= sm_count:
-            kname, use_2sm = "sm100_qout_128x192_c1x1", False
-        else:
-            kname, use_2sm = "sm100_qout_256x128_c2x1", True
+        kname, use_2sm = _sm100_pick_qout_kernel(M, N, sm_count)
         mac = max(1, sm_count // 2) if use_2sm else sm_count
         pdl = dense_pdl_flag(get_tuning_table(10)["families"]["dense_mxfp8"])
         # pdl_qout == 2 enables pre-wait TMA prefetch of W/SW in bs_gemm.py (QOUT); disable when W/SW were just copied.
