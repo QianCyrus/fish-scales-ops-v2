@@ -199,9 +199,14 @@ def _validate_dense_epilogue(
 # =============================================================================
 
 def _smallm_m16_tiled_ok(m: int, n: int, k: int, sms: int) -> bool:
-    """Grid-Y M-tiled m16_rt1 (43.5 KiB, 2 CTAs/SM): wins when total L2 activation traffic <= 16 MiB."""
+    """Grid-Y M-tiled m16_rt2/m16_rt1: wins when grid fits 1 wave and L2 activation traffic <= 16 MiB."""
+    grid_y = (m + 15) // 16
+    if 9 <= m <= 32 and k <= 1024 and (n % 32 == 0):
+        ntg2 = n // 32
+        if ntg2 * grid_y <= sms and (ntg2 * m * k) <= 8_388_608:
+            return True
     ntg = n // 16
-    return 9 <= m <= _K_MAX_M and k <= 2048 and ntg <= sms and (ntg * m * k) <= 8_388_608
+    return 9 <= m <= _K_MAX_M and k <= 2048 and ntg <= sms and (ntg * grid_y) <= (sms * 2) and (ntg * m * k) <= 8_388_608
 
 
 @functools.lru_cache(maxsize=4096)
@@ -220,6 +225,11 @@ def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLa
         grid_x = (ntg + passes - 1) // passes
         cj = 0 if nb <= 160 else 20
         return SmallMLaunchPlan("m8_rt1", 1, 1, 8, cj, 52224, grid_x, 1)
+    if M <= 32 and (N % 32 == 0) and (K <= 1024):
+        ntg2 = max(1, N // 32)
+        grid_y = (M + 15) // 16
+        if ntg2 * grid_y <= sm:
+            return SmallMLaunchPlan("m16_rt2", 2, 2, 8, 0, 52224, ntg2, grid_y)
     if K <= 2048 and (M > 16 or K <= 512 or N < 1024):
         ntg = max(1, N // 16)
         grid_y = (M + 15) // 16

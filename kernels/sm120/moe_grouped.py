@@ -2002,6 +2002,7 @@ def _moe_grouped_prefill_body(
             if bidx >= total_tiles:
                 if pdl != cutlass.Int32(0):
                     if tidx == cutlass.Int32(0):
+                        # D2': trigger only after this kernel's own wait (FC1 sits between routing and FC2; REVERT_NOTES.md)
                         pdl_launch_dependents_fence()
 
             acc = cute.make_rmem_tensor(cute.make_layout((4, 4, 4), stride=(16, 4, 1)), cutlass.Float32)
@@ -2013,6 +2014,7 @@ def _moe_grouped_prefill_body(
                 if tile_id + gdim >= total_tiles:
                     if pdl != cutlass.Int32(0):
                         if tidx == cutlass.Int32(0):
+                            # D2': trigger only after this kernel's own wait (FC1 sits between routing and FC2; REVERT_NOTES.md)
                             pdl_launch_dependents_fence()
                 m_tile_base = m_tile_in_g << cutlass.Int32(7)
                 n_tile_base = n_tile << cutlass.Int32(7)
@@ -2165,6 +2167,7 @@ def _moe_grouped_prefill_body(
             pdl_wait_fence()
         if pdl != cutlass.Int32(0):
             if tidx == cutlass.Int32(0):
+                # D2': trigger only after this kernel's own wait (FC1 sits between routing and FC2; REVERT_NOTES.md)
                 pdl_launch_dependents_fence()
 
 
@@ -3209,6 +3212,7 @@ def _moe_grouped_tma_ws_body(
             if bidx >= total_tiles:
                 if pdl != cutlass.Int32(0):
                     if tidx == cutlass.Int32(0):
+                        # D2': trigger only after this kernel's own wait (FC1 sits between routing and FC2; REVERT_NOTES.md)
                         pdl_launch_dependents_fence()
 
             acc = cute.make_rmem_tensor(cute.make_layout((MI, NI, 4), stride=(NI * 4, 4, 1)), cutlass.Float32)
@@ -3221,6 +3225,7 @@ def _moe_grouped_tma_ws_body(
                 if tile_id + gdim >= total_tiles:
                     if pdl != cutlass.Int32(0):
                         if tidx == cutlass.Int32(0):
+                            # D2': trigger only after this kernel's own wait (FC1 sits between routing and FC2; REVERT_NOTES.md)
                             pdl_launch_dependents_fence()
                 m_tile_base = m_tile_in_g << cutlass.Int32(BM_SHIFT)
                 n_tile_base = n_tile << cutlass.Int32(BN_SHIFT)
@@ -3605,6 +3610,7 @@ def _moe_grouped_tma_ws_body(
             pdl_wait_fence()
         if pdl != cutlass.Int32(0):
             if tidx == cutlass.Int32(0):
+                # D2': trigger only after this kernel's own wait (FC1 sits between routing and FC2; REVERT_NOTES.md)
                 pdl_launch_dependents_fence()
 
 

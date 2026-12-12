@@ -256,8 +256,10 @@ def test_routing_priority_and_knobs(monkeypatch: pytest.MonkeyPatch, capsys: pyt
     ctx12 = device_ctx.DeviceContext(0, 12, 0, 170, 101376, "RTX 5090")
     ctx9 = device_ctx.DeviceContext(0, 9, 0, 132, 232448, "H200")
     assert routing.quant_grid_bound(8, ctx12) == 1
-    assert routing.quant_grid_bound(100_000, ctx12) == 100_000 // 8  # <= flat_cap (170*6*16 = 16320)
-    assert routing.quant_grid_bound(200_000, ctx12) == 170 * 6 * 4   # > flat_cap -> stride_waves=4
+    q12 = loader.get_tuning_table(12)["families"]["quant"]
+    flat12 = 170 * 6 * int(q12["flat_max_waves"])
+    assert routing.quant_grid_bound(100_000, ctx12) == 100_000 // 8  # <= flat_cap
+    assert routing.quant_grid_bound(flat12 * 8 + 8, ctx12) == 170 * 6 * int(q12["stride_waves"])  # > flat_cap
     assert routing.quant_grid_bound(200_000, ctx9) == 132 * 8 * 4
 
     assert routing.quant_gather_scatter_mode(16, 1, 8, ctx12) == 0  # topk < 2 -> pair space

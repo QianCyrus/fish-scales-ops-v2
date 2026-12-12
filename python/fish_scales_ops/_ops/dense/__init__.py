@@ -65,6 +65,16 @@ def linear_mxfp8_raw(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
+    """fish_scales_ops::linear_mxfp8_raw -- prequantized MXFP8 GEMM.
+
+    Precondition (sm_120 / sm_121, small M): the GEMM may start reading ``w_fp8`` / ``sw_int32`` while the previous kernel
+    on the stream is still finishing (PDL weight prefetch before griddepcontrol.wait). The weights must therefore
+    already be in place before the call -- quantized / prepared at load time (``fso.dense.prepare_weight``,
+    ``quantize_1x32_fp8`` once, ...). Do not quantize or otherwise write the weights and then immediately call this
+    GEMM on the same stream with nothing in between: its weight reads could overlap the producer's last writes.
+    A copy this op makes itself (non-contiguous weight, non-canonical scale view) is handled: that call runs without
+    PDL.
+    """
     op = "fish_scales_ops::linear_mxfp8_raw"
     if not (x_fp8.is_cuda and w_fp8.is_cuda and sx_int32.is_cuda and sw_int32.is_cuda):
         raise RuntimeError("x/w/scales must be on CUDA")
@@ -117,6 +127,16 @@ def linear_mxfp8_bf16x(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
+    """fish_scales_ops::linear_mxfp8_bf16x -- bf16 activations x MXFP8 weights.
+
+    Precondition (sm_120 / sm_121, small M): the GEMM may start reading ``w_fp8`` / ``sw_int32`` while the previous kernel
+    on the stream is still finishing (PDL weight prefetch before griddepcontrol.wait). The weights must therefore
+    already be in place before the call -- quantized / prepared at load time (``fso.dense.prepare_weight``,
+    ``quantize_1x32_fp8`` once, ...). Do not quantize or otherwise write the weights and then immediately call this
+    GEMM on the same stream with nothing in between: its weight reads could overlap the producer's last writes.
+    A copy this op makes itself (non-contiguous weight, non-canonical scale view) is handled: that call runs without
+    PDL.
+    """
     op = "fish_scales_ops::linear_mxfp8_bf16x"
     if not (x.is_cuda and w_fp8.is_cuda and sw_int32.is_cuda):
         raise RuntimeError("linear_mxfp8_bf16x: x / w / sw must be on CUDA")

@@ -18,6 +18,7 @@ from ..._core.device_ctx import device_guard
 from ..._core.loader import get_tuning_table
 from ..._core.routing import resolve_force_and_bi
 from .._align import require_tma_store_aligned
+from .prewait import routing_prewait_active
 from .base import (
     MoEBase,
     _ceil_div,
@@ -77,6 +78,12 @@ def _resolve_moe_grouped_route(
     group_order = cfg.moe_group_order if cfg.moe_group_order >= 0 else int(m_cfg["group_order"])
     group_block = cfg.moe_group_block if cfg.moe_group_block > 0 else int(m_cfg["group_block"])
     pdl = 1 if (cfg.pdl_enabled and int(m_cfg.get("pdl_enabled", 1)) != 0) else 0
+    # D2' (T5, REVERT_NOTES.md): inside fso's own MoE layer chains (gemm/mxfp8.py opens routing_prewait_ok()) the
+    # kernel's pdl == 2 branch reads masked_m / blk0 and prefetches expert weights before griddepcontrol.wait. Valid
+    # only because there the routing kernel is never the direct predecessor and the gather kernel right after it waits
+    # before releasing anything (see _ops/moe/prewait.py). Raw grouped entries keep pdl == 1.
+    if pdl == 1 and routing_prewait_active():
+        pdl = 2
 
     if bi:
         perm_stride = 1
