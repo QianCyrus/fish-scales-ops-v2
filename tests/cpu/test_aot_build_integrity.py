@@ -16,9 +16,11 @@ Verifies:
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 import pathlib
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -425,3 +427,159 @@ def test_link_key_and_atomic_bundle_seal_tamper_detection(tmp_path: pathlib.Path
     meta_p.write_text(json.dumps(bad_meta), encoding="utf-8")
     ok_s, msg_s = aot_build.verify_bundle_seal(lib_dir, arch)
     assert not ok_s and "bundle_seal mismatch" in msg_s
+
+
+
+def test_spec_manifest_fingerprint_walks_closures_partials_and_defaults(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression for BLOCKING-1: closure/partial-wrapped make_fake_args must hash wrapped helpers & constants."""
+    import build.manifest_sm100 as manifest_sm100
+
+    fake_root = tmp_path / "repo"
+    shutil.copytree(_REPO_ROOT / "build", fake_root / "build", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+    sm100_by_name = {s.name: s for s in aot_build._load_arch_kernels("sm_100f")}
+    s_peak = sm100_by_name["sm100_peak_256x192_c2x1_id"]
+    s_slot = sm100_by_name["sm100_moe_slot_plain"]
+    s_slot_fp4 = sm100_by_name["sm100_moe_slot_plain_fp4"]
+
+    fp_peak_base = aot_build._spec_manifest_fingerprint(s_peak, root=fake_root)
+    fp_slot_base = aot_build._spec_manifest_fingerprint(s_slot, root=fake_root)
+    fp_slot_fp4_base = aot_build._spec_manifest_fingerprint(s_slot_fp4, root=fake_root)
+    # Deterministic across repeated calls.
+    assert fp_peak_base == aot_build._spec_manifest_fingerprint(s_peak, root=fake_root)
+    assert fp_slot_fp4_base == aot_build._spec_manifest_fingerprint(s_slot_fp4, root=fake_root)
+
+    m100_path = fake_root / "build" / "manifest_sm100.py"
+    m100_orig = m100_path.read_text(encoding="utf-8")
+
+    # 1. Editing wrapped helper `_sm100_peak_args` busts `_with_pdl_arg(_sm100_peak_args)` without busting MoE slot.
+    edited_peak = m100_orig.replace(
+        "def _sm100_peak_args(cute, cutlass):\n    from cutlass.cute.runtime import make_fake_compact_tensor\n    sym_m = cute.sym_int()\n    sym_n = cute.sym_int(divisibility=16)",
+        "def _sm100_peak_args(cute, cutlass):\n    from cutlass.cute.runtime import make_fake_compact_tensor\n    sym_m = cute.sym_int()\n    sym_n = cute.sym_int(divisibility=32)",
+        1,
+    )
+    assert edited_peak != m100_orig
+    m100_path.write_text(edited_peak, encoding="utf-8")
+    assert aot_build._spec_manifest_fingerprint(s_peak, root=fake_root) != fp_peak_base
+    assert aot_build._spec_manifest_fingerprint(s_slot, root=fake_root) == fp_slot_base
+    m100_path.write_text(m100_orig, encoding="utf-8")
+
+    # 2. Editing `_sm100_moe_slot_plain_args` busts BOTH `_with_pdl_arg(...)` and nested `_fp4_weight_args(_with_pdl_arg(...))`.
+    edited_slot = m100_orig.replace(
+        "_f1d(cute, cutlass.Uint16, 2),         # mOut0 (BF16 D, 2B aligned on slot route)",
+        "_f1d(cute, cutlass.Uint16, 16),        # mOut0 (BF16 D, 16B aligned on slot route)",
+        1,
+    )
+    assert edited_slot != m100_orig
+    m100_path.write_text(edited_slot, encoding="utf-8")
+    assert aot_build._spec_manifest_fingerprint(s_slot, root=fake_root) != fp_slot_base
+    assert aot_build._spec_manifest_fingerprint(s_slot_fp4, root=fake_root) != fp_slot_fp4_base
+    assert aot_build._spec_manifest_fingerprint(s_peak, root=fake_root) == fp_peak_base
+    m100_path.write_text(m100_orig, encoding="utf-8")
+
+    # 3. Changing captured closure constant `weight_indices=(1,)` -> `(1, 3)` inside `_fp4_weight_args` busts fingerprint.
+    s_slot_fp4_alt = SimpleNamespace(
+        name=s_slot_fp4.name,
+        module=s_slot_fp4.module,
+        fn=s_slot_fp4.fn,
+        family=s_slot_fp4.family,
+        tuning_family=s_slot_fp4.tuning_family,
+        route_fields=s_slot_fp4.route_fields,
+        reg_cap=s_slot_fp4.reg_cap,
+        workspace_formula=s_slot_fp4.workspace_formula,
+        make_fake_args=manifest_sm100._fp4_weight_args(s_slot.make_fake_args, (1, 3)),
+    )
+    assert aot_build._spec_manifest_fingerprint(s_slot_fp4_alt, root=fake_root) != fp_slot_fp4_base
+
+    # 4. Editing transitive global `_fake_1d` in `build/manifest.py` referenced by closures busts fingerprint.
+    m_base_path = fake_root / "build" / "manifest.py"
+    m_base_orig = m_base_path.read_text(encoding="utf-8")
+    m_base_edited = m_base_orig.replace(
+        "return cute.runtime.make_fake_compact_tensor(dtype, (sym,), assumed_align=align_bytes)",
+        "return cute.runtime.make_fake_compact_tensor(dtype, (sym,), assumed_align=align_bytes * 2)",
+        1,
+    )
+    assert m_base_edited != m_base_orig
+    m_base_path.write_text(m_base_edited, encoding="utf-8")
+    assert aot_build._spec_manifest_fingerprint(s_slot_fp4, root=fake_root) != fp_slot_fp4_base
+    m_base_path.write_text(m_base_orig, encoding="utf-8")
+
+    # 5. Editing unrelated `build/manifest_attn.py` MUST STILL NOT change SM100 Dense GEMM fingerprint!
+    attn_path = fake_root / "build" / "manifest_attn.py"
+    attn_path.write_text(attn_path.read_text(encoding="utf-8") + "\n_UNRELATED_ATTN_EDIT = 999\n", encoding="utf-8")
+    assert aot_build._spec_manifest_fingerprint(s_peak, root=fake_root) == fp_peak_base
+    assert aot_build._spec_manifest_fingerprint(s_slot_fp4, root=fake_root) == fp_slot_fp4_base
+
+    # 6. functools.partial args/keywords/func and function __defaults__/__kwdefaults__ sensitivity.
+    def _base_partial_helper(c, k, scale=1, *, pdl=True):
+        return (scale, pdl)
+
+    def _make_with_defaults(default_align: int, default_pdl: bool):
+        def _inner(c, k, align=default_align, *, pdl=default_pdl):
+            return (align, pdl)
+
+        return _inner
+
+    def _mk_spec(fn):
+        return SimpleNamespace(
+            name="synth_k",
+            module="kernels.sm100.bs_gemm",
+            fn="synth_k",
+            family="dense",
+            tuning_family="dense_mxfp8",
+            route_fields=("pdl_enabled",),
+            reg_cap=168,
+            workspace_formula="0",
+            make_fake_args=fn,
+        )
+
+    fp_p1 = aot_build._spec_manifest_fingerprint(_mk_spec(functools.partial(_base_partial_helper, 1, pdl=True)), root=fake_root)
+    fp_p2 = aot_build._spec_manifest_fingerprint(_mk_spec(functools.partial(_base_partial_helper, 2, pdl=True)), root=fake_root)
+    fp_p3 = aot_build._spec_manifest_fingerprint(_mk_spec(functools.partial(_base_partial_helper, 1, pdl=False)), root=fake_root)
+    fp_p4 = aot_build._spec_manifest_fingerprint(
+        _mk_spec(functools.partial(manifest_sm100._with_pdl_arg, manifest_sm100._sm100_peak_args)), root=fake_root
+    )
+    assert len({fp_p1, fp_p2, fp_p3, fp_p4}) == 4
+
+    # Editing `_sm100_peak_args` also busts a `functools.partial` that captures it in `partial.args`.
+    m100_path.write_text(edited_peak, encoding="utf-8")
+    fp_p4_after = aot_build._spec_manifest_fingerprint(
+        _mk_spec(functools.partial(manifest_sm100._with_pdl_arg, manifest_sm100._sm100_peak_args)), root=fake_root
+    )
+    assert fp_p4_after != fp_p4
+    m100_path.write_text(m100_orig, encoding="utf-8")
+
+    fp_d1 = aot_build._spec_manifest_fingerprint(_mk_spec(_make_with_defaults(16, True)), root=fake_root)
+    fp_d2 = aot_build._spec_manifest_fingerprint(_mk_spec(_make_with_defaults(32, True)), root=fake_root)
+    fp_d3 = aot_build._spec_manifest_fingerprint(_mk_spec(_make_with_defaults(16, False)), root=fake_root)
+    assert len({fp_d1, fp_d2, fp_d3}) == 3
+
+
+def test_gate6_rejects_stripped_bundle_seal_unconditionally(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for NB-1: Gate 6 must fail when `bundle_seal` is stripped from `kernels_meta*.json`."""
+    import build.gates as gates_mod
+
+    fake_lib = tmp_path / "_lib"
+    fake_lib.mkdir()
+    (fake_lib / "libfso_kernels_sm120a.so").write_bytes(b"FAKE-SO")
+    fake_meta = fake_lib / "kernels_meta.json"
+    fake_meta.write_text(
+        json.dumps(
+            {
+                "arch": "sm_120a",
+                "so_file": "libfso_kernels_sm120a.so",
+                "kernels": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gates_mod, "LIB_DIR", fake_lib)
+    monkeypatch.setattr(gates_mod, "TUNED_FILES", ((tmp_path / "sm120a.json", fake_meta),))
+    monkeypatch.setattr(gates_mod.shutil, "which", lambda _name: "/usr/bin/cuobjdump")
+    ok, detail = gates_mod.gate_binary_cubins()
+    assert not ok
+    assert "incomplete or missing bundle seal fields" in detail

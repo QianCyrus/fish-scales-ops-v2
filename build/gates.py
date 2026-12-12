@@ -372,7 +372,7 @@ def gate_binary_cubins() -> tuple[bool, str]:
             so_file = meta.get("so_file")
             if not so_file or not (LIB_DIR / str(so_file)).exists():
                 failures.append(f"{meta_path.name}: linked shared library {so_file!r} missing under {LIB_DIR}")
-            elif "bundle_seal" in meta:
+            else:
                 seal_ok, seal_msg = aot_build.verify_bundle_seal(LIB_DIR, arch, meta_path=meta_path)
                 if not seal_ok:
                     failures.append(f"{meta_path.name}: {seal_msg}")
@@ -884,7 +884,7 @@ def _gate7_dynamic_sweep_sm120() -> set[str]:
     for M in Ms:
         for N in Ns:
             for K in Ks:
-                tm, tn, _, _, sk_mxfp8, _, _ = d120.plan_mxfp8_dense(M, N, K, ctx)
+                tm, tn, _, min_blocks, sk_mxfp8, _, _ = d120.plan_mxfp8_dense(M, N, K, ctx)
                 if sk_mxfp8 > 1:
                     reached.add(d120._MXFP8_SPLITK_KERNELS[(tm, tn)])
                     reached.add("dense_splitk_reduce_bf16_sm120")
@@ -894,11 +894,12 @@ def _gate7_dynamic_sweep_sm120() -> set[str]:
                         reached.add("dense_splitk_reduce_rmsnorm_sm120")
                 else:
                     if (tm, tn) in d120._MXFP8_DP_BF16_KERNELS:
-                        reached.add(d120._MXFP8_DP_BF16_KERNELS[(tm, tn)])
-                        reached.add(d120._MXFP8_DP_QUANT_KERNELS[(tm, tn)])
-                        if (tm, tn) == (32, 64) and K == 4096:
+                        if tm == 32 and tn == 64 and min_blocks == 1:
                             reached.add("dense_mxfp8_bf16_32x64_bk128_sm120")
                             reached.add("dense_mxfp8_quant_32x64_bk128_sm120")
+                        else:
+                            reached.add(d120._MXFP8_DP_BF16_KERNELS[(tm, tn)])
+                            reached.add(d120._MXFP8_DP_QUANT_KERNELS[(tm, tn)])
                     elif (tm, tn) == (256, 128):
                         reached.add("dense_mxfp8_bf16_256x128_sm120")
                     else:

@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import concurrent.futures
+import dataclasses
+import enum
 import functools
 import hashlib
 import importlib
@@ -26,12 +29,14 @@ import multiprocessing as mp
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import traceback
+import types
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -279,10 +284,10 @@ def _kernel_dependency_files(
 
 @functools.lru_cache(maxsize=256)
 def _cached_ast_module_defs(
-    path_str: str, root_str: str, mtime_ns: int, size: int
+    path_str: str, root_str: str, content_sha256: bytes
 ) -> tuple[dict[str, tuple[str, tuple[str, ...]]], dict[str, tuple[str, str]]]:
     """Return cached top-level symbol `(ast_dump, referenced_names)` and imported aliases."""
-    del mtime_ns, size
+    del content_sha256
     py_path = pathlib.Path(path_str)
     base_root = pathlib.Path(root_str)
     tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=path_str)
@@ -317,8 +322,181 @@ def _cached_ast_module_defs(
     return defs, imports
 
 
+def _load_ast_module_defs(
+    mod_path: pathlib.Path, base_root: pathlib.Path
+) -> tuple[dict[str, tuple[str, tuple[str, ...]]], dict[str, tuple[str, str]]]:
+    content_sha256 = hashlib.sha256(mod_path.read_bytes()).digest()
+    return _cached_ast_module_defs(str(mod_path), str(base_root), content_sha256)
+
+
+def _hash_code_object(
+    code_obj: types.CodeType,
+    h: Any,
+    enqueue_callable: Any,
+    seen_containers: set[int],
+) -> None:
+    """Deterministically hash a Python code object without memory addresses or line numbers."""
+    h.update(b"code{")
+    header = (
+        code_obj.co_name,
+        getattr(code_obj, "co_qualname", code_obj.co_name),
+        code_obj.co_argcount,
+        getattr(code_obj, "co_posonlyargcount", 0),
+        code_obj.co_kwonlyargcount,
+        code_obj.co_flags,
+        code_obj.co_names,
+        code_obj.co_varnames,
+        code_obj.co_freevars,
+        code_obj.co_cellvars,
+    )
+    h.update(json.dumps(header).encode("utf-8"))
+    h.update(b"|bc:")
+    h.update(code_obj.co_code)
+    h.update(b"|consts:")
+    _hash_canonical_value(code_obj.co_consts, h, enqueue_callable, seen_containers)
+    h.update(b"}")
+
+
+def _hash_canonical_value(
+    val: Any,
+    h: Any,
+    enqueue_callable: Any,
+    seen_containers: set[int],
+) -> None:
+    """Hash a closure cell / partial arg / default value canonically and queue nested callables."""
+    if val is None:
+        h.update(b"None;")
+        return
+    if isinstance(val, bool):
+        h.update(b"bool:1;" if val else b"bool:0;")
+        return
+    if isinstance(val, int):
+        h.update(f"int:{val};".encode("utf-8"))
+        return
+    if isinstance(val, float):
+        h.update(b"float:" + struct.pack("!d", val) + b";")
+        return
+    if isinstance(val, complex):
+        h.update(b"complex:" + struct.pack("!dd", val.real, val.imag) + b";")
+        return
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        h.update(f"str:{len(raw)}:".encode("utf-8") + raw + b";")
+        return
+    if isinstance(val, (bytes, bytearray)):
+        h.update(f"bytes:{len(val)}:".encode("utf-8") + bytes(val) + b";")
+        return
+    if isinstance(val, types.CodeType):
+        _hash_code_object(val, h, enqueue_callable, seen_containers)
+        return
+    if isinstance(val, types.ModuleType):
+        h.update(f"module:{val.__name__};".encode("utf-8"))
+        return
+    if isinstance(val, pathlib.PurePath):
+        raw = val.as_posix().encode("utf-8")
+        h.update(f"path:{len(raw)}:".encode("utf-8") + raw + b";")
+        return
+    if isinstance(val, enum.Enum):
+        cls = type(val)
+        h.update(f"enum:{cls.__module__}.{cls.__qualname__}.{val.name}=".encode("utf-8"))
+        _hash_canonical_value(val.value, h, enqueue_callable, seen_containers)
+        return
+    if isinstance(val, (tuple, list)):
+        vid = id(val)
+        tag = b"tuple" if isinstance(val, tuple) else b"list"
+        if vid in seen_containers:
+            h.update(tag + b":<cycle>;")
+            return
+        seen_containers.add(vid)
+        try:
+            h.update(tag + f":{len(val)}[".encode("utf-8"))
+            for item in val:
+                _hash_canonical_value(item, h, enqueue_callable, seen_containers)
+            h.update(b"];")
+        finally:
+            seen_containers.discard(vid)
+        return
+    if isinstance(val, (set, frozenset)):
+        tag = b"set" if isinstance(val, set) else b"frozenset"
+        elem_pairs: list[tuple[bytes, list[Any]]] = []
+        for item in val:
+            eh = hashlib.sha256()
+            nested_fns: list[Any] = []
+            _hash_canonical_value(item, eh, nested_fns.append, seen_containers)
+            elem_pairs.append((eh.digest(), nested_fns))
+        elem_pairs.sort(key=lambda pair: pair[0])
+        h.update(tag + f":{len(elem_pairs)}{{".encode("utf-8"))
+        for dig, nested_fns in elem_pairs:
+            h.update(dig)
+            for fn in nested_fns:
+                enqueue_callable(fn)
+        h.update(b"};")
+        return
+    if isinstance(val, dict):
+        vid = id(val)
+        if vid in seen_containers:
+            h.update(b"dict:<cycle>;")
+            return
+        seen_containers.add(vid)
+        try:
+            items: list[tuple[bytes, list[Any], Any]] = []
+            for k, v in val.items():
+                kh = hashlib.sha256()
+                k_fns: list[Any] = []
+                _hash_canonical_value(k, kh, k_fns.append, seen_containers)
+                items.append((kh.digest(), k_fns, v))
+            items.sort(key=lambda it: it[0])
+            h.update(f"dict:{len(items)}{{".encode("utf-8"))
+            for kdig, k_fns, v in items:
+                h.update(kdig + b"=>")
+                for fn in k_fns:
+                    enqueue_callable(fn)
+                _hash_canonical_value(v, h, enqueue_callable, seen_containers)
+            h.update(b"};")
+        finally:
+            seen_containers.discard(vid)
+        return
+    if isinstance(val, functools.partial):
+        h.update(b"partial_ref;")
+        enqueue_callable(val)
+        return
+    if isinstance(val, type):
+        h.update(f"type:{val.__module__}.{val.__qualname__};".encode("utf-8"))
+        enqueue_callable(val)
+        return
+    if callable(val):
+        mod = getattr(val, "__module__", "") or ""
+        qual = getattr(val, "__qualname__", getattr(val, "__name__", type(val).__qualname__))
+        h.update(f"callable:{mod}.{qual};".encode("utf-8"))
+        enqueue_callable(val)
+        return
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        cls = type(val)
+        vid = id(val)
+        if vid in seen_containers:
+            h.update(f"dc:{cls.__module__}.{cls.__qualname__}:<cycle>;".encode("utf-8"))
+            return
+        seen_containers.add(vid)
+        try:
+            h.update(f"dc:{cls.__module__}.{cls.__qualname__}{{".encode("utf-8"))
+            for fld in sorted(dataclasses.fields(val), key=lambda f: f.name):
+                h.update(f"{fld.name}=".encode("utf-8"))
+                _hash_canonical_value(getattr(val, fld.name), h, enqueue_callable, seen_containers)
+            h.update(b"};")
+        finally:
+            seen_containers.discard(vid)
+        return
+    cls = type(val)
+    h.update(f"obj:{cls.__module__}.{cls.__qualname__}:".encode("utf-8"))
+    if hasattr(val, "__dict__"):
+        _hash_canonical_value(val.__dict__, h, enqueue_callable, seen_containers)
+    else:
+        raw = repr(val).encode("utf-8")
+        h.update(f"{len(raw)}:".encode("utf-8") + raw + b";")
+
+
 def _spec_manifest_fingerprint(spec: Any, root: pathlib.Path | None = None) -> bytes:
-    """Hash ONLY this kernel spec descriptor + its `make_fake_args` closure & referenced helpers.
+    """Hash ONLY this kernel spec descriptor + its `make_fake_args` closure/partial graph & referenced helpers.
 
     Editing an unrelated manifest (e.g. `manifest_attn.py` when hashing a Dense GEMM kernel) or
     an unrelated entry in the same manifest file will NOT alter this fingerprint.
@@ -338,56 +516,193 @@ def _spec_manifest_fingerprint(spec: Any, root: pathlib.Path | None = None) -> b
     h.update(json.dumps(desc, sort_keys=True).encode("utf-8"))
 
     mk = getattr(spec, "make_fake_args", None)
-    if callable(mk):
-        mod_name = getattr(mk, "__module__", "")
-        fn_name = getattr(mk, "__name__", "")
-        h.update(f"|fake_args:{mod_name}.{fn_name}".encode("utf-8"))
-        # Walk transitive helper definitions starting from (mod_name, fn_name) inside repo files.
-        seen_syms: set[tuple[str, str]] = set()
-        queue: list[tuple[str, str]] = [(mod_name, fn_name)]
-        fallback_src = False
+    if not callable(mk):
+        return h.digest()
 
-        while queue:
-            cur_mod, cur_sym = queue.pop()
+    seen_syms: set[tuple[str, str]] = set()
+    sym_queue: list[tuple[str, str]] = []
+    seen_callables: set[int] = set()
+    fn_queue: collections.deque[Any] = collections.deque()
+    seen_containers: set[int] = set()
+
+    def _enqueue_callable(obj: Any) -> None:
+        oid = id(obj)
+        if oid not in seen_callables:
+            seen_callables.add(oid)
+            fn_queue.append(obj)
+
+    def _drain_sym_queue() -> None:
+        while sym_queue:
+            cur_mod, cur_sym = sym_queue.pop()
             key = (cur_mod, cur_sym)
             if key in seen_syms:
                 continue
             seen_syms.add(key)
             mod_path = _resolve_module_path(cur_mod, base_root) if cur_mod else None
             if mod_path is None:
-                if cur_mod == mod_name and cur_sym == fn_name:
-                    fallback_src = True
                 continue
             try:
-                st = mod_path.stat()
-                defs, imports = _cached_ast_module_defs(str(mod_path), str(base_root), st.st_mtime_ns, st.st_size)
+                defs, imports = _load_ast_module_defs(mod_path, base_root)
             except Exception:
-                if cur_mod == mod_name and cur_sym == fn_name:
-                    fallback_src = True
                 continue
             entry = defs.get(cur_sym)
             if entry is None:
-                if cur_mod == mod_name and cur_sym == fn_name:
-                    fallback_src = True
                 continue
             dumped, refs = entry
             h.update(f"\n@{cur_mod}.{cur_sym}\n".encode("utf-8"))
             h.update(dumped.encode("utf-8"))
             for ref in refs:
                 if ref in defs:
-                    queue.append((cur_mod, ref))
+                    sym_queue.append((cur_mod, ref))
                 elif ref in imports:
-                    queue.append(imports[ref])
+                    sym_queue.append(imports[ref])
 
-        if fallback_src:
+    _enqueue_callable(mk)
+    is_root = True
+    while fn_queue:
+        fn = fn_queue.popleft()
+
+        if isinstance(fn, functools.partial):
+            h.update(b"|fake_args:functools.partial" if is_root else b"\n@partial")
+            is_root = False
+            h.update(b"\n@partial_args:")
+            _hash_canonical_value(fn.args, h, _enqueue_callable, seen_containers)
+            h.update(b"\n@partial_keywords:")
+            _hash_canonical_value(fn.keywords or {}, h, _enqueue_callable, seen_containers)
+            _enqueue_callable(fn.func)
+            continue
+
+        if inspect.ismethod(fn):
+            h.update(b"|fake_args:bound_method" if is_root else b"\n@bound_method")
+            is_root = False
+            _hash_canonical_value(fn.__self__, h, _enqueue_callable, seen_containers)
+            _enqueue_callable(fn.__func__)
+            continue
+
+        if isinstance(fn, type):
+            mod_name = getattr(fn, "__module__", "") or ""
+            cls_name = getattr(fn, "__name__", "") or ""
+            h.update(
+                f"|fake_args:{mod_name}.{cls_name}".encode("utf-8")
+                if is_root
+                else f"\n@type:{mod_name}.{cls_name}".encode("utf-8")
+            )
+            is_root = False
+            sym_queue.append((mod_name, cls_name))
+            _drain_sym_queue()
+            continue
+
+        if not inspect.isroutine(fn) and not hasattr(fn, "__code__"):
+            cls = type(fn)
+            h.update(
+                f"|fake_args:{cls.__module__}.{cls.__qualname__}".encode("utf-8")
+                if is_root
+                else f"\n@callable_obj:{cls.__module__}.{cls.__qualname__}".encode("utf-8")
+            )
+            is_root = False
+            if hasattr(fn, "__dict__"):
+                _hash_canonical_value(fn.__dict__, h, _enqueue_callable, seen_containers)
+            call_fn = getattr(cls, "__call__", None)
+            if callable(call_fn):
+                _enqueue_callable(call_fn)
+            continue
+
+        mod_name = getattr(fn, "__module__", "") or ""
+        fn_name = getattr(fn, "__name__", "") or ""
+        qual_name = getattr(fn, "__qualname__", fn_name) or fn_name
+        if is_root:
+            h.update(f"|fake_args:{mod_name}.{fn_name}".encode("utf-8"))
+            is_root = False
+        else:
+            h.update(f"\n@callable:{mod_name}.{qual_name}".encode("utf-8"))
+
+        wrapped = getattr(fn, "__wrapped__", None)
+        code_obj = getattr(fn, "__code__", None)
+        mod_path = _resolve_module_path(mod_name, base_root) if mod_name else None
+        defs: dict[str, tuple[str, tuple[str, ...]]] = {}
+        imports: dict[str, tuple[str, str]] = {}
+        if mod_path is not None:
             try:
-                src = textwrap.dedent(inspect.getsource(mk))
+                defs, imports = _load_ast_module_defs(mod_path, base_root)
+            except Exception:
+                defs, imports = {}, {}
+
+        matched_top_level = False
+        if "<locals>" in qual_name:
+            outer_sym = qual_name.split(".<locals>.", 1)[0].split(".", 1)[0]
+            if outer_sym in defs and wrapped is None:
+                h.update(f"|qual:{qual_name}".encode("utf-8"))
+                sym_queue.append((mod_name, outer_sym))
+                _drain_sym_queue()
+                if code_obj is not None:
+                    h.update(b"\n@inner_code\n")
+                    _hash_code_object(code_obj, h, _enqueue_callable, seen_containers)
+                matched_top_level = True
+            elif fn_name in defs and wrapped is None:
+                sym_queue.append((mod_name, fn_name))
+                _drain_sym_queue()
+                matched_top_level = True
+        elif fn_name in defs and wrapped is None:
+            sym_queue.append((mod_name, fn_name))
+            _drain_sym_queue()
+            matched_top_level = True
+        elif "." in qual_name and wrapped is None:
+            top_sym = qual_name.split(".", 1)[0]
+            if top_sym in defs:
+                h.update(f"|qual:{qual_name}".encode("utf-8"))
+                sym_queue.append((mod_name, top_sym))
+                _drain_sym_queue()
+                if code_obj is not None:
+                    h.update(b"\n@member_code\n")
+                    _hash_code_object(code_obj, h, _enqueue_callable, seen_containers)
+                matched_top_level = True
+
+        if not matched_top_level:
+            if qual_name != fn_name:
+                h.update(f"|qual:{qual_name}".encode("utf-8"))
+            try:
+                src = textwrap.dedent(inspect.getsource(fn))
                 h.update(b"\n@inspect_src\n" + src.encode("utf-8"))
             except Exception:
-                code_obj = getattr(mk, "__code__", None)
-                if code_obj is not None:
-                    h.update(code_obj.co_code)
-                    h.update(repr(code_obj.co_consts).encode("utf-8"))
+                pass
+            if code_obj is not None:
+                h.update(b"\n@code_obj\n")
+                _hash_code_object(code_obj, h, _enqueue_callable, seen_containers)
+                if defs or imports:
+                    for ref in sorted(set(code_obj.co_names)):
+                        if ref in defs:
+                            sym_queue.append((mod_name, ref))
+                        elif ref in imports:
+                            sym_queue.append(imports[ref])
+                    _drain_sym_queue()
+
+        closure = getattr(fn, "__closure__", None)
+        if closure:
+            freevars = code_obj.co_freevars if code_obj is not None else ()
+            h.update(b"\n@closure:")
+            for idx, cell in enumerate(closure):
+                cname = freevars[idx] if idx < len(freevars) else f"cell_{idx}"
+                h.update(f"{cname}=".encode("utf-8"))
+                try:
+                    cval = cell.cell_contents
+                except ValueError:
+                    h.update(b"<empty_cell>;")
+                else:
+                    _hash_canonical_value(cval, h, _enqueue_callable, seen_containers)
+
+        defaults = getattr(fn, "__defaults__", None)
+        if defaults is not None:
+            h.update(b"\n@defaults:")
+            _hash_canonical_value(defaults, h, _enqueue_callable, seen_containers)
+        kwdefaults = getattr(fn, "__kwdefaults__", None)
+        if kwdefaults is not None:
+            h.update(b"\n@kwdefaults:")
+            _hash_canonical_value(kwdefaults, h, _enqueue_callable, seen_containers)
+
+        if callable(wrapped):
+            h.update(b"\n@wrapped")
+            _enqueue_callable(wrapped)
+
     return h.digest()
 
 
