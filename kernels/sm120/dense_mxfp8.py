@@ -13,6 +13,7 @@ Provides:
 - dense_mxfp8_splitk_sm120:        4-stage WS 2D TMA BM=64,  BN=64,  BK=64  + 1D TMA scales (33.9 KiB, 2 CTAs/SM) -> FP32
 - dense_splitk_reduce_bf16_sm120:  vectorized ldg128_nc + add.rn.f32x2 + stg128_u32 deterministic reducer -> BF16
 - dense_splitk_reduce_quant_sm120: vectorized ldg128_nc + add.rn.f32x2 deterministic reducer -> quantized v1
+- dense_splitk_reduce_rmsnorm_sm120: S1-D split-K reducer + residual add + RMSNorm [+ BF16] + 1x32 MXFP8 quant (one CTA per row)
 
 Every DP tile (256x128, 128x128, 128x64, 64x64, 32x64) accumulates along k = 0, 32, 64, ... in exact identical order,
 and Hybrid Stream-K reduces partial slices deterministically in ascending kp order with self-resetting flags.
@@ -58,6 +59,8 @@ from kernels.common.mma_sm120 import (
 )
 from kernels.common.quant_math import (
     add_rn_f32x2,
+    div_rn_f32,
+    mul_rn_f32,
     e8m0_from_amax_ue8m0,
     fmax_f32,
     shfl_bfly_f32,
@@ -4000,6 +4003,284 @@ def dense_splitk_reduce_quant_sm120(
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+# =============================================================================
+# 8. dense_splitk_reduce_rmsnorm_sm120 (S1-D: split-K reduce + residual add + RMSNorm [+ BF16] + 1x32 MXFP8 quant)
+# =============================================================================
+#
+# One CTA per output row (grid = m_pad rows; rows >= M only zero their scale words), N / 8 threads, thread t owns the
+# columns [8t, 8t + 8). Bit-for-bit the composition of today's two kernels on the same row:
+#   1. dense_splitk_reduce_bf16_sm120 (section 6): acc = 0; acc += partials[s] for s = 0..split_k-1 (add.rn), y =
+#      RN_bf16(acc);
+#   2. keel's rmsnorm_quantize_kernel<1, true, kOffset, kWriteBf16> (keel kernels/fso/fso_api.cu:718-814), which keel's
+#      V2 backend runs after the projection today: s = RN_bf16(y + r) written back to the residual; per thread
+#      part = (((0 + t0) + t1) + t2) + t3 with t_p = RN(s_2p^2 + s_2p+1^2) computed as FMUL(s_2p+1, s_2p+1) then
+#      FFMA(s_2p, s_2p, .) (keel's SASS; the operand assignment matters only for subnormal squares); warp butterfly
+#      16..1, cross-warp butterfly over lanes < N/256 (other lanes +0.0); inv = rsqrt.approx.f32(div.rn(tot, N) + eps)
+#      (no .ftz); out = RN_bf16(RN(RN(s * inv) * g)), g = RN(1 + w) when is_offset else w; the 1x32 UE8M0 quantizer
+#      on the bf16-rounded out (quantize_8f32_to_fp8x8: same bits as keel's keel_fp8_quant::quantize_8_elems<1>).
+# Every fp32 operation is an explicit .rn PTX instruction (no contraction, no packed f32x2 in the sum of squares:
+# ptxas contracts mul.rn.f32x2 + add.rn.f32x2 into FFMA2). N must be a multiple of 256 (whole warps in the quantizer
+# shuffles) and N / 8 <= 512; the route (select_dense_norm_route_sm120) only takes N in {2048, 2560}.
+
+@dsl_user_op
+def _ldg128_coherent(gmem_addr: cutlass.Uint64, *, loc=None, ip=None):
+    """16-byte coherent global load (ld.global.v4.u32, not .nc): the residual is read and then written in place."""
+    res = llvm.inline_asm(
+        cutlass._mlir.ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>"),
+        [cutlass.Uint64(gmem_addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        cutlass.Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _fma_rn_f32(a: cutlass.Float32, b: cutlass.Float32, c: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
+    """fma.rn.f32 a * b + c (one rounding)."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [
+            cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(c).ir_value(loc=loc, ip=ip),
+        ],
+        "fma.rn.f32 $0, $1, $2, $3;",
+        "=f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@dsl_user_op
+def _rsqrt_approx_f32(a: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
+    """rsqrt.approx.f32 without .ftz (what nvcc emits for rsqrtf without -ftz: MUFU.RSQ + subnormal scaling)."""
+    res = llvm.inline_asm(
+        T.f32(),
+        [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
+        "rsqrt.approx.f32 $0, $1;",
+        "=f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(res)
+
+
+@cute.jit
+def _rms_res_pair(y_pair: cutlass.Uint32, r_pair: cutlass.Uint32):
+    """s = RN_bf16(y + r) for one bf16x2 pair; returns (s_pair_u32, s_lo_f32, s_hi_f32)."""
+    y0, y1 = unpack_bf16x2_to_f32_pair(y_pair)
+    r0, r1 = unpack_bf16x2_to_f32_pair(r_pair)
+    s_pair = f32x2_to_bf16x2(add_rn_f32(y0, r0), add_rn_f32(y1, r1))
+    s0, s1 = unpack_bf16x2_to_f32_pair(s_pair)
+    return s_pair, s0, s1
+
+
+@cute.jit
+def _rms_sq_pair(s0: cutlass.Float32, s1: cutlass.Float32) -> cutlass.Float32:
+    """t = RN(s0^2 + s1^2) as keel's SASS computes it: FMUL(s1, s1), then FFMA(s0, s0, .)."""
+    return _fma_rn_f32(s0, s0, mul_rn_f32(s1, s1))
+
+
+@cute.jit
+def _rms_out_pair(
+    s0: cutlass.Float32,
+    s1: cutlass.Float32,
+    w_pair: cutlass.Uint32,
+    inv: cutlass.Float32,
+    is_offset: cutlass.Int32,
+) -> cutlass.Uint32:
+    """out = RN_bf16(RN(RN(s * inv) * g)) for one pair, g = RN(1 + w) when is_offset else w."""
+    w0, w1 = unpack_bf16x2_to_f32_pair(w_pair)
+    g0 = w0
+    g1 = w1
+    if is_offset != cutlass.Int32(0):
+        g0 = add_rn_f32(cutlass.Float32(1.0), w0)
+        g1 = add_rn_f32(cutlass.Float32(1.0), w1)
+    return f32x2_to_bf16x2(mul_rn_f32(mul_rn_f32(s0, inv), g0), mul_rn_f32(mul_rn_f32(s1, inv), g1))
+
+
+@cute.kernel
+def _dense_splitk_reduce_rmsnorm_kernel(
+    partials_f32: cute.Tensor,
+    res_u16: cute.Tensor,
+    norm_w_u16: cute.Tensor,
+    out_bf16_u16: cute.Tensor,
+    out_q_u8: cute.Tensor,
+    out_sf_i32: cute.Tensor,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    split_k: cutlass.Int32,
+    is_offset: cutlass.Int32,
+    write_bf16: cutlass.Int32,
+    eps: cutlass.Float32,
+    pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    lane = tidx & cutlass.Int32(31)
+    warp = tidx >> cutlass.Int32(5)
+    nwarps = N >> cutlass.Int32(8)
+
+    smem = cutlass.utils.SmemAllocator()
+    s_warp = smem.allocate_tensor(cutlass.Float32, cute.make_layout((16,)), byte_alignment=16)
+
+    col0 = cutlass.Int64(tidx) << cutlass.Int64(3)
+    # Static RMSNorm weight: read before griddepcontrol.wait (keel's norm kernel does the same; it is never written
+    # by the producer grid).
+    w0 = cutlass.Uint32(0)
+    w1 = cutlass.Uint32(0)
+    w2 = cutlass.Uint32(0)
+    w3 = cutlass.Uint32(0)
+    if row < M:
+        w0, w1, w2, w3 = ldg128_nc(cutlass.Uint64(norm_w_u16.iterator.toint()) + cutlass.Uint64(col0 << cutlass.Int64(1)))
+    # Wait for the split-K GEMM, then release the next kernel right away (as keel's norm kernel does): it reads our
+    # outputs only after its own griddepcontrol.wait, i.e. after this grid completed.
+    pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
+
+    if row >= M:
+        if (tidx & cutlass.Int32(15)) == cutlass.Int32(0):
+            out_sf_i32[cutlass.Int64(tidx >> cutlass.Int32(4)) * cutlass.Int64(m_pad) + cutlass.Int64(row)] = cutlass.Int32(0)
+    else:
+        mn = cutlass.Int64(M) * cutlass.Int64(N)
+        mn_bytes = cutlass.Uint64(mn << cutlass.Int64(2))
+        e = cutlass.Int64(row) * cutlass.Int64(N) + col0
+        # Phase 1 (registers): the split-K sum in ascending s from +0.0, as dense_splitk_reduce_bf16_sm120.
+        p_ptr = cutlass.Uint64(partials_f32.iterator.toint()) + cutlass.Uint64(e << cutlass.Int64(2))
+        acc0 = cutlass.Float32(0.0)
+        acc1 = cutlass.Float32(0.0)
+        acc2 = cutlass.Float32(0.0)
+        acc3 = cutlass.Float32(0.0)
+        acc4 = cutlass.Float32(0.0)
+        acc5 = cutlass.Float32(0.0)
+        acc6 = cutlass.Float32(0.0)
+        acc7 = cutlass.Float32(0.0)
+        s = cutlass.Int32(0)
+        while s < split_k:
+            u0, u1, u2, u3 = ldg128_nc(p_ptr)
+            u4, u5, u6, u7 = ldg128_nc(p_ptr + cutlass.Uint64(16))
+            acc0, acc1 = add_rn_f32x2(acc0, acc1, u32_as_float(u0), u32_as_float(u1))
+            acc2, acc3 = add_rn_f32x2(acc2, acc3, u32_as_float(u2), u32_as_float(u3))
+            acc4, acc5 = add_rn_f32x2(acc4, acc5, u32_as_float(u4), u32_as_float(u5))
+            acc6, acc7 = add_rn_f32x2(acc6, acc7, u32_as_float(u6), u32_as_float(u7))
+            p_ptr = p_ptr + mn_bytes
+            s = s + cutlass.Int32(1)
+        y0 = f32x2_to_bf16x2(acc0, acc1)
+        y1 = f32x2_to_bf16x2(acc2, acc3)
+        y2 = f32x2_to_bf16x2(acc4, acc5)
+        y3 = f32x2_to_bf16x2(acc6, acc7)
+
+        # Phase 2 (registers): residual add, written back in place; per-thread sum of squares.
+        r_addr = cutlass.Uint64(res_u16.iterator.toint()) + cutlass.Uint64(e << cutlass.Int64(1))
+        r0, r1, r2, r3 = _ldg128_coherent(r_addr)
+        sp0, x0, x1 = _rms_res_pair(y0, r0)
+        sp1, x2, x3 = _rms_res_pair(y1, r1)
+        sp2, x4, x5 = _rms_res_pair(y2, r2)
+        sp3, x6, x7 = _rms_res_pair(y3, r3)
+        stg128_u32(r_addr, sp0, sp1, sp2, sp3)
+        part = add_rn_f32(cutlass.Float32(0.0), _rms_sq_pair(x0, x1))
+        part = add_rn_f32(part, _rms_sq_pair(x2, x3))
+        part = add_rn_f32(part, _rms_sq_pair(x4, x5))
+        part = add_rn_f32(part, _rms_sq_pair(x6, x7))
+
+        # Phase 3 (shuffles + 10 floats of smem): warp butterfly, then the same butterfly over the warp sums.
+        part = add_rn_f32(part, shfl_bfly_f32(part, cutlass.Int32(16)))
+        part = add_rn_f32(part, shfl_bfly_f32(part, cutlass.Int32(8)))
+        part = add_rn_f32(part, shfl_bfly_f32(part, cutlass.Int32(4)))
+        part = add_rn_f32(part, shfl_bfly_f32(part, cutlass.Int32(2)))
+        part = add_rn_f32(part, shfl_bfly_f32(part, cutlass.Int32(1)))
+        if lane == cutlass.Int32(0):
+            s_warp[warp] = part
+        cute.arch.barrier()
+        tot = cutlass.Float32(0.0)
+        if lane < nwarps:
+            tot = s_warp[lane]
+        tot = add_rn_f32(tot, shfl_bfly_f32(tot, cutlass.Int32(16)))
+        tot = add_rn_f32(tot, shfl_bfly_f32(tot, cutlass.Int32(8)))
+        tot = add_rn_f32(tot, shfl_bfly_f32(tot, cutlass.Int32(4)))
+        tot = add_rn_f32(tot, shfl_bfly_f32(tot, cutlass.Int32(2)))
+        tot = add_rn_f32(tot, shfl_bfly_f32(tot, cutlass.Int32(1)))
+
+        # Phase 4 (registers): inv_rms and the normalized bf16 row slice.
+        inv = _rsqrt_approx_f32(add_rn_f32(div_rn_f32(tot, cutlass.Float32(N)), eps))
+        o0 = _rms_out_pair(x0, x1, w0, inv, is_offset)
+        o1 = _rms_out_pair(x2, x3, w1, inv, is_offset)
+        o2 = _rms_out_pair(x4, x5, w2, inv, is_offset)
+        o3 = _rms_out_pair(x6, x7, w3, inv, is_offset)
+        if write_bf16 != cutlass.Int32(0):
+            stg128_u32(cutlass.Uint64(out_bf16_u16.iterator.toint()) + cutlass.Uint64(e << cutlass.Int64(1)), o0, o1, o2, o3)
+
+        # Phase 5: 1x32 UE8M0 MXFP8 quant of the bf16-rounded output (4 lanes = one 32-element block), int32 scale
+        # words M-fastest [N/128][m_pad] (lane & 15 == 0 owns the word of its 128 columns).
+        q0, q1 = unpack_bf16x2_to_f32_pair(o0)
+        q2, q3 = unpack_bf16x2_to_f32_pair(o1)
+        q4, q5 = unpack_bf16x2_to_f32_pair(o2)
+        q6, q7 = unpack_bf16x2_to_f32_pair(o3)
+        c0, c1, byte_v = quantize_8f32_to_fp8x8(q0, q1, q2, q3, q4, q5, q6, q7)
+        stg64_u32(cutlass.Uint64(out_q_u8.iterator.toint()) + cutlass.Uint64(e), c0, c1)
+        word = gather_scale_word_16lanes(byte_v)
+        if (lane & cutlass.Int32(15)) == cutlass.Int32(0):
+            out_sf_i32[cutlass.Int64(tidx >> cutlass.Int32(4)) * cutlass.Int64(m_pad) + cutlass.Int64(row)] = cutlass.Int32(word)
+
+
+@cute.jit
+def dense_splitk_reduce_rmsnorm_sm120(
+    partials_f32: cute.Tensor,
+    res_u16: cute.Tensor,
+    norm_w_u16: cute.Tensor,
+    out_bf16_u16: cute.Tensor,
+    out_q_u8: cute.Tensor,
+    out_sf_i32: cute.Tensor,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    split_k: cutlass.Int32,
+    is_offset: cutlass.Int32,
+    write_bf16: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    eps: cutlass.Float32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    if pdl != cutlass.Int32(0):
+        _dense_splitk_reduce_rmsnorm_kernel(
+            partials_f32, res_u16, norm_w_u16, out_bf16_u16, out_q_u8, out_sf_i32,
+            M, N, m_pad, split_k, is_offset, write_bf16, eps, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[N >> cutlass.Int32(3), 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _dense_splitk_reduce_rmsnorm_kernel(
+            partials_f32, res_u16, norm_w_u16, out_bf16_u16, out_q_u8, out_sf_i32,
+            M, N, m_pad, split_k, is_offset, write_bf16, eps, pdl,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[N >> cutlass.Int32(3), 1, 1],
             stream=stream,
             use_pdl=False,
         )
