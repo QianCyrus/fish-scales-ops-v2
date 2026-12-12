@@ -36,6 +36,14 @@ def linear_fp8(
     residual: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor:
+    """Block-scaled FP8 GEMM y = x_fp8 @ w_fp8^T with 1x128 / 128x128 scales and optional fused epilogue.
+
+    Precondition (sm_100 / sm_103 with pre-packed int32 ``sw``): the GEMM may start reading ``w_fp8`` / ``sw`` via
+    TMA before ``griddepcontrol.wait`` while the previous kernel on the stream is still finishing. Weights and
+    pre-packed int32 scales must already be in place before the call (prepared at load time); do not write them
+    and immediately call this op on the same stream. Any copy needed for non-contiguous ``w_fp8`` or 1-D strided
+    int32 ``sw`` is performed inside the sm_100 backend with ``weights_ready=False``.
+    """
     major = _tensor_sm_major(x_fp8)
     if major == 9 and (sx.dtype != torch.float32 or sw.dtype != torch.float32):
         raise ValueError(
@@ -57,11 +65,16 @@ def linear_fp8(
         )
         route_key = "sm100.mxfp8" if major == 10 else ("sm120.fp8" if major == 12 else "sm90")
         _epilogue.require(route_key, epilogue, "linear_fp8")
+    # On sm_100/sm_103, pass w_fp8 and int32 sw through uncopied so DenseSM100.linear_fp8 performs any needed
+    # .contiguous() copy itself and disables pre-wait PDL TMA weight prefetch (weights_ready=False). Copying here
+    # would hand fresh contiguous buffers to the op and hide the copy kernel from the backend.
+    w_arg = w_fp8 if major == 10 else w_fp8.contiguous()
+    sw_arg = sw if (major == 10 and sw.dtype == torch.int32) else sw.contiguous()
     return torch.ops.fish_scales_ops.linear_fp8(
         x_fp8.contiguous(),
-        w_fp8.contiguous(),
+        w_arg,
         _sm90_act_scale(sx) if major == 9 else sx.contiguous(),
-        sw.contiguous(),
+        sw_arg,
         *(() if epilogue is None else _epilogue.raw_args(epilogue)),
     )
 

@@ -47,7 +47,8 @@ def _check_mxfp8_scale_bounds(
                 f"{op}: sx_int32 has {int(sx_int32.numel())} int32 words, below required minimum {min_sx} "
                 f"for [M, K] = [{M}, {K}] on sm_{sm_major}0"
             )
-    raw_flat_i32(sw_int32)
+    if not (sm_major == 10 and sw_int32.dim() == 1):
+        raw_flat_i32(sw_int32)
     min_sw = N * kb
     if int(sw_int32.numel()) < min_sw:
         raise ValueError(
@@ -67,13 +68,15 @@ def linear_mxfp8_raw(
 ) -> torch.Tensor:
     """fish_scales_ops::linear_mxfp8_raw -- prequantized MXFP8 GEMM.
 
-    Precondition (sm_120 / sm_121, small M): the GEMM may start reading ``w_fp8`` / ``sw_int32`` while the previous kernel
-    on the stream is still finishing (PDL weight prefetch before griddepcontrol.wait). The weights must therefore
-    already be in place before the call -- quantized / prepared at load time (``fso.dense.prepare_weight``,
-    ``quantize_1x32_fp8`` once, ...). Do not quantize or otherwise write the weights and then immediately call this
-    GEMM on the same stream with nothing in between: its weight reads could overlap the producer's last writes.
-    A copy this op makes itself (non-contiguous weight, non-canonical scale view) is handled: that call runs without
-    PDL.
+    Precondition (sm_100 / sm_103 and sm_120 / sm_121 PDL weight prefetch): the GEMM may start reading
+    ``w_fp8`` / ``sw_int32`` before ``griddepcontrol.wait`` while the previous kernel on the stream is still
+    finishing (TMA weight prefetch on sm_100 / sm_103; small-M weight prefetch on sm_120 / sm_121). The weights
+    must therefore already be in place before the call -- quantized / prepared at load time
+    (``fso.dense.prepare_weight``, ``quantize_1x32_fp8`` once, etc.). Do not quantize or otherwise write the
+    weights and then immediately call this GEMM on the same stream with nothing in between: its weight reads
+    could overlap the producer's last writes. Any copy this op makes itself (non-contiguous ``w_fp8``,
+    non-canonical or 1-D strided ``sw_int32``) is handled automatically by disabling pre-wait PDL weight
+    prefetch (``weights_ready=False`` on sm_100 / sm_103; no PDL on sm_120 / sm_121).
     """
     op = "fish_scales_ops::linear_mxfp8_raw"
     if not (x_fp8.is_cuda and w_fp8.is_cuda and sx_int32.is_cuda and sw_int32.is_cuda):
@@ -94,14 +97,16 @@ def linear_mxfp8_raw(
     if N % 128 != 0:
         raise RuntimeError("N must be a multiple of 128 (BlockScaled atom requires it)")
 
+    backend = DenseBase.for_device(x_fp8.device, op)
     require_tma_aligned(x_fp8, op, "x_fp8")
     require_tma_aligned(sx_int32, op, "sx_int32")
     if M > 0:
-        require_tma_aligned(w_fp8, op, "w_fp8")
-        require_tma_aligned(sw_int32, op, "sw_int32")
+        if backend.sm_major != 10 or w_fp8.is_contiguous():
+            require_tma_aligned(w_fp8, op, "w_fp8")
+        if backend.sm_major != 10 or sw_int32.is_contiguous() or (sw_int32.dim() == 2 and sw_int32.t().is_contiguous()):
+            require_tma_aligned(sw_int32, op, "sw_int32")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
-    backend = DenseBase.for_device(x_fp8.device, op)
     if backend.sm_major not in (10, 12):
         raise backend._require_blackwell_error(op)
     dev = x_fp8.device
@@ -291,6 +296,15 @@ def linear_mxfp8_quantized_raw(
     bias: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """fish_scales_ops::linear_mxfp8_quantized_raw -- prequantized MXFP8 GEMM with quantized FP8 output.
+
+    Precondition (sm_100 / sm_103 PDL weights-first prefetch): when ``K >= 512``, the kernel may start reading
+    ``w_fp8`` / ``sw_int32`` via TMA before ``griddepcontrol.wait`` while the previous kernel on the stream is still
+    finishing. Weights must already be in place before the call (prepared at load time); do not quantize or write
+    weights and immediately call this op on the same stream. Any contiguous copy this op makes itself
+    (non-contiguous ``w_fp8`` or 1-D strided ``sw_int32``) is handled automatically by launching with
+    ``weights_ready=False``.
+    """
     op = "fish_scales_ops::linear_mxfp8_quantized_raw"
     if not (x_fp8.is_cuda and w_fp8.is_cuda and sx_int32.is_cuda and sw_int32.is_cuda):
         raise RuntimeError(f"{op}: x/w/scales must be on CUDA")
@@ -313,14 +327,16 @@ def linear_mxfp8_quantized_raw(
             "GEMM's activation, whose K is a multiple of 128)"
         )
 
+    backend = DenseBase.for_device(x_fp8.device, op)
     require_tma_aligned(x_fp8, op, "x_fp8")
     require_tma_aligned(sx_int32, op, "sx_int32")
     if M > 0:
-        require_tma_aligned(w_fp8, op, "w_fp8")
-        require_tma_aligned(sw_int32, op, "sw_int32")
+        if backend.sm_major != 10 or w_fp8.is_contiguous():
+            require_tma_aligned(w_fp8, op, "w_fp8")
+        if backend.sm_major != 10 or sw_int32.is_contiguous() or (sw_int32.dim() == 2 and sw_int32.t().is_contiguous()):
+            require_tma_aligned(sw_int32, op, "sw_int32")
 
     has_bias, _, act_code = _validate_dense_epilogue(op, bias, None, act, M, N, x_fp8.device)
-    backend = DenseBase.for_device(x_fp8.device, op)
     if backend.sm_major not in (10, 12):
         raise backend._require_blackwell_error(op)
     dev = x_fp8.device
@@ -356,12 +372,21 @@ def linear_fp8(
     residual: Optional[torch.Tensor] = None,
     act: int = 0,
 ) -> torch.Tensor:
+    """fish_scales_ops::linear_fp8 -- block-scaled FP8 GEMM (1x128 / 128x128).
+
+    Precondition (sm_100 / sm_103 with pre-packed int32 ``sw``): the GEMM may start reading ``w_fp8`` / ``sw`` via
+    TMA before ``griddepcontrol.wait`` while the previous kernel on the stream is still finishing. Weights and
+    pre-packed int32 scales must already be in place before the call (prepared at load time via
+    ``quantize_128x128_fp8`` + ``repack_fp8_wgt_scales``); do not write them and immediately call this op on the
+    same stream. FP32 ``sw`` repacks inside the op and runs with ``weights_ready=False``; any contiguous copy of
+    non-contiguous ``w_fp8`` or 1-D strided int32 ``sw`` made by this op also runs with ``weights_ready=False``.
+    """
     op = "fish_scales_ops::linear_fp8"
     if not (x_fp8.is_cuda and w_fp8.is_cuda):
         raise RuntimeError("x_fp8 / w_fp8 must be on CUDA")
     if x_fp8.dtype != torch.float8_e4m3fn or w_fp8.dtype != torch.float8_e4m3fn:
         raise RuntimeError("x_fp8 / w_fp8 must be fp8_e4m3")
-    if not (x_fp8.is_contiguous() and w_fp8.is_contiguous()):
+    if not x_fp8.is_contiguous():
         raise RuntimeError("x_fp8 / w_fp8 must be contiguous")
     if x_fp8.dim() != 2 or w_fp8.dim() != 2:
         raise RuntimeError("x_fp8 / w_fp8 must be 2D")
@@ -376,12 +401,17 @@ def linear_fp8(
         raise RuntimeError(f"K must be a multiple of 128 (1x128 activation scale blocks); got K={K}")
 
     backend = DenseBase.for_device(x_fp8.device, op)
+    if backend.sm_major != 10 and not w_fp8.is_contiguous():
+        raise RuntimeError("x_fp8 / w_fp8 must be contiguous")
     require_tma_aligned(x_fp8, op, "x_fp8")
     if sx.dtype == torch.int32 or backend.sm_major == 9:
         require_tma_aligned(sx, op, "sx")
     if M > 0:
-        require_tma_aligned(w_fp8, op, "w_fp8")
-        if sw.dtype == torch.int32:
+        if backend.sm_major != 10 or w_fp8.is_contiguous():
+            require_tma_aligned(w_fp8, op, "w_fp8")
+        if sw.dtype == torch.int32 and (
+            backend.sm_major != 10 or sw.is_contiguous() or (sw.dim() == 2 and sw.t().is_contiguous())
+        ):
             require_tma_aligned(sw, op, "sw")
 
     has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
@@ -411,7 +441,8 @@ def linear_fp8(
                 if sw.dim() != 2 or int(sw.shape[0]) < n_blocks or int(sw.shape[1]) != kb:
                     raise RuntimeError(f"sw must be 2D with shape >= [{n_blocks}, {kb}]; got {list(sw.shape)}")
             elif sw.dtype == torch.int32:
-                raw_flat_i32(sw)
+                if sw.dim() != 1:
+                    raw_flat_i32(sw)
                 min_sw = n_blocks * 128 * kb
                 if int(sw.numel()) < min_sw:
                     raise ValueError(f"{op}: sw has {int(sw.numel())} words, below minimum {min_sw}")
