@@ -146,7 +146,8 @@ def test_linear_rmsnorm_error_bound_fp64(M) -> None:
 @pytest.mark.sm120
 def test_linear_rmsnorm_special_values() -> None:
     """NaN / +-Inf / all-zero / tiny (subnormal squares) rows: W = 0 makes y = +0, so s = r exactly."""
-    N, K, M = 2560, 4096, 32
+    # K=9216 takes the split-K norm route at M=32 (matching the sibling fp64/CUDA-graph tests; K=4096 M<=64 uses single-launch 32x64).
+    N, K, M = 2560, 9216, 32
     dev = torch.device("cuda:0")
     dw = fso.dense.prepare_weight(torch.zeros((N, K), dtype=torch.bfloat16, device=dev), format="mxfp8")
     x = torch.randn((M, K), device=dev).to(torch.bfloat16)
