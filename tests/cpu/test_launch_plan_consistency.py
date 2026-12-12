@@ -43,15 +43,24 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "FSO_BATCH_INVARIANT",
         "FSO_DISABLE_STREAMK",
         "FSO_FORCE_KSPLIT",
+        "FSO_FORCE_TILE",
+        "FSO_FORCE_MIN_BLOCKS",
+        "FSO_FORCE_SMALLM",
+        "FSO_FORCE_SCHED_GROUP",
         "FSO_SMALLM_ROUTE",
         "FSO_SM90_DENSE_SPLITK",
-        "FSO_SM90_DENSE_SPLITK_S",
+        "FSO_SM90_SPLITK_S",
         "FSO_SM90_SWAP_MAX_M",
         "FSO_SM90_SWAP_BN",
+        "FSO_SM90_SWIGLU_TRIGGER",
+        "FSO_SM90_SWIGLU_WPREF",
         "FSO_ATTN_DECODE_SPLIT",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(cfg_mod, "_CFG", None)
+    monkeypatch.setattr(sm90_mod, "_SPLITK_MODE_RESOLVED", None)
+    monkeypatch.setattr(sm90_mod, "_SPLITK_S_RESOLVED", None)
+    monkeypatch.setattr(sm90_mod, "_SWIGLU_TRIGGER_RESOLVED", None)
     clear_plan_caches()
 
 
@@ -245,6 +254,13 @@ def test_sm120_plan_vs_route_vs_launch_parity(monkeypatch: pytest.MonkeyPatch) -
         assert route_vec[5] == lp_no_sm.split_k
         assert route_vec[7] == lp_no_sm.workspace.size_bytes
 
+        # Verify boundary-aligned Stream-K schedule (sk_p0..sk_p3) in LaunchPlan.extra matches plan_sk_boundary_split
+        sk_t = lp.get_extra("sk_tiles")
+        if sk_t is not None:
+            exp_sk = sm120_mod.plan_sk_boundary_split(sk_t, K // 128, lp.grid[0]) if sk_t > 0 else (0, 0, 0, 0)
+            got_sk = (lp.get_extra("sk_p0"), lp.get_extra("sk_p1"), lp.get_extra("sk_p2"), lp.get_extra("sk_p3"))
+            assert got_sk == exp_sk
+
         # Spy actual linear_mxfp8_raw launch
         launched.clear()
         m_pad = (M + 3) & ~3
@@ -268,11 +284,25 @@ def test_sm120_plan_vs_route_vs_launch_parity(monkeypatch: pytest.MonkeyPatch) -
 def test_sm120_decode_attention_honest_workspace_spec(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify SM120 paged decode manifest & DecodeSM120.plan() report honest split-K workspace bytes."""
     _reset_env(monkeypatch)
-    decode_specs = [s for s in build_manifest.ATTN_SPECS if s.name.startswith("mxfp8_decode_paged_d")]
-    assert len(decode_specs) == 4
-    for spec in decode_specs:
+    static_decode_specs = [
+        s for s in build_manifest.ATTN_SPECS
+        if s.name.startswith("mxfp8_decode_paged_d") and "_dyn_" not in s.name
+    ]
+    dyn_decode_specs = [
+        s for s in build_manifest.ATTN_SPECS
+        if s.name.startswith("mxfp8_decode_paged_dyn_d")
+    ]
+    plan_specs = [s for s in build_manifest.ATTN_SPECS if s.name == "mxfp8_decode_plan_splits_sm120"]
+    assert len(static_decode_specs) == 4
+    assert len(dyn_decode_specs) == 4
+    assert len(plan_specs) == 1
+    for spec in static_decode_specs:
         assert spec.workspace_formula != "0", f"{spec.name} still reports workspace_formula='0'"
         assert "num_splits" in spec.workspace_formula and "H_q" in spec.workspace_formula
+    for spec in dyn_decode_specs:
+        assert spec.workspace_formula != "0", f"{spec.name} still reports workspace_formula='0'"
+        assert "max_ctas" in spec.workspace_formula and "partial_stride" in spec.workspace_formula and "H_q" in spec.workspace_formula
+    assert plan_specs[0].workspace_formula != "0" and "max_ctas" in plan_specs[0].workspace_formula
 
     dec = DecodeSM120(_RTX5090_CTX)
 
@@ -295,6 +325,21 @@ def test_sm120_decode_attention_honest_workspace_spec(monkeypatch: pytest.Monkey
     assert lp_nosplit.split_k == 1
     assert lp_nosplit.workspace.size_bytes == 0
     assert lp_nosplit.workspace.needs_zero_init is False
+
+    # Dynamic split-K mode -> honest fixed-address work_table + header + partials + sync_counter workspace
+    lp_dyn = dec.plan(B=4, H_q=32, H_kv=8, D=128, max_blocks=128, dynamic_split=True)
+    assert lp_dyn.kernel_id == "mxfp8_decode_paged_dyn_d128_sm120"
+    assert lp_dyn.get_extra("planner_kernel") == "mxfp8_decode_plan_splits_sm120"
+    assert lp_dyn.grid == (340, 1, 1)
+    ps = 340 // 8
+    exp_dyn_bytes = (340 * 4 + 4 + 32 * ps * (128 + 2) + 4 * 32) * 4
+    assert lp_dyn.workspace == WorkspaceSpec(
+        bytes_expr_or_size=exp_dyn_bytes,
+        alignment=256,
+        needs_zero_init=True,
+        self_resetting=True,
+        allow_concurrent_reuse=False,
+    )
 
 
 def test_cached_plan_hot_path_zero_alloc_and_sub_microsecond(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -381,7 +426,8 @@ def test_keel_dispatch_vector_exporter_round_trip(tmp_path: pathlib.Path) -> Non
     dense_vecs = bundle["dispatch_test_vectors"]
     attn_vecs = bundle["attention_decode_vectors"]
     assert len(dense_vecs) >= 200
-    assert len(attn_vecs) == 20
+    assert len(attn_vecs) == 28
+    assert any(v["expected"]["op_family"] == "sm120.attention.decode_paged_dynamic" for v in attn_vecs)
 
     # Verify the B300 (1, 2048, 4096) regression cell is exported accurately
     b300_cells = [

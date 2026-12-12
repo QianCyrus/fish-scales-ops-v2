@@ -1071,6 +1071,10 @@ def _plan_sm120_dense_cached(
             dp_tiles, sk_tiles, grid_x = plan_hybrid_sk(
                 tiles_m * tiles_n, K // 128, sm, bi_mxfp8, disable_streamk or (force_mxfp8 == 1)
             )
+            if sk_tiles > 0:
+                sk_p0, sk_p1, sk_p2, sk_p3 = plan_sk_boundary_split(sk_tiles, K // 128, grid_x)
+            else:
+                sk_p0 = sk_p1 = sk_p2 = sk_p3 = 0
             if quantized:
                 kname = "dense_mxfp8_quant_sm120"
                 slot_bytes = 65536
@@ -1104,6 +1108,10 @@ def _plan_sm120_dense_cached(
                     ("min_blocks", min_blocks),
                     ("dp_tiles", dp_tiles),
                     ("sk_tiles", sk_tiles),
+                    ("sk_p0", sk_p0),
+                    ("sk_p1", sk_p1),
+                    ("sk_p2", sk_p2),
+                    ("sk_p3", sk_p3),
                     ("swizzle_log2", swizzle_log2),
                     ("pdl_flag", pdl_v),
                 ),

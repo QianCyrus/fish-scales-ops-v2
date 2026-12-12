@@ -643,6 +643,7 @@ _GATE7_LAYER3_JUSTIFICATIONS: dict[str, dict[str, tuple[str, str]]] = {
         "quantize_1x128_fp32_sm100": ("alignment_or_dtype_fallback", "Unaligned/fallback 1x128 FP32-scale quantizer"),
         "quantize_1x128_packed_sm100": ("direct_1to1_op", "SM100 1x128 packed atom-scale quantizer"),
         "quantize_128x128_sm100": ("direct_1to1_op", "SM100 128x128 block-FP8 weight quantizer"),
+        "repack_ue8m0_atom128x4_sm100": ("direct_1to1_op", "SM100 native 128x4 UE8M0 MXFP8 scale repacker (`repack_mxfp8_scales`)"),
         "repack_ue8m0_1x128_atom_sm100": ("direct_1to1_op", "SM100 1x128 activation scale -> 128x4 atom repacker"),
         "repack_ue8m0_128x128_atom_sm100": ("direct_1to1_op", "SM100 128x128 weight scale -> 128x4 atom repacker"),
         "quantize_1x32_grouped_gather_wide_sm100": ("direct_1to1_op", "16B-aligned MoE grouped gather + 1x32 quantizer"),
@@ -673,6 +674,10 @@ _GATE7_LAYER3_JUSTIFICATIONS: dict[str, dict[str, tuple[str, str]]] = {
         "moe_build_routing_compact_cluster8_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert 8-CTA DSMEM cluster compact routing"),
         "moe_combine_se_sm100": ("moe_glue_or_grouped_variant", "Shared-expert gated MoE combine"),
         "moe_build_slot_tiles_sm100": ("direct_1to1_op", "Slot-tile descriptor builder for SM100 persistent MoE"),
+        "moe_topk_routing_compact_cta_u16_sm100": ("moe_glue_or_grouped_variant", "SM100 single-CTA fused BF16/FP16 TopK + compact MoE routing"),
+        "moe_topk_routing_compact_cta_f32_sm100": ("moe_glue_or_grouped_variant", "SM100 single-CTA fused FP32 TopK + compact MoE routing"),
+        "moe_topk_routing_compact_cluster8_u16_sm100": ("moe_glue_or_grouped_variant", "SM100 8-CTA DSMEM cluster fused BF16/FP16 TopK + compact MoE routing"),
+        "moe_topk_routing_compact_cluster8_f32_sm100": ("moe_glue_or_grouped_variant", "SM100 8-CTA DSMEM cluster fused FP32 TopK + compact MoE routing"),
     },
     "sm_120a": {
         # Dense direct / non-TMA fallback (3)
@@ -947,11 +952,20 @@ def _gate7_dynamic_sweep_sm120() -> set[str]:
             else:
                 reached.add(rmap[r_eff][0])
 
-    # SM120 MXFP8 Attention (D in {32, 64, 128, 256} across prefill, paged prefill, paged decode)
+    # SM120 MXFP8 Attention (D in {32, 64, 128, 256} across prefill, paged prefill, static & dynamic split-K decode)
+    from fish_scales_ops._ops.attention.sm120 import DecodeSM120
+
+    dec120 = DecodeSM120(ctx)
     for d in (32, 64, 128, 256):
         reached.add(f"mxfp8_attn_fwd_d{d}_sm120")
         reached.add(f"mxfp8_attn_paged_d{d}_sm120")
-        reached.add(f"mxfp8_decode_paged_d{d}_sm120")
+        lp_static = dec120.plan(B=4, H_q=32, H_kv=8, D=d, max_blocks=128, dynamic_split=False)
+        reached.add(lp_static.kernel_id)
+        lp_dyn = dec120.plan(B=4, H_q=32, H_kv=8, D=d, max_blocks=128, dynamic_split=True)
+        reached.add(lp_dyn.kernel_id)
+        planner_k = lp_dyn.get_extra("planner_kernel")
+        if planner_k:
+            reached.add(str(planner_k))
 
     return reached
 

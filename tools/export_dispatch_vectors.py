@@ -38,6 +38,7 @@ from fish_scales_ops._core import config as cfg_mod  # noqa: E402
 from fish_scales_ops._core.device_ctx import DeviceContext  # noqa: E402
 from fish_scales_ops._core.plan import clear_plan_caches, epilogue_label  # noqa: E402
 from fish_scales_ops._ops.attention.sm120 import DecodeSM120  # noqa: E402
+from fish_scales_ops._ops.dense import sm90 as sm90_dense_mod  # noqa: E402
 from fish_scales_ops._ops.dense.sm90 import DenseSM90  # noqa: E402
 from fish_scales_ops._ops.dense.sm100 import DenseSM100  # noqa: E402
 from fish_scales_ops._ops.dense.sm120 import DenseSM120  # noqa: E402
@@ -65,11 +66,17 @@ def _clean_routing_env(*, pdl: bool) -> Iterator[None]:
         "FSO_BATCH_INVARIANT",
         "FSO_DISABLE_STREAMK",
         "FSO_FORCE_KSPLIT",
+        "FSO_FORCE_TILE",
+        "FSO_FORCE_MIN_BLOCKS",
+        "FSO_FORCE_SMALLM",
+        "FSO_FORCE_SCHED_GROUP",
         "FSO_SMALLM_ROUTE",
         "FSO_SM90_DENSE_SPLITK",
-        "FSO_SM90_DENSE_SPLITK_S",
+        "FSO_SM90_SPLITK_S",
         "FSO_SM90_SWAP_MAX_M",
         "FSO_SM90_SWAP_BN",
+        "FSO_SM90_SWIGLU_TRIGGER",
+        "FSO_SM90_SWIGLU_WPREF",
         "FSO_ATTN_DECODE_SPLIT",
     )
     saved = {k: os.environ.get(k) for k in keys}
@@ -79,6 +86,9 @@ def _clean_routing_env(*, pdl: bool) -> Iterator[None]:
         if not pdl:
             os.environ["FSO_DISABLE_PDL"] = "1"
         cfg_mod._CFG = None
+        sm90_dense_mod._SPLITK_MODE_RESOLVED = None
+        sm90_dense_mod._SPLITK_S_RESOLVED = None
+        sm90_dense_mod._SWIGLU_TRIGGER_RESOLVED = None
         clear_plan_caches()
         yield
     finally:
@@ -88,6 +98,9 @@ def _clean_routing_env(*, pdl: bool) -> Iterator[None]:
             else:
                 os.environ[k] = v
         cfg_mod._CFG = None
+        sm90_dense_mod._SPLITK_MODE_RESOLVED = None
+        sm90_dense_mod._SPLITK_S_RESOLVED = None
+        sm90_dense_mod._SWIGLU_TRIGGER_RESOLVED = None
         clear_plan_caches()
 
 
@@ -160,6 +173,21 @@ def _workspace_layout_contracts() -> dict[str, dict[str, Any]]:
                 {"name": "l_partial", "dtype": "float32", "shape": "[B, H_q, num_splits]"},
                 {"name": "o_partial", "dtype": "float32", "shape": "[B, H_q, num_splits, D]"},
                 {"name": "sync_counter", "dtype": "int32", "shape": "[B, H_q]", "zero_init": True},
+            ],
+            "alignment": 256,
+            "needs_zero_init": True,
+            "self_resetting": True,
+            "allow_concurrent_reuse": False,
+        },
+        "attention_sm120_decode_paged_dynamic": {
+            "global_scratch_bytes": "(max_ctas * 4 + 4 + H_q * partial_stride * (D + 2) + max(1, B) * H_q) * 4",
+            "regions": [
+                {"name": "work_table", "dtype": "int32", "shape": "[max_ctas, 4]", "zero_init": True},
+                {"name": "plan_header", "dtype": "int32", "shape": "[4]", "zero_init": True},
+                {"name": "m_partial", "dtype": "float32", "shape": "[H_q, partial_stride]"},
+                {"name": "l_partial", "dtype": "float32", "shape": "[H_q, partial_stride]"},
+                {"name": "o_partial", "dtype": "float32", "shape": "[H_q, partial_stride, D]"},
+                {"name": "sync_counter", "dtype": "int32", "shape": "[max(1, B), H_q]", "zero_init": True},
             ],
             "alignment": 256,
             "needs_zero_init": True,
@@ -397,6 +425,30 @@ def _build_attention_decode_requests() -> list[dict[str, Any]]:
                     "max_blocks": max_blocks,
                     "kv_split_k": None,
                     "page_size": 32,
+                    "dynamic_split": False,
+                    "max_ctas": None,
+                    "pdl": True,
+                }
+            )
+        for B, H_q, H_kv, max_blocks, max_ctas in (
+            (4, 32, 8, 128, None),
+            (16, 32, 2, 256, 340),
+        ):
+            reqs.append(
+                {
+                    "arch": "sm_120a",
+                    "sm_major": 12,
+                    "sm_minor": 0,
+                    "sm_count": 170,
+                    "B": B,
+                    "H_q": H_q,
+                    "H_kv": H_kv,
+                    "D": D,
+                    "max_blocks": max_blocks,
+                    "kv_split_k": None,
+                    "page_size": 32,
+                    "dynamic_split": True,
+                    "max_ctas": max_ctas,
                     "pdl": True,
                 }
             )
@@ -434,6 +486,8 @@ def _eval_attn_decode_request(req: dict[str, Any]) -> dict[str, Any]:
             max_blocks=req["max_blocks"],
             kv_split_k=req["kv_split_k"],
             page_size=int(req["page_size"]),
+            dynamic_split=bool(req.get("dynamic_split", False)),
+            max_ctas=req.get("max_ctas"),
         )
     return lp.to_vector_dict()
 
@@ -497,11 +551,21 @@ def verify_bundle(bundle: dict[str, Any]) -> tuple[int, list[str]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Export or verify Keel offline dispatch test vectors.")
     parser.add_argument("-o", "--output", type=pathlib.Path, help="Output JSON bundle path")
-    parser.add_argument("--verify", type=pathlib.Path, help="Verify an existing JSON bundle against live Backend.plan()")
+    parser.add_argument(
+        "--verify",
+        nargs="?",
+        const=pathlib.Path("-"),
+        default=None,
+        type=pathlib.Path,
+        help="Verify an existing JSON bundle (or freshly exported self-roundtrip if no path given) against live Backend.plan()",
+    )
     args = parser.parse_args(argv)
 
     if args.verify is not None:
-        bundle = json.loads(args.verify.read_text(encoding="utf-8"))
+        if str(args.verify) == "-":
+            bundle = json.loads(json.dumps(export_bundle()))
+        else:
+            bundle = json.loads(args.verify.read_text(encoding="utf-8"))
         checked, errors = verify_bundle(bundle)
         if errors:
             for e in errors[:20]:

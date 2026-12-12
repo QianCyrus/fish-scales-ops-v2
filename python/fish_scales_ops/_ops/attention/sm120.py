@@ -13,7 +13,7 @@ from ..._core.loader import get_kernel, get_tuning_table
 from ..._core.plan import LaunchPlan, cached_planner
 from ..._core.routing import resolve_force_and_bi
 from .base import _SUPPORTED_D, DecodeBase, PagedPrefillBase, PrefillBase
-from .capabilities import decode_paged_workspace_spec
+from .capabilities import decode_dynamic_split_workspace_spec, decode_paged_workspace_spec
 
 _RAW_STREAM_FN = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
@@ -250,6 +250,8 @@ def _plan_sm120_decode_paged_cached(
     max_blocks: Optional[int],
     kv_split_k: Optional[int],
     page_size: int,
+    dynamic_split: bool,
+    max_ctas: Optional[int],
     sm_count: int,
     sm_minor: int,
     target_waves: int,
@@ -257,7 +259,7 @@ def _plan_sm120_decode_paged_cached(
     force: int,
     pdl: int,
 ) -> LaunchPlan:
-    """Pure scalar-keyed cached SM120 paged-decode LaunchPlan with honest split-K WorkspaceSpec."""
+    """Pure scalar-keyed cached SM120 paged-decode LaunchPlan (static & dynamic split-K)."""
     if D not in _SUPPORTED_D:
         raise NotImplementedError(f"mxfp8_decode_paged: unsupported head_dim={D}")
     if H_kv <= 0 or (H_q % H_kv) != 0:
@@ -267,6 +269,48 @@ def _plan_sm120_decode_paged_cached(
         raise NotImplementedError(f"gqa_group={gqa_group} > 64 exceeds kernel M-row capacity (kBr=64)")
 
     sm = max(1, sm_count)
+    q_groups = (gqa_group + 15) >> 4
+    h_wu = H_kv * q_groups
+    arch = "sm_121a" if sm_minor >= 1 else "sm_120a"
+
+    if dynamic_split:
+        if B < 0 or B > 65535:
+            raise ValueError(f"B={B} must be in [0, 65535]")
+        min_ctas = max(1, B * h_wu) if B > 0 else 1
+        if max_ctas is None:
+            grid_cap = max(min_ctas, 2 * sm)
+        else:
+            grid_cap = int(max_ctas)
+            if B > 0 and grid_cap < min_ctas:
+                raise ValueError(
+                    f"max_ctas={grid_cap} must be >= B * H_kv * ceil(GQA/16) = {min_ctas}"
+                )
+        partial_stride = max(1, grid_cap // max(1, h_wu))
+        ws = decode_dynamic_split_workspace_spec(B, H_q, H_kv, D, grid_cap)
+        return LaunchPlan(
+            arch=arch,
+            op_family="sm120.attention.decode_paged_dynamic",
+            kernel_id=f"mxfp8_decode_paged_dyn_d{D}_sm120",
+            grid=(grid_cap, 1, 1),
+            cluster=(1, 1, 1),
+            tile=(64, 32, D),
+            split_k=partial_stride,
+            input_layout="mxfp8_paged_kv",
+            output_layout="bf16_bhd",
+            workspace=ws,
+            pdl=bool(pdl),
+            weights_ready=True,
+            epilogue="identity",
+            extra=(
+                ("planner_kernel", "mxfp8_decode_plan_splits_sm120"),
+                ("max_ctas", grid_cap),
+                ("partial_stride", partial_stride),
+                ("force_unsplit", 1 if bi != 0 else 0),
+                ("page_size", int(page_size)),
+                ("gqa_group", gqa_group),
+            ),
+        )
+
     if kv_split_k is not None:
         ns = int(kv_split_k)
         if ns < 1:
@@ -276,13 +320,13 @@ def _plan_sm120_decode_paged_cached(
     elif force >= 1:
         ns = int(force)
     else:
-        work_units = max(B * H_kv, 1)
+        work_units = max(B * h_wu, 1)
         if work_units * 4 >= sm * 3:
             ns = 1
         else:
             target = max(max(1, target_waves) * sm // work_units, 1)
             is_d256 = D == 256
-            s_cap = 32 if is_d256 else 64
+            s_cap = 32 if D >= 128 else 64
             if max_blocks is not None and max_blocks > 0:
                 mb = int(max_blocks)
                 k_factor = 4 if is_d256 else 8
@@ -295,9 +339,8 @@ def _plan_sm120_decode_paged_cached(
             while ns * 2 <= target:
                 ns *= 2
 
-    grid_x = max(1, B * H_kv * ((gqa_group + 15) >> 4))
+    grid_x = max(1, B * h_wu)
     ws = decode_paged_workspace_spec(B, H_q, D, ns)
-    arch = "sm_121a" if sm_minor >= 1 else "sm_120a"
     return LaunchPlan(
         arch=arch,
         op_family="sm120.attention.decode_paged",
@@ -331,6 +374,8 @@ def plan_sm120_decode_paged(
     max_blocks: Optional[int] = None,
     kv_split_k: Optional[int] = None,
     page_size: int = 32,
+    dynamic_split: bool = False,
+    max_ctas: Optional[int] = None,
 ) -> LaunchPlan:
     """Return the cached SM120 paged-decode LaunchPlan including honest split-K workspace bytes."""
     attn_cfg = get_tuning_table(12)["families"]["attention"]
@@ -354,6 +399,8 @@ def plan_sm120_decode_paged(
         None if max_blocks is None else int(max_blocks),
         None if kv_split_k is None else int(kv_split_k),
         int(page_size),
+        bool(dynamic_split),
+        None if max_ctas is None else int(max_ctas),
         max(1, int(ctx.sm_count)),
         int(ctx.sm_minor),
         max(1, int(attn_cfg["decode_split_target_waves"])),
@@ -394,6 +441,8 @@ class DecodeSM120(DecodeBase):
         max_blocks: Optional[int] = None,
         kv_split_k: Optional[int] = None,
         page_size: int = 32,
+        dynamic_split: bool = False,
+        max_ctas: Optional[int] = None,
     ) -> LaunchPlan:
         return plan_sm120_decode_paged(
             B,
@@ -404,6 +453,8 @@ class DecodeSM120(DecodeBase):
             max_blocks=max_blocks,
             kv_split_k=kv_split_k,
             page_size=page_size,
+            dynamic_split=dynamic_split,
+            max_ctas=max_ctas,
         )
 
     def _launch(

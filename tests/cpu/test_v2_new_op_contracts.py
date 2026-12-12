@@ -241,7 +241,7 @@ from torch._subclasses.schema_check_mode import SchemaCheckMode
 import fish_scales_ops.comm  # noqa: F401
 import fish_scales_ops.gdn as fso_gdn
 import fish_scales_ops.moe_shared  # noqa: F401
-from fish_scales_ops._ops.comm.base import (
+from fish_scales_ops._ops.comm import (
     _p2p_allreduce_meta,
     _p2p_allreduce_rmsnorm_meta,
     _moe_combine_p2p_meta,

@@ -273,6 +273,7 @@ def test_repack_mxfp8_scales_cuda_graph_inplace_mutation_replay() -> None:
     for m_pad4, k_sf in [(4, 4), (128, 128), (132, 128), (260, 304), (1024, 512)]:
         s_in = (torch.randint(1, 254, (m_pad4, k_sf), device=dev, dtype=torch.int32) << 23).view(torch.float32)
         stream = torch.cuda.Stream(device=dev)
+        stream.wait_stream(torch.cuda.current_stream(dev))
         # Warmup one call on capture stream to initialize kernel loader outside graph
         with torch.cuda.stream(stream):
             _ = ops.repack_mxfp8_scales(s_in)
@@ -285,11 +286,11 @@ def test_repack_mxfp8_scales_cuda_graph_inplace_mutation_replay() -> None:
         stream.synchronize()
 
         for step in range(4):
-            # Poison output buffer with 0xFFFFFFFF and mutate input buffer in-place with fresh random bits
-            out_g.fill_(-1)
-            fresh = torch.randint(-2**31, 2**31 - 1, (m_pad4, k_sf), device=dev, dtype=torch.int32)
-            s_in.view(torch.int32).copy_(fresh)
+            # Poison output buffer with 0xFFFFFFFF and mutate input buffer in-place on the replay stream
             with torch.cuda.stream(stream):
+                out_g.fill_(-1)
+                fresh = torch.randint(-2**31, 2**31 - 1, (m_pad4, k_sf), device=dev, dtype=torch.int32)
+                s_in.view(torch.int32).copy_(fresh)
                 g.replay()
             stream.synchronize()
             ref = _ref_repack_mxfp8_scales_pytorch(s_in)
@@ -301,6 +302,7 @@ def test_repack_mxfp8_scales_cuda_graph_inplace_mutation_replay() -> None:
     w = (torch.randn((N, K), device=dev, dtype=torch.float32) / (K ** 0.5)).to(torch.bfloat16)
     dw = fso.dense.prepare_weight(w, format="mxfp8")
     stream = torch.cuda.Stream(device=dev)
+    stream.wait_stream(torch.cuda.current_stream(dev))
     with torch.cuda.stream(stream):
         xq0, sf0 = ops.quantize_1x32(x_buf, True)
         sr0 = ops.repack_mxfp8_scales(sf0)
@@ -316,10 +318,10 @@ def test_repack_mxfp8_scales_cuda_graph_inplace_mutation_replay() -> None:
     stream.synchronize()
 
     for step in range(3):
-        y_g.fill_(float("nan"))
-        sr_g.fill_(-1)
-        x_buf.copy_((torch.randn((M, K), device=dev, dtype=torch.float32) * (10.0 if step == 1 else 1.5)).to(torch.bfloat16))
         with torch.cuda.stream(stream):
+            y_g.fill_(float("nan"))
+            sr_g.fill_(-1)
+            x_buf.copy_((torch.randn((M, K), device=dev, dtype=torch.float32) * (10.0 if step == 1 else 1.5)).to(torch.bfloat16))
             g_pipe.replay()
         stream.synchronize()
         qp_ref, sp_ref = fso.compat.quantize_1x32_fp8(x_buf)
