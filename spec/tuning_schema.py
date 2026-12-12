@@ -62,6 +62,10 @@ HOST_FAMILY_SELECT_KEYS: tuple[str, ...] = (
     "fused_combine_slab_bytes",
 )
 
+HOST_FAMILY_SELECT_OPTIONAL_KEYS: tuple[str, ...] = (
+    "se_slot_max_expected_m",
+)
+
 # dense_bsfp8 adds the host-side route threshold of the sm_90 dense SwiGLU (S2): the fused dual-box gate/up kernel
 # runs only when its tile count reaches swiglu_min_tiles_pct % of the SMs (fewer tiles cannot fill the HBM bandwidth).
 # The key lives in every tuned file's dense_bsfp8 section; only the sm_90a value is read.
@@ -134,7 +138,13 @@ def validate_tuning(
         slab = host_select.get("fused_combine_slab_bytes")
         if not isinstance(slab, int) or isinstance(slab, bool) or slab <= 0:
             errors.append(f"host_family_select.fused_combine_slab_bytes must be positive int, got {slab!r}")
-        extra_hs = set(host_select) - set(HOST_FAMILY_SELECT_KEYS)
+        if "se_slot_max_expected_m" in host_select:
+            se_exp = host_select["se_slot_max_expected_m"]
+            if not isinstance(se_exp, int) or isinstance(se_exp, bool) or se_exp < 0:
+                errors.append(
+                    f"host_family_select.se_slot_max_expected_m must be non-negative int, got {se_exp!r}"
+                )
+        extra_hs = set(host_select) - set(HOST_FAMILY_SELECT_KEYS) - set(HOST_FAMILY_SELECT_OPTIONAL_KEYS)
         if extra_hs:
             errors.append(f"host_family_select has unknown keys: {sorted(extra_hs)}")
 

@@ -9,7 +9,8 @@
   },
   "host_family_select": {
     "smallm_m_max": 128,
-    "fused_combine_slab_bytes": 134217728
+    "fused_combine_slab_bytes": 134217728,
+    "se_slot_max_expected_m": 63
   },
   "families": {
     "quant": {

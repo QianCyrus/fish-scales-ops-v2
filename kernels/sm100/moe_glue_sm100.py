@@ -18,6 +18,8 @@ Performance optimizations (Stage P0-6 & P0-8):
     skip, and 8x back-to-back non-clobbering `LDG.NC.128` before `fma.rn.f32x2` reduction.
   - Runtime-gated PDL (`pdl_prologue_gated` + `if pdl != 0:` host `.launch(use_pdl=True/False)`).
 """
+from typing import Optional
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -284,9 +286,10 @@ def _moe_routing_compact_small_sm100_kernel(
     slot_of_flat: cute.Tensor,
     slot_to_expert: cute.Tensor,
     slot_sched: cute.Tensor,
-    problem_shapes: cute.Tensor,
+    problem_shapes: Optional[cute.Tensor],
     row_map: cute.Tensor,
     weight_of_slot: cute.Tensor,
+    n_valid_ptr: Optional[cute.Tensor],
     num_pairs: cutlass.Int32,
     topk: cutlass.Int32,
     num_groups: cutlass.Int32,
@@ -302,7 +305,11 @@ def _moe_routing_compact_small_sm100_kernel(
     ps_k2: cutlass.Int32,
     ps_n3: cutlass.Int32,
     ps_k3: cutlass.Int32,
+    num_se: cutlass.Int32,
+    num_tokens: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
     pdl: cutlass.Int32,
+    enable_se: cutlass.Constexpr[bool] = False,
 ):
     tidx, _, _ = cute.arch.thread_idx()
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
@@ -362,6 +369,25 @@ def _moe_routing_compact_small_sm100_kernel(
             if has_weights != cutlass.Int32(0):
                 weight_of_slot[row] = topk_w[tidx]
 
+    G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
+    n_se = cutlass.Int32(0)
+    nb_se = cutlass.Int32(0)
+    active_all = active
+    blocks_all = active
+    if cutlass.const_expr(enable_se):
+        if num_se > cutlass.Int32(0):
+            n_se = num_tokens
+            if has_n_valid != cutlass.Int32(0):
+                nv = n_valid_ptr[0]
+                if nv < cutlass.Int32(0):
+                    nv = cutlass.Int32(0)
+                if nv < n_se:
+                    n_se = nv
+        nb_se = (n_se + cutlass.Int32(127)) >> cutlass.Int32(7)
+        act_se = num_se if n_se > cutlass.Int32(0) else cutlass.Int32(0)
+        active_all = active + act_se
+        blocks_all = active + num_se * nb_se
+
     word_g = _shfl_idx_u32_local(word, warp)
     excl_g = _shfl_idx_i32(excl, warp)
     if tidx < num_groups:
@@ -370,23 +396,43 @@ def _moe_routing_compact_small_sm100_kernel(
         cnt = s_cnt[tidx]
         masked_m[tidx] = cnt
         blk0[tidx] = b0_g
-        if num_ps > cutlass.Int32(0):
-            _emit_problem_shapes(
-                problem_shapes, tidx, num_groups, cnt, num_ps,
-                ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
-            )
+        if cutlass.const_expr(not enable_se):
+            if num_ps > cutlass.Int32(0):
+                _emit_problem_shapes(
+                    problem_shapes, tidx, num_groups, cnt, num_ps,
+                    ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+                )
         if has_slots != cutlass.Int32(0):
             slot_sched[cutlass.Int32(2) + tidx] = cutlass.Int32(0)
             if cnt > cutlass.Int32(0):
                 c_clamp = cnt if cnt < cutlass.Int32(0xFFFF) else cutlass.Int32(0xFFFF)
                 slot_to_expert[b0_g] = tidx
-                slot_sched[cutlass.Int32(2) + num_groups + b0_g] = tidx | (c_clamp << cutlass.Int32(16))
-            if tidx >= active:
+                slot_sched[cutlass.Int32(2) + G_eff + b0_g] = tidx | (c_clamp << cutlass.Int32(16))
+            if tidx >= active_all:
                 slot_to_expert[tidx] = cutlass.Int32(-1)
-                slot_sched[cutlass.Int32(2) + num_groups + tidx] = cutlass.Int32(-1)
+                slot_sched[cutlass.Int32(2) + G_eff + tidx] = cutlass.Int32(-1)
+
+    if cutlass.const_expr(enable_se):
+        if num_se > cutlass.Int32(0):
+            s = tidx
+            while s < num_se:
+                g = num_groups + s
+                b0_s = active + s * nb_se
+                masked_m[g] = n_se
+                blk0[g] = b0_s
+                if has_slots != cutlass.Int32(0):
+                    slot_sched[cutlass.Int32(2) + g] = cutlass.Int32(0)
+                    if n_se > cutlass.Int32(0):
+                        c_se = n_se if n_se < cutlass.Int32(0xFFFF) else cutlass.Int32(0xFFFF)
+                        slot_to_expert[active + s] = g
+                        slot_sched[cutlass.Int32(2) + G_eff + active + s] = g | (c_se << cutlass.Int32(16))
+                    if g >= active_all:
+                        slot_to_expert[g] = cutlass.Int32(-1)
+                        slot_sched[cutlass.Int32(2) + G_eff + g] = cutlass.Int32(-1)
+                s = s + cutlass.Int32(_COMPACT_SMALL_THREADS)
 
     if tidx == cutlass.Int32(0):
-        blk0[num_groups] = active
+        blk0[G_eff] = blocks_all
         if has_slots != cutlass.Int32(0):
             slot_sched[0] = cutlass.Int32(0)
             slot_sched[1] = cutlass.Int32(0)
@@ -422,12 +468,14 @@ def moe_build_routing_compact_small_sm100(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    z32 = cutlass.Int32(0)
     if pdl != cutlass.Int32(0):
         _moe_routing_compact_small_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, row_map, weight_of_slot, num_pairs, topk, num_groups,
+            problem_shapes, row_map, weight_of_slot, None, num_pairs, topk, num_groups,
             has_slots, has_row_map, has_weights, num_ps,
-            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3, pdl,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            z32, z32, z32, pdl, False,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_SMALL_THREADS, 1, 1],
@@ -437,9 +485,63 @@ def moe_build_routing_compact_small_sm100(
     else:
         _moe_routing_compact_small_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, row_map, weight_of_slot, num_pairs, topk, num_groups,
+            problem_shapes, row_map, weight_of_slot, None, num_pairs, topk, num_groups,
             has_slots, has_row_map, has_weights, num_ps,
-            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3, pdl,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            z32, z32, z32, pdl, False,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_SMALL_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.jit
+def moe_build_routing_compact_small_se_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    n_valid_ptr: cute.Tensor,
+    num_pairs: cutlass.Int32,
+    topk: cutlass.Int32,
+    num_groups: cutlass.Int32,
+    has_slots: cutlass.Int32,
+    has_row_map: cutlass.Int32,
+    has_weights: cutlass.Int32,
+    num_se: cutlass.Int32,
+    num_tokens: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    z32 = cutlass.Int32(0)
+    if pdl != cutlass.Int32(0):
+        _moe_routing_compact_small_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, row_map, weight_of_slot, n_valid_ptr, num_pairs, topk, num_groups,
+            has_slots, has_row_map, has_weights, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            num_se, num_tokens, has_n_valid, pdl, True,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_SMALL_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_small_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, row_map, weight_of_slot, n_valid_ptr, num_pairs, topk, num_groups,
+            has_slots, has_row_map, has_weights, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            num_se, num_tokens, has_n_valid, pdl, True,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_SMALL_THREADS, 1, 1],
@@ -457,11 +559,12 @@ def _moe_routing_compact_cta_sm100_kernel(
     slot_of_flat: cute.Tensor,
     slot_to_expert: cute.Tensor,
     slot_sched: cute.Tensor,
-    problem_shapes: cute.Tensor,
-    ptr_arrays: cute.Tensor,
+    problem_shapes: Optional[cute.Tensor],
+    ptr_arrays: Optional[cute.Tensor],
     row_map: cute.Tensor,
     weight_of_slot: cute.Tensor,
     slot_tiles: cute.Tensor,
+    n_valid_ptr: Optional[cute.Tensor],
     num_pairs: cutlass.Int32,
     topk: cutlass.Int32,
     num_groups: cutlass.Int32,
@@ -504,7 +607,11 @@ def _moe_routing_compact_cta_sm100_kernel(
     st30: cutlass.Int64,
     st31: cutlass.Int64,
     st32: cutlass.Int64,
+    num_se: cutlass.Int32,
+    num_tokens: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
     pdl: cutlass.Int32,
+    enable_se: cutlass.Constexpr[bool] = False,
 ):
     tidx, _, _ = cute.arch.thread_idx()
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(0))
@@ -586,34 +693,58 @@ def _moe_routing_compact_cta_sm100_kernel(
         nt_i = (cnt + cutlass.Int32(63)) >> cutlass.Int32(6)
         t0, tiles_total = _block_excl_scan_1024(nt_i, s_wsum_t, lane, warp)
 
+    G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
+    n_se = cutlass.Int32(0)
+    nb_se = cutlass.Int32(0)
+    nt_se = cutlass.Int32(0)
+    active_all = active_total
+    blocks_all = blocks_total
+    tiles_all = tiles_total
+    if cutlass.const_expr(enable_se):
+        if num_se > cutlass.Int32(0):
+            n_se = num_tokens
+            if has_n_valid != cutlass.Int32(0):
+                nv = n_valid_ptr[0]
+                if nv < cutlass.Int32(0):
+                    nv = cutlass.Int32(0)
+                if nv < n_se:
+                    n_se = nv
+        nb_se = (n_se + cutlass.Int32(127)) >> cutlass.Int32(7)
+        nt_se = ((n_se + cutlass.Int32(63)) >> cutlass.Int32(6)) if with_tiles != cutlass.Int32(0) else cutlass.Int32(0)
+        act_se = num_se if n_se > cutlass.Int32(0) else cutlass.Int32(0)
+        active_all = active_total + act_se
+        blocks_all = blocks_total + num_se * nb_se
+        tiles_all = tiles_total + num_se * nt_se
+
     if tidx < num_groups:
         s_blk0[tidx] = b0
         masked_m[tidx] = cnt
         blk0[tidx] = b0
-        if num_ps > cutlass.Int32(0):
-            _emit_problem_shapes(
-                problem_shapes, tidx, num_groups, cnt, num_ps,
-                ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
-            )
-        if want_ptrs != cutlass.Int32(0):
-            b0_i64 = cutlass.Int64(b0)
+        if cutlass.const_expr(not enable_se):
             if num_ps > cutlass.Int32(0):
-                _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
-            if num_ps > cutlass.Int32(1):
-                _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
-            if num_ps > cutlass.Int32(2):
-                _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
-            if num_ps > cutlass.Int32(3):
-                _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
+                _emit_problem_shapes(
+                    problem_shapes, tidx, num_groups, cnt, num_ps,
+                    ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+                )
+            if want_ptrs != cutlass.Int32(0):
+                b0_i64 = cutlass.Int64(b0)
+                if num_ps > cutlass.Int32(0):
+                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
+                if num_ps > cutlass.Int32(1):
+                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
+                if num_ps > cutlass.Int32(2):
+                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
+                if num_ps > cutlass.Int32(3):
+                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
         if has_slots != cutlass.Int32(0):
             slot_sched[cutlass.Int32(2) + tidx] = cutlass.Int32(0)
             if cnt > cutlass.Int32(0):
                 c_clamp = cnt if cnt < cutlass.Int32(0xFFFF) else cutlass.Int32(0xFFFF)
                 slot_to_expert[a0] = tidx
-                slot_sched[cutlass.Int32(2) + num_groups + a0] = tidx | (c_clamp << cutlass.Int32(16))
-            if tidx >= active_total:
+                slot_sched[cutlass.Int32(2) + G_eff + a0] = tidx | (c_clamp << cutlass.Int32(16))
+            if tidx >= active_all:
                 slot_to_expert[tidx] = cutlass.Int32(-1)
-                slot_sched[cutlass.Int32(2) + num_groups + tidx] = cutlass.Int32(-1)
+                slot_sched[cutlass.Int32(2) + G_eff + tidx] = cutlass.Int32(-1)
         if with_tiles != cutlass.Int32(0):
             nt = (cnt + cutlass.Int32(63)) >> cutlass.Int32(6)
             k = cutlass.Int32(0)
@@ -631,7 +762,7 @@ def _moe_routing_compact_cta_sm100_kernel(
                 k = k + cutlass.Int32(1)
             # SM100 fused FC1+FC2 token-tile mode block counters: h << 20 (h in {1, 2})
             if has_slots != cutlass.Int32(0):
-                blk_base = cutlass.Int32(2) + (num_groups << cutlass.Int32(1))
+                blk_base = cutlass.Int32(2) + (G_eff << cutlass.Int32(1))
                 bl = cutlass.Int32(0)
                 while bl < nb:
                     rem_b = cnt - (bl << cutlass.Int32(7))
@@ -639,17 +770,71 @@ def _moe_routing_compact_cta_sm100_kernel(
                     slot_sched[blk_base + b0 + bl] = h << cutlass.Int32(20)
                     bl = bl + cutlass.Int32(1)
 
+    if cutlass.const_expr(enable_se):
+        if num_se > cutlass.Int32(0):
+            s = tidx
+            while s < num_se:
+                g = num_groups + s
+                b0_s = blocks_total + s * nb_se
+                masked_m[g] = n_se
+                blk0[g] = b0_s
+                if has_slots != cutlass.Int32(0):
+                    slot_sched[cutlass.Int32(2) + g] = cutlass.Int32(0)
+                    if n_se > cutlass.Int32(0):
+                        c_se = n_se if n_se < cutlass.Int32(0xFFFF) else cutlass.Int32(0xFFFF)
+                        slot_to_expert[active_total + s] = g
+                        slot_sched[cutlass.Int32(2) + G_eff + active_total + s] = g | (c_se << cutlass.Int32(16))
+                    if g >= active_all:
+                        slot_to_expert[g] = cutlass.Int32(-1)
+                        slot_sched[cutlass.Int32(2) + G_eff + g] = cutlass.Int32(-1)
+                s = s + cutlass.Int32(_COMPACT_CTA_THREADS)
+            if with_tiles != cutlass.Int32(0) and n_se > cutlass.Int32(0):
+                se_tiles_total = num_se * nt_se
+                idx_t = tidx
+                while idx_t < se_tiles_total:
+                    s_t = cutlass.Int32(0)
+                    k_t = idx_t
+                    if num_se != cutlass.Int32(1):
+                        s_t = idx_t // nt_se
+                        k_t = idx_t - s_t * nt_se
+                    ti = tiles_total + idx_t
+                    b0_st = blocks_total + s_t * nb_se
+                    left_t = n_se - (k_t << cutlass.Int32(6))
+                    rr_t = left_t if left_t < cutlass.Int32(64) else cutlass.Int32(64)
+                    if ti < tiles_cap:
+                        slot_tiles[ti] = (
+                            ((b0_st << cutlass.Int32(1)) + k_t)
+                            | ((num_groups + s_t) << cutlass.Int32(14))
+                            | ((rr_t - cutlass.Int32(1)) << cutlass.Int32(24))
+                        )
+                    idx_t = idx_t + cutlass.Int32(_COMPACT_CTA_THREADS)
+                if has_slots != cutlass.Int32(0):
+                    blk_base_se = cutlass.Int32(2) + (G_eff << cutlass.Int32(1))
+                    se_blks_total = num_se * nb_se
+                    idx_b = tidx
+                    while idx_b < se_blks_total:
+                        s_b = cutlass.Int32(0)
+                        bl_b = idx_b
+                        if num_se != cutlass.Int32(1):
+                            s_b = idx_b // nb_se
+                            bl_b = idx_b - s_b * nb_se
+                        b0_sb = blocks_total + s_b * nb_se
+                        rem_bs = n_se - (bl_b << cutlass.Int32(7))
+                        h_s = cutlass.Int32(2) if rem_bs > cutlass.Int32(64) else cutlass.Int32(1)
+                        slot_sched[blk_base_se + b0_sb + bl_b] = h_s << cutlass.Int32(20)
+                        idx_b = idx_b + cutlass.Int32(_COMPACT_CTA_THREADS)
+
     if with_tiles != cutlass.Int32(0):
-        tf = tiles_total + tidx
+        tf = tiles_all + tidx
         while tf < tiles_cap:
             slot_tiles[tf] = cutlass.Int32(-1)
             tf = tf + cutlass.Int32(_COMPACT_CTA_THREADS)
         if tidx == cutlass.Int32(0):
-            tt = tiles_cap if tiles_total > tiles_cap else tiles_total
+            tt = tiles_cap if tiles_all > tiles_cap else tiles_all
             slot_tiles[tiles_cap] = tt
 
     if tidx == cutlass.Int32(0):
-        blk0[num_groups] = blocks_total
+        blk0[G_eff] = blocks_all
         if has_slots != cutlass.Int32(0):
             slot_sched[0] = cutlass.Int32(0)
             slot_sched[1] = cutlass.Int32(0)
@@ -769,16 +954,17 @@ def moe_build_routing_compact_sm100(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    z32 = cutlass.Int32(0)
     if pdl != cutlass.Int32(0):
         _moe_routing_compact_cta_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles, None,
             num_pairs, topk, num_groups, tiles_cap,
             has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
             ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
             pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
             st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
-            pdl,
+            z32, z32, z32, pdl, False,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_CTA_THREADS, 1, 1],
@@ -788,13 +974,76 @@ def moe_build_routing_compact_sm100(
     else:
         _moe_routing_compact_cta_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles, None,
             num_pairs, topk, num_groups, tiles_cap,
             has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
             ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
             pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
             st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
-            pdl,
+            z32, z32, z32, pdl, False,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_CTA_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.jit
+def moe_build_routing_compact_se_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    slot_tiles: cute.Tensor,
+    n_valid_ptr: cute.Tensor,
+    num_pairs: cutlass.Int32,
+    topk: cutlass.Int32,
+    num_groups: cutlass.Int32,
+    tiles_cap: cutlass.Int32,
+    has_slots: cutlass.Int32,
+    has_row_map: cutlass.Int32,
+    has_weights: cutlass.Int32,
+    with_tiles: cutlass.Int32,
+    num_se: cutlass.Int32,
+    num_tokens: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    z32 = cutlass.Int32(0)
+    z64 = cutlass.Int64(0)
+    if pdl != cutlass.Int32(0):
+        _moe_routing_compact_cta_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, None, row_map, weight_of_slot, slot_tiles, n_valid_ptr,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, z32, with_tiles, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            num_se, num_tokens, has_n_valid, pdl, True,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_CTA_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_cta_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, None, row_map, weight_of_slot, slot_tiles, n_valid_ptr,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, z32, with_tiles, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            num_se, num_tokens, has_n_valid, pdl, True,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_CTA_THREADS, 1, 1],
@@ -1650,11 +1899,12 @@ def _moe_routing_compact_cluster8_sm100_kernel(
     slot_of_flat: cute.Tensor,
     slot_to_expert: cute.Tensor,
     slot_sched: cute.Tensor,
-    problem_shapes: cute.Tensor,
-    ptr_arrays: cute.Tensor,
+    problem_shapes: Optional[cute.Tensor],
+    ptr_arrays: Optional[cute.Tensor],
     row_map: cute.Tensor,
     weight_of_slot: cute.Tensor,
     slot_tiles: cute.Tensor,
+    n_valid_ptr: Optional[cute.Tensor],
     num_pairs: cutlass.Int32,
     topk: cutlass.Int32,
     num_groups: cutlass.Int32,
@@ -1697,7 +1947,11 @@ def _moe_routing_compact_cluster8_sm100_kernel(
     st30: cutlass.Int64,
     st31: cutlass.Int64,
     st32: cutlass.Int64,
+    num_se: cutlass.Int32,
+    num_tokens: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
     pdl: cutlass.Int32,
+    enable_se: cutlass.Constexpr[bool] = False,
 ):
     """8-CTA DSMEM cluster compact routing builder (zero extra global memory, exact SM100 contract)."""
     tidx, _, _ = cute.arch.thread_idx()
@@ -1819,33 +2073,57 @@ def _moe_routing_compact_cluster8_sm100_kernel(
             nt_i = ((cnt + cutlass.Int32(63)) >> cutlass.Int32(6)) if tidx < num_groups else cutlass.Int32(0)
             t0, tiles_total = _block_excl_scan_1024(nt_i, s_wsum_t, lane, warp)
 
+        G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
+        n_se = cutlass.Int32(0)
+        nb_se = cutlass.Int32(0)
+        nt_se = cutlass.Int32(0)
+        active_all = active_total
+        blocks_all = blocks_total
+        tiles_all = tiles_total
+        if cutlass.const_expr(enable_se):
+            if num_se > cutlass.Int32(0):
+                n_se = num_tokens
+                if has_n_valid != cutlass.Int32(0):
+                    nv = n_valid_ptr[0]
+                    if nv < cutlass.Int32(0):
+                        nv = cutlass.Int32(0)
+                    if nv < n_se:
+                        n_se = nv
+            nb_se = (n_se + cutlass.Int32(127)) >> cutlass.Int32(7)
+            nt_se = ((n_se + cutlass.Int32(63)) >> cutlass.Int32(6)) if with_tiles != cutlass.Int32(0) else cutlass.Int32(0)
+            act_se = num_se if n_se > cutlass.Int32(0) else cutlass.Int32(0)
+            active_all = active_total + act_se
+            blocks_all = blocks_total + num_se * nb_se
+            tiles_all = tiles_total + num_se * nt_se
+
         if tidx < num_groups:
             masked_m[tidx] = cnt
             blk0[tidx] = b0
-            if num_ps > cutlass.Int32(0):
-                _emit_problem_shapes(
-                    problem_shapes, tidx, num_groups, cnt, num_ps,
-                    ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
-                )
-            if want_ptrs != cutlass.Int32(0):
-                b0_i64 = cutlass.Int64(b0)
+            if cutlass.const_expr(not enable_se):
                 if num_ps > cutlass.Int32(0):
-                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
-                if num_ps > cutlass.Int32(1):
-                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
-                if num_ps > cutlass.Int32(2):
-                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
-                if num_ps > cutlass.Int32(3):
-                    _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
+                    _emit_problem_shapes(
+                        problem_shapes, tidx, num_groups, cnt, num_ps,
+                        ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+                    )
+                if want_ptrs != cutlass.Int32(0):
+                    b0_i64 = cutlass.Int64(b0)
+                    if num_ps > cutlass.Int32(0):
+                        _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
+                    if num_ps > cutlass.Int32(1):
+                        _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
+                    if num_ps > cutlass.Int32(2):
+                        _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
+                    if num_ps > cutlass.Int32(3):
+                        _emit_ptr_arrays_set(ptr_arrays, cutlass.Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
             if has_slots != cutlass.Int32(0):
                 slot_sched[cutlass.Int32(2) + tidx] = cutlass.Int32(0)
                 if cnt > cutlass.Int32(0):
                     c_clamp = cnt if cnt < cutlass.Int32(0xFFFF) else cutlass.Int32(0xFFFF)
                     slot_to_expert[a0] = tidx
-                    slot_sched[cutlass.Int32(2) + num_groups + a0] = tidx | (c_clamp << cutlass.Int32(16))
-                if tidx >= active_total:
+                    slot_sched[cutlass.Int32(2) + G_eff + a0] = tidx | (c_clamp << cutlass.Int32(16))
+                if tidx >= active_all:
                     slot_to_expert[tidx] = cutlass.Int32(-1)
-                    slot_sched[cutlass.Int32(2) + num_groups + tidx] = cutlass.Int32(-1)
+                    slot_sched[cutlass.Int32(2) + G_eff + tidx] = cutlass.Int32(-1)
             if with_tiles != cutlass.Int32(0):
                 nt = (cnt + cutlass.Int32(63)) >> cutlass.Int32(6)
                 k = cutlass.Int32(0)
@@ -1862,7 +2140,7 @@ def _moe_routing_compact_cluster8_sm100_kernel(
                         slot_tiles[ti] = packed_tile
                     k = k + cutlass.Int32(1)
                 if has_slots != cutlass.Int32(0):
-                    blk_base = cutlass.Int32(2) + (num_groups << cutlass.Int32(1))
+                    blk_base = cutlass.Int32(2) + (G_eff << cutlass.Int32(1))
                     bl = cutlass.Int32(0)
                     while bl < nb:
                         rem_b = cnt - (bl << cutlass.Int32(7))
@@ -1870,17 +2148,71 @@ def _moe_routing_compact_cluster8_sm100_kernel(
                         slot_sched[blk_base + b0 + bl] = h << cutlass.Int32(20)
                         bl = bl + cutlass.Int32(1)
 
+        if cutlass.const_expr(enable_se):
+            if num_se > cutlass.Int32(0):
+                s = tidx
+                while s < num_se:
+                    g = num_groups + s
+                    b0_s = blocks_total + s * nb_se
+                    masked_m[g] = n_se
+                    blk0[g] = b0_s
+                    if has_slots != cutlass.Int32(0):
+                        slot_sched[cutlass.Int32(2) + g] = cutlass.Int32(0)
+                        if n_se > cutlass.Int32(0):
+                            c_se = n_se if n_se < cutlass.Int32(0xFFFF) else cutlass.Int32(0xFFFF)
+                            slot_to_expert[active_total + s] = g
+                            slot_sched[cutlass.Int32(2) + G_eff + active_total + s] = g | (c_se << cutlass.Int32(16))
+                        if g >= active_all:
+                            slot_to_expert[g] = cutlass.Int32(-1)
+                            slot_sched[cutlass.Int32(2) + G_eff + g] = cutlass.Int32(-1)
+                    s = s + cutlass.Int32(_COMPACT_CTA_THREADS)
+                if with_tiles != cutlass.Int32(0) and n_se > cutlass.Int32(0):
+                    se_tiles_total = num_se * nt_se
+                    idx_t = tidx
+                    while idx_t < se_tiles_total:
+                        s_t = cutlass.Int32(0)
+                        k_t = idx_t
+                        if num_se != cutlass.Int32(1):
+                            s_t = idx_t // nt_se
+                            k_t = idx_t - s_t * nt_se
+                        ti = tiles_total + idx_t
+                        b0_st = blocks_total + s_t * nb_se
+                        left_t = n_se - (k_t << cutlass.Int32(6))
+                        rr_t = left_t if left_t < cutlass.Int32(64) else cutlass.Int32(64)
+                        if ti < tiles_cap:
+                            slot_tiles[ti] = (
+                                ((b0_st << cutlass.Int32(1)) + k_t)
+                                | ((num_groups + s_t) << cutlass.Int32(14))
+                                | ((rr_t - cutlass.Int32(1)) << cutlass.Int32(24))
+                            )
+                        idx_t = idx_t + cutlass.Int32(_COMPACT_CTA_THREADS)
+                    if has_slots != cutlass.Int32(0):
+                        blk_base_se = cutlass.Int32(2) + (G_eff << cutlass.Int32(1))
+                        se_blks_total = num_se * nb_se
+                        idx_b = tidx
+                        while idx_b < se_blks_total:
+                            s_b = cutlass.Int32(0)
+                            bl_b = idx_b
+                            if num_se != cutlass.Int32(1):
+                                s_b = idx_b // nb_se
+                                bl_b = idx_b - s_b * nb_se
+                            b0_sb = blocks_total + s_b * nb_se
+                            rem_bs = n_se - (bl_b << cutlass.Int32(7))
+                            h_s = cutlass.Int32(2) if rem_bs > cutlass.Int32(64) else cutlass.Int32(1)
+                            slot_sched[blk_base_se + b0_sb + bl_b] = h_s << cutlass.Int32(20)
+                            idx_b = idx_b + cutlass.Int32(_COMPACT_CTA_THREADS)
+
         if with_tiles != cutlass.Int32(0):
-            tf = tiles_total + tidx
+            tf = tiles_all + tidx
             while tf < tiles_cap:
                 slot_tiles[tf] = cutlass.Int32(-1)
                 tf = tf + cutlass.Int32(_COMPACT_CTA_THREADS)
             if tidx == cutlass.Int32(0):
-                tt = tiles_cap if tiles_total > tiles_cap else tiles_total
+                tt = tiles_cap if tiles_all > tiles_cap else tiles_all
                 slot_tiles[tiles_cap] = tt
 
         if tidx == cutlass.Int32(0):
-            blk0[num_groups] = blocks_total
+            blk0[G_eff] = blocks_all
             if has_slots != cutlass.Int32(0):
                 slot_sched[0] = cutlass.Int32(0)
                 slot_sched[1] = cutlass.Int32(0)
@@ -2001,16 +2333,17 @@ def moe_build_routing_compact_cluster8_sm100(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    z32 = cutlass.Int32(0)
     if pdl != cutlass.Int32(0):
         _moe_routing_compact_cluster8_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles, None,
             num_pairs, topk, num_groups, tiles_cap,
             has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
             ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
             pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
             st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
-            pdl,
+            z32, z32, z32, pdl, False,
         ).launch(
             grid=[8, 1, 1],
             block=[_COMPACT_CTA_THREADS, 1, 1],
@@ -2021,13 +2354,78 @@ def moe_build_routing_compact_cluster8_sm100(
     else:
         _moe_routing_compact_cluster8_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles, None,
             num_pairs, topk, num_groups, tiles_cap,
             has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
             ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
             pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
             st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
-            pdl,
+            z32, z32, z32, pdl, False,
+        ).launch(
+            grid=[8, 1, 1],
+            block=[_COMPACT_CTA_THREADS, 1, 1],
+            cluster=[8, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.jit
+def moe_build_routing_compact_cluster8_se_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    slot_tiles: cute.Tensor,
+    n_valid_ptr: cute.Tensor,
+    num_pairs: cutlass.Int32,
+    topk: cutlass.Int32,
+    num_groups: cutlass.Int32,
+    tiles_cap: cutlass.Int32,
+    has_slots: cutlass.Int32,
+    has_row_map: cutlass.Int32,
+    has_weights: cutlass.Int32,
+    with_tiles: cutlass.Int32,
+    num_se: cutlass.Int32,
+    num_tokens: cutlass.Int32,
+    has_n_valid: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    z32 = cutlass.Int32(0)
+    z64 = cutlass.Int64(0)
+    if pdl != cutlass.Int32(0):
+        _moe_routing_compact_cluster8_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, None, row_map, weight_of_slot, slot_tiles, n_valid_ptr,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, z32, with_tiles, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            num_se, num_tokens, has_n_valid, pdl, True,
+        ).launch(
+            grid=[8, 1, 1],
+            block=[_COMPACT_CTA_THREADS, 1, 1],
+            cluster=[8, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_cluster8_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, None, row_map, weight_of_slot, slot_tiles, n_valid_ptr,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, z32, with_tiles, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            num_se, num_tokens, has_n_valid, pdl, True,
         ).launch(
             grid=[8, 1, 1],
             block=[_COMPACT_CTA_THREADS, 1, 1],
@@ -2093,12 +2491,17 @@ def _moe_combine_sm100_kernel(
     out_u32: cute.Tensor,
     bias_u32: cute.Tensor,
     bias_scale: cute.Tensor,
+    mBlk0: Optional[cute.Tensor],
+    mMaskedM: Optional[cute.Tensor],
+    se_gate: Optional[cute.Tensor],
     M: cutlass.Int32,
     topk: cutlass.Int32,
     H: cutlass.Int32,
     has_bias: cutlass.Int32,
     has_bias_scale: cutlass.Int32,
+    se_flags: cutlass.Int32,
     pdl: cutlass.Int32,
+    enable_se: cutlass.Constexpr[bool] = False,
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -2134,6 +2537,20 @@ def _moe_combine_sm100_kernel(
             my_s = _max_zero_i32(my_rs)
 
     pdl_prologue_gated(pdl, tidx, cutlass.Int32(1))
+
+    num_se = cutlass.Int32(0)
+    has_se_gate = cutlass.Int32(0)
+    se_n_live = cutlass.Int32(0)
+    se_b0 = cutlass.Int32(0)
+    se_nb = cutlass.Int32(0)
+    if cutlass.const_expr(enable_se):
+        se_expert0 = se_flags & cutlass.Int32(0x3FF)
+        num_se = (se_flags >> cutlass.Int32(10)) & cutlass.Int32(0x3FF)
+        has_se_gate = (se_flags >> cutlass.Int32(20)) & cutlass.Int32(1)
+        if num_se > cutlass.Int32(0):
+            se_n_live = _ldg_nc_i32(mMaskedM.iterator + cutlass.Int64(se_expert0))
+            se_b0 = _ldg_nc_i32(mBlk0.iterator + cutlass.Int64(se_expert0))
+            se_nb = (se_n_live + cutlass.Int32(127)) >> cutlass.Int32(7)
 
     first_iter = cutlass.Int32(1)
     while tile_idx < total_tiles:
@@ -2210,6 +2627,24 @@ def _moe_combine_sm100_kernel(
                         a0, a1, a2, a3, a4, a5, a6, a7 = _accum_bf16x8_f32x2(u70, u71, u72, u73, w7, a0, a1, a2, a3, a4, a5, a6, a7)
 
             if hv < num_hvec:
+                if cutlass.const_expr(enable_se):
+                    if num_se > cutlass.Int32(0) and t_cur < se_n_live:
+                        sg = cutlass.Float32(1.0)
+                        if has_se_gate != cutlass.Int32(0):
+                            sg = _ldg_nc_f32(se_gate.iterator + cutlass.Int64(t_cur))
+                        if num_se == cutlass.Int32(1):
+                            se_row0 = (se_b0 << cutlass.Int32(7)) + t_cur
+                            a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_slot(
+                                dn_u32, se_row0, sg, h_u32, col_u32, a0, a1, a2, a3, a4, a5, a6, a7,
+                            )
+                        else:
+                            s_idx = cutlass.Int32(0)
+                            while s_idx < num_se:
+                                se_row = ((se_b0 + s_idx * se_nb) << cutlass.Int32(7)) + t_cur
+                                a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_slot(
+                                    dn_u32, se_row, sg, h_u32, col_u32, a0, a1, a2, a3, a4, a5, a6, a7,
+                                )
+                                s_idx = s_idx + cutlass.Int32(1)
                 if has_bias != cutlass.Int32(0):
                     bs = cutlass.Float32(1.0)
                     if has_bias_scale != cutlass.Int32(0):
@@ -2244,6 +2679,18 @@ def _moe_combine_sm100_kernel(
                         dn_u32, slot, w, h_u32, col_u32, a0, a1, a2, a3, a4, a5, a6, a7,
                     )
                     j = j + cutlass.Int32(1)
+                if cutlass.const_expr(enable_se):
+                    if num_se > cutlass.Int32(0) and t_cur < se_n_live:
+                        sg = cutlass.Float32(1.0)
+                        if has_se_gate != cutlass.Int32(0):
+                            sg = _ldg_nc_f32(se_gate.iterator + cutlass.Int64(t_cur))
+                        s_idx = cutlass.Int32(0)
+                        while s_idx < num_se:
+                            se_row = ((se_b0 + s_idx * se_nb) << cutlass.Int32(7)) + t_cur
+                            a0, a1, a2, a3, a4, a5, a6, a7 = _combine_accum_slot(
+                                dn_u32, se_row, sg, h_u32, col_u32, a0, a1, a2, a3, a4, a5, a6, a7,
+                            )
+                            s_idx = s_idx + cutlass.Int32(1)
                 if has_bias != cutlass.Int32(0):
                     bs = cutlass.Float32(1.0)
                     if has_bias_scale != cutlass.Int32(0):
@@ -2284,7 +2731,8 @@ def moe_combine_sm100(
     if pdl != cutlass.Int32(0):
         _moe_combine_sm100_kernel(
             dn_u32, slot_of_flat, topk_w, out_u32, bias_u32, bias_scale,
-            M, topk, H, has_bias, has_bias_scale, pdl,
+            None, None, None,
+            M, topk, H, has_bias, has_bias_scale, cutlass.Int32(0), pdl, False,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_COMBINE_SM100_THREADS, 1, 1],
@@ -2294,7 +2742,53 @@ def moe_combine_sm100(
     else:
         _moe_combine_sm100_kernel(
             dn_u32, slot_of_flat, topk_w, out_u32, bias_u32, bias_scale,
-            M, topk, H, has_bias, has_bias_scale, pdl,
+            None, None, None,
+            M, topk, H, has_bias, has_bias_scale, cutlass.Int32(0), pdl, False,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_COMBINE_SM100_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.jit
+def moe_combine_se_sm100(
+    dn_u32: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    topk_w: cute.Tensor,
+    out_u32: cute.Tensor,
+    bias_u32: cute.Tensor,
+    bias_scale: cute.Tensor,
+    mBlk0: cute.Tensor,
+    mMaskedM: cute.Tensor,
+    se_gate: cute.Tensor,
+    M: cutlass.Int32,
+    topk: cutlass.Int32,
+    H: cutlass.Int32,
+    has_bias: cutlass.Int32,
+    has_bias_scale: cutlass.Int32,
+    se_flags: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    if pdl != cutlass.Int32(0):
+        _moe_combine_sm100_kernel(
+            dn_u32, slot_of_flat, topk_w, out_u32, bias_u32, bias_scale,
+            mBlk0, mMaskedM, se_gate,
+            M, topk, H, has_bias, has_bias_scale, se_flags, pdl, True,
+        ).launch(
+            grid=[grid_x, 1, 1],
+            block=[_COMBINE_SM100_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_combine_sm100_kernel(
+            dn_u32, slot_of_flat, topk_w, out_u32, bias_u32, bias_scale,
+            mBlk0, mMaskedM, se_gate,
+            M, topk, H, has_bias, has_bias_scale, se_flags, pdl, True,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_COMBINE_SM100_THREADS, 1, 1],

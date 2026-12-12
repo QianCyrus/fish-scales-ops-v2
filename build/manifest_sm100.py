@@ -95,6 +95,88 @@ def _combine_sm100_args(cute, cutlass):
     )
 
 
+def _quant_1x32_grouped_gather_wide_se_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _quant_1x32_grouped_gather_se_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int64, 8),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _build_routing_compact_small_se_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _build_routing_compact_se_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _combine_se_sm100_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
 def _sm100_moe_prefill_swiglu_u8_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     i64 = cutlass.Int64(0)
@@ -465,6 +547,26 @@ SM100_QUANT_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_quant_1x32_grouped_gather_args,
     ),
     KernelSpec(
+        name="quantize_1x32_grouped_gather_wide_se_sm100",
+        module="kernels.sm100.quant",
+        fn="quantize_1x32_grouped_gather_wide_se_sm100",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("scatter_min_waves", "flat_max_waves", "stride_waves", "pdl_enabled", "force_route"),
+        reg_cap=64,
+        make_fake_args=_quant_1x32_grouped_gather_wide_se_args,
+    ),
+    KernelSpec(
+        name="quantize_1x32_grouped_gather_se_sm100",
+        module="kernels.sm100.quant",
+        fn="quantize_1x32_grouped_gather_se_sm100",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("scatter_min_waves", "flat_max_waves", "stride_waves", "pdl_enabled", "force_route"),
+        reg_cap=64,
+        make_fake_args=_quant_1x32_grouped_gather_se_args,
+    ),
+    KernelSpec(
         name="silu_chunk_mul_quantize_1x32_grouped_sm100",
         module="kernels.sm100.quant",
         fn="silu_chunk_mul_quantize_1x32_grouped_sm100",
@@ -626,6 +728,66 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=64,
         make_fake_args=_combine_sm100_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_small_se_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_build_routing_compact_small_se_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_small_se_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_small_pdl_se_sm100",
+        module="kernels.sm100.moe",
+        fn="moe_build_routing_compact_small_pdl_se_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_small_se_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_t256_se_sm100",
+        module="kernels.sm100.moe",
+        fn="moe_build_routing_compact_t256_se_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_se_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_se_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_build_routing_compact_se_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_se_args,
+    ),
+    KernelSpec(
+        name="moe_build_routing_compact_cluster8_se_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_build_routing_compact_cluster8_se_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_build_routing_compact_se_args,
+    ),
+    KernelSpec(
+        name="moe_combine_se_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_combine_se_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_combine_se_sm100_args,
     ),
     KernelSpec(
         name="moe_build_slot_tiles_sm100",

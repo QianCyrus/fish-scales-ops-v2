@@ -17,7 +17,10 @@ from ..._core.config import get_config
 from ..._core.device_ctx import device_guard
 from .._align import require_tma_aligned, require_tma_store_aligned
 from .base import (
+    _COMPACT_ROWS,
     _COMPACT_TILE_MAX_BLOCKS,
+    _COMPACT_TILE_ROWS,
+    _INT32_MAX,
     _MAX_GROUPS,
     MoEBase,
     _byte_ranges_overlap,
@@ -70,6 +73,7 @@ def _sm100_slot_route_decision(
     expected_m: int,
     sm_count: int,
     fp4_weights: bool = False,
+    max_expected_override: int | None = None,
 ) -> str:
     """Exact 0.3.0 sm_100/sm_103 slot_route / slot_route_compact decision.
 
@@ -93,7 +97,10 @@ def _sm100_slot_route_decision(
     if forced:
         return "slot"
     if compact:
-        max_exp = _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS_FP4 if fp4_weights else _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS
+        if max_expected_override is not None:
+            max_exp = int(max_expected_override)
+        else:
+            max_exp = _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS_FP4 if fp4_weights else _SM100_SLOT_COMPACT_MAX_EXPECTED_ROWS
         if (expected_m > max_exp) if expected_m > 0 else (m_cap > _SM100_SLOT_COMPACT_MAX_ROWS):
             return "cascade"
         live_tiles = max_active_groups * _ceil_div(n_w, 128)
@@ -280,6 +287,13 @@ class MoESM100(MoEBase):
             return "moe_build_routing_compact_t256_sm100"
         return "moe_build_routing_compact_sm100"
 
+    def _compact_se_kernel_name(self, pairs: int, num_groups: int, forced_path: str) -> str:
+        if forced_path in ("cluster2", "cluster4", "cluster8") or (forced_path == "" and pairs > 4096):
+            return "moe_build_routing_compact_cluster8_se_sm100"
+        if (forced_path == "" or forced_path == "cta256") and num_groups <= 256 and pairs <= 1024:
+            return "moe_build_routing_compact_t256_se_sm100"
+        return "moe_build_routing_compact_se_sm100"
+
     def build_routing_compact(
         self,
         topk_ids: torch.Tensor,
@@ -292,10 +306,169 @@ class MoESM100(MoEBase):
         ptr_bases=None,
         ptr_strides=(),
         with_tiles: bool = False,
+        *,
+        num_se: int = 0,
+        n_valid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        return self._run_build_routing_compact(
-            topk_ids, num_groups, num_blocks, with_slots, with_row_map,
-            topk_w, problem_shapes_nk, ptr_bases, ptr_strides, with_tiles,
+        S = int(num_se)
+        if S == 0 and n_valid is None:
+            return self._run_build_routing_compact(
+                topk_ids, num_groups, num_blocks, with_slots, with_row_map,
+                topk_w, problem_shapes_nk, ptr_bases, ptr_strides, with_tiles,
+            )
+        if problem_shapes_nk or ptr_bases is not None or ptr_strides:
+            raise RuntimeError(
+                "moe_build_routing_compact: problem_shapes_nk/ptr_bases are not supported with shared experts"
+            )
+        M = int(topk_ids.shape[0])
+        topk = int(topk_ids.shape[1])
+        pairs = M * topk
+        if pairs > (1 << 30):
+            raise RuntimeError(f"moe_build_routing_compact: M * topk = {pairs} routed pairs is too many")
+        E = int(num_groups)
+        G_eff = E + S
+        if E < 1 or S < 0 or G_eff > _MAX_GROUPS:
+            raise RuntimeError(
+                f"moe_build_routing_compact: need E>=1, S>=0, E+S<={_MAX_GROUPS}, got E={E}, S={S}"
+            )
+        nb_routed = max(1, (pairs + 127 * min(E, pairs)) // _COMPACT_ROWS)
+        nb_se = ((M + 127) // _COMPACT_ROWS) if S > 0 else 0
+        bound = nb_routed + S * nb_se
+        if num_blocks < bound:
+            raise RuntimeError(
+                f"moe_build_routing_compact: num_blocks = {num_blocks} is below the bound {bound} "
+                f"for M * topk = {pairs}, E = {E}, S = {S}"
+            )
+        if num_blocks * _COMPACT_ROWS > _INT32_MAX:
+            raise RuntimeError("num_blocks * 128 must fit int32 rows")
+
+        nt_routed = max(1, (pairs + 63 * min(E, pairs)) // _COMPACT_TILE_ROWS)
+        nt_se = ((M + 63) // _COMPACT_TILE_ROWS) if S > 0 else 0
+        tiles_cap = nt_routed + S * nt_se
+        if with_tiles:
+            if not with_slots:
+                raise RuntimeError("moe_build_routing_compact: with_tiles needs with_slots")
+            if num_blocks > _COMPACT_TILE_MAX_BLOCKS:
+                raise RuntimeError(
+                    f"moe_build_routing_compact: with_tiles packs a 128-row block index into 13 bits, "
+                    f"so num_blocks must be at most {_COMPACT_TILE_MAX_BLOCKS}, got {num_blocks}"
+                )
+
+        want_w = topk_w is not None and topk_w.numel() > 0
+        if want_w:
+            if not (topk_w.is_cuda and topk_w.dtype == torch.float32 and topk_w.is_contiguous()):
+                raise RuntimeError("topk_w must be a contiguous CUDA fp32 tensor")
+            if topk_w.numel() != pairs:
+                raise RuntimeError("topk_w must have M * topk entries, matching topk_ids")
+
+        rows = int(num_blocks) * _COMPACT_ROWS
+        dev = topk_ids.device
+        if want_w and topk_w.device != dev:
+            raise RuntimeError(f"moe_build_routing_compact: topk_w must be on {dev}")
+
+        has_n_valid = 1 if (n_valid is not None and n_valid.numel() > 0) else 0
+        if has_n_valid:
+            if not (n_valid.is_cuda and n_valid.dtype == torch.int32 and n_valid.is_contiguous()):
+                raise RuntimeError("num_token_non_padded must be a contiguous CUDA int32 tensor")
+            if n_valid.device != dev:
+                raise RuntimeError(f"moe_build_routing_compact: num_token_non_padded must be on {dev}")
+
+        masked_m = torch.empty((G_eff,), dtype=torch.int32, device=dev)
+        blk0 = torch.empty((G_eff + 1,), dtype=torch.int32, device=dev)
+        slot_of_flat = torch.empty((pairs,), dtype=torch.int32, device=dev)
+        slot_to_expert = torch.empty((G_eff if with_slots else 0,), dtype=torch.int32, device=dev)
+        problem_shapes = torch.empty((0, G_eff, 3), dtype=torch.int32, device=dev)
+        ptr_arrays = torch.empty((0, 3, G_eff), dtype=torch.int64, device=dev)
+        row_map = torch.empty((rows if with_row_map else 0,), dtype=torch.int32, device=dev)
+        weight_of_slot = torch.empty((rows if want_w else 0,), dtype=torch.float32, device=dev)
+        sched_len = self._compact_sched_len(G_eff, num_blocks, with_tiles) if with_slots else 0
+        slot_sched = torch.empty((sched_len,), dtype=torch.int32, device=dev)
+        slot_tiles = torch.empty((tiles_cap + 1 if with_tiles else 0,), dtype=torch.int32, device=dev)
+
+        ids_arg = topk_ids.reshape(-1) if pairs > 0 else blk0
+        sof_arg = slot_of_flat if pairs > 0 else blk0
+        ste_arg = slot_to_expert if with_slots else blk0
+        sched_arg = slot_sched if with_slots else blk0
+        rm_arg = row_map if with_row_map else blk0
+        tiles_arg = slot_tiles if with_tiles else blk0
+        n_valid_arg = n_valid.reshape(-1) if has_n_valid else blk0
+        dummy_f32 = blk0.view(torch.float32)
+        tw_arg = topk_w.reshape(-1) if want_w else dummy_f32
+        wos_arg = weight_of_slot if want_w else dummy_f32
+        pdl = self._pdl_flag()
+
+        forced_path = get_config().routing_compact_path or ""
+        # Trap 1 preservation: select fast paths strictly by routed expert count E <= 256!
+        can_small = (pairs <= 128) and (E <= 256) and (not with_tiles)
+        use_small = can_small and (forced_path == "" or forced_path == "small")
+
+        with device_guard(dev):
+            if use_small:
+                small_kern = (
+                    "moe_build_routing_compact_small_se_sm100"
+                    if forced_path == "small"
+                    else "moe_build_routing_compact_small_pdl_se_sm100"
+                )
+                super()._kernel(small_kern)(
+                    ids_arg,
+                    tw_arg,
+                    masked_m,
+                    blk0,
+                    sof_arg,
+                    ste_arg,
+                    sched_arg,
+                    rm_arg,
+                    wos_arg,
+                    n_valid_arg,
+                    pairs,
+                    max(1, topk),
+                    E,
+                    1 if with_slots else 0,
+                    1 if with_row_map else 0,
+                    1 if want_w else 0,
+                    S,
+                    M,
+                    has_n_valid,
+                    pdl,
+                )
+            else:
+                kern_name = self._compact_se_kernel_name(pairs, E, forced_path)
+                super()._kernel(kern_name)(
+                    ids_arg,
+                    tw_arg,
+                    masked_m,
+                    blk0,
+                    sof_arg,
+                    ste_arg,
+                    sched_arg,
+                    rm_arg,
+                    wos_arg,
+                    tiles_arg,
+                    n_valid_arg,
+                    pairs,
+                    max(1, topk),
+                    E,
+                    tiles_cap if with_tiles else 0,
+                    1 if with_slots else 0,
+                    1 if with_row_map else 0,
+                    1 if want_w else 0,
+                    1 if with_tiles else 0,
+                    S,
+                    M,
+                    has_n_valid,
+                    pdl,
+                )
+        return (
+            masked_m,
+            blk0,
+            slot_of_flat,
+            slot_to_expert,
+            problem_shapes,
+            ptr_arrays,
+            row_map,
+            weight_of_slot,
+            slot_sched,
+            slot_tiles,
         )
 
     def _launch_combine(
@@ -334,6 +507,67 @@ class MoESM100(MoEBase):
             grid_x,
             pdl,
         )
+
+    def run_combine_shared(
+        self,
+        dn: torch.Tensor,
+        slot_of_flat: torch.Tensor,
+        topk_w: torch.Tensor,
+        bias: torch.Tensor | None,
+        bias_scale: torch.Tensor | None,
+        out_opt: torch.Tensor | None,
+        op_name: str,
+        *,
+        blk0: torch.Tensor,
+        masked_m: torch.Tensor,
+        se_gate: torch.Tensor | None,
+        se_expert0: int,
+        num_se: int,
+    ) -> torch.Tensor:
+        dev = dn.device
+        M = int(topk_w.shape[0])
+        topk = int(topk_w.shape[1])
+        H = int(dn.shape[-1])
+        if M == 0 or H == 0:
+            return out_opt if (out_opt is not None and out_opt.numel() > 0) else torch.empty((M, H), dtype=torch.bfloat16, device=dev)
+        has_bias = bias is not None and bias.numel() > 0
+        has_bias_scale = bias_scale is not None and bias_scale.numel() > 0
+        has_se_gate = se_gate is not None and se_gate.numel() > 0
+        if has_bias_scale and not has_bias:
+            raise RuntimeError("bias_scale needs a bias to scale")
+        out = out_opt if (out_opt is not None and out_opt.numel() > 0) else torch.empty((M, H), dtype=torch.bfloat16, device=dev)
+        ctas = M * _ceil_div(H // 8, 256)
+        grid_x = min(ctas, max(1, self.ctx.sm_count) * 8)
+        out_u32 = out.view(-1).view(torch.uint32)
+        dn_u32 = dn.view(-1).view(torch.uint32) if dn.numel() > 0 else out_u32
+        bias_u32 = bias.view(-1).view(torch.uint32) if has_bias else out_u32
+        sof = slot_of_flat.reshape(-1)
+        tw = topk_w.reshape(-1)
+        bscale_arg = bias_scale.reshape(-1) if has_bias_scale else tw
+        seg_arg = se_gate.reshape(-1) if has_se_gate else tw
+        se_flags = (int(se_expert0) & 0x3FF) | ((int(num_se) & 0x3FF) << 10) | ((1 if has_se_gate else 0) << 20)
+        pdl = self._pdl_flag()
+        with device_guard(dev):
+            super()._kernel("moe_combine_se_sm100")(
+                dn_u32,
+                sof,
+                tw,
+                out_u32,
+                bias_u32,
+                bscale_arg,
+                blk0.reshape(-1),
+                masked_m.reshape(-1),
+                seg_arg,
+                M,
+                topk,
+                H,
+                1 if has_bias else 0,
+                1 if has_bias_scale else 0,
+                se_flags,
+                grid_x,
+                pdl,
+            )
+        return out
 
     # ------------------------------------------------------------------
     # Compact slot launch helper + Grouped MXFP8 GEMMs
@@ -541,6 +775,8 @@ class MoESM100(MoEBase):
         d: torch.Tensor,
         slot_sched: torch.Tensor | None = None,
         slot_tiles: torch.Tensor | None = None,
+        *,
+        max_expected_override: int | None = None,
     ) -> None:
         op = "linear_mxfp8_grouped_compact"
         R, G, N, K = self._validate_compact_bf16(
@@ -554,7 +790,7 @@ class MoESM100(MoEBase):
         b_is_fp4 = b.dtype == torch.uint8
         dec = _sm100_slot_route_decision(
             int(m_cap), N, K, G, int(max_active_groups), False, True, int(expected_m), sm_count,
-            fp4_weights=b_is_fp4,
+            fp4_weights=b_is_fp4, max_expected_override=max_expected_override,
         )
         _raise_if_slot_refused(op, dec, int(m_cap), N, K, int(max_active_groups))
         if dec != "slot":
@@ -619,6 +855,8 @@ class MoESM100(MoEBase):
         sd: torch.Tensor,
         slot_sched: torch.Tensor | None = None,
         slot_tiles: torch.Tensor | None = None,
+        *,
+        max_expected_override: int | None = None,
     ) -> None:
         op = "linear_mxfp8_grouped_compact_swiglu"
         R, G, N, K, _inter = self._validate_compact_swiglu(
@@ -632,7 +870,7 @@ class MoESM100(MoEBase):
         b_is_fp4 = b.dtype == torch.uint8
         dec = _sm100_slot_route_decision(
             int(m_cap), N, K, G, int(max_active_groups), True, True, int(expected_m), sm_count,
-            fp4_weights=b_is_fp4,
+            fp4_weights=b_is_fp4, max_expected_override=max_expected_override,
         )
         _raise_if_slot_refused(op, dec, int(m_cap), N, K, int(max_active_groups))
         if dec != "slot":

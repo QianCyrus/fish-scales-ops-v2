@@ -21,7 +21,7 @@ Kernel families:
 """
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -4166,11 +4166,12 @@ def _moe_routing_compact_t256_sm100_kernel(
     slot_of_flat: cute.Tensor,
     slot_to_expert: cute.Tensor,
     slot_sched: cute.Tensor,
-    problem_shapes: cute.Tensor,
-    ptr_arrays: cute.Tensor,
+    problem_shapes: Optional[cute.Tensor],
+    ptr_arrays: Optional[cute.Tensor],
     row_map: cute.Tensor,
     weight_of_slot: cute.Tensor,
     slot_tiles: cute.Tensor,
+    n_valid_ptr: Optional[cute.Tensor],
     num_pairs: Int32,
     topk: Int32,
     num_groups: Int32,
@@ -4213,7 +4214,11 @@ def _moe_routing_compact_t256_sm100_kernel(
     st30: Int64,
     st31: Int64,
     st32: Int64,
+    num_se: Int32,
+    num_tokens: Int32,
+    has_n_valid: Int32,
     pdl: Int32,
+    enable_se: cutlass.Constexpr[bool] = False,
 ):
     tidx, _, _ = cute.arch.thread_idx()
     smem = cutlass.utils.SmemAllocator()
@@ -4467,40 +4472,64 @@ def _moe_routing_compact_t256_sm100_kernel(
                         weight_of_slot[rowo] = topk_w[io]
                 io = io + Int32(_COMPACT_T256_THREADS)
 
+    G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
+    n_se = Int32(0)
+    nb_se = Int32(0)
+    nt_se = Int32(0)
+    active_all = active_total
+    blocks_all = blocks_total
+    tiles_all = tiles_total
+    if cutlass.const_expr(enable_se):
+        if num_se > Int32(0):
+            n_se = num_tokens
+            if has_n_valid != Int32(0):
+                nv = n_valid_ptr[0]
+                if nv < Int32(0):
+                    nv = Int32(0)
+                if nv < n_se:
+                    n_se = nv
+        nb_se = (n_se + Int32(127)) >> Int32(7)
+        nt_se = ((n_se + Int32(63)) >> Int32(6)) if with_tiles != Int32(0) else Int32(0)
+        act_se = num_se if n_se > Int32(0) else Int32(0)
+        active_all = active_total + act_se
+        blocks_all = blocks_total + num_se * nb_se
+        tiles_all = tiles_total + num_se * nt_se
+
     # Single shared per-expert metadata emission (zero duplicated ptr_arrays register pressure!)
     if tidx < num_groups:
         masked_m[tidx] = cnt
         blk0[tidx] = b0
-        if num_ps > Int32(0):
-            _emit_problem_shapes(
-                problem_shapes, tidx, num_groups, cnt, num_ps,
-                ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
-            )
-        if want_ptrs != Int32(0):
-            b0_i64 = Int64(b0)
+        if cutlass.const_expr(not enable_se):
             if num_ps > Int32(0):
-                _emit_ptr_arrays_set(ptr_arrays, Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
-            if num_ps > Int32(1):
-                _emit_ptr_arrays_set(ptr_arrays, Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
-            if num_ps > Int32(2):
-                _emit_ptr_arrays_set(ptr_arrays, Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
-            if num_ps > Int32(3):
-                _emit_ptr_arrays_set(ptr_arrays, Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
+                _emit_problem_shapes(
+                    problem_shapes, tidx, num_groups, cnt, num_ps,
+                    ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+                )
+            if want_ptrs != Int32(0):
+                b0_i64 = Int64(b0)
+                if num_ps > Int32(0):
+                    _emit_ptr_arrays_set(ptr_arrays, Int32(0), tidx, num_groups, b0_i64, pb00, st00, pb01, st01, pb02, st02)
+                if num_ps > Int32(1):
+                    _emit_ptr_arrays_set(ptr_arrays, Int32(1), tidx, num_groups, b0_i64, pb10, st10, pb11, st11, pb12, st12)
+                if num_ps > Int32(2):
+                    _emit_ptr_arrays_set(ptr_arrays, Int32(2), tidx, num_groups, b0_i64, pb20, st20, pb21, st21, pb22, st22)
+                if num_ps > Int32(3):
+                    _emit_ptr_arrays_set(ptr_arrays, Int32(3), tidx, num_groups, b0_i64, pb30, st30, pb31, st31, pb32, st32)
         if has_slots != Int32(0):
             slot_sched[Int32(2) + tidx] = Int32(0)
             if cnt > Int32(0):
                 c_clamp = cnt if cnt < Int32(0xFFFF) else Int32(0xFFFF)
                 slot_to_expert[a0] = tidx
-                slot_sched[Int32(2) + num_groups + a0] = tidx | (c_clamp << Int32(16))
-            if tidx >= active_total:
+                slot_sched[Int32(2) + G_eff + a0] = tidx | (c_clamp << Int32(16))
+            if tidx >= active_all:
                 slot_to_expert[tidx] = Int32(-1)
-                slot_sched[Int32(2) + num_groups + tidx] = Int32(-1)
+                slot_sched[Int32(2) + G_eff + tidx] = Int32(-1)
         if with_tiles != Int32(0) and cnt > Int32(0):
             if nt_i == Int32(1):
                 if t0 < tiles_cap:
                     slot_tiles[t0] = (b0 << Int32(1)) | (tidx << Int32(14)) | ((cnt - Int32(1)) << Int32(24))
                 if has_slots != Int32(0):
-                    slot_sched[Int32(2) + (num_groups << Int32(1)) + b0] = Int32(1) << Int32(20)
+                    slot_sched[Int32(2) + (G_eff << Int32(1)) + b0] = Int32(1) << Int32(20)
             else:
                 k = Int32(0)
                 while k < nt_i:
@@ -4516,7 +4545,7 @@ def _moe_routing_compact_t256_sm100_kernel(
                         slot_tiles[ti] = packed_tile
                     k = k + Int32(1)
                 if has_slots != Int32(0):
-                    blk_base = Int32(2) + (num_groups << Int32(1))
+                    blk_base = Int32(2) + (G_eff << Int32(1))
                     bl = Int32(0)
                     while bl < nb:
                         rem_b = cnt - (bl << Int32(7))
@@ -4524,17 +4553,71 @@ def _moe_routing_compact_t256_sm100_kernel(
                         slot_sched[blk_base + b0 + bl] = h << Int32(20)
                         bl = bl + Int32(1)
 
+    if cutlass.const_expr(enable_se):
+        if num_se > Int32(0):
+            s = tidx
+            while s < num_se:
+                g = num_groups + s
+                b0_s = blocks_total + s * nb_se
+                masked_m[g] = n_se
+                blk0[g] = b0_s
+                if has_slots != Int32(0):
+                    slot_sched[Int32(2) + g] = Int32(0)
+                    if n_se > Int32(0):
+                        c_se = n_se if n_se < Int32(0xFFFF) else Int32(0xFFFF)
+                        slot_to_expert[active_total + s] = g
+                        slot_sched[Int32(2) + G_eff + active_total + s] = g | (c_se << Int32(16))
+                    if g >= active_all:
+                        slot_to_expert[g] = Int32(-1)
+                        slot_sched[Int32(2) + G_eff + g] = Int32(-1)
+                s = s + Int32(_COMPACT_T256_THREADS)
+            if with_tiles != Int32(0) and n_se > Int32(0):
+                se_tiles_total = num_se * nt_se
+                idx_t = tidx
+                while idx_t < se_tiles_total:
+                    s_t = Int32(0)
+                    k_t = idx_t
+                    if num_se != Int32(1):
+                        s_t = idx_t // nt_se
+                        k_t = idx_t - s_t * nt_se
+                    ti = tiles_total + idx_t
+                    b0_st = blocks_total + s_t * nb_se
+                    left_t = n_se - (k_t << Int32(6))
+                    rr_t = left_t if left_t < Int32(64) else Int32(64)
+                    if ti < tiles_cap:
+                        slot_tiles[ti] = (
+                            ((b0_st << Int32(1)) + k_t)
+                            | ((num_groups + s_t) << Int32(14))
+                            | ((rr_t - Int32(1)) << Int32(24))
+                        )
+                    idx_t = idx_t + Int32(_COMPACT_T256_THREADS)
+                if has_slots != Int32(0):
+                    blk_base_se = Int32(2) + (G_eff << Int32(1))
+                    se_blks_total = num_se * nb_se
+                    idx_b = tidx
+                    while idx_b < se_blks_total:
+                        s_b = Int32(0)
+                        bl_b = idx_b
+                        if num_se != Int32(1):
+                            s_b = idx_b // nb_se
+                            bl_b = idx_b - s_b * nb_se
+                        b0_sb = blocks_total + s_b * nb_se
+                        rem_bs = n_se - (bl_b << Int32(7))
+                        h_s = Int32(2) if rem_bs > Int32(64) else Int32(1)
+                        slot_sched[blk_base_se + b0_sb + bl_b] = h_s << Int32(20)
+                        idx_b = idx_b + Int32(_COMPACT_T256_THREADS)
+
     if with_tiles != Int32(0):
-        tf = tiles_total + tidx
+        tf = tiles_all + tidx
         while tf < tiles_cap:
             slot_tiles[tf] = Int32(-1)
             tf = tf + Int32(_COMPACT_T256_THREADS)
         if tidx == Int32(0):
-            tt = tiles_cap if tiles_total > tiles_cap else tiles_total
+            tt = tiles_cap if tiles_all > tiles_cap else tiles_all
             slot_tiles[tiles_cap] = tt
 
     if tidx == Int32(0):
-        blk0[num_groups] = blocks_total
+        blk0[G_eff] = blocks_all
         if has_slots != Int32(0):
             slot_sched[0] = Int32(0)
             slot_sched[1] = Int32(0)
@@ -4602,13 +4685,13 @@ def moe_build_routing_compact_t256_sm100(
     if pdl != Int32(0):
         _moe_routing_compact_t256_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles, None,
             num_pairs, topk, num_groups, tiles_cap,
             has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
             ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
             pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
             st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
-            pdl,
+            Int32(0), Int32(0), Int32(0), pdl, False,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_T256_THREADS, 1, 1],
@@ -4618,13 +4701,76 @@ def moe_build_routing_compact_t256_sm100(
     else:
         _moe_routing_compact_t256_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles,
+            problem_shapes, ptr_arrays, row_map, weight_of_slot, slot_tiles, None,
             num_pairs, topk, num_groups, tiles_cap,
             has_slots, has_row_map, has_weights, want_ptrs, with_tiles, num_ps,
             ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
             pb00, pb01, pb02, pb10, pb11, pb12, pb20, pb21, pb22, pb30, pb31, pb32,
             st00, st01, st02, st10, st11, st12, st20, st21, st22, st30, st31, st32,
-            pdl,
+            Int32(0), Int32(0), Int32(0), pdl, False,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.jit
+def moe_build_routing_compact_t256_se_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    slot_tiles: cute.Tensor,
+    n_valid_ptr: cute.Tensor,
+    num_pairs: Int32,
+    topk: Int32,
+    num_groups: Int32,
+    tiles_cap: Int32,
+    has_slots: Int32,
+    has_row_map: Int32,
+    has_weights: Int32,
+    with_tiles: Int32,
+    num_se: Int32,
+    num_tokens: Int32,
+    has_n_valid: Int32,
+    pdl: Int32,
+    stream: _cuda_drv.CUstream,
+):
+    z32 = Int32(0)
+    z64 = Int64(0)
+    if pdl != Int32(0):
+        _moe_routing_compact_t256_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, None, row_map, weight_of_slot, slot_tiles, n_valid_ptr,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, z32, with_tiles, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            num_se, num_tokens, has_n_valid, pdl, True,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_t256_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, None, row_map, weight_of_slot, slot_tiles, n_valid_ptr,
+            num_pairs, topk, num_groups, tiles_cap,
+            has_slots, has_row_map, has_weights, z32, with_tiles, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64, z64,
+            num_se, num_tokens, has_n_valid, pdl, True,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_T256_THREADS, 1, 1],
@@ -4642,9 +4788,10 @@ def _moe_routing_compact_small_pdl_sm100_kernel(
     slot_of_flat: cute.Tensor,
     slot_to_expert: cute.Tensor,
     slot_sched: cute.Tensor,
-    problem_shapes: cute.Tensor,
+    problem_shapes: Optional[cute.Tensor],
     row_map: cute.Tensor,
     weight_of_slot: cute.Tensor,
+    n_valid_ptr: Optional[cute.Tensor],
     num_pairs: Int32,
     topk: Int32,
     num_groups: Int32,
@@ -4660,7 +4807,11 @@ def _moe_routing_compact_small_pdl_sm100_kernel(
     ps_k2: Int32,
     ps_n3: Int32,
     ps_k3: Int32,
+    num_se: Int32,
+    num_tokens: Int32,
+    has_n_valid: Int32,
     pdl: Int32,
+    enable_se: cutlass.Constexpr[bool] = False,
 ):
     tidx, _, _ = cute.arch.thread_idx()
     smem = cutlass.utils.SmemAllocator()
@@ -4720,6 +4871,25 @@ def _moe_routing_compact_small_pdl_sm100_kernel(
             if has_weights != Int32(0):
                 weight_of_slot[row] = topk_w[tidx]
 
+    G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
+    n_se = Int32(0)
+    nb_se = Int32(0)
+    active_all = active
+    blocks_all = active
+    if cutlass.const_expr(enable_se):
+        if num_se > Int32(0):
+            n_se = num_tokens
+            if has_n_valid != Int32(0):
+                nv = n_valid_ptr[0]
+                if nv < Int32(0):
+                    nv = Int32(0)
+                if nv < n_se:
+                    n_se = nv
+        nb_se = (n_se + Int32(127)) >> Int32(7)
+        act_se = num_se if n_se > Int32(0) else Int32(0)
+        active_all = active + act_se
+        blocks_all = active + num_se * nb_se
+
     word_g = _shfl_idx_u32_local(word, warp)
     excl_g = _shfl_idx_i32(excl, warp)
     if tidx < num_groups:
@@ -4728,23 +4898,43 @@ def _moe_routing_compact_small_pdl_sm100_kernel(
         cnt = s_cnt[tidx]
         masked_m[tidx] = cnt
         blk0[tidx] = b0_g
-        if num_ps > Int32(0):
-            _emit_problem_shapes(
-                problem_shapes, tidx, num_groups, cnt, num_ps,
-                ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
-            )
+        if cutlass.const_expr(not enable_se):
+            if num_ps > Int32(0):
+                _emit_problem_shapes(
+                    problem_shapes, tidx, num_groups, cnt, num_ps,
+                    ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+                )
         if has_slots != Int32(0):
             slot_sched[Int32(2) + tidx] = Int32(0)
             if cnt > Int32(0):
                 c_clamp = cnt if cnt < Int32(0xFFFF) else Int32(0xFFFF)
                 slot_to_expert[b0_g] = tidx
-                slot_sched[Int32(2) + num_groups + b0_g] = tidx | (c_clamp << Int32(16))
-            if tidx >= active:
+                slot_sched[Int32(2) + G_eff + b0_g] = tidx | (c_clamp << Int32(16))
+            if tidx >= active_all:
                 slot_to_expert[tidx] = Int32(-1)
-                slot_sched[Int32(2) + num_groups + tidx] = Int32(-1)
+                slot_sched[Int32(2) + G_eff + tidx] = Int32(-1)
+
+    if cutlass.const_expr(enable_se):
+        if num_se > Int32(0):
+            s = tidx
+            while s < num_se:
+                g = num_groups + s
+                b0_s = active + s * nb_se
+                masked_m[g] = n_se
+                blk0[g] = b0_s
+                if has_slots != Int32(0):
+                    slot_sched[Int32(2) + g] = Int32(0)
+                    if n_se > Int32(0):
+                        c_se = n_se if n_se < Int32(0xFFFF) else Int32(0xFFFF)
+                        slot_to_expert[active + s] = g
+                        slot_sched[Int32(2) + G_eff + active + s] = g | (c_se << Int32(16))
+                    if g >= active_all:
+                        slot_to_expert[g] = Int32(-1)
+                        slot_sched[Int32(2) + G_eff + g] = Int32(-1)
+                s = s + Int32(_COMPACT_T256_THREADS)
 
     if tidx == Int32(0):
-        blk0[num_groups] = active
+        blk0[G_eff] = blocks_all
         if has_slots != Int32(0):
             slot_sched[0] = Int32(0)
             slot_sched[1] = Int32(0)
@@ -4783,9 +4973,10 @@ def moe_build_routing_compact_small_pdl_sm100(
     if pdl != Int32(0):
         _moe_routing_compact_small_pdl_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, row_map, weight_of_slot, num_pairs, topk, num_groups,
+            problem_shapes, row_map, weight_of_slot, None, num_pairs, topk, num_groups,
             has_slots, has_row_map, has_weights, num_ps,
-            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3, pdl,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            Int32(0), Int32(0), Int32(0), pdl, False,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_T256_THREADS, 1, 1],
@@ -4795,9 +4986,63 @@ def moe_build_routing_compact_small_pdl_sm100(
     else:
         _moe_routing_compact_small_pdl_sm100_kernel(
             topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
-            problem_shapes, row_map, weight_of_slot, num_pairs, topk, num_groups,
+            problem_shapes, row_map, weight_of_slot, None, num_pairs, topk, num_groups,
             has_slots, has_row_map, has_weights, num_ps,
-            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3, pdl,
+            ps_n0, ps_k0, ps_n1, ps_k1, ps_n2, ps_k2, ps_n3, ps_k3,
+            Int32(0), Int32(0), Int32(0), pdl, False,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=False,
+        )
+
+
+@cute.jit
+def moe_build_routing_compact_small_pdl_se_sm100(
+    topk_ids: cute.Tensor,
+    topk_w: cute.Tensor,
+    masked_m: cute.Tensor,
+    blk0: cute.Tensor,
+    slot_of_flat: cute.Tensor,
+    slot_to_expert: cute.Tensor,
+    slot_sched: cute.Tensor,
+    row_map: cute.Tensor,
+    weight_of_slot: cute.Tensor,
+    n_valid_ptr: cute.Tensor,
+    num_pairs: Int32,
+    topk: Int32,
+    num_groups: Int32,
+    has_slots: Int32,
+    has_row_map: Int32,
+    has_weights: Int32,
+    num_se: Int32,
+    num_tokens: Int32,
+    has_n_valid: Int32,
+    pdl: Int32,
+    stream: _cuda_drv.CUstream,
+):
+    z32 = Int32(0)
+    if pdl != Int32(0):
+        _moe_routing_compact_small_pdl_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, row_map, weight_of_slot, n_valid_ptr, num_pairs, topk, num_groups,
+            has_slots, has_row_map, has_weights, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            num_se, num_tokens, has_n_valid, pdl, True,
+        ).launch(
+            grid=[1, 1, 1],
+            block=[_COMPACT_T256_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=True,
+        )
+    else:
+        _moe_routing_compact_small_pdl_sm100_kernel(
+            topk_ids, topk_w, masked_m, blk0, slot_of_flat, slot_to_expert, slot_sched,
+            None, row_map, weight_of_slot, n_valid_ptr, num_pairs, topk, num_groups,
+            has_slots, has_row_map, has_weights, z32,
+            z32, z32, z32, z32, z32, z32, z32, z32,
+            num_se, num_tokens, has_n_valid, pdl, True,
         ).launch(
             grid=[1, 1, 1],
             block=[_COMPACT_T256_THREADS, 1, 1],
