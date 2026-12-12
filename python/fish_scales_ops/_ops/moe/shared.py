@@ -31,7 +31,7 @@ from ..._core.workspace import caching_allocator_upper_bound
 from ...gemm.mxfp8 import _moe_layer_mxfp8, _mxfp8_layer_plan
 from ..quant.base import QuantBase
 from . import get_moe_backend
-from .base import _COMPACT_TILE_MAX_BLOCKS, _MAX_GROUPS
+from .base import _COMPACT_TILE_MAX_BLOCKS, _MAX_GROUPS, _ROUTER_MAX_TOPK
 from .sm100 import MoESM100, _sm100_slot_route_decision
 
 _REGION_ALIGN = 1024
@@ -281,6 +281,8 @@ def _moe_layer_shared_cuda(
                     unique_experts_per_token=unique_experts_per_token,
                     num_token_non_padded=num_token_non_padded,
                 )
+        if num_token_non_padded is not None:
+            raise NotImplementedError("num_token_non_padded requires SM100 compact MoE routing")
         return torch.ops.fish_scales_ops.moe_layer(
             hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale, kind, w13_interleaved,
         )
@@ -525,6 +527,14 @@ def _moe_layer_from_logits_cuda(
             unique_experts_per_token=unique_experts_per_token,
         )
         if not plan_r.compact or not plan_r.fused_fc1:
+            if k > _ROUTER_MAX_TOPK:
+                raise NotImplementedError(
+                    f"fish_scales_ops_moe::moe_layer_from_logits: topk={k} > {_ROUTER_MAX_TOPK} "
+                    "requires SM100 compact fused SwiGLU routing "
+                    "(FSO_MOE_COMPACT!=0, FSO_FC1_FUSED!=0, w13_interleaved=True)"
+                )
+            if not plan_r.compact and num_token_non_padded is not None:
+                raise NotImplementedError("num_token_non_padded requires SM100 compact MoE routing")
             ids_t, w_t, _ = moe_backend.topk_from_logits(
                 router_logits, k, renormalize=renormalize, with_shared_gate=False,
                 num_token_non_padded=num_token_non_padded, expert_map=expert_map,

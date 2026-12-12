@@ -898,46 +898,50 @@ def _moe_layer_mxfp8_compact(
     else:
         dn = None if plan.scatter else region[: 2 * r * hsz].view(torch.bfloat16).view(1, r, hsz)
 
-    nk: list[int] = []
-    bases: list[torch.Tensor] = []
-    strides: list[int] = []
-    if plan.want_ps_fc1:
-        nk += [n_w, hsz]
-        if plan.fused_fc1:
-            bases += [hq, sh, dq]
-            strides += [hsz, 4 * hsz, inter]
-        else:
-            bases += [hq, sh, gu]
-            strides += [hsz, 4 * hsz, 2 * n_w]
-    if plan.want_ps_fc2:
-        nk += [hsz, inter]
-        bases += [dq, sd, dn]
-        strides += [inter, 4 * inter, 2 * hsz]
-
-    if sm100 and num_token_non_padded is not None and not nk:
+    if num_token_non_padded is not None:
+        if not sm100:
+            raise NotImplementedError("num_token_non_padded requires SM100 compact MoE routing")
+        # SM100 compact prefill/slot GEMMs never consume problem_shapes/ptr_arrays, so bypass nk
+        # and always honor num_token_non_padded via SM100 build_routing_compact (even when expected_m > 64).
         from .._ops.moe import get_moe_backend
-        masked_m, blk0, slot_of_flat, slots, shapes, ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
+        masked_m, blk0, slot_of_flat, slots, _shapes, _ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
             get_moe_backend(dev).build_routing_compact(
                 topk_ids, num_experts, plan.num_blocks, plan.want_slots, plan.scatter,
                 topk_w if plan.scatter else None, (), None, (), plan.want_tiles,
                 num_se=0, n_valid=num_token_non_padded,
             )
         )
+        ps_fc1 = ptr_fc1 = ps_fc2 = ptr_fc2 = None
     else:
+        nk: list[int] = []
+        bases: list[torch.Tensor] = []
+        strides: list[int] = []
+        if plan.want_ps_fc1:
+            nk += [n_w, hsz]
+            if plan.fused_fc1:
+                bases += [hq, sh, dq]
+                strides += [hsz, 4 * hsz, inter]
+            else:
+                bases += [hq, sh, gu]
+                strides += [hsz, 4 * hsz, 2 * n_w]
+        if plan.want_ps_fc2:
+            nk += [hsz, inter]
+            bases += [dq, sd, dn]
+            strides += [inter, 4 * inter, 2 * hsz]
         masked_m, blk0, slot_of_flat, slots, shapes, ptrs, row_map, weight_of_slot, slot_sched, slot_tiles = (
             ops.moe_build_routing_compact(
                 topk_ids, num_experts, plan.num_blocks, plan.want_slots, plan.scatter,
                 topk_w if plan.scatter else None, nk, bases if bases else None, strides, plan.want_tiles,
             )
         )
+        ps_fc1 = shapes[0] if plan.want_ps_fc1 else None
+        ptr_fc1 = ptrs[0] if plan.want_ps_fc1 else None
+        i2 = 1 if plan.want_ps_fc1 else 0
+        ps_fc2 = shapes[i2] if plan.want_ps_fc2 else None
+        ptr_fc2 = ptrs[i2] if plan.want_ps_fc2 else None
     slot_to_expert = slots if plan.want_slots else None
     sched = slot_sched if plan.want_slots else None
     tiles = slot_tiles if plan.want_tiles else None
-    ps_fc1 = shapes[0] if plan.want_ps_fc1 else None
-    ptr_fc1 = ptrs[0] if plan.want_ps_fc1 else None
-    i2 = 1 if plan.want_ps_fc1 else 0
-    ps_fc2 = shapes[i2] if plan.want_ps_fc2 else None
-    ptr_fc2 = ptrs[i2] if plan.want_ps_fc2 else None
 
     # Launch order (D2', REVERT_NOTES.md): routing -> gather -> grouped FC1 -> [SiLU quant] -> [torch fill] -> grouped
     # FC2. The routing kernel is never a grouped GEMM's direct predecessor and the gather kernel waits for it before
@@ -1029,6 +1033,8 @@ def _moe_layer_mxfp8(
         arch_major=major, fp4_weights=(w13_fp8.dtype == torch.uint8),
         unique_experts_per_token=unique_experts_per_token,
     )
+    if num_token_non_padded is not None and not (major == 10 and plan.compact):
+        raise NotImplementedError("num_token_non_padded requires SM100 compact MoE routing")
     if plan.compact:
         return _moe_layer_mxfp8_compact(
             hidden, w13_fp8, sw13, w2_fp8, sw2, topk_ids, topk_w, plan,

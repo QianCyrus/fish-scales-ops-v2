@@ -696,3 +696,288 @@ def test_cuda_graph_inplace_mutation_replay_and_compile(shared_splits: int):
     free1, _ = torch.cuda.mem_get_info()
     leak_mb = abs(free0 - free1) / (1024.0 * 1024.0)
     assert leak_mb < 8.0, f"500-call leak check failed: delta={leak_mb:.2f} MiB"
+
+
+# =============================================================================
+# 9. B1 Regression: Routed-Only Prefill (expected_m > 64) num_token_non_padded
+#    & Non-Compact / Non-SM100 Guard
+# =============================================================================
+def test_b1_routed_only_prefill_num_token_non_padded_and_compact_guard(monkeypatch):
+    _require_sm100()
+    import fish_scales_ops._core.config as cfg_mod
+    import fish_scales_ops._ops.moe.shared as shared_mod
+
+    seed = _seed() + 800
+    m, e, topk, h, inter = 4096, 256, 8, 2048, 512
+
+    # Confirm this prefill shape actually populates want_ps_fc1/fc2 (nk non-empty).
+    plan = _mxfp8_layer_plan(
+        m, topk, e, 2 * inter, h, inter, True, False, arch_major=10, unique_experts_per_token=False,
+    )
+    assert plan.compact and plan.want_ps_fc1 and plan.want_ps_fc2
+
+    exp_s0, w13f, w2f, _, _ = _make_mxfp8_experts(e, h, inter, 0, seed)
+    g = torch.Generator(device="cuda").manual_seed(seed + 1)
+    x_base = (torch.randn((m, h), dtype=torch.bfloat16, device="cuda", generator=g) * 0.2).contiguous()
+    # Unmasked valid expert IDs in ALL rows (including padded rows 1..4095)
+    ids = torch.randint(0, e, (m, topk), dtype=torch.int32, device="cuda", generator=g).contiguous()
+    w = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device="cuda").contiguous()
+
+    # nv=1 with NaN-poisoned x[1:] and unmasked ids[1:]
+    x_poison = x_base.clone()
+    x_poison[1:].fill_(float("nan"))
+    nv1 = torch.tensor([1], dtype=torch.int32, device="cuda")
+    y = fso.moe_shared.layer(x_poison, exp_s0, ids, w, num_token_non_padded=nv1)
+    assert torch.isfinite(y).all(), "B1 regression: NaN leaked into routed-only prefill output"
+    assert (y[1:] == 0.0).all(), "B1 regression: padded rows must be exact 0.0"
+    ref1 = _moe_ref_f64(x_base[:1], w13f, w2f, ids[:1], w[:1])
+    cos, rel = _cos_and_rel_l2(y[:1], ref1)
+    assert cos >= 0.996 and rel <= 0.08, f"B1 live row 0 mismatch: cos={cos:.6f} rel={rel:.6f}"
+
+    # nv=0 with all-NaN hidden
+    x_all_nan = torch.full((m, h), float("nan"), dtype=torch.bfloat16, device="cuda")
+    nv0 = torch.tensor([0], dtype=torch.int32, device="cuda")
+    y0 = fso.moe_shared.layer(x_all_nan, exp_s0, ids, w, num_token_non_padded=nv0)
+    assert torch.isfinite(y0).all() and (y0 == 0.0).all(), "B1 nv=0 must produce exact zeros"
+
+    # FSO_MOE_COMPACT=0 must raise NotImplementedError instead of silently dropping num_token_non_padded
+    cfg_mod.get_config()
+    with monkeypatch.context() as mp:
+        mp.setenv("FSO_MOE_COMPACT", "0")
+        mp.setattr(cfg_mod, "_CFG", None)
+        with pytest.raises(NotImplementedError, match="SM100 compact"):
+            fso.moe_shared.layer(x_base[:16], exp_s0, ids[:16], w[:16], num_token_non_padded=nv1)
+
+    # Non-SM100 fallback in _moe_layer_shared_cuda (S=0) must also raise NotImplementedError
+    with monkeypatch.context() as mp:
+        mp.setattr(shared_mod, "sm_major", lambda _dev: 12)
+        with pytest.raises(NotImplementedError, match="SM100 compact"):
+            fso.moe_shared.layer(x_base[:16], exp_s0, ids[:16], w[:16], num_token_non_padded=nv1)
+
+
+# =============================================================================
+# 10. B2 Regression: Default Dispatch for topk=16 Across M & Fused Limit Guards
+# =============================================================================
+def test_b2_topk16_default_dispatch_and_out_of_range_limits():
+    _require_sm100()
+    seed = _seed() + 900
+    e, topk, h, inter = 256, 16, 2048, 512
+    exp_s1, w13f, w2f, se13f, se2f = _make_mxfp8_experts(e, h, inter, 1, seed)
+    exp_s0 = fso.moe.MoeExperts(
+        exp_s1.kind, exp_s1.arch, e, h, inter,
+        exp_s1.w13[:e], exp_s1.sw13[:e], exp_s1.w2[:e], exp_s1.sw2[:e], exp_s1.w13_interleaved,
+    )
+
+    for m in (1, 8, 16, 64, 128):
+        g = torch.Generator(device="cuda").manual_seed(seed + m * 19)
+        x = (torch.randn((m, h), dtype=torch.bfloat16, device="cuda", generator=g) * 0.2).contiguous()
+        logits = (torch.randn((m, e + 1), dtype=torch.bfloat16, device="cuda", generator=g) * 2.0).contiguous()
+
+        # Default dispatch (NO force_mode) must succeed for ALL supported M including M=8 and M=128
+        y_s1 = fso.moe_shared.layer_from_logits(
+            x, exp_s1, logits, topk=topk, renormalize=True, with_shared_gate=True,
+        )
+        ids_r, w_r, sg_r = _router_ref_f64(logits, topk, renormalize=True, with_shared_gate=True)
+        y_unfused = fso.moe_shared.layer(
+            x, exp_s1, ids_r, w_r.to(torch.float32),
+            shared_gate=sg_r.to(torch.float32), unique_experts_per_token=True,
+        )
+        cos_u, rel_u = _cos_and_rel_l2(y_s1, y_unfused)
+        assert cos_u >= 0.9999 and rel_u <= 5e-3, f"B2 S=1 M={m} vs unfused: cos={cos_u:.6f} rel={rel_u:.6f}"
+
+        ref_f64 = _moe_ref_f64(
+            x, w13f, w2f, ids_r, w_r, se_w13_f64=se13f, se_w2_f64=se2f, shared_gate=sg_r,
+        )
+        cos_f, rel_f = _cos_and_rel_l2(y_s1, ref_f64)
+        assert cos_f >= 0.996 and rel_f <= 0.08, f"B2 S=1 M={m} vs FP64: cos={cos_f:.6f} rel={rel_f:.6f}"
+
+        # Standalone topk_build_routing_compact default dispatch parity
+        pairs = m * topk
+        nb = max(1, (pairs + 127 * min(e, pairs)) // 128) + ((m + 127) // 128)
+        ids_f, w_f, sg_f, mm_f, b0_f, sof_f, *_ = fso.moe_shared.topk_build_routing_compact(
+            logits, e, nb, topk, renormalize=True, with_slots=True, with_tiles=(m > 64),
+            with_shared_gate=True, num_se=1, return_topk_ids=True,
+        )
+        assert torch.equal(ids_f, ids_r), f"B2 standalone M={m}: topk_ids mismatch"
+        assert (w_f - w_r.to(torch.float32)).abs().max().item() <= 1e-5
+        assert (sg_f - sg_r.to(torch.float32)).abs().max().item() <= 1e-5
+        _validate_slot_of_flat_bijection(sof_f, ids_f, mm_f, b0_f, e, m)
+
+        # Routed-only (S=0) default dispatch at M=8 and M=128
+        if m in (8, 128):
+            logits_r = logits[:, :e].contiguous()
+            y_s0 = fso.moe_shared.layer_from_logits(
+                x, exp_s0, logits_r, topk=topk, renormalize=True, with_shared_gate=False,
+            )
+            ids_r0, w_r0, _ = _router_ref_f64(logits_r, topk, renormalize=True, with_shared_gate=False)
+            y_u0 = fso.moe_shared.layer(
+                x, exp_s0, ids_r0, w_r0.to(torch.float32), unique_experts_per_token=True,
+            )
+            cos0, rel0 = _cos_and_rel_l2(y_s0, y_u0)
+            assert cos0 >= 0.9999 and rel0 <= 5e-3, f"B2 S=0 M={m} vs unfused: cos={cos0:.6f} rel={rel0:.6f}"
+
+    # Out-of-fused-limit shapes for topk=16 must raise clear NotImplementedError (never crash in topk_from_logits)
+    # 1) E = 512 > 256
+    logits_e512 = torch.randn((16, 513), dtype=torch.bfloat16, device="cuda")
+    em_512 = torch.full((513,), -1, dtype=torch.int32, device="cuda")
+    em_512[:256] = torch.arange(256, dtype=torch.int32, device="cuda")
+    x16 = torch.randn((16, h), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError, match="fused SM100 routing"):
+        fso.moe_shared.layer_from_logits(
+            x16, exp_s1, logits_e512, topk=16, with_shared_gate=True, expert_map=em_512,
+        )
+    nb_512 = max(1, (16 * 16 + 127 * 256) // 128) + 1
+    with pytest.raises(NotImplementedError, match="fused SM100 routing"):
+        fso.moe_shared.topk_build_routing_compact(
+            logits_e512, 256, nb_512, 16, with_shared_gate=True, num_se=1, expert_map=em_512,
+        )
+
+    # 2) M = 2048, E = 256 -> ((2048 + 7)//8) * 16 = 4096 > 2048
+    logits_m2048 = torch.randn((2048, e + 1), dtype=torch.bfloat16, device="cuda")
+    x2048 = torch.randn((2048, h), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError, match="fused SM100 routing"):
+        fso.moe_shared.layer_from_logits(x2048, exp_s1, logits_m2048, topk=16, with_shared_gate=True)
+    nb_2048 = max(1, (2048 * 16 + 127 * e) // 128) + ((2048 + 127) // 128)
+    with pytest.raises(NotImplementedError, match="fused SM100 routing"):
+        fso.moe_shared.topk_build_routing_compact(
+            logits_m2048, e, nb_2048, 16, with_shared_gate=True, num_se=1,
+        )
+
+    # 3) Explicit force_mode="fallback" with topk=16 on backend must also raise NotImplementedError
+    backend = get_moe_backend(x16.device)
+    nb_16 = max(1, (16 * 16 + 127 * e) // 128) + 1
+    with pytest.raises(NotImplementedError, match="fused SM100 routing"):
+        backend.topk_build_routing_compact(
+            logits_m2048[:16].contiguous(), e, nb_16, 16, with_shared_gate=True, num_se=1, force_mode="fallback",
+        )
+
+
+# =============================================================================
+# 11. NB2 Hardening: -0.0/+0.0 & 31-Lane ld_elems=257 Boundary Ties Across
+#     All tok % 8, expert_map[E]=0 Sentinel Isolation, and Bitwise Immutability
+# =============================================================================
+def test_neg_zero_pos_zero_31lane_boundary_ties_sentinel_and_immutability():
+    _require_sm100()
+    seed = _seed() + 1000
+    e, topk = 256, 8
+    m = 16  # covers all tok % 8 in 0..7 twice (rows 0..7 and rows 8..15)
+    backend = get_moe_backend(torch.device("cuda"))
+    boundary_idx = [0, 1, 2, 6, 7, 8, 247, 248, 249, 254, 255]
+    nb = max(1, (m * topk + 127 * min(e, m * topk)) // 128) + ((m + 127) // 128)
+
+    # Part 1: -0.0/+0.0 and 31-lane ld_elems=257 boundary ties across all tok % 8
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        logits = torch.empty((m, e + 1), dtype=dtype, device="cuda")
+        # Rows 0..7: alternating -0.0 / +0.0 across all 256 experts -> must pick [0..7]
+        for t in range(8):
+            row = torch.tensor(
+                [-0.0 if ((t + j) % 2 == 0) else 0.0 for j in range(e)],
+                dtype=dtype, device="cuda",
+            )
+            logits[t, :e] = row
+            logits[t, e] = float(t - 3) * 0.25
+        # Rows 8..15: background -5.0, ties at boundary_idx with mixed -0.0/+0.0 -> must pick boundary_idx[:8]
+        logits[8:, :e] = -5.0
+        for t in range(8, 16):
+            for k_i, idx in enumerate(boundary_idx):
+                logits[t, idx] = -0.0 if ((t + k_i) % 2 == 0) else 0.0
+            logits[t, e] = float(t - 10) * 0.3
+
+        ids_u, w_u, sg_u = backend.topk_from_logits(
+            logits, topk, renormalize=True, with_shared_gate=True,
+        )
+        for force_mode in ("cta", "cluster8"):
+            ids_f, w_f, sg_f, *_ = backend.topk_build_routing_compact(
+                logits, e, nb, topk, renormalize=True, with_slots=True,
+                with_shared_gate=True, num_se=1, return_topk_ids=True, force_mode=force_mode,
+            )
+            assert torch.equal(ids_f, ids_u), f"dtype={dtype} mode={force_mode}: topk_ids tie mismatch"
+            for t in range(8):
+                assert ids_f[t].cpu().tolist() == list(range(topk)), f"row {t} picked {ids_f[t].tolist()}"
+            for t in range(8, 16):
+                assert ids_f[t].cpu().tolist() == boundary_idx[:topk], f"row {t} picked {ids_f[t].tolist()}"
+            assert (w_f - w_u).abs().max().item() <= 1e-5
+            assert (sg_f - sg_u).abs().max().item() <= 1e-5
+
+    # Part 2: expert_map[E] = 0 adversarial sentinel isolation + Part 3: bitwise input immutability
+    e_global, e_local, h, inter = 256, 64, 2048, 512
+    exp_s1, w13f, w2f, se13f, se2f = _make_mxfp8_experts(e_local, h, inter, 1, seed)
+    em = torch.full((e_global + 1,), -1, dtype=torch.int32, device="cuda")
+    em[:e_local] = torch.arange(e_local, dtype=torch.int32, device="cuda")
+    em[e_global] = 0  # Adversarial sentinel maps to valid local expert 0!
+
+    g = torch.Generator(device="cuda").manual_seed(seed + 7)
+    x_base = (torch.randn((m, h), dtype=torch.bfloat16, device="cuda", generator=g) * 0.2).contiguous()
+    l_base = (torch.randn((m, e_global + 1), dtype=torch.bfloat16, device="cuda", generator=g) * 2.0).contiguous()
+    nv = 3
+    nv_t = torch.tensor([nv], dtype=torch.int32, device="cuda")
+    x_in = x_base.clone()
+    l_in = l_base.clone()
+    x_in[nv:].fill_(float("nan"))
+    l_in[nv:].fill_(float("nan"))
+    bias = (torch.randn((m, h), dtype=torch.bfloat16, device="cuda", generator=g) * 0.05).contiguous()
+    bscale = torch.randn((m,), dtype=torch.float32, device="cuda", generator=g).contiguous()
+
+    # Snapshot exact raw bytes of every input tensor before kernel execution
+    snaps = {
+        "x": x_in.reshape(-1).view(torch.uint8).clone(),
+        "logits": l_in.reshape(-1).view(torch.uint8).clone(),
+        "nv": nv_t.reshape(-1).view(torch.uint8).clone(),
+        "em": em.reshape(-1).view(torch.uint8).clone(),
+        "bias": bias.reshape(-1).view(torch.uint8).clone(),
+        "bscale": bscale.reshape(-1).view(torch.uint8).clone(),
+        "w13": exp_s1.w13.reshape(-1).view(torch.uint8).clone(),
+        "sw13": exp_s1.sw13.reshape(-1).view(torch.uint8).clone(),
+        "w2": exp_s1.w2.reshape(-1).view(torch.uint8).clone(),
+        "sw2": exp_s1.sw2.reshape(-1).view(torch.uint8).clone(),
+    }
+
+    nb_loc = max(1, (m * topk + 127 * min(e_local, m * topk)) // 128) + ((m + 127) // 128)
+    for force_mode in ("cta", "cluster8", "fallback"):
+        ids_f, w_f, sg_f, mm_f, b0_f, sof_f, *_ = backend.topk_build_routing_compact(
+            l_in, e_local, nb_loc, topk, renormalize=True, with_slots=True,
+            with_shared_gate=True, num_se=1, n_valid=nv_t, expert_map=em,
+            return_topk_ids=True, force_mode=force_mode,
+        )
+        assert (ids_f[nv:] == 0).all(), f"mode={force_mode}: expected sentinel expert_map[E]=0 in padded topk_ids"
+        assert (sof_f[nv * topk :] == -1).all(), f"mode={force_mode}: padded slot_of_flat must be -1 despite em[E]=0"
+        assert (w_f[nv:] == 0.0).all(), f"mode={force_mode}: padded topk_w must be 0.0"
+        if force_mode != "fallback":
+            assert (sg_f[nv:] == 0.0).all(), f"mode={force_mode}: padded shared_gate must be 0.0"
+        _validate_slot_of_flat_bijection(sof_f, ids_f, mm_f, b0_f, e_local, nv)
+
+    # E2E layer_from_logits with em[E]=0 and NaN-poisoned padded rows (both without bias & with bias)
+    y_no_bias = fso.moe_shared.layer_from_logits(
+        x_in, exp_s1, l_in, topk, renormalize=True, with_shared_gate=True,
+        num_token_non_padded=nv_t, expert_map=em,
+    )
+    assert torch.isfinite(y_no_bias).all(), "em[E]=0 sentinel leaked NaN into layer_from_logits output"
+    assert (y_no_bias[nv:] == 0.0).all(), "em[E]=0 sentinel produced non-zero padded rows"
+    ids_r, w_r, sg_r = _router_ref_f64(
+        l_base, topk, renormalize=True, with_shared_gate=True, num_token_non_padded=nv_t, expert_map=em,
+    )
+    ref = _moe_ref_f64(
+        x_base, w13f, w2f, ids_r, w_r,
+        se_w13_f64=se13f, se_w2_f64=se2f, shared_gate=sg_r, num_token_non_padded=nv_t,
+    )
+    cos, rel = _cos_and_rel_l2(y_no_bias[:nv], ref[:nv])
+    assert cos >= 0.996 and rel <= 0.08, f"em[E]=0 live rows mismatch: cos={cos:.6f} rel={rel:.6f}"
+
+    # Also run with bias/bscale (and M=1 cta path) to verify immutability of all inputs
+    _ = fso.moe_shared.layer_from_logits(
+        x_in, exp_s1, l_in, topk, renormalize=True, with_shared_gate=True,
+        num_token_non_padded=nv_t, expert_map=em, bias=bias, bias_scale=bscale,
+    )
+    _ = fso.moe_shared.layer_from_logits(
+        x_in[:1].contiguous(), exp_s1, l_in[:1].contiguous(), topk, renormalize=True,
+        with_shared_gate=True, expert_map=em,
+    )
+
+    live_tensors = {
+        "x": x_in, "logits": l_in, "nv": nv_t, "em": em, "bias": bias, "bscale": bscale,
+        "w13": exp_s1.w13, "sw13": exp_s1.sw13, "w2": exp_s1.w2, "sw2": exp_s1.sw2,
+    }
+    for name, t in live_tensors.items():
+        assert torch.equal(t.reshape(-1).view(torch.uint8), snaps[name]), (
+            f"Bitwise input immutability violated for {name!r}!"
+        )

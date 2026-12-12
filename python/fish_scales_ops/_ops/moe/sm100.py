@@ -22,6 +22,7 @@ from .base import (
     _COMPACT_TILE_ROWS,
     _INT32_MAX,
     _MAX_GROUPS,
+    _ROUTER_MAX_TOPK,
     MoEBase,
     _byte_ranges_overlap,
     _ceil_div,
@@ -558,6 +559,19 @@ class MoESM100(MoEBase):
                 f"moe_topk_build_routing_compact: router width E={E} != num_groups={E_local} without expert_map"
             )
 
+        # Decide fused single-launch (1-CTA / 8-CTA cluster) vs unfused 2-kernel fallback.
+        # Unfused topk_from_logits only supports topk <= _ROUTER_MAX_TOPK (8); for topk in 9..16,
+        # never fall back — use fused cta/cluster8 across all supported shapes and raise cleanly outside limits.
+        can_fused = (E <= 256) and (E_local <= 256) and (k <= 16)
+        can_cta = can_fused and (pairs <= 4096)
+        can_c8 = can_fused and (((M + 7) // 8) * k <= 2048)
+        if k > _ROUTER_MAX_TOPK and not (can_cta or can_c8):
+            raise NotImplementedError(
+                f"moe_topk_build_routing_compact: topk={k} > {_ROUTER_MAX_TOPK} requires fused "
+                f"SM100 routing (E<=256, E_local<=256, and ((M+7)//8)*topk<=2048), "
+                f"got M={M}, E={E}, E_local={E_local}"
+            )
+
         if M == 0:
             ids_empty = torch.empty((0, k), dtype=torch.int32, device=dev) if return_topk_ids else torch.empty((0,), dtype=torch.int32, device=dev)
             w_empty = torch.empty((0, k), dtype=torch.float32, device=dev)
@@ -571,30 +585,37 @@ class MoESM100(MoEBase):
             tiles_empty = torch.zeros((tiles_cap + 1 if with_tiles else 0,), dtype=torch.int32, device=dev)
             return ids_empty, w_empty, sg_empty, mm_empty, b0_empty, sof_empty, ste_empty, sched_empty, tiles_empty
 
-        # Decide fused single-launch (1-CTA / 8-CTA cluster) vs unfused 2-kernel fallback
-        can_fused = (E <= 256) and (E_local <= 256) and (k <= 16)
-        can_cta = can_fused and (pairs <= 4096)
-        can_c8 = can_fused and (((M + 7) // 8) * k <= 2048)
-
         mode = force_mode
         if not mode:
-            # Empirically tuned on B300 (SM103) under PDL=ON CUDA Graph + PDL=OFF CUPTI:
-            # - 1-CTA fused wins on S7 / shared-gate decode (M <= 4: -1.1..-2.2%) & E=256 M=1 (-0.8%).
-            # - 8-CTA cluster fused wins across M in [16..64] (-0.5..-2.4% on both routed & S7, FP8 & FP4).
-            # - Elsewhere (S=0 E=128 M<=8, M=8, M>64): unfused topk_from_logits + padded-skip compact routing
-            #   preserves 100% PDL overlap & multi-SM parallelism while keeping tight m_cap = align_up(M, 4).
-            if can_cta and ((M <= 4 and (S > 0 or with_shared_gate)) or (M == 1 and E == 256)):
-                mode = "cta"
-            elif can_c8 and 16 <= M <= 64:
-                mode = "cluster8"
+            if k > _ROUTER_MAX_TOPK:
+                if can_cta and (M <= 8 or not can_c8):
+                    mode = "cta"
+                else:
+                    mode = "cluster8"
             else:
-                mode = "fallback"
+                # Empirically tuned on B300 (SM103) under PDL=ON CUDA Graph + PDL=OFF CUPTI:
+                # - 1-CTA fused wins on S7 / shared-gate decode (M <= 4: -1.1..-2.2%) & E=256 M=1 (-0.8%).
+                # - 8-CTA cluster fused wins across M in [16..64] (-0.5..-2.4% on both routed & S7, FP8 & FP4).
+                # - Elsewhere (S=0 E=128 M<=8, M=8, M>64): unfused topk_from_logits + padded-skip compact routing
+                #   preserves 100% PDL overlap & multi-SM parallelism while keeping tight m_cap = align_up(M, 4).
+                if can_cta and ((M <= 4 and (S > 0 or with_shared_gate)) or (M == 1 and E == 256)):
+                    mode = "cta"
+                elif can_c8 and 16 <= M <= 64:
+                    mode = "cluster8"
+                else:
+                    mode = "fallback"
         elif mode == "cta" and not can_cta:
             mode = "cluster8" if can_c8 else "fallback"
         elif mode == "cluster8" and not can_c8:
             mode = "cta" if can_cta else "fallback"
 
         if mode == "fallback":
+            if k > _ROUTER_MAX_TOPK:
+                raise NotImplementedError(
+                    f"moe_topk_build_routing_compact: topk={k} > {_ROUTER_MAX_TOPK} requires fused "
+                    f"SM100 routing (E<=256, E_local<=256, and ((M+7)//8)*topk<=2048), "
+                    f"got M={M}, E={E}, E_local={E_local}"
+                )
             ids_t, w_t, sg_t = self.topk_from_logits(
                 logits, k, renormalize=renormalize, with_shared_gate=with_shared_gate,
                 num_token_non_padded=n_valid, expert_map=expert_map,

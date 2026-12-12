@@ -18,6 +18,7 @@ from typing import Optional
 import torch
 
 from .._core.device_ctx import current_device_ctx, device_guard
+from .._ops.moe.base import _ROUTER_MAX_TOPK
 from .._ops.moe.shared import (
     register_moe_shared_ops,
     resolve_from_logits_row_unique,
@@ -456,6 +457,12 @@ def layer_from_logits(
         raise ValueError(
             f"fso.moe_shared.layer_from_logits: topk must be int in [1, min(16, {e_global})], got {topk!r}"
         )
+    if topk > _ROUTER_MAX_TOPK and (e_global > 256 or num_experts > 256 or ((m + 7) // 8) * topk > 2048):
+        raise NotImplementedError(
+            f"fso.moe_shared.layer_from_logits: topk={topk} > {_ROUTER_MAX_TOPK} requires fused "
+            f"SM100 routing (E<=256, num_experts<=256, and ((M+7)//8)*topk<=2048), "
+            f"got M={m}, E={e_global}, num_experts={num_experts}"
+        )
     if with_shared_gate and shared_gate is not None:
         raise ValueError(
             "fso.moe_shared.layer_from_logits: pass either with_shared_gate=True or shared_gate, not both"
@@ -547,6 +554,18 @@ def topk_build_routing_compact(
     return_topk_ids: bool = True,
 ) -> tuple[torch.Tensor, ...]:
     """Standalone fused SM100 Router Top-K + Compact Routing op."""
+    if isinstance(logits, torch.Tensor) and logits.dim() == 2:
+        m = int(logits.shape[0])
+        e_global = int(logits.shape[1]) - (1 if with_shared_gate else 0)
+        k = int(topk)
+        if _ROUTER_MAX_TOPK < k <= 16 and k <= e_global and (
+            e_global > 256 or int(num_groups) > 256 or ((m + 7) // 8) * k > 2048
+        ):
+            raise NotImplementedError(
+                f"fso.moe_shared.topk_build_routing_compact: topk={k} > {_ROUTER_MAX_TOPK} requires fused "
+                f"SM100 routing (E<=256, num_groups<=256, and ((M+7)//8)*topk<=2048), "
+                f"got M={m}, E={e_global}, num_groups={int(num_groups)}"
+            )
     return torch.ops.fish_scales_ops_moe.moe_topk_build_routing_compact(
         logits,
         int(num_groups),
