@@ -25,7 +25,7 @@ def _dense_mxfp8_bf16_sk_args(cute, cutlass):
         _fake_1d(cute, cutlass.Uint16, 2),
         _fake_1d(cute, cutlass.Float32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
-        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -63,7 +63,7 @@ def _dense_mxfp8_quant_sk_args(cute, cutlass):
         _fake_1d(cute, cutlass.Int32, 4),
         _fake_1d(cute, cutlass.Float32, 16),
         _fake_1d(cute, cutlass.Int32, 4),
-        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
