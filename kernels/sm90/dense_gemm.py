@@ -52,6 +52,8 @@ from .common import (
     lds_f32,
     lds_v2_f32,
     lds_v4_f32,
+    lds_v4_u32,
+    stg128_v4_u32,
     load_bf16_pair_coherent,
     mapa_cluster_u32,
     mbar_arrive_expect_tx,
@@ -1498,6 +1500,32 @@ def _mbar_wait_cta(mbar_u32: cutlass.Uint32, phase: cutlass.Int32, *, loc=None, 
     )
 
 
+@cute.jit
+def _store_splitk_strip(
+    D: cute.Tensor,
+    strip_base: cutlass.Uint32,
+    tok_base: cutlass.Int32,
+    col_base: cutlass.Int32,
+    lane_idx: cutlass.Int32,
+    M: cutlass.Int32,
+    N: cutlass.Int32,
+    wg_t: cutlass.Constexpr,
+):
+    """Drain one warp's transposed BF16 strip, eight columns per lane."""
+    # STSM and LDS use the same proxy. A warp owns this strip and only writes
+    # one tile, so it can retire immediately after these aligned stores.
+    sync_warp()
+    col = col_base + (lane_idx & cutlass.Int32(1)) * cutlass.Int32(8)
+    for j in cutlass.range_constexpr((wg_t + 15) // 16):
+        offset = (lane_idx >> cutlass.Int32(1)) + cutlass.Int32(j * 16)
+        row = tok_base + offset
+        if offset < cutlass.Int32(wg_t) and row < M and col < N:
+            addr = strip_base + cutlass.Uint32((j * 32 + lane_idx) * 16)
+            a, b, c, d = lds_v4_u32(addr)
+            dst = D.iterator + cutlass.Int64(row) * cutlass.Int64(N) + cutlass.Int64(col)
+            stg128_v4_u32(dst, a, b, c, d)
+
+
 def make_dense_bsfp8_swapab_sm90(
     BLOCK_T: int = 16,
     NUM_MATH_WGS: int = 1,
@@ -1562,6 +1590,12 @@ def make_dense_bsfp8_swapab_sm90(
     SMEM_SW_FLOATS = MAX_SLICE
     SMEM_SX_FLOATS = MAX_SLICE * BLOCK_T
     USE_CLUSTER_LAUNCH = CLUSTER_C > 1
+    DIRECT_STORE = CLUSTER_C == 2 and NUM_MATH_WGS == 1
+    # The two- and three-way split kernels below run one tile per CTA.
+    # Prime the two in-flight WGMMA stages without an empty-barrier wait.
+    PRIME_RING = TWO_SETS and ((CLUSTER_C == 2 and NUM_MATH_WGS == 1) or
+                               (CLUSTER_C == 3 and NUM_MATH_WGS == 2))
+    PRIME_STAGES = min(NUM_STAGES, 2) if PRIME_RING else 0
     K_CHUNK_BIG = 4 if (NUM_STAGES <= 4 or (CLUSTER_C == 1 and BLOCK_T == 48)) else 8
 
     class DenseBsFp8SwapAbSm90:
@@ -1616,10 +1650,13 @@ def make_dense_bsfp8_swapab_sm90(
                 cpasync.CopyBulkTensorTileG2SOp(),
                 X, cute.select(sX_layout, mode=[0, 1]), (BLOCK_T, BK), num_multicast=1,
             )
-            tma_d, gD_tma = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(),
-                D, cute.select(sD_layout, mode=[0, 1]), (WG_T, 16), num_multicast=1,
-            )
+            if cutlass.const_expr(DIRECT_STORE):
+                tma_d, gD_tma = None, D
+            else:
+                tma_d, gD_tma = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileS2GOp(),
+                    D, cute.select(sD_layout, mode=[0, 1]), (WG_T, 16), num_multicast=1,
+                )
 
             @cute.struct
             class SharedStorage:
@@ -1778,7 +1815,7 @@ def make_dense_bsfp8_swapab_sm90(
             self,
             tma_w: cute.CopyAtom, gW_tma: cute.Tensor,
             tma_x: cute.CopyAtom, gX_tma: cute.Tensor,
-            tma_d: cute.CopyAtom, gD_tma: cute.Tensor,
+            tma_d: Optional[cute.CopyAtom], gD_tma: cute.Tensor,
             SW: cute.Tensor,
             SX: cute.Tensor,
             Bias: cute.Tensor,
@@ -1832,7 +1869,8 @@ def make_dense_bsfp8_swapab_sm90(
             if warp_idx == cutlass.Int32(NUM_MATH_WARPS):
                 cpasync.prefetch_descriptor(tma_w)
                 cpasync.prefetch_descriptor(tma_x)
-                cpasync.prefetch_descriptor(tma_d)
+                if cutlass.const_expr(not DIRECT_STORE):
+                    cpasync.prefetch_descriptor(tma_d)
 
             tma_tx_bytes = BLOCK_W * BK + BLOCK_T * BK
             pipe = pipeline.PipelineTmaAsync.create(
@@ -1905,7 +1943,18 @@ def make_dense_bsfp8_swapab_sm90(
                         tile_w = bidx // cutlass.Int32(CLUSTER_C)
                         tWgW_tile = tWgW[(None, tile_w, None)]
                         tXgX_tile = tXgX[(None, 0, None)]
-                        for kb in cutlass.range(kb_count, unroll=4):
+                        # The first two stages start empty. Issue their TMA copies
+                        # directly, including the one-block case under split overrides.
+                        for j in cutlass.range_constexpr(PRIME_STAGES):
+                            if cutlass.Int32(j) < kb_count:
+                                pipe.producer_acquire(prod_state, cutlass.Boolean(True))
+                                mbar_ptr = pipe.producer_get_barrier(prod_state)
+                                gk = kb_begin + cutlass.Int32(j)
+                                cute.copy(tma_w, tWgW_tile[(None, gk)], tWsW[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                                cute.copy(tma_x, tXgX_tile[(None, gk)], tXsX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                                pipe.producer_commit(prod_state)
+                            prod_state.advance()
+                        for kb in cutlass.range(cutlass.Int32(PRIME_STAGES), kb_count, unroll=4):
                             pipe.producer_acquire(prod_state)
                             mbar_ptr = pipe.producer_get_barrier(prod_state)
                             gk = kb_begin + kb
@@ -1962,11 +2011,12 @@ def make_dense_bsfp8_swapab_sm90(
                 bias_base = cutlass.Int64(Bias.iterator.toint()) if cutlass.const_expr(ENABLE_EPILOGUE) else cutlass.Int64(0)
                 res_base = cutlass.Int64(Res.iterator.toint()) if cutlass.const_expr(ENABLE_EPILOGUE) else cutlass.Int64(0)
 
-                gD_tiled = cute.local_tile(gD_tma, (WG_T, 16), (None, None))
-                tDsD, tDgD = cpasync.tma_partition(
-                    tma_d, cutlass.Int32(0), cute.make_layout(1),
-                    cute.group_modes(sD, 0, 2), cute.group_modes(gD_tiled, 0, 2),
-                )
+                if cutlass.const_expr(not DIRECT_STORE):
+                    gD_tiled = cute.local_tile(gD_tma, (WG_T, 16), (None, None))
+                    tDsD, tDgD = cpasync.tma_partition(
+                        tma_d, cutlass.Int32(0), cute.make_layout(1),
+                        cute.group_modes(sD, 0, 2), cute.group_modes(gD_tiled, 0, 2),
+                    )
                 sD_base = smem_ptr_to_u32(storage.sD.data_ptr())
                 tid_off = cutlass.Int32(0)
                 if lane_idx < cutlass.Int32(8):
@@ -1988,6 +2038,9 @@ def make_dense_bsfp8_swapab_sm90(
                 tile_step = cutlass.Int32(1) if cutlass.const_expr(CLUSTER_C > 1) else gdimx
                 multi_wave_c1 = (CLUSTER_C == 1) and (total_tiles > gdimx)
                 ring_wraps = (kb_count > cutlass.Int32(NUM_STAGES)) or multi_wave_c1
+                # A split CTA processes a single tile. Only release stages the producer
+                # will reuse. The last two ping-pong slots can never be reused.
+                release_tail = cutlass.Boolean(False) if cutlass.const_expr(PRIME_RING) else ring_wraps
 
                 while tile_iter < n_iters_max:
                     tile_w = cutlass.Int32(0)
@@ -2023,7 +2076,45 @@ def make_dense_bsfp8_swapab_sm90(
                                         if gt_pf < M:
                                             prefetch_l2(res_base + ((cutlass.Int64(gt_pf) * cutlass.Int64(N) + cutlass.Int64(w_strip0)) << cutlass.Int64(1)))
 
-                    if kb_count > cutlass.Int32(0):
+                    # One independent accumulator per K block fits in the two
+                    # WGMMA sets. For this single-pass pair, read the four-lane
+                    # replicated scales directly and avoid the scale slab/barrier.
+                    register_pair = cutlass.Boolean(False)
+                    if cutlass.const_expr(CLUSTER_C == 2 and PRIME_STAGES == 2):
+                        register_pair = kb_count == cutlass.Int32(2)
+                        if register_pair:
+                            pair_sw = cute.make_rmem_tensor((2,), cutlass.Float32)
+                            pair_sx = cute.make_rmem_tensor((4 * QUADS,), cutlass.Float32)
+                            for j in cutlass.range_constexpr(2):
+                                gk = kb_begin + cutlass.Int32(j)
+                                pair_sw[j] = SW[sw_row_base + gk]
+                                for q in cutlass.range_constexpr(QUADS):
+                                    base = 2 * (j * QUADS + q)
+                                    t0 = tok_off + cutlass.Int32(q * 8)
+                                    t1 = t0 + cutlass.Int32(1)
+                                    pair_sx[base] = SX[gk * m_pad + t0] if t0 < M else cutlass.Float32(0.0)
+                                    pair_sx[base + 1] = SX[gk * m_pad + t1] if t1 < M else cutlass.Float32(0.0)
+                            pair_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, NUM_STAGES)
+                            for j in cutlass.range_constexpr(2):
+                                frag = acc0 if cutlass.const_expr(j == 0) else acc1
+                                pipe.consumer_wait(pair_state)
+                                warpgroup.fence()
+                                tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
+                                for k_sub in cutlass.range_constexpr(num_k_sub):
+                                    cute.gemm(tiled_mma, frag, tCrW[(None, None, k_sub, j)], tCrX[(None, None, k_sub, j)], frag)
+                                    tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+                                warpgroup.commit_group()
+                                pair_state.advance()
+                            for j in cutlass.range_constexpr(2):
+                                frag = acc0 if cutlass.const_expr(j == 0) else acc1
+                                warpgroup.wait_group(1 - j)
+                                for q in cutlass.range_constexpr(QUADS):
+                                    for u in cutlass.range_constexpr(2):
+                                        scale = mul_rn_f32(pair_sw[j], pair_sx[2 * (j * QUADS + q) + u])
+                                        for v in cutlass.range_constexpr(2):
+                                            idx = ((u, v, q), 0, 0)
+                                            final_acc[idx] = fma_rn_f32(scale, frag[idx], final_acc[idx])
+                    if kb_count > cutlass.Int32(0) and not register_pair:
                         # Load global SW/SX into registers (non-blocking LDG overlapped with TMA stage 0).
                         r_sw = cute.make_rmem_tensor((SW_PER_THR,), cutlass.Float32)
                         r_sx = cute.make_rmem_tensor((SX_PER_THR,), cutlass.Float32)
@@ -2102,7 +2193,7 @@ def make_dense_bsfp8_swapab_sm90(
                                         for q in cutlass.range_constexpr(QUADS):
                                             r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                         warpgroup.wait_group(1)
-                                        if ring_wraps:
+                                        if (kb + cutlass.Int32(NUM_STAGES) < kb_count if cutlass.const_expr(PRIME_RING) else ring_wraps):
                                             fence_proxy_async_cta()
                                             sync_warp()
                                             pipe.consumer_release(release_state)
@@ -2117,7 +2208,7 @@ def make_dense_bsfp8_swapab_sm90(
                                             final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc0[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                     else:
                                         warpgroup.wait_group(1)
-                                        if ring_wraps:
+                                        if (kb + cutlass.Int32(NUM_STAGES) < kb_count if cutlass.const_expr(PRIME_RING) else ring_wraps):
                                             pipe.consumer_release(release_state)
                                             release_state.advance()
                                         peek = pipe.consumer_try_wait(cons_state)
@@ -2149,7 +2240,7 @@ def make_dense_bsfp8_swapab_sm90(
                                         for q in cutlass.range_constexpr(QUADS):
                                             r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                         warpgroup.wait_group(1)
-                                        if ring_wraps:
+                                        if (kb1 + cutlass.Int32(NUM_STAGES) < kb_count if cutlass.const_expr(PRIME_RING) else ring_wraps):
                                             fence_proxy_async_cta()
                                             sync_warp()
                                             pipe.consumer_release(release_state)
@@ -2165,7 +2256,7 @@ def make_dense_bsfp8_swapab_sm90(
                                             final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                     else:
                                         warpgroup.wait_group(1)
-                                        if ring_wraps:
+                                        if (kb1 + cutlass.Int32(NUM_STAGES) < kb_count if cutlass.const_expr(PRIME_RING) else ring_wraps):
                                             pipe.consumer_release(release_state)
                                             release_state.advance()
                                         if kb + cutlass.Int32(3) < kb_count:
@@ -2199,7 +2290,7 @@ def make_dense_bsfp8_swapab_sm90(
                                         for q in cutlass.range_constexpr(QUADS):
                                             r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                         warpgroup.wait_group(1)
-                                        if ring_wraps:
+                                        if release_tail:
                                             fence_proxy_async_cta()
                                             sync_warp()
                                             pipe.consumer_release(release_state)
@@ -2226,7 +2317,7 @@ def make_dense_bsfp8_swapab_sm90(
                                             final_acc[((1, 1, q), 0, 0)] = fma_rn_f32(s1, acc1[((1, 1, q), 0, 0)], final_acc[((1, 1, q), 0, 0)])
                                     else:
                                         warpgroup.wait_group(1)
-                                        if ring_wraps:
+                                        if release_tail:
                                             pipe.consumer_release(release_state)
                                             release_state.advance()
                                         p_sw = lds_f32(sSW_base + cutlass.Uint32(kb << cutlass.Int32(2)))
@@ -2568,7 +2659,15 @@ def make_dense_bsfp8_swapab_sm90(
                                 s10 = f32_neg_zero()
                                 s01 = f32_neg_zero()
                                 s11 = f32_neg_zero()
-                                if cutlass.const_expr(TWO_SETS):
+                                if cutlass.const_expr(CLUSTER_C == 2):
+                                    # Both ranks have exactly one peer, always in slot 0.
+                                    # A single rounded add combines the two partials.
+                                    v00, v10, v01, v11 = lds_v4_f32(slab_mail_base + vec_off)
+                                    s00 = add_rn_f32(v00, final_acc[((0, 0, q), 0, 0)])
+                                    s10 = add_rn_f32(v10, final_acc[((1, 0, q), 0, 0)])
+                                    s01 = add_rn_f32(v01, final_acc[((0, 1, q), 0, 0)])
+                                    s11 = add_rn_f32(v11, final_acc[((1, 1, q), 0, 0)])
+                                elif cutlass.const_expr(TWO_SETS):
                                     for r_i in cutlass.range_constexpr(CLUSTER_C):
                                         v00 = cutlass.Float32(0.0)
                                         v10 = cutlass.Float32(0.0)
@@ -2613,10 +2712,11 @@ def make_dense_bsfp8_swapab_sm90(
 
                     # ---------------- POST-REDUCTION EPILOGUE + STSM_T + TMA STORE ----------------
                     if is_owner:
-                        if tile_iter >= gdimx:
-                            if lane_idx == cutlass.Int32(0):
-                                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                            sync_warp()
+                        if cutlass.const_expr(not DIRECT_STORE):
+                            if tile_iter >= gdimx:
+                                if lane_idx == cutlass.Int32(0):
+                                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                sync_warp()
 
                         strip_base = sD_base + cutlass.Uint32(local_slab * cutlass.Int32(WG_T * 16 * 2))
 
@@ -2759,25 +2859,30 @@ def make_dense_bsfp8_swapab_sm90(
                                 strip_base + cutlass.Uint32((QUADS // 2) * 16 * 16 * 2) + lane_bytes_x2,
                                 r0, r1,
                             )
-                        cute.arch.fence_view_async_shared()
-                        sync_warp()
-                        if lane_idx == cutlass.Int32(0):
-                            d_row_tile = tile_t if cutlass.const_expr(WEIGHT_HALVES or NUM_MATH_WGS == 1) else (tile_t * cutlass.Int32(2) + wg_idx)
-                            d_col_tile = (
-                                tile_w * cutlass.Int32(8) + warp_idx
-                                if cutlass.const_expr(WEIGHT_HALVES)
-                                else (tile_w * cutlass.Int32(4) + w_in_wg)
-                            )
-                            cute.copy(tma_d, tDsD[(None, local_slab)], tDgD[(None, d_row_tile, d_col_tile)])
-                            cute.arch.cp_async_bulk_commit_group()
+                        if cutlass.const_expr(DIRECT_STORE):
+                            col_base = row0 + w_in_wg * cutlass.Int32(16)
+                            _store_splitk_strip(gD_tma, strip_base, tok_base, col_base, lane_idx, M, N, WG_T)
+                        else:
+                            cute.arch.fence_view_async_shared()
+                            sync_warp()
+                            if lane_idx == cutlass.Int32(0):
+                                d_row_tile = tile_t if cutlass.const_expr(WEIGHT_HALVES or NUM_MATH_WGS == 1) else (tile_t * cutlass.Int32(2) + wg_idx)
+                                d_col_tile = (
+                                    tile_w * cutlass.Int32(8) + warp_idx
+                                    if cutlass.const_expr(WEIGHT_HALVES)
+                                    else (tile_w * cutlass.Int32(4) + w_in_wg)
+                                )
+                                cute.copy(tma_d, tDsD[(None, local_slab)], tDgD[(None, d_row_tile, d_col_tile)])
+                                cute.arch.cp_async_bulk_commit_group()
 
                     tile_iter = tile_iter + tile_step
 
-                is_exit_owner = True if cutlass.const_expr(CLUSTER_C == 1) else (rank == (warp_idx % cutlass.Int32(CLUSTER_C)))
-                if is_exit_owner:
-                    if lane_idx == cutlass.Int32(0):
-                        cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    sync_warp()
+                if cutlass.const_expr(not DIRECT_STORE):
+                    is_exit_owner = True if cutlass.const_expr(CLUSTER_C == 1) else (rank == (warp_idx % cutlass.Int32(CLUSTER_C)))
+                    if is_exit_owner:
+                        if lane_idx == cutlass.Int32(0):
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        sync_warp()
 
 
     if CLUSTER_C == 1:
@@ -2845,6 +2950,11 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
     SMEM_SW_FLOATS = MAX_SLICE
     SMEM_SX_FLOATS = NUM_STAGES * SX_STAGE_STRIDE
     USE_CLUSTER_LAUNCH = CLUSTER_C > 1
+    # The two- and three-way split kernels below run one tile per CTA.
+    # Prime the two in-flight WGMMA stages without an empty-barrier wait.
+    PRIME_RING = TWO_SETS and ((CLUSTER_C == 2 and NUM_MATH_WGS == 1) or
+                               (CLUSTER_C == 3 and NUM_MATH_WGS == 2))
+    PRIME_STAGES = min(NUM_STAGES, 2) if PRIME_RING else 0
     K_CHUNK_BIG = 4 if (NUM_STAGES <= 4 or (CLUSTER_C == 1 and BLOCK_T == 48)) else 8
 
     class DenseBsFp8SwapAbSm90:
@@ -3201,7 +3311,19 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                         tWgW_tile = tWgW[(None, tile_w, None)]
                         tXgX_tile = tXgX[(None, 0, None)]
                         tSXgSX_tile = tSXgSX[(None, 0, None)]
-                        for kb in cutlass.range(kb_count, unroll=4):
+                        # The first two stages start empty. Issue their TMA copies
+                        # directly, including the one-block case under split overrides.
+                        for j in cutlass.range_constexpr(PRIME_STAGES):
+                            if cutlass.Int32(j) < kb_count:
+                                pipe.producer_acquire(prod_state, cutlass.Boolean(True))
+                                mbar_ptr = pipe.producer_get_barrier(prod_state)
+                                gk = kb_begin + cutlass.Int32(j)
+                                cute.copy(tma_w, tWgW_tile[(None, gk)], tWsW[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                                cute.copy(tma_x, tXgX_tile[(None, gk)], tXsX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                                cute.copy(tma_sx, tSXgSX_tile[(None, gk)], tSXsSX[(None, prod_state.index)], tma_bar_ptr=mbar_ptr)
+                                pipe.producer_commit(prod_state)
+                            prod_state.advance()
+                        for kb in cutlass.range(cutlass.Int32(PRIME_STAGES), kb_count, unroll=4):
                             pipe.producer_acquire(prod_state)
                             mbar_ptr = pipe.producer_get_barrier(prod_state)
                             gk = kb_begin + kb
@@ -3287,6 +3409,9 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                 tile_step = cutlass.Int32(1) if cutlass.const_expr(CLUSTER_C > 1) else gdimx
                 multi_wave_c1 = (CLUSTER_C == 1) and (total_tiles > gdimx)
                 ring_wraps = (kb_count > cutlass.Int32(NUM_STAGES)) or multi_wave_c1
+                # A split CTA processes a single tile. Only release stages the producer
+                # will reuse. The last two ping-pong slots can never be reused.
+                release_tail = cutlass.Boolean(False) if cutlass.const_expr(PRIME_RING) else ring_wraps
 
                 while tile_iter < n_iters_max:
                     tile_w = cutlass.Int32(0)
@@ -3375,7 +3500,7 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                                     for q in cutlass.range_constexpr(QUADS):
                                         r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(1)
-                                    if ring_wraps:
+                                    if (kb + cutlass.Int32(NUM_STAGES) < kb_count if cutlass.const_expr(PRIME_RING) else ring_wraps):
                                         fence_proxy_async_cta()
                                         sync_warp()
                                         pipe.consumer_release(release_state)
@@ -3406,7 +3531,7 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                                     for q in cutlass.range_constexpr(QUADS):
                                         r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(1)
-                                    if ring_wraps:
+                                    if (kb1 + cutlass.Int32(NUM_STAGES) < kb_count if cutlass.const_expr(PRIME_RING) else ring_wraps):
                                         fence_proxy_async_cta()
                                         sync_warp()
                                         pipe.consumer_release(release_state)
@@ -3440,7 +3565,7 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                                     for q in cutlass.range_constexpr(QUADS):
                                         r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(1)
-                                    if ring_wraps:
+                                    if release_tail:
                                         fence_proxy_async_cta()
                                         sync_warp()
                                         pipe.consumer_release(release_state)
@@ -3460,7 +3585,7 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                                     for q in cutlass.range_constexpr(QUADS):
                                         r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(0)
-                                    if ring_wraps:
+                                    if release_tail:
                                         fence_proxy_async_cta()
                                         sync_warp()
                                         pipe.consumer_release(release_state)
@@ -3479,7 +3604,7 @@ def make_dense_bsfp8_swapab_sxtma_sm90(
                                     for q in cutlass.range_constexpr(QUADS):
                                         r_sc[q * 2], r_sc[q * 2 + 1] = lds_v2_f32(sx_b + cutlass.Uint32(q * 32))
                                     warpgroup.wait_group(0)
-                                    if ring_wraps:
+                                    if release_tail:
                                         fence_proxy_async_cta()
                                         sync_warp()
                                         pipe.consumer_release(release_state)
