@@ -55,6 +55,33 @@ def _attn_decode_paged_args(cute, cutlass):
     )
 
 
+def _attn_decode_plan_splits_args(cute, cutlass):
+    i64 = cutlass.Int64(0)
+    i32 = cutlass.Int32(0)
+    return (
+        i64, i64, i64,                        # seq_lens, work_table, plan_header raw ptrs
+        i32, i32, i32, i32,                   # batch, H_q, H_kv, head_dim
+        i32, i32, i32, i32,                   # num_sms, max_ctas, partial_stride, force_unsplit
+        _raw_stream(cute),
+    )
+
+
+def _attn_decode_paged_dyn_args(cute, cutlass):
+    i64 = cutlass.Int64(0)
+    i32 = cutlass.Int32(0)
+    f32 = cutlass.Float32(0.0)
+    return (
+        i64, i64, i64, i64, i64, i64,         # q, qs, k_pool, k_cs, v_pool, v_cs raw ptrs
+        i64, i64, i64,                        # block_table, seq_lens, o raw ptrs
+        i64, i64, i64, i64,                   # m_partial, l_partial, o_partial, sync_counter raw ptrs
+        i64, i64,                             # work_table, plan_header raw ptrs
+        i32, i32, i32, i32, i32, i32,         # batch, H_q, H_kv, max_blocks, partial_stride, page_size
+        f32,                                  # softmax_scale_log2
+        i32, i32,                             # grid_x, pdl
+        _raw_stream(cute),
+    )
+
+
 ATTN_SPECS: tuple[KernelSpec, ...] = (
     # Contiguous MXFP8 prefill (Br=64, Bc={32:128, 64:64, 128:64, 256:32})
     KernelSpec(
@@ -182,5 +209,57 @@ ATTN_SPECS: tuple[KernelSpec, ...] = (
         workspace_formula="(B * H_q * (num_splits * (D + 2) + 1) * 4) if num_splits > 1 else 0",
         reg_cap=255,
         make_fake_args=_attn_decode_paged_args,
+    ),
+    # Step-level GPU dynamic KV Split-K planner (single-CTA, CUDA Graph native)
+    KernelSpec(
+        name="mxfp8_decode_plan_splits_sm120",
+        module="kernels.sm120.attn_decode_paged",
+        fn="mxfp8_decode_plan_splits_sm120",
+        family="attention",
+        tuning_family="attention",
+        route_fields=("decode_split_target_waves", "force_route", "pdl_enabled"),
+        reg_cap=128,
+        make_fake_args=_attn_decode_plan_splits_args,
+    ),
+    # Dynamic per-request Split-K paged MXFP8 decode (reads compact 16B work-table)
+    KernelSpec(
+        name="mxfp8_decode_paged_dyn_d32_sm120",
+        module="kernels.sm120.attn_decode_paged",
+        fn="mxfp8_decode_paged_dyn_d32_sm120",
+        family="attention",
+        tuning_family="attention",
+        route_fields=("decode_split_target_waves", "force_route", "pdl_enabled"),
+        reg_cap=128,
+        make_fake_args=_attn_decode_paged_dyn_args,
+    ),
+    KernelSpec(
+        name="mxfp8_decode_paged_dyn_d64_sm120",
+        module="kernels.sm120.attn_decode_paged",
+        fn="mxfp8_decode_paged_dyn_d64_sm120",
+        family="attention",
+        tuning_family="attention",
+        route_fields=("decode_split_target_waves", "force_route", "pdl_enabled"),
+        reg_cap=128,
+        make_fake_args=_attn_decode_paged_dyn_args,
+    ),
+    KernelSpec(
+        name="mxfp8_decode_paged_dyn_d128_sm120",
+        module="kernels.sm120.attn_decode_paged",
+        fn="mxfp8_decode_paged_dyn_d128_sm120",
+        family="attention",
+        tuning_family="attention",
+        route_fields=("decode_split_target_waves", "force_route", "pdl_enabled"),
+        reg_cap=192,
+        make_fake_args=_attn_decode_paged_dyn_args,
+    ),
+    KernelSpec(
+        name="mxfp8_decode_paged_dyn_d256_sm120",
+        module="kernels.sm120.attn_decode_paged",
+        fn="mxfp8_decode_paged_dyn_d256_sm120",
+        family="attention",
+        tuning_family="attention",
+        route_fields=("decode_split_target_waves", "force_route", "pdl_enabled"),
+        reg_cap=255,
+        make_fake_args=_attn_decode_paged_dyn_args,
     ),
 )
