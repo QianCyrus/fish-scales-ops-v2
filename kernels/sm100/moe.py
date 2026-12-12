@@ -4097,9 +4097,43 @@ sm100_moe_prefill_128x256_swiglu_fp4 = make_sm100_moe_prefill_aot(256, True, "sm
 # =============================================================================
 import cuda.bindings.driver as _cuda_drv
 from kernels.common.sync import pdl_prologue_gated as _pdl_prologue_gated
+from kernels.sm100.quant import _stg_v4_u32 as _stg_v4_u32_moe
 from kernels.sm120.moe_glue import _emit_problem_shapes, _emit_ptr_arrays_set, _shfl_idx_u32_local
 
 _COMPACT_T256_THREADS = 256
+
+
+@cute.jit
+def _fill_neg1_i32_vec_moe(
+    dst: cute.Tensor,
+    start: Int32,
+    end: Int32,
+    tidx: Int32,
+    nthreads: Int32,
+):
+    """Fill dst[start:end] with -1 using disjoint aligned 16B STG.128 stores."""
+    if start < end:
+        base_addr = cutlass.Uint64(dst.iterator.toint())
+        s_vec = (start + Int32(3)) & Int32(-4)
+        e_vec = end & Int32(-4)
+        if (base_addr & cutlass.Uint64(15)) == cutlass.Uint64(0) and s_vec < e_vec:
+            ih = start + tidx
+            if ih < s_vec:
+                dst[ih] = Int32(-1)
+            neg1_u = Uint32(0xFFFFFFFF)
+            iv = s_vec + (tidx << Int32(2))
+            stride_v = nthreads << Int32(2)
+            while iv < e_vec:
+                _stg_v4_u32_moe(dst.iterator + iv, neg1_u, neg1_u, neg1_u, neg1_u)
+                iv = iv + stride_v
+            it = e_vec + tidx
+            if it < end:
+                dst[it] = Int32(-1)
+        else:
+            i = start + tidx
+            while i < end:
+                dst[i] = Int32(-1)
+                i = i + nthreads
 
 
 @cute.jit
@@ -4229,6 +4263,8 @@ def _moe_routing_compact_t256_sm100_kernel(
     s_w0 = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
     s_w1 = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
     s_w2 = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+    if cutlass.const_expr(enable_se):
+        s_hi = smem.allocate_tensor(Int32, cute.make_layout((1024,)), byte_alignment=16)
 
     # Zero SMEM before pdl_wait (overlaps prior kernel tail!)
     if tidx < num_groups:
@@ -4243,6 +4279,22 @@ def _moe_routing_compact_t256_sm100_kernel(
     lane = tidx & Int32(31)
     warp = tidx >> Int32(5)
 
+    active_pairs = num_pairs
+    n_se = Int32(0)
+    if cutlass.const_expr(enable_se):
+        n_live_tok = num_tokens
+        if has_n_valid != Int32(0):
+            nv = n_valid_ptr[0]
+            if nv < Int32(0):
+                nv = Int32(0)
+            if nv < n_live_tok:
+                n_live_tok = nv
+            ap = n_live_tok * topk
+            if ap < active_pairs:
+                active_pairs = ap
+        if num_se > Int32(0):
+            n_se = n_live_tok
+
     ev0 = Int32(-1)
     ev1 = Int32(-1)
     ev2 = Int32(-1)
@@ -4251,20 +4303,20 @@ def _moe_routing_compact_t256_sm100_kernel(
     i1 = i0 + Int32(_COMPACT_T256_THREADS)
     i2 = i1 + Int32(_COMPACT_T256_THREADS)
     i3 = i2 + Int32(_COMPACT_T256_THREADS)
-    if i0 < num_pairs:
+    if i0 < active_pairs:
         e = topk_ids[i0]
         if e >= Int32(0) and e < num_groups:
             ev0 = e
-    if num_pairs > Int32(_COMPACT_T256_THREADS):
-        if i1 < num_pairs:
+    if active_pairs > Int32(_COMPACT_T256_THREADS):
+        if i1 < active_pairs:
             e = topk_ids[i1]
             if e >= Int32(0) and e < num_groups:
                 ev1 = e
-        if i2 < num_pairs:
+        if i2 < active_pairs:
             e = topk_ids[i2]
             if e >= Int32(0) and e < num_groups:
                 ev2 = e
-        if i3 < num_pairs:
+        if i3 < active_pairs:
             e = topk_ids[i3]
             if e >= Int32(0) and e < num_groups:
                 ev3 = e
@@ -4280,7 +4332,7 @@ def _moe_routing_compact_t256_sm100_kernel(
             cute.arch.atomic_or(s_bits.iterator + (ev0 >> Int32(5)), Uint32(1) << Uint32(ev0 & Int32(31)))
         elif rk0 == Int32(64):
             s_gt64[0] = Int32(1)
-    if num_pairs > Int32(_COMPACT_T256_THREADS):
+    if active_pairs > Int32(_COMPACT_T256_THREADS):
         if ev1 >= Int32(0):
             rk1 = cute.arch.atomic_add(s_cnt.iterator + ev1, Int32(1))
             if rk1 == Int32(0):
@@ -4299,17 +4351,44 @@ def _moe_routing_compact_t256_sm100_kernel(
                 cute.arch.atomic_or(s_bits.iterator + (ev3 >> Int32(5)), Uint32(1) << Uint32(ev3 & Int32(31)))
             elif rk3 == Int32(64):
                 s_gt64[0] = Int32(1)
-        if num_pairs > Int32(_COMPACT_T256_THREADS * 4):
-            s_gt64[0] = Int32(1)
-            i = i3 + Int32(_COMPACT_T256_THREADS)
-            while i < num_pairs:
-                eid = topk_ids[i]
-                if eid >= Int32(0) and eid < num_groups:
-                    rk = cute.arch.atomic_add(s_cnt.iterator + eid, Int32(1))
-                    slot_of_flat[i] = rk
-                else:
-                    slot_of_flat[i] = Int32(-1)
-                i = i + Int32(_COMPACT_T256_THREADS)
+        if active_pairs > Int32(_COMPACT_T256_THREADS * 4):
+            if cutlass.const_expr(enable_se):
+                hi_end = active_pairs if active_pairs < Int32(_COMPACT_T256_THREADS * 8) else Int32(_COMPACT_T256_THREADS * 8)
+                jh = Int32(_COMPACT_T256_THREADS * 4) + tidx
+                while jh < hi_end:
+                    eh = topk_ids[jh]
+                    if eh >= Int32(0) and eh < num_groups:
+                        rkh = cute.arch.atomic_add(s_cnt.iterator + eh, Int32(1))
+                        if rkh == Int32(0):
+                            cute.arch.atomic_or(s_bits.iterator + (eh >> Int32(5)), Uint32(1) << Uint32(eh & Int32(31)))
+                        elif rkh == Int32(64):
+                            s_gt64[0] = Int32(1)
+                        s_hi[jh - Int32(_COMPACT_T256_THREADS * 4)] = (rkh << Int32(8)) | eh
+                    else:
+                        s_hi[jh - Int32(_COMPACT_T256_THREADS * 4)] = Int32(-1)
+                    jh = jh + Int32(_COMPACT_T256_THREADS)
+                if active_pairs > Int32(_COMPACT_T256_THREADS * 8):
+                    s_gt64[0] = Int32(1)
+                    i = Int32(_COMPACT_T256_THREADS * 8) + tidx
+                    while i < active_pairs:
+                        eid = topk_ids[i]
+                        if eid >= Int32(0) and eid < num_groups:
+                            rk = cute.arch.atomic_add(s_cnt.iterator + eid, Int32(1))
+                            slot_of_flat[i] = rk
+                        else:
+                            slot_of_flat[i] = Int32(-1)
+                        i = i + Int32(_COMPACT_T256_THREADS)
+            else:
+                s_gt64[0] = Int32(1)
+                i = i3 + Int32(_COMPACT_T256_THREADS)
+                while i < active_pairs:
+                    eid = topk_ids[i]
+                    if eid >= Int32(0) and eid < num_groups:
+                        rk = cute.arch.atomic_add(s_cnt.iterator + eid, Int32(1))
+                        slot_of_flat[i] = rk
+                    else:
+                        slot_of_flat[i] = Int32(-1)
+                    i = i + Int32(_COMPACT_T256_THREADS)
     cute.arch.barrier()
 
     cnt = s_cnt[tidx] if tidx < num_groups else Int32(0)
@@ -4342,7 +4421,7 @@ def _moe_routing_compact_t256_sm100_kernel(
         ew0 = (ev0 >> Int32(5)) if ev0 >= Int32(0) else Int32(0)
         w_e0 = _shfl_idx_u32_local(word, ew0)
         ex_e0 = _shfl_idx_i32(excl, ew0)
-        if i0 < num_pairs:
+        if i0 < active_pairs:
             if ev0 < Int32(0):
                 slot_of_flat[i0] = Int32(-1)
             else:
@@ -4354,11 +4433,11 @@ def _moe_routing_compact_t256_sm100_kernel(
                 if has_weights != Int32(0):
                     weight_of_slot[row0] = topk_w[i0]
 
-        if num_pairs > Int32(_COMPACT_T256_THREADS):
+        if active_pairs > Int32(_COMPACT_T256_THREADS):
             ew1 = (ev1 >> Int32(5)) if ev1 >= Int32(0) else Int32(0)
             w_e1 = _shfl_idx_u32_local(word, ew1)
             ex_e1 = _shfl_idx_i32(excl, ew1)
-            if i1 < num_pairs:
+            if i1 < active_pairs:
                 if ev1 < Int32(0):
                     slot_of_flat[i1] = Int32(-1)
                 else:
@@ -4373,7 +4452,7 @@ def _moe_routing_compact_t256_sm100_kernel(
             ew2 = (ev2 >> Int32(5)) if ev2 >= Int32(0) else Int32(0)
             w_e2 = _shfl_idx_u32_local(word, ew2)
             ex_e2 = _shfl_idx_i32(excl, ew2)
-            if i2 < num_pairs:
+            if i2 < active_pairs:
                 if ev2 < Int32(0):
                     slot_of_flat[i2] = Int32(-1)
                 else:
@@ -4388,7 +4467,7 @@ def _moe_routing_compact_t256_sm100_kernel(
             ew3 = (ev3 >> Int32(5)) if ev3 >= Int32(0) else Int32(0)
             w_e3 = _shfl_idx_u32_local(word, ew3)
             ex_e3 = _shfl_idx_i32(excl, ew3)
-            if i3 < num_pairs:
+            if i3 < active_pairs:
                 if ev3 < Int32(0):
                     slot_of_flat[i3] = Int32(-1)
                 else:
@@ -4399,6 +4478,32 @@ def _moe_routing_compact_t256_sm100_kernel(
                         row_map[row3] = i3 // topk
                     if has_weights != Int32(0):
                         weight_of_slot[row3] = topk_w[i3]
+
+            if cutlass.const_expr(enable_se):
+                if active_pairs > Int32(_COMPACT_T256_THREADS * 4):
+                    # Uniform loop count (<= 4 iters) so all 32 lanes stay convergent across shfl_idx!
+                    n_hi_it = (active_pairs - Int32(_COMPACT_T256_THREADS * 4) + Int32(255)) >> Int32(8)
+                    it_h = Int32(0)
+                    while it_h < n_hi_it:
+                        jh = Int32(_COMPACT_T256_THREADS * 4) + (it_h << Int32(8)) + tidx
+                        pk = s_hi[(it_h << Int32(8)) + tidx] if jh < active_pairs else Int32(-1)
+                        eh = (pk & Int32(0xFF)) if pk >= Int32(0) else Int32(-1)
+                        rkh = (pk >> Int32(8)) if pk >= Int32(0) else Int32(0)
+                        ewh = (eh >> Int32(5)) if eh >= Int32(0) else Int32(0)
+                        w_eh = _shfl_idx_u32_local(word, ewh)
+                        ex_eh = _shfl_idx_i32(excl, ewh)
+                        if jh < active_pairs:
+                            if eh < Int32(0):
+                                slot_of_flat[jh] = Int32(-1)
+                            else:
+                                bmh = (Uint32(1) << Uint32(eh & Int32(31))) - Uint32(1)
+                                rowh = ((ex_eh + Int32(cute.arch.popc(w_eh & bmh))) << Int32(7)) + rkh
+                                slot_of_flat[jh] = rowh
+                                if has_row_map != Int32(0):
+                                    row_map[rowh] = jh // topk
+                                if has_weights != Int32(0):
+                                    weight_of_slot[rowh] = topk_w[jh]
+                        it_h = it_h + Int32(1)
 
         word_g = _shfl_idx_u32_local(word, warp)
         excl_g = _shfl_idx_i32(excl, warp)
@@ -4418,7 +4523,7 @@ def _moe_routing_compact_t256_sm100_kernel(
             s_blk0[tidx] = b0
         cute.arch.barrier()
 
-        if i0 < num_pairs:
+        if i0 < active_pairs:
             if ev0 < Int32(0):
                 slot_of_flat[i0] = Int32(-1)
             else:
@@ -4428,7 +4533,7 @@ def _moe_routing_compact_t256_sm100_kernel(
                     row_map[row0] = i0 // topk
                 if has_weights != Int32(0):
                     weight_of_slot[row0] = topk_w[i0]
-        if i1 < num_pairs:
+        if i1 < active_pairs:
             if ev1 < Int32(0):
                 slot_of_flat[i1] = Int32(-1)
             else:
@@ -4438,7 +4543,7 @@ def _moe_routing_compact_t256_sm100_kernel(
                     row_map[row1] = i1 // topk
                 if has_weights != Int32(0):
                     weight_of_slot[row1] = topk_w[i1]
-        if i2 < num_pairs:
+        if i2 < active_pairs:
             if ev2 < Int32(0):
                 slot_of_flat[i2] = Int32(-1)
             else:
@@ -4448,7 +4553,7 @@ def _moe_routing_compact_t256_sm100_kernel(
                     row_map[row2] = i2 // topk
                 if has_weights != Int32(0):
                     weight_of_slot[row2] = topk_w[i2]
-        if i3 < num_pairs:
+        if i3 < active_pairs:
             if ev3 < Int32(0):
                 slot_of_flat[i3] = Int32(-1)
             else:
@@ -4458,36 +4563,63 @@ def _moe_routing_compact_t256_sm100_kernel(
                     row_map[row3] = i3 // topk
                 if has_weights != Int32(0):
                     weight_of_slot[row3] = topk_w[i3]
-        if num_pairs > Int32(_COMPACT_T256_THREADS * 4):
-            io = i3 + Int32(_COMPACT_T256_THREADS)
-            while io < num_pairs:
-                rko = slot_of_flat[io]
-                if rko >= Int32(0):
-                    eo = topk_ids[io]
-                    rowo = (s_blk0[eo] << Int32(7)) + rko
-                    slot_of_flat[io] = rowo
-                    if has_row_map != Int32(0):
-                        row_map[rowo] = io // topk
-                    if has_weights != Int32(0):
-                        weight_of_slot[rowo] = topk_w[io]
-                io = io + Int32(_COMPACT_T256_THREADS)
+
+        if active_pairs > Int32(_COMPACT_T256_THREADS * 4):
+            if cutlass.const_expr(enable_se):
+                hi_end = active_pairs if active_pairs < Int32(_COMPACT_T256_THREADS * 8) else Int32(_COMPACT_T256_THREADS * 8)
+                jh = Int32(_COMPACT_T256_THREADS * 4) + tidx
+                while jh < hi_end:
+                    pk = s_hi[jh - Int32(_COMPACT_T256_THREADS * 4)]
+                    if pk < Int32(0):
+                        slot_of_flat[jh] = Int32(-1)
+                    else:
+                        eh = pk & Int32(0xFF)
+                        rkh = pk >> Int32(8)
+                        rowh = (s_blk0[eh] << Int32(7)) + rkh
+                        slot_of_flat[jh] = rowh
+                        if has_row_map != Int32(0):
+                            row_map[rowh] = jh // topk
+                        if has_weights != Int32(0):
+                            weight_of_slot[rowh] = topk_w[jh]
+                    jh = jh + Int32(_COMPACT_T256_THREADS)
+                if active_pairs > Int32(_COMPACT_T256_THREADS * 8):
+                    io = Int32(_COMPACT_T256_THREADS * 8) + tidx
+                    while io < active_pairs:
+                        rko = slot_of_flat[io]
+                        if rko >= Int32(0):
+                            eo = topk_ids[io]
+                            rowo = (s_blk0[eo] << Int32(7)) + rko
+                            slot_of_flat[io] = rowo
+                            if has_row_map != Int32(0):
+                                row_map[rowo] = io // topk
+                            if has_weights != Int32(0):
+                                weight_of_slot[rowo] = topk_w[io]
+                        io = io + Int32(_COMPACT_T256_THREADS)
+            else:
+                io = i3 + Int32(_COMPACT_T256_THREADS)
+                while io < active_pairs:
+                    rko = slot_of_flat[io]
+                    if rko >= Int32(0):
+                        eo = topk_ids[io]
+                        rowo = (s_blk0[eo] << Int32(7)) + rko
+                        slot_of_flat[io] = rowo
+                        if has_row_map != Int32(0):
+                            row_map[rowo] = io // topk
+                        if has_weights != Int32(0):
+                            weight_of_slot[rowo] = topk_w[io]
+                    io = io + Int32(_COMPACT_T256_THREADS)
+
+    if cutlass.const_expr(enable_se):
+        if active_pairs < num_pairs:
+            _fill_neg1_i32_vec_moe(slot_of_flat, active_pairs, num_pairs, tidx, Int32(_COMPACT_T256_THREADS))
 
     G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
-    n_se = Int32(0)
     nb_se = Int32(0)
     nt_se = Int32(0)
     active_all = active_total
     blocks_all = blocks_total
     tiles_all = tiles_total
     if cutlass.const_expr(enable_se):
-        if num_se > Int32(0):
-            n_se = num_tokens
-            if has_n_valid != Int32(0):
-                nv = n_valid_ptr[0]
-                if nv < Int32(0):
-                    nv = Int32(0)
-                if nv < n_se:
-                    n_se = nv
         nb_se = (n_se + Int32(127)) >> Int32(7)
         nt_se = ((n_se + Int32(63)) >> Int32(6)) if with_tiles != Int32(0) else Int32(0)
         act_se = num_se if n_se > Int32(0) else Int32(0)
@@ -4828,8 +4960,24 @@ def _moe_routing_compact_small_pdl_sm100_kernel(
     lane = tidx & Int32(31)
     warp = tidx >> Int32(5)
 
+    active_pairs = num_pairs
+    n_se = Int32(0)
+    if cutlass.const_expr(enable_se):
+        n_live_tok = num_tokens
+        if has_n_valid != Int32(0):
+            nv = n_valid_ptr[0]
+            if nv < Int32(0):
+                nv = Int32(0)
+            if nv < n_live_tok:
+                n_live_tok = nv
+            ap = n_live_tok * topk
+            if ap < active_pairs:
+                active_pairs = ap
+        if num_se > Int32(0):
+            n_se = n_live_tok
+
     e = Int32(-1)
-    if tidx < num_pairs:
+    if tidx < active_pairs:
         eid = topk_ids[tidx]
         if eid >= Int32(0) and eid < num_groups:
             e = eid
@@ -4872,19 +5020,10 @@ def _moe_routing_compact_small_pdl_sm100_kernel(
                 weight_of_slot[row] = topk_w[tidx]
 
     G_eff = (num_groups + num_se) if cutlass.const_expr(enable_se) else num_groups
-    n_se = Int32(0)
     nb_se = Int32(0)
     active_all = active
     blocks_all = active
     if cutlass.const_expr(enable_se):
-        if num_se > Int32(0):
-            n_se = num_tokens
-            if has_n_valid != Int32(0):
-                nv = n_valid_ptr[0]
-                if nv < Int32(0):
-                    nv = Int32(0)
-                if nv < n_se:
-                    n_se = nv
         nb_se = (n_se + Int32(127)) >> Int32(7)
         act_se = num_se if n_se > Int32(0) else Int32(0)
         active_all = active + act_se
@@ -5049,4 +5188,3 @@ def moe_build_routing_compact_small_pdl_se_sm100(
             stream=stream,
             use_pdl=False,
         )
-

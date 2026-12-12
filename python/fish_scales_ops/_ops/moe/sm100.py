@@ -287,10 +287,13 @@ class MoESM100(MoEBase):
             return "moe_build_routing_compact_t256_sm100"
         return "moe_build_routing_compact_sm100"
 
-    def _compact_se_kernel_name(self, pairs: int, num_groups: int, forced_path: str) -> str:
+    def _compact_se_kernel_name(
+        self, pairs: int, num_groups: int, forced_path: str, *, has_n_valid: bool = False
+    ) -> str:
         if forced_path in ("cluster2", "cluster4", "cluster8") or (forced_path == "" and pairs > 4096):
             return "moe_build_routing_compact_cluster8_se_sm100"
-        if (forced_path == "" or forced_path == "cta256") and num_groups <= 256 and pairs <= 1024:
+        t256_lim = 2048 if has_n_valid else 1024
+        if (forced_path == "" or forced_path == "cta256") and num_groups <= 256 and pairs <= t256_lim:
             return "moe_build_routing_compact_t256_se_sm100"
         return "moe_build_routing_compact_se_sm100"
 
@@ -432,7 +435,7 @@ class MoESM100(MoEBase):
                     pdl,
                 )
             else:
-                kern_name = self._compact_se_kernel_name(pairs, E, forced_path)
+                kern_name = self._compact_se_kernel_name(pairs, E, forced_path, has_n_valid=bool(has_n_valid))
                 super()._kernel(kern_name)(
                     ids_arg,
                     tw_arg,
@@ -467,6 +470,212 @@ class MoESM100(MoEBase):
             ptr_arrays,
             row_map,
             weight_of_slot,
+            slot_sched,
+            slot_tiles,
+        )
+
+    def topk_build_routing_compact(
+        self,
+        logits: torch.Tensor,
+        num_groups: int,
+        num_blocks: int,
+        topk: int,
+        *,
+        renormalize: bool = True,
+        with_slots: bool = False,
+        with_tiles: bool = False,
+        with_shared_gate: bool = False,
+        num_se: int = 0,
+        n_valid: torch.Tensor | None = None,
+        expert_map: torch.Tensor | None = None,
+        return_topk_ids: bool = False,
+        force_mode: str = "",
+    ) -> tuple[torch.Tensor, ...]:
+        """Fused SM100 Router Top-K + Compact Routing (1-CTA / 8-CTA DSMEM cluster, fallback for E>256/large M)."""
+        if not (logits.is_cuda and logits.dim() == 2 and logits.is_contiguous()):
+            raise RuntimeError("moe_topk_build_routing_compact: logits must be contiguous 2-D CUDA tensor")
+        if logits.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            raise RuntimeError(f"moe_topk_build_routing_compact: logits must be bf16/fp16/fp32, got {logits.dtype}")
+
+        M = int(logits.shape[0])
+        width = int(logits.shape[1])
+        E = width - (1 if with_shared_gate else 0)
+        E_local = int(num_groups)
+        S = int(num_se)
+        G_eff = E_local + S
+        k = int(topk)
+        if E < 1 or E > _MAX_GROUPS:
+            raise RuntimeError(f"moe_topk_build_routing_compact: router num_experts must be in [1, {_MAX_GROUPS}], got {E}")
+        if E_local < 1 or S < 0 or G_eff > _MAX_GROUPS:
+            raise RuntimeError(
+                f"moe_topk_build_routing_compact: need E_local>=1, S>=0, E_local+S<={_MAX_GROUPS}, got E_local={E_local}, S={S}"
+            )
+        if k < 1 or k > 16 or k > E:
+            raise RuntimeError(f"moe_topk_build_routing_compact: topk must be in [1, min(16, {E})], got {k}")
+
+        pairs = M * k
+        if pairs > (1 << 30):
+            raise RuntimeError(f"moe_topk_build_routing_compact: M * topk = {pairs} pairs is too many")
+
+        nb_routed = max(1, (pairs + 127 * min(E_local, pairs)) // _COMPACT_ROWS)
+        nb_se = ((M + 127) // _COMPACT_ROWS) if S > 0 else 0
+        bound = nb_routed + S * nb_se
+        if num_blocks < bound:
+            raise RuntimeError(
+                f"moe_topk_build_routing_compact: num_blocks = {num_blocks} < bound {bound} "
+                f"(M*topk={pairs}, E_local={E_local}, S={S})"
+            )
+        if num_blocks * _COMPACT_ROWS > _INT32_MAX:
+            raise RuntimeError("moe_topk_build_routing_compact: num_blocks * 128 must fit int32")
+
+        nt_routed = max(1, (pairs + 63 * min(E_local, pairs)) // _COMPACT_TILE_ROWS)
+        nt_se = ((M + 63) // _COMPACT_TILE_ROWS) if S > 0 else 0
+        tiles_cap = nt_routed + S * nt_se
+        if with_tiles:
+            if not with_slots:
+                raise RuntimeError("moe_topk_build_routing_compact: with_tiles requires with_slots")
+            if num_blocks > _COMPACT_TILE_MAX_BLOCKS:
+                raise RuntimeError(
+                    f"moe_topk_build_routing_compact: with_tiles requires num_blocks <= {_COMPACT_TILE_MAX_BLOCKS}, got {num_blocks}"
+                )
+
+        dev = logits.device
+        has_n_valid = n_valid is not None and n_valid.numel() > 0
+        if has_n_valid:
+            if not (n_valid.is_cuda and n_valid.dtype == torch.int32 and n_valid.numel() == 1 and n_valid.device == dev):
+                raise RuntimeError("moe_topk_build_routing_compact: num_token_non_padded must be CUDA int32[1]")
+            if not n_valid.is_contiguous():
+                n_valid = n_valid.contiguous()
+
+        has_expert_map = expert_map is not None and expert_map.numel() > 0
+        if has_expert_map:
+            if not (expert_map.is_cuda and expert_map.dtype == torch.int32 and expert_map.is_contiguous() and expert_map.device == dev):
+                raise RuntimeError("moe_topk_build_routing_compact: expert_map must be contiguous CUDA int32")
+            if expert_map.numel() < E + 1:
+                raise RuntimeError(f"moe_topk_build_routing_compact: expert_map must have >= {E + 1} entries")
+        elif E_local != E:
+            raise RuntimeError(
+                f"moe_topk_build_routing_compact: router width E={E} != num_groups={E_local} without expert_map"
+            )
+
+        if M == 0:
+            ids_empty = torch.empty((0, k), dtype=torch.int32, device=dev) if return_topk_ids else torch.empty((0,), dtype=torch.int32, device=dev)
+            w_empty = torch.empty((0, k), dtype=torch.float32, device=dev)
+            sg_empty = torch.empty((0,), dtype=torch.float32, device=dev)
+            mm_empty = torch.zeros((G_eff,), dtype=torch.int32, device=dev)
+            b0_empty = torch.zeros((G_eff + 1,), dtype=torch.int32, device=dev)
+            sof_empty = torch.empty((0,), dtype=torch.int32, device=dev)
+            ste_empty = torch.full((G_eff if with_slots else 0,), -1, dtype=torch.int32, device=dev)
+            sched_len = self._compact_sched_len(G_eff, num_blocks, with_tiles) if with_slots else 0
+            sched_empty = torch.zeros((sched_len,), dtype=torch.int32, device=dev)
+            tiles_empty = torch.zeros((tiles_cap + 1 if with_tiles else 0,), dtype=torch.int32, device=dev)
+            return ids_empty, w_empty, sg_empty, mm_empty, b0_empty, sof_empty, ste_empty, sched_empty, tiles_empty
+
+        # Decide fused single-launch (1-CTA / 8-CTA cluster) vs unfused 2-kernel fallback
+        can_fused = (E <= 256) and (E_local <= 256) and (k <= 16)
+        can_cta = can_fused and (pairs <= 4096)
+        can_c8 = can_fused and (((M + 7) // 8) * k <= 2048)
+
+        mode = force_mode
+        if not mode:
+            # Empirically tuned on B300 (SM103) under PDL=ON CUDA Graph + PDL=OFF CUPTI:
+            # - 1-CTA fused wins on S7 / shared-gate decode (M <= 4: -1.1..-2.2%) & E=256 M=1 (-0.8%).
+            # - 8-CTA cluster fused wins across M in [16..64] (-0.5..-2.4% on both routed & S7, FP8 & FP4).
+            # - Elsewhere (S=0 E=128 M<=8, M=8, M>64): unfused topk_from_logits + padded-skip compact routing
+            #   preserves 100% PDL overlap & multi-SM parallelism while keeping tight m_cap = align_up(M, 4).
+            if can_cta and ((M <= 4 and (S > 0 or with_shared_gate)) or (M == 1 and E == 256)):
+                mode = "cta"
+            elif can_c8 and 16 <= M <= 64:
+                mode = "cluster8"
+            else:
+                mode = "fallback"
+        elif mode == "cta" and not can_cta:
+            mode = "cluster8" if can_c8 else "fallback"
+        elif mode == "cluster8" and not can_c8:
+            mode = "cta" if can_cta else "fallback"
+
+        if mode == "fallback":
+            ids_t, w_t, sg_t = self.topk_from_logits(
+                logits, k, renormalize=renormalize, with_shared_gate=with_shared_gate,
+                num_token_non_padded=n_valid, expert_map=expert_map,
+            )
+            mm, b0, sof, ste, _ps, _ptrs, _rm, _wos, sched, tiles = self.build_routing_compact(
+                ids_t, E_local, num_blocks, with_slots, False, None, (), None, (), with_tiles,
+                num_se=S, n_valid=n_valid,
+            )
+            ids_out = ids_t if return_topk_ids else torch.empty((0,), dtype=torch.int32, device=dev)
+            return ids_out, w_t, sg_t, mm, b0, sof, ste, sched, tiles
+
+        topk_ids = torch.empty((M, k), dtype=torch.int32, device=dev) if return_topk_ids else torch.empty((0,), dtype=torch.int32, device=dev)
+        topk_w = torch.empty((M, k), dtype=torch.float32, device=dev)
+        shared_gate = torch.empty((M if with_shared_gate else 0,), dtype=torch.float32, device=dev)
+        masked_m = torch.empty((G_eff,), dtype=torch.int32, device=dev)
+        blk0 = torch.empty((G_eff + 1,), dtype=torch.int32, device=dev)
+        slot_of_flat = torch.empty((pairs,), dtype=torch.int32, device=dev)
+        slot_to_expert = torch.empty((G_eff if with_slots else 0,), dtype=torch.int32, device=dev)
+        sched_len = self._compact_sched_len(G_eff, num_blocks, with_tiles) if with_slots else 0
+        slot_sched = torch.empty((sched_len,), dtype=torch.int32, device=dev)
+        slot_tiles = torch.empty((tiles_cap + 1 if with_tiles else 0,), dtype=torch.int32, device=dev)
+
+        nv_arg = n_valid.reshape(-1) if has_n_valid else blk0
+        em_arg = expert_map.reshape(-1) if has_expert_map else blk0
+        ids_arg = topk_ids.reshape(-1) if return_topk_ids else blk0
+        w_arg = topk_w.reshape(-1)
+        sg_arg = shared_gate.reshape(-1) if with_shared_gate else w_arg
+        ste_arg = slot_to_expert if with_slots else blk0
+        sched_arg = slot_sched if with_slots else blk0
+        tiles_arg = slot_tiles if with_tiles else blk0
+        pdl = self._pdl_flag()
+
+        with device_guard(dev):
+            if logits.dtype == torch.float32:
+                kname = (
+                    "moe_topk_routing_compact_cta_f32_sm100"
+                    if mode == "cta"
+                    else "moe_topk_routing_compact_cluster8_f32_sm100"
+                )
+                super()._kernel(kname)(
+                    logits, nv_arg, em_arg, ids_arg, w_arg, sg_arg,
+                    masked_m, blk0, slot_of_flat, ste_arg, sched_arg, tiles_arg,
+                    M, E, E_local, k, tiles_cap if with_tiles else 0,
+                    1 if renormalize else 0,
+                    1 if has_n_valid else 0,
+                    1 if has_expert_map else 0,
+                    1 if with_shared_gate else 0,
+                    1 if with_slots else 0,
+                    1 if with_tiles else 0,
+                    1 if return_topk_ids else 0,
+                    S, pdl,
+                )
+            else:
+                kname = (
+                    "moe_topk_routing_compact_cta_u16_sm100"
+                    if mode == "cta"
+                    else "moe_topk_routing_compact_cluster8_u16_sm100"
+                )
+                super()._kernel(kname)(
+                    logits.view(torch.uint16), nv_arg, em_arg, ids_arg, w_arg, sg_arg,
+                    masked_m, blk0, slot_of_flat, ste_arg, sched_arg, tiles_arg,
+                    M, E, E_local, k, tiles_cap if with_tiles else 0,
+                    1 if renormalize else 0,
+                    1 if logits.dtype == torch.float16 else 0,
+                    1 if has_n_valid else 0,
+                    1 if has_expert_map else 0,
+                    1 if with_shared_gate else 0,
+                    1 if with_slots else 0,
+                    1 if with_tiles else 0,
+                    1 if return_topk_ids else 0,
+                    S, pdl,
+                )
+
+        return (
+            topk_ids,
+            topk_w,
+            shared_gate,
+            masked_m,
+            blk0,
+            slot_of_flat,
+            slot_to_expert,
             slot_sched,
             slot_tiles,
         )

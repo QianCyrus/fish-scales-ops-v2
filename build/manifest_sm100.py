@@ -28,6 +28,7 @@ from build.manifest_moe import (
     _build_routing_multi_args,
     _build_sorted_args,
     _combine_args,
+    _fake_2d_strided,
     _topk_f32_args,
     _topk_u16_args,
 )
@@ -173,6 +174,46 @@ def _combine_se_sm100_args(cute, cutlass):
         _fake_1d(cute, cutlass.Int32, 4),
         _fake_1d(cute, cutlass.Float32, 4),
         i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _topk_routing_compact_u16_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_strided(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _topk_routing_compact_f32_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_strided(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        _fake_1d(cute, cutlass.Int32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
         _env_stream(cute),
     )
 
@@ -798,6 +839,46 @@ SM100_MOE_GLUE_SPECS: tuple[KernelSpec, ...] = (
         route_fields=("pdl_enabled",),
         reg_cap=48,
         make_fake_args=_sm100_build_slot_tiles_args,
+    ),
+    KernelSpec(
+        name="moe_topk_routing_compact_cta_u16_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_routing_compact_cta_u16_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_routing_compact_u16_args,
+    ),
+    KernelSpec(
+        name="moe_topk_routing_compact_cta_f32_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_routing_compact_cta_f32_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_routing_compact_f32_args,
+    ),
+    KernelSpec(
+        name="moe_topk_routing_compact_cluster8_u16_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_routing_compact_cluster8_u16_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_routing_compact_u16_args,
+    ),
+    KernelSpec(
+        name="moe_topk_routing_compact_cluster8_f32_sm100",
+        module="kernels.sm100.moe_glue_sm100",
+        fn="moe_topk_routing_compact_cluster8_f32_sm100",
+        family="moe",
+        tuning_family="moe_grouped",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_topk_routing_compact_f32_args,
     ),
 )
 

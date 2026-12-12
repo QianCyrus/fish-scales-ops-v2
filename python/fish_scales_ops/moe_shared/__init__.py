@@ -18,7 +18,13 @@ from typing import Optional
 import torch
 
 from .._core.device_ctx import current_device_ctx, device_guard
-from .._ops.moe.shared import register_moe_shared_ops, sm100_shared_transient_bytes
+from .._ops.moe.shared import (
+    register_moe_shared_ops,
+    resolve_from_logits_row_unique,
+    sm100_shared_transient_bytes,
+    verify_expert_map_injective,
+)
+from ..gemm.mxfp8 import _moe_layer_transient_bytes_mxfp8
 from ..moe import (
     MoeExperts,
     _aligned_storage,
@@ -36,6 +42,9 @@ __all__ = [
     "supported",
     "prepare_experts",
     "layer",
+    "layer_from_logits",
+    "topk_build_routing_compact",
+    "verify_expert_map_injective",
     "transient_bytes",
 ]
 
@@ -246,9 +255,53 @@ def prepare_experts(
     )
 
 
+def _unpack_experts(experts: MoeSharedExperts | MoeExperts, fn_name: str):
+    if isinstance(experts, MoeSharedExperts):
+        return (
+            experts.kind,
+            experts.arch,
+            experts.num_experts,
+            experts.shared_splits,
+            experts.hidden,
+            experts.inter,
+            experts.w13,
+            experts.sw13,
+            experts.w2,
+            experts.sw2,
+            experts.w13_interleaved,
+            experts.shared_kind,
+            experts.shared_w13,
+            experts.shared_sw13,
+            experts.shared_w2,
+            experts.shared_sw2,
+        )
+    if isinstance(experts, MoeExperts):
+        return (
+            experts.kind,
+            experts.arch,
+            experts.num_experts,
+            0,
+            experts.hidden,
+            experts.inter,
+            experts.w13,
+            experts.sw13,
+            experts.w2,
+            experts.sw2,
+            experts.w13_interleaved,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    raise TypeError(
+        f"{fn_name}: experts must be MoeSharedExperts or MoeExperts, got {type(experts).__name__}"
+    )
+
+
 def layer(
     hidden: torch.Tensor,
-    experts: MoeSharedExperts,
+    experts: MoeSharedExperts | MoeExperts,
     topk_ids: torch.Tensor,
     topk_w: torch.Tensor,
     *,
@@ -256,23 +309,31 @@ def layer(
     num_token_non_padded: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
     bias_scale: Optional[torch.Tensor] = None,
+    unique_experts_per_token: bool = False,
 ) -> torch.Tensor:
-    """Run fused routed + shared expert MoE layer on SM100/SM103 (`torch.compile` & CUDA Graph safe)."""
-    if not isinstance(experts, MoeSharedExperts):
-        raise TypeError(
-            f"fso.moe_shared.layer: experts must be MoeSharedExperts from prepare_experts, got {type(experts).__name__}"
-        )
-    target_dev = hidden.device if isinstance(hidden, torch.Tensor) and hidden.is_cuda else experts.w13.device
+    """Run routed-only or fused routed+shared MoE layer on SM100/SM103 (`torch.compile` & CUDA Graph safe).
+
+    Pass `unique_experts_per_token=True` ONLY when every token row of `topk_ids` is guaranteed to
+    contain strictly unique local expert IDs (e.g. produced by an internal top-k router with no
+    many-to-one `expert_map`); this tightens per-expert capacity `m_cap = align_up(M, 4)` so
+    `M <= 64` stays on the lightweight `with_tiles=False` (`list_mode=0`) fast path.
+    """
+    (
+        kind, exp_arch, num_experts, shared_splits, exp_hidden, _exp_inter,
+        w13, sw13, w2, sw2, w13_interleaved, shared_kind,
+        shared_w13, shared_sw13, shared_w2, shared_sw2,
+    ) = _unpack_experts(experts, "fso.moe_shared.layer")
+    target_dev = hidden.device if isinstance(hidden, torch.Tensor) and hidden.is_cuda else w13.device
     arch = _device_arch(target_dev)
     where = _arch_label(arch)
-    if experts.arch // 10 != arch // 10:
-        raise ValueError(f"fso.moe_shared.layer: experts prepared on sm_{experts.arch}, running on {where}")
+    if exp_arch // 10 != arch // 10:
+        raise ValueError(f"fso.moe_shared.layer: experts prepared on sm_{exp_arch}, running on {where}")
     if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
         raise ValueError(f"fso.moe_shared.layer ({where}): hidden must be CUDA bf16 [M, H]")
     m = int(hidden.shape[0])
-    if int(hidden.shape[1]) != experts.hidden:
+    if int(hidden.shape[1]) != exp_hidden:
         raise ValueError(
-            f"fso.moe_shared.layer: hidden width {int(hidden.shape[1])} != experts.hidden {experts.hidden}"
+            f"fso.moe_shared.layer: hidden width {int(hidden.shape[1])} != experts.hidden {exp_hidden}"
         )
     if not isinstance(topk_ids, torch.Tensor) or topk_ids.dim() != 2 or int(topk_ids.shape[0]) != m:
         raise ValueError(f"fso.moe_shared.layer: topk_ids must be [M={m}, topk]")
@@ -281,11 +342,11 @@ def layer(
     if not isinstance(topk_w, torch.Tensor) or tuple(topk_w.shape) != tuple(topk_ids.shape):
         raise ValueError("fso.moe_shared.layer: topk_w must match topk_ids shape")
     dev = hidden.device
-    if not (hidden.is_cuda and topk_ids.device == dev and topk_w.device == dev and experts.w13.device == dev):
+    if not (hidden.is_cuda and topk_ids.device == dev and topk_w.device == dev and w13.device == dev):
         raise ValueError(f"fso.moe_shared.layer: all tensors must be on the same CUDA device ({dev})")
 
     if shared_gate is not None:
-        if experts.shared_splits == 0:
+        if shared_splits == 0:
             raise ValueError("fso.moe_shared.layer: shared_gate given without prepared shared expert weights")
         if not isinstance(shared_gate, torch.Tensor) or not shared_gate.is_cuda or shared_gate.device != dev:
             raise ValueError(f"fso.moe_shared.layer: shared_gate must be a CUDA tensor on {dev}")
@@ -302,9 +363,9 @@ def layer(
 
     if bias is not None:
         if not isinstance(bias, torch.Tensor) or not bias.is_cuda or bias.device != dev:
-            raise ValueError(f"fso.moe_shared.layer: bias must be a CUDA bf16 [{m}, {experts.hidden}] tensor on {dev}")
-        if bias.dtype != torch.bfloat16 or tuple(bias.shape) != (m, experts.hidden):
-            raise ValueError(f"fso.moe_shared.layer: bias must be bf16 [{m}, {experts.hidden}]")
+            raise ValueError(f"fso.moe_shared.layer: bias must be a CUDA bf16 [{m}, {exp_hidden}] tensor on {dev}")
+        if bias.dtype != torch.bfloat16 or tuple(bias.shape) != (m, exp_hidden):
+            raise ValueError(f"fso.moe_shared.layer: bias must be bf16 [{m}, {exp_hidden}]")
     if bias_scale is not None:
         if bias is None:
             raise ValueError("fso.moe_shared.layer: bias_scale scales bias and requires bias")
@@ -315,32 +376,205 @@ def layer(
 
     return torch.ops.fish_scales_ops_moe.moe_layer_shared(
         hidden,
-        experts.w13,
-        experts.sw13,
-        experts.w2,
-        experts.sw2,
+        w13,
+        sw13,
+        w2,
+        sw2,
         topk_ids,
         topk_w,
-        experts.shared_w13,
-        experts.shared_sw13,
-        experts.shared_w2,
-        experts.shared_sw2,
+        shared_w13,
+        shared_sw13,
+        shared_w2,
+        shared_sw2,
         shared_gate,
         num_token_non_padded,
         bias,
         bias_scale,
-        experts.kind,
-        experts.shared_kind,
-        experts.num_experts,
-        experts.shared_splits,
-        experts.w13_interleaved,
+        kind,
+        shared_kind,
+        num_experts,
+        shared_splits,
+        w13_interleaved,
+        bool(unique_experts_per_token),
     )
 
 
-def transient_bytes(experts: MoeSharedExperts, tokens: int, topk: int) -> int:
+def layer_from_logits(
+    hidden: torch.Tensor,
+    experts: MoeSharedExperts | MoeExperts,
+    router_logits: torch.Tensor,
+    topk: int,
+    *,
+    renormalize: bool = True,
+    with_shared_gate: bool = False,
+    shared_gate: Optional[torch.Tensor] = None,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    expert_map: Optional[torch.Tensor] = None,
+    expert_map_injective: Optional[bool] = None,
+    bias: Optional[torch.Tensor] = None,
+    bias_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run SM100 MoE layer directly from `router_logits` using fused TopK + Compact Routing & tight `m_cap`.
+
+    Works for both routed-only (`MoeExperts` or `shared_splits == 0`) and S7 fused shared expert
+    (`shared_splits > 0`), eliminating 1 kernel launch and the `topk_ids` HBM roundtrip while
+    automatically enabling `m_cap = align_up(M, 4)` whenever `expert_map` is absent or verified injective.
+    """
+    (
+        kind, exp_arch, num_experts, shared_splits, exp_hidden, _exp_inter,
+        w13, sw13, w2, sw2, w13_interleaved, _shared_kind,
+        shared_w13, shared_sw13, shared_w2, shared_sw2,
+    ) = _unpack_experts(experts, "fso.moe_shared.layer_from_logits")
+    if shared_w13 is not None or shared_w2 is not None or shared_sw13 is not None or shared_sw2 is not None:
+        raise NotImplementedError(
+            "fso.moe_shared.layer_from_logits: separate shared weight tensors are planned for Phase 2"
+        )
+    target_dev = hidden.device if isinstance(hidden, torch.Tensor) and hidden.is_cuda else w13.device
+    arch = _device_arch(target_dev)
+    where = _arch_label(arch)
+    if exp_arch // 10 != arch // 10:
+        raise ValueError(f"fso.moe_shared.layer_from_logits: experts prepared on sm_{exp_arch}, running on {where}")
+    if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or hidden.dtype != torch.bfloat16:
+        raise ValueError(f"fso.moe_shared.layer_from_logits ({where}): hidden must be CUDA bf16 [M, H]")
+    m = int(hidden.shape[0])
+    if int(hidden.shape[1]) != exp_hidden:
+        raise ValueError(
+            f"fso.moe_shared.layer_from_logits: hidden width {int(hidden.shape[1])} != experts.hidden {exp_hidden}"
+        )
+    if not isinstance(router_logits, torch.Tensor) or router_logits.dim() != 2 or int(router_logits.shape[0]) != m:
+        raise ValueError(f"fso.moe_shared.layer_from_logits: router_logits must be [M={m}, E(+1)]")
+    if router_logits.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(
+            f"fso.moe_shared.layer_from_logits: router_logits must be bf16/fp16/fp32, got {router_logits.dtype}"
+        )
+    dev = hidden.device
+    if not (hidden.is_cuda and router_logits.device == dev and w13.device == dev):
+        raise ValueError(f"fso.moe_shared.layer_from_logits: all tensors must be on the same CUDA device ({dev})")
+
+    e_global = int(router_logits.shape[1]) - (1 if with_shared_gate else 0)
+    if not isinstance(topk, int) or isinstance(topk, bool) or topk < 1 or topk > 16 or topk > e_global:
+        raise ValueError(
+            f"fso.moe_shared.layer_from_logits: topk must be int in [1, min(16, {e_global})], got {topk!r}"
+        )
+    if with_shared_gate and shared_gate is not None:
+        raise ValueError(
+            "fso.moe_shared.layer_from_logits: pass either with_shared_gate=True or shared_gate, not both"
+        )
+    if with_shared_gate and shared_splits == 0:
+        raise ValueError(
+            "fso.moe_shared.layer_from_logits: with_shared_gate=True requires prepared shared expert weights"
+        )
+    if shared_gate is not None:
+        if shared_splits == 0:
+            raise ValueError("fso.moe_shared.layer_from_logits: shared_gate given without prepared shared expert weights")
+        if not isinstance(shared_gate, torch.Tensor) or not shared_gate.is_cuda or shared_gate.device != dev:
+            raise ValueError(f"fso.moe_shared.layer_from_logits: shared_gate must be CUDA tensor on {dev}")
+        if shared_gate.dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"fso.moe_shared.layer_from_logits: shared_gate must be fp32 or bf16")
+        if shared_gate.numel() != m or shared_gate.dim() not in (1, 2):
+            raise ValueError(f"fso.moe_shared.layer_from_logits: shared_gate must have shape [{m}] or [{m}, 1]")
+
+    if num_token_non_padded is not None:
+        if not isinstance(num_token_non_padded, torch.Tensor) or not num_token_non_padded.is_cuda or num_token_non_padded.device != dev:
+            raise ValueError(f"fso.moe_shared.layer_from_logits: num_token_non_padded must be CUDA int32[1] on {dev}")
+        if num_token_non_padded.dtype != torch.int32 or num_token_non_padded.numel() != 1:
+            raise ValueError("fso.moe_shared.layer_from_logits: num_token_non_padded must be 1-element int32 tensor")
+
+    if expert_map is not None:
+        if not isinstance(expert_map, torch.Tensor) or not expert_map.is_cuda or expert_map.device != dev:
+            raise ValueError(f"fso.moe_shared.layer_from_logits: expert_map must be CUDA int32 tensor on {dev}")
+        if expert_map.dtype != torch.int32 or expert_map.numel() < e_global + 1:
+            raise ValueError(
+                f"fso.moe_shared.layer_from_logits: expert_map must be int32 with >= {e_global + 1} entries"
+            )
+    elif e_global != num_experts:
+        raise ValueError(
+            f"fso.moe_shared.layer_from_logits: router_logits width implies E={e_global} != experts.num_experts={num_experts}; "
+            "pass expert_map for expert-parallel ranks"
+        )
+
+    if bias is not None:
+        if not isinstance(bias, torch.Tensor) or not bias.is_cuda or bias.device != dev:
+            raise ValueError(f"fso.moe_shared.layer_from_logits: bias must be CUDA bf16 [{m}, {exp_hidden}] on {dev}")
+        if bias.dtype != torch.bfloat16 or tuple(bias.shape) != (m, exp_hidden):
+            raise ValueError(f"fso.moe_shared.layer_from_logits: bias must be bf16 [{m}, {exp_hidden}]")
+    if bias_scale is not None:
+        if bias is None:
+            raise ValueError("fso.moe_shared.layer_from_logits: bias_scale scales bias and requires bias")
+        if not isinstance(bias_scale, torch.Tensor) or not bias_scale.is_cuda or bias_scale.device != dev:
+            raise ValueError(f"fso.moe_shared.layer_from_logits: bias_scale must be CUDA tensor on {dev}")
+        if bias_scale.numel() != m:
+            raise ValueError(f"fso.moe_shared.layer_from_logits: bias_scale must have {m} elements")
+
+    row_unique = resolve_from_logits_row_unique(expert_map, e_global, num_experts, expert_map_injective)
+
+    return torch.ops.fish_scales_ops_moe.moe_layer_from_logits(
+        hidden,
+        w13,
+        sw13,
+        w2,
+        sw2,
+        router_logits,
+        int(topk),
+        bool(renormalize),
+        bool(with_shared_gate),
+        shared_gate,
+        num_token_non_padded,
+        expert_map,
+        bool(row_unique),
+        bias,
+        bias_scale,
+        kind,
+        num_experts,
+        shared_splits,
+        w13_interleaved,
+    )
+
+
+def topk_build_routing_compact(
+    logits: torch.Tensor,
+    num_groups: int,
+    num_blocks: int,
+    topk: int,
+    *,
+    renormalize: bool = True,
+    with_slots: bool = False,
+    with_tiles: bool = False,
+    with_shared_gate: bool = False,
+    num_se: int = 0,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    expert_map: Optional[torch.Tensor] = None,
+    return_topk_ids: bool = True,
+) -> tuple[torch.Tensor, ...]:
+    """Standalone fused SM100 Router Top-K + Compact Routing op."""
+    return torch.ops.fish_scales_ops_moe.moe_topk_build_routing_compact(
+        logits,
+        int(num_groups),
+        int(num_blocks),
+        int(topk),
+        bool(renormalize),
+        bool(with_slots),
+        bool(with_tiles),
+        bool(with_shared_gate),
+        int(num_se),
+        num_token_non_padded,
+        expert_map,
+        bool(return_topk_ids),
+    )
+
+
+def transient_bytes(
+    experts: MoeSharedExperts | MoeExperts,
+    tokens: int,
+    topk: int,
+    *,
+    unique_experts_per_token: bool = False,
+) -> int:
     """Upper bound in bytes on transient GPU allocations made by `fso.moe_shared.layer`."""
-    if not isinstance(experts, MoeSharedExperts):
-        raise TypeError("fso.moe_shared.transient_bytes: experts must be MoeSharedExperts")
+    (
+        kind, exp_arch, num_experts, shared_splits, exp_hidden, exp_inter,
+        w13, sw13, w2, sw2, w13_interleaved, *_rest,
+    ) = _unpack_experts(experts, "fso.moe_shared.transient_bytes")
     for name, v in (("tokens", tokens), ("topk", topk)):
         if not isinstance(v, int) or isinstance(v, bool) or v < 0:
             raise ValueError(f"fso.moe_shared.transient_bytes: {name} must be non-negative int, got {v!r}")
@@ -348,16 +582,27 @@ def transient_bytes(experts: MoeSharedExperts, tokens: int, topk: int) -> int:
         return 0
     if topk < 1:
         raise ValueError(f"fso.moe_shared.transient_bytes: topk must be >= 1, got {topk}")
-    if experts.shared_splits == 0:
+    if shared_splits == 0:
+        if unique_experts_per_token and kind in ("mxfp8", "mxfp4"):
+            target_dev = w13.device if w13.is_cuda else None
+            with device_guard(target_dev):
+                return _moe_layer_transient_bytes_mxfp8(
+                    tokens, num_experts, topk, exp_hidden, exp_inter,
+                    w13_interleaved=w13_interleaved,
+                    fused_combine=False,
+                    fp4_weights=(kind == "mxfp4"),
+                    unique_experts_per_token=True,
+                )
         routed_handle = MoeExperts(
-            experts.kind, experts.arch, experts.num_experts, experts.hidden, experts.inter,
-            experts.w13, experts.sw13, experts.w2, experts.sw2, experts.w13_interleaved,
+            kind, exp_arch, num_experts, exp_hidden, exp_inter,
+            w13, sw13, w2, sw2, w13_interleaved,
         )
         return _routed_transient_bytes(routed_handle, tokens, topk)
-    ctx = current_device_ctx(experts.w13.device if experts.w13.is_cuda else None)
+    ctx = current_device_ctx(w13.device if w13.is_cuda else None)
     return sm100_shared_transient_bytes(
-        tokens, experts.num_experts, experts.shared_splits, topk, experts.hidden, experts.inter,
-        w13_interleaved=experts.w13_interleaved,
-        fp4_weights=(experts.kind == "mxfp4"),
+        tokens, num_experts, shared_splits, topk, exp_hidden, exp_inter,
+        w13_interleaved=w13_interleaved,
+        fp4_weights=(kind == "mxfp4"),
         sm_count=max(1, ctx.sm_count),
+        unique_experts_per_token=bool(unique_experts_per_token),
     )
