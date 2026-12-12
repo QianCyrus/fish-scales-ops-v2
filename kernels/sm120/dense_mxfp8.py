@@ -5119,6 +5119,105 @@ def _sk_reduce_peers(
 
 
 @cute.jit
+def _sk_decode_cta_range(
+    sk_tiles: cutlass.Int32,
+    total_kp: cutlass.Int32,
+    gdim: cutlass.Int32,
+    rank: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
+):
+    """Decode CTA Stream-K slice (iter_start, iter_end, base_eff, extra_eff) from packed args.
+
+    sk_p0 == 0: uniform split of [0, sk_tiles * total_kp) across gdim CTAs.
+    sk_p0 > 0:  tile-boundary-aligned 2-region + tail partition (15-bit non-negative fields):
+      nA = sk_p0 & 0x7FFF, cA = sk_p0 >> 15
+      tA = sk_p1 & 0x7FFF, nB = sk_p1 >> 15
+      cB = sk_p2 & 0x7FFF, tB = sk_p2 >> 15
+      cR = sk_p3,          tR = sk_tiles - nA * tA - nB * tB
+    Because every group starts and ends on an exact tile boundary, every split tile's peers
+    lie strictly inside the owner's group and `_sk_reduce_peers` runs unmodified with
+    `(base_eff = grp_base, extra_eff = grp_rank_start + grp_extra)`.
+    """
+    iter_start = cutlass.Int32(0)
+    iter_end = cutlass.Int32(0)
+    base_eff = cutlass.Int32(0)
+    extra_eff = cutlass.Int32(0)
+    if sk_tiles > cutlass.Int32(0):
+        sk_iters = sk_tiles * total_kp
+        if sk_p0 == cutlass.Int32(0):
+            base_eff = sk_iters // gdim
+            extra_eff = sk_iters - base_eff * gdim
+            if rank < extra_eff:
+                iter_start = rank * (base_eff + cutlass.Int32(1))
+                iter_end = iter_start + base_eff + cutlass.Int32(1)
+            else:
+                iter_start = extra_eff * (base_eff + cutlass.Int32(1)) + (rank - extra_eff) * base_eff
+                iter_end = iter_start + base_eff
+        else:
+            mask = cutlass.Int32(0x7FFF)
+            nA = sk_p0 & mask
+            cA = sk_p0 >> cutlass.Int32(15)
+            tA = sk_p1 & mask
+            nB = sk_p1 >> cutlass.Int32(15)
+            cB = sk_p2 & mask
+            tB = sk_p2 >> cutlass.Int32(15)
+            cR = sk_p3
+
+            c_a_tot = nA * cA
+            c_ab_tot = c_a_tot + nB * cB
+            c_act = c_ab_tot + cR
+            if rank >= c_act:
+                iter_start = sk_iters
+                iter_end = sk_iters
+            else:
+                pos = cutlass.Int32(0)
+                grp_rank_start = cutlass.Int32(0)
+                grp_iter_start = cutlass.Int32(0)
+                grp_w = cutlass.Int32(0)
+                grp_c = cutlass.Int32(1)
+                if rank < c_a_tot:
+                    gid = rank // cA
+                    pos = rank - gid * cA
+                    grp_rank_start = gid * cA
+                    grp_iter_start = gid * tA * total_kp
+                    grp_w = tA * total_kp
+                    grp_c = cA
+                elif rank < c_ab_tot:
+                    rB = rank - c_a_tot
+                    gid = rB // cB
+                    pos = rB - gid * cB
+                    grp_rank_start = c_a_tot + gid * cB
+                    grp_iter_start = (nA * tA + gid * tB) * total_kp
+                    grp_w = tB * total_kp
+                    grp_c = cB
+                else:
+                    pos = rank - c_ab_tot
+                    grp_rank_start = c_ab_tot
+                    tR = sk_tiles - nA * tA - nB * tB
+                    grp_iter_start = (nA * tA + nB * tB) * total_kp
+                    grp_w = tR * total_kp
+                    grp_c = cR
+                grp_base = grp_w // grp_c
+                grp_extra = grp_w - grp_base * grp_c
+                base_eff = grp_base
+                extra_eff = grp_rank_start + grp_extra
+                if pos < grp_extra:
+                    iter_start = grp_iter_start + pos * (grp_base + cutlass.Int32(1))
+                    iter_end = iter_start + grp_base + cutlass.Int32(1)
+                else:
+                    iter_start = (
+                        grp_iter_start
+                        + grp_extra * (grp_base + cutlass.Int32(1))
+                        + (pos - grp_extra) * grp_base
+                    )
+                    iter_end = iter_start + grp_base
+    return iter_start, iter_end, base_eff, extra_eff
+
+
+@cute.jit
 def _compute_stage_128x128_bk128_contig(
     stage_base: cutlass.Uint32,
     ldA_off0: cutlass.Uint32,
@@ -5297,6 +5396,10 @@ def _dense_mxfp8_bf16_kernel(
     swizzle_log2: cutlass.Int32,
     dp_tiles: cutlass.Int32,
     sk_tiles: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
@@ -5341,18 +5444,9 @@ def _dense_mxfp8_bf16_kernel(
     lane = tidx & cutlass.Int32(31)
 
     rank = (gdim - cutlass.Int32(1)) - bidx
-    sk_iters = sk_tiles * total_kp
-    base_iters = sk_iters // gdim
-    extra = sk_iters - base_iters * gdim
-    iter_start = cutlass.Int32(0)
-    iter_end = cutlass.Int32(0)
-    if sk_tiles > cutlass.Int32(0):
-        if rank < extra:
-            iter_start = rank * (base_iters + cutlass.Int32(1))
-            iter_end = iter_start + base_iters + cutlass.Int32(1)
-        else:
-            iter_start = extra * (base_iters + cutlass.Int32(1)) + (rank - extra) * base_iters
-            iter_end = iter_start + base_iters
+    iter_start, iter_end, base_iters, extra = _sk_decode_cta_range(
+        sk_tiles, total_kp, gdim, rank, sk_p0, sk_p1, sk_p2, sk_p3,
+    )
 
     if warp_id == cutlass.Int32(8):
         if lane == cutlass.Int32(0):
@@ -5498,6 +5592,10 @@ def dense_mxfp8_bf16_sm120(
     swizzle_log2: cutlass.Int32,
     dp_tiles: cutlass.Int32,
     sk_tiles: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
     grid_x: cutlass.Int32,
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
@@ -5511,7 +5609,8 @@ def dense_mxfp8_bf16_sm120(
         _dense_mxfp8_bf16_kernel(
             tma_a, mA_tma, tma_b, mB_tma,
             SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
-            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles,
+            sk_p0, sk_p1, sk_p2, sk_p3, pdl,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS_WS9, 1, 1],
@@ -5525,7 +5624,8 @@ def dense_mxfp8_bf16_sm120(
         _dense_mxfp8_bf16_kernel(
             tma_a, mA_tma, tma_b, mB_tma,
             SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
-            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles,
+            sk_p0, sk_p1, sk_p2, sk_p3, pdl,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS_WS9, 1, 1],
@@ -5559,6 +5659,10 @@ def _dense_mxfp8_quant_kernel(
     swizzle_log2: cutlass.Int32,
     dp_tiles: cutlass.Int32,
     sk_tiles: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
@@ -5603,18 +5707,9 @@ def _dense_mxfp8_quant_kernel(
     lane = tidx & cutlass.Int32(31)
 
     rank = (gdim - cutlass.Int32(1)) - bidx
-    sk_iters = sk_tiles * total_kp
-    base_iters = sk_iters // gdim
-    extra = sk_iters - base_iters * gdim
-    iter_start = cutlass.Int32(0)
-    iter_end = cutlass.Int32(0)
-    if sk_tiles > cutlass.Int32(0):
-        if rank < extra:
-            iter_start = rank * (base_iters + cutlass.Int32(1))
-            iter_end = iter_start + base_iters + cutlass.Int32(1)
-        else:
-            iter_start = extra * (base_iters + cutlass.Int32(1)) + (rank - extra) * base_iters
-            iter_end = iter_start + base_iters
+    iter_start, iter_end, base_iters, extra = _sk_decode_cta_range(
+        sk_tiles, total_kp, gdim, rank, sk_p0, sk_p1, sk_p2, sk_p3,
+    )
 
     if warp_id == cutlass.Int32(8):
         if lane == cutlass.Int32(0):
@@ -5760,6 +5855,10 @@ def dense_mxfp8_quant_sm120(
     swizzle_log2: cutlass.Int32,
     dp_tiles: cutlass.Int32,
     sk_tiles: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
     grid_x: cutlass.Int32,
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
@@ -5773,7 +5872,8 @@ def dense_mxfp8_quant_sm120(
         _dense_mxfp8_quant_kernel(
             tma_a, mA_tma, tma_b, mB_tma,
             SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32, partials_f32, flags_i32,
-            M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles,
+            sk_p0, sk_p1, sk_p2, sk_p3, pdl,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS_WS9, 1, 1],
@@ -5787,7 +5887,8 @@ def dense_mxfp8_quant_sm120(
         _dense_mxfp8_quant_kernel(
             tma_a, mA_tma, tma_b, mB_tma,
             SA_i32, SB_i32, bias_u16, out_q_u8, out_sf_i32, partials_f32, flags_i32,
-            M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+            M, N, K, m_pad, has_bias, act_code, swizzle_log2, dp_tiles, sk_tiles,
+            sk_p0, sk_p1, sk_p2, sk_p3, pdl,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[_THREADS_WS9, 1, 1],
@@ -6044,6 +6145,10 @@ def _dense_mxfp8_bf16_256x128_kernel(
     swizzle_log2: cutlass.Int32,
     dp_tiles: cutlass.Int32,
     sk_tiles: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
     pdl: cutlass.Int32,
 ):
     tidx, _, _ = cute.arch.thread_idx()
@@ -6087,18 +6192,9 @@ def _dense_mxfp8_bf16_256x128_kernel(
             mbarrier_init_u32(mbar_e0_i + cutlass.Uint32(i * 8), cutlass.Int32(256))
         fence_mbarrier_init_release()
         rank = (gdim - cutlass.Int32(1)) - bidx
-        sk_iters = sk_tiles * total_kp
-        base_iters = sk_iters // gdim
-        extra = sk_iters - base_iters * gdim
-        iter_start = cutlass.Int32(0)
-        iter_end = cutlass.Int32(0)
-        if sk_tiles > cutlass.Int32(0):
-            if rank < extra:
-                iter_start = rank * (base_iters + cutlass.Int32(1))
-                iter_end = iter_start + base_iters + cutlass.Int32(1)
-            else:
-                iter_start = extra * (base_iters + cutlass.Int32(1)) + (rank - extra) * base_iters
-                iter_end = iter_start + base_iters
+        iter_start, iter_end, base_iters, extra = _sk_decode_cta_range(
+            sk_tiles, total_kp, gdim, rank, sk_p0, sk_p1, sk_p2, sk_p3,
+        )
         sk_idx0 = iter_start // total_kp
         sk_kp0 = iter_start - sk_idx0 * total_kp
         sk_rem0 = iter_end - iter_start
@@ -6317,6 +6413,10 @@ def dense_mxfp8_bf16_256x128_sm120(
     swizzle_log2: cutlass.Int32,
     dp_tiles: cutlass.Int32,
     sk_tiles: cutlass.Int32,
+    sk_p0: cutlass.Int32,
+    sk_p1: cutlass.Int32,
+    sk_p2: cutlass.Int32,
+    sk_p3: cutlass.Int32,
     grid_x: cutlass.Int32,
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
@@ -6333,7 +6433,8 @@ def dense_mxfp8_bf16_256x128_sm120(
         _dense_mxfp8_bf16_256x128_kernel(
             tma_a, mA_tma, tma_b, mB_tma,
             SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
-            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles,
+            sk_p0, sk_p1, sk_p2, sk_p3, pdl,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[256, 1, 1],
@@ -6347,7 +6448,8 @@ def dense_mxfp8_bf16_256x128_sm120(
         _dense_mxfp8_bf16_256x128_kernel(
             tma_a, mA_tma, tma_b, mB_tma,
             SA_i32, SB_i32, bias_u16, res_u16, D_u16, partials_f32, flags_i32,
-            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles, pdl,
+            M, N, K, m_pad, has_bias, has_res, act_code, swizzle_log2, dp_tiles, sk_tiles,
+            sk_p0, sk_p1, sk_p2, sk_p3, pdl,
         ).launch(
             grid=[grid_x, 1, 1],
             block=[256, 1, 1],
