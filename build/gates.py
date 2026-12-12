@@ -637,7 +637,6 @@ _GATE7_LAYER3_JUSTIFICATIONS: dict[str, dict[str, tuple[str, str]]] = {
         "quantize_1x32_fp32_sm100": ("direct_1to1_op", "SM100 1x32 FP32-scale activation quantizer"),
         "quantize_1x32_packed_wide_sm100": ("direct_1to1_op", "16B-aligned vectorized 1x32 packed UE8M0 quantizer"),
         "quantize_1x32_packed_narrow_sm100": ("alignment_or_dtype_fallback", "Unaligned/large-grid fallback 1x32 packed quantizer"),
-        "silu_chunk_mul_quantize_1x32_wide_sm100": ("direct_1to1_op", "16B-aligned fused SwiGLU + 1x32 packed quantizer"),
         "silu_chunk_mul_quantize_1x32_narrow_sm100": ("alignment_or_dtype_fallback", "Unaligned fallback fused SwiGLU + 1x32 quantizer"),
         "quantize_1x128_lanes_sm100": ("direct_1to1_op", "16B-aligned vectorized 1x128 FP32-scale quantizer"),
         "quantize_1x128_fp32_sm100": ("alignment_or_dtype_fallback", "Unaligned/fallback 1x128 FP32-scale quantizer"),
@@ -810,14 +809,21 @@ def _gate7_dynamic_sweep_sm90() -> set[str]:
 
 
 def _gate7_dynamic_sweep_sm100() -> set[str]:
-    """Layer 2 dynamic CPU routing sweep over SM100 dense, qout, MoE GEMM, and GDN selectors."""
+    """Layer 2 dynamic CPU routing sweep over SM100 dense, quant, qout, MoE GEMM, and GDN selectors."""
     if str(PYTHON_DIR) not in sys.path:
         sys.path.insert(0, str(PYTHON_DIR))
     from fish_scales_ops._core.device_ctx import DeviceContext
     from fish_scales_ops._ops.dense import sm100 as d100
     from fish_scales_ops._ops.moe import sm100 as m100
+    from fish_scales_ops._ops.quant.sm100 import _silu_1x32_wide_plan
 
     reached: set[str] = set()
+    host = d100.get_tuning_table(10)["host_family_select"]
+    for rows in (1, 16, 24, 25, 32, 33, 128, 257):
+        for ue8m0 in (True, False):
+            name, _ = _silu_1x32_wide_plan(rows, 72, ue8m0, host.get("silu_1x32_decode_max_m", 0))
+            reached.add(name)
+
     ctxs = (
         DeviceContext(0, 10, 3, 148, 232448, "NVIDIA B300"),
         DeviceContext(0, 10, 0, 132, 232448, "NVIDIA B200"),
