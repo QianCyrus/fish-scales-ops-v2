@@ -37,16 +37,21 @@ from kernels.sm90.common import (
     fp8x2_from_floats,
     fp8x4_from_floats,
     keep_live_i64,
+    ldg32_nc_u32,
     ldg64_nc_v2_u32,
     ldg128_nc_v4_u32,
     mul_rn_f32,
     pdl_epilogue,
+    pdl_epilogue_rethread,
     pdl_prologue,
+    ptr_to_i64,
     reduce_max_8lanes_masked,
     reduce_max_16lanes,
     reduce_max_32lanes,
     shfl_idx_i32,
     silu2_mul_bf16x2,
+    stg16_u16,
+    stg32_u32,
     stg64_v2_u32,
     stg128_v4_u32,
     u32_as_float,
@@ -328,73 +333,111 @@ def _quantize_1x128_fallback_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     k_blocks = (K + cutlass.Int32(127)) >> cutlass.Int32(7)
     rows_total = m_pad if zero_pad_rows != cutlass.Int32(0) else M
-    total_warps = cutlass.Int64(rows_total) * cutlass.Int64(k_blocks)
+    k_blocks64 = cutlass.Int64(k_blocks)
     n_warps = cutlass.Int64(gdimx) * cutlass.Int64(_WARPS)
     w = (cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx)) >> cutlass.Int64(5)
+    m = cutlass.Int32(w // k_blocks64)
+    kb = cutlass.Int32(w - cutlass.Int64(m) * k_blocks64)
+    dm = cutlass.Int32(n_warps // k_blocks64)
+    dkb = cutlass.Int32(n_warps - cutlass.Int64(dm) * k_blocks64)
 
     floor_bits = cutlass.Uint32(_FLOOR_BF16_BITS) if bf16_floor != cutlass.Int32(0) else cutlass.Uint32(_FLOOR_F32_BITS)
     amax_floor = u32_as_float(floor_bits)
-    k_blocks64 = cutlass.Int64(k_blocks)
     m_pad64 = cutlass.Int64(m_pad)
     k64 = cutlass.Int64(K)
+    x_addr = ptr_to_i64(x_u16.iterator)
+    out_addr = ptr_to_i64(out_u8.iterator)
+    is_vec4 = (
+        ((K & cutlass.Int32(1)) == cutlass.Int32(0))
+        and ((x_addr & cutlass.Int64(3)) == cutlass.Int64(0))
+        and ((out_addr & cutlass.Int64(1)) == cutlass.Int64(0))
+    )
 
-    while w < total_warps:
-        m = cutlass.Int32(w // k_blocks64)
-        kb = cutlass.Int32(w - cutlass.Int64(m) * k_blocks64)
+    while m < rows_total:
         if m >= M:
             if lane == cutlass.Int32(0):
                 scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = cutlass.Float32(0.0)
         else:
             col0 = (kb << cutlass.Int32(7)) + (lane << cutlass.Int32(1))
             col1 = col0 + cutlass.Int32(64)
-            row_u16 = cutlass.Int64(m) * k64
-            x0 = cutlass.Float32(0.0)
-            x1 = cutlass.Float32(0.0)
-            x2 = cutlass.Float32(0.0)
-            x3 = cutlass.Float32(0.0)
+            row_base = cutlass.Int64(m) * k64
+            w0 = cutlass.Uint32(0)
+            w1 = cutlass.Uint32(0)
             my_ax = cutlass.Float32(0.0)
-            if col0 < K:
-                x0 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col0)])
-                my_ax = fabs_f32(x0)
-                if col0 + cutlass.Int32(1) < K:
-                    x1 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col0 + cutlass.Int32(1))])
-                    my_ax = fmax_f32(my_ax, fabs_f32(x1))
-            if col1 < K:
-                x2 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col1)])
-                my_ax = fmax_f32(my_ax, fabs_f32(x2))
-                if col1 + cutlass.Int32(1) < K:
-                    x3 = bf16_u16_to_f32(x_u16[row_u16 + cutlass.Int64(col1 + cutlass.Int32(1))])
-                    my_ax = fmax_f32(my_ax, fabs_f32(x3))
+            if is_vec4:
+                if col0 < K:
+                    w0 = ldg32_nc_u32(x_u16.iterator + row_base + cutlass.Int64(col0))
+                    a0, a1 = unpack_bf16x2_to_f32_pair(w0)
+                    my_ax = fmax_f32(fabs_f32(a0), fabs_f32(a1))
+                if col1 < K:
+                    w1 = ldg32_nc_u32(x_u16.iterator + row_base + cutlass.Int64(col1))
+                    a2, a3 = unpack_bf16x2_to_f32_pair(w1)
+                    my_ax = fmax_f32(my_ax, fmax_f32(fabs_f32(a2), fabs_f32(a3)))
+            else:
+                if col0 < K:
+                    u0 = cutlass.Uint32(x_u16[row_base + cutlass.Int64(col0)])
+                    u1 = cutlass.Uint32(0)
+                    if col0 + cutlass.Int32(1) < K:
+                        u1 = cutlass.Uint32(x_u16[row_base + cutlass.Int64(col0 + cutlass.Int32(1))])
+                    w0 = u0 | (u1 << cutlass.Uint32(16))
+                    a0, a1 = unpack_bf16x2_to_f32_pair(w0)
+                    my_ax = fmax_f32(fabs_f32(a0), fabs_f32(a1))
+                if col1 < K:
+                    u2 = cutlass.Uint32(x_u16[row_base + cutlass.Int64(col1)])
+                    u3 = cutlass.Uint32(0)
+                    if col1 + cutlass.Int32(1) < K:
+                        u3 = cutlass.Uint32(x_u16[row_base + cutlass.Int64(col1 + cutlass.Int32(1))])
+                    w1 = u2 | (u3 << cutlass.Uint32(16))
+                    a2, a3 = unpack_bf16x2_to_f32_pair(w1)
+                    my_ax = fmax_f32(my_ax, fmax_f32(fabs_f32(a2), fabs_f32(a3)))
 
-            amax = reduce_max_32lanes(my_ax)
-            amax = fmax_f32(amax, amax_floor)
-            qs, ds, _ = e8m0_from_amax(amax, use_ue8m0)
+            amax = fmax_f32(reduce_max_32lanes(my_ax), amax_floor)
+            qs = cutlass.Float32(0.0)
+            if use_ue8m0 != cutlass.Int32(0):
+                qs, ds, _ = e8m0_from_amax(amax, cutlass.Int32(1))
+                if lane == cutlass.Int32(0):
+                    scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = ds
+            else:
+                qs = div_rn_f32(cutlass.Float32(448.0), amax)
+                if lane == cutlass.Int32(0):
+                    scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = div_rn_f32(cutlass.Float32(1.0), qs)
 
-            if lane == cutlass.Int32(0):
-                scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = ds
-
-            row_u8 = cutlass.Int64(m) * k64
-            if col0 < K:
-                q01 = fp8x2_from_floats(mul_rn_f32(x0, qs), mul_rn_f32(x1, qs))
-                out_u8[row_u8 + cutlass.Int64(col0)] = cutlass.Uint8(q01 & cutlass.Uint32(0xFF))
-                if col0 + cutlass.Int32(1) < K:
-                    out_u8[row_u8 + cutlass.Int64(col0 + cutlass.Int32(1))] = cutlass.Uint8(
-                        (q01 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
-                    )
-            if col1 < K:
-                q23 = fp8x2_from_floats(mul_rn_f32(x2, qs), mul_rn_f32(x3, qs))
-                out_u8[row_u8 + cutlass.Int64(col1)] = cutlass.Uint8(q23 & cutlass.Uint32(0xFF))
-                if col1 + cutlass.Int32(1) < K:
-                    out_u8[row_u8 + cutlass.Int64(col1 + cutlass.Int32(1))] = cutlass.Uint8(
-                        (q23 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
-                    )
-        w = w + n_warps
-    pdl_epilogue(pdl, tidx)
+            if is_vec4:
+                if col0 < K:
+                    b0, b1 = unpack_bf16x2_to_f32_pair(w0)
+                    q01 = fp8x2_from_floats(mul_rn_f32(b0, qs), mul_rn_f32(b1, qs))
+                    stg16_u16(out_u8.iterator + row_base + cutlass.Int64(col0), cutlass.Uint16(q01))
+                if col1 < K:
+                    b2, b3 = unpack_bf16x2_to_f32_pair(w1)
+                    q23 = fp8x2_from_floats(mul_rn_f32(b2, qs), mul_rn_f32(b3, qs))
+                    stg16_u16(out_u8.iterator + row_base + cutlass.Int64(col1), cutlass.Uint16(q23))
+            else:
+                if col0 < K:
+                    b0, b1 = unpack_bf16x2_to_f32_pair(w0)
+                    q01 = fp8x2_from_floats(mul_rn_f32(b0, qs), mul_rn_f32(b1, qs))
+                    out_u8[row_base + cutlass.Int64(col0)] = cutlass.Uint8(q01 & cutlass.Uint32(0xFF))
+                    if col0 + cutlass.Int32(1) < K:
+                        out_u8[row_base + cutlass.Int64(col0 + cutlass.Int32(1))] = cutlass.Uint8(
+                            (q01 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
+                        )
+                if col1 < K:
+                    b2, b3 = unpack_bf16x2_to_f32_pair(w1)
+                    q23 = fp8x2_from_floats(mul_rn_f32(b2, qs), mul_rn_f32(b3, qs))
+                    out_u8[row_base + cutlass.Int64(col1)] = cutlass.Uint8(q23 & cutlass.Uint32(0xFF))
+                    if col1 + cutlass.Int32(1) < K:
+                        out_u8[row_base + cutlass.Int64(col1 + cutlass.Int32(1))] = cutlass.Uint8(
+                            (q23 >> cutlass.Uint32(8)) & cutlass.Uint32(0xFF)
+                        )
+        kb = kb + dkb
+        m = m + dm
+        if kb >= k_blocks:
+            kb = kb - k_blocks
+            m = m + cutlass.Int32(1)
 
 
 @cute.jit
@@ -421,6 +464,146 @@ def quantize_1x128_fallback_sm90(
             x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
         ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
 
+
+# 2b. Dense 1x128 8-lanes/group fallback for K%128==0 with use_ue8m0=True or 8B-aligned views
+@cute.kernel
+def _quantize_1x128_fallback_lanes_sm90_kernel(
+    x_u16: cute.Tensor,       # [M * K] uint16 (8B or 16B aligned, K % 128 == 0)
+    out_u8: cute.Tensor,      # [M * K] uint8 (8B or 16B aligned)
+    scales_f32: cute.Tensor,  # [k_blocks * m_pad] float32 (K-major)
+    M: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    use_ue8m0: cutlass.Int32,
+    bf16_floor: cutlass.Int32,
+    zero_pad_rows: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    gdimx, _, _ = cute.arch.grid_dim()
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
+
+    k_blocks = K >> cutlass.Int32(7)
+    rows_total = m_pad if zero_pad_rows != cutlass.Int32(0) else M
+    k_blocks64 = cutlass.Int64(k_blocks)
+    m_pad64 = cutlass.Int64(m_pad)
+    k64 = cutlass.Int64(K)
+    floor_bits = cutlass.Uint32(_FLOOR_BF16_BITS) if bf16_floor != cutlass.Int32(0) else cutlass.Uint32(_FLOOR_F32_BITS)
+    amax_floor = u32_as_float(floor_bits)
+
+    is_vec16 = (
+        ((ptr_to_i64(x_u16.iterator) & cutlass.Int64(15)) == cutlass.Int64(0))
+        and ((ptr_to_i64(out_u8.iterator) & cutlass.Int64(15)) == cutlass.Int64(0))
+    )
+    sub_lane = tidx & cutlass.Int32(7)
+    sub_mask = cutlass.Uint32(0xFF) << cutlass.Uint32(tidx & cutlass.Int32(24))
+    g_stride = cutlass.Int64(gdimx) * cutlass.Int64(_THREADS >> 3)
+    g = (cutlass.Int64(bidx) * cutlass.Int64(_THREADS) + cutlass.Int64(tidx)) >> cutlass.Int64(3)
+    m = cutlass.Int32(g // k_blocks64)
+    kb = cutlass.Int32(g - cutlass.Int64(m) * k_blocks64)
+    dm = cutlass.Int32(g_stride // k_blocks64)
+    dkb = cutlass.Int32(g_stride - cutlass.Int64(dm) * k_blocks64)
+
+    while m < rows_total:
+        if m >= M:
+            if sub_lane == cutlass.Int32(0):
+                scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = cutlass.Float32(0.0)
+        else:
+            off_x = cutlass.Int64(m) * k64 + cutlass.Int64((kb << cutlass.Int32(7)) + (sub_lane << cutlass.Int32(4)))
+            u0 = cutlass.Uint32(0)
+            u1 = cutlass.Uint32(0)
+            u2 = cutlass.Uint32(0)
+            u3 = cutlass.Uint32(0)
+            v0 = cutlass.Uint32(0)
+            v1 = cutlass.Uint32(0)
+            v2 = cutlass.Uint32(0)
+            v3 = cutlass.Uint32(0)
+            if is_vec16:
+                u0, u1, u2, u3 = ldg128_nc_v4_u32(x_u16.iterator + off_x)
+                v0, v1, v2, v3 = ldg128_nc_v4_u32(x_u16.iterator + off_x + cutlass.Int64(8))
+            else:
+                u0, u1 = ldg64_nc_v2_u32(x_u16.iterator + off_x)
+                u2, u3 = ldg64_nc_v2_u32(x_u16.iterator + off_x + cutlass.Int64(4))
+                v0, v1 = ldg64_nc_v2_u32(x_u16.iterator + off_x + cutlass.Int64(8))
+                v2, v3 = ldg64_nc_v2_u32(x_u16.iterator + off_x + cutlass.Int64(12))
+
+            x0, x1 = unpack_bf16x2_to_f32_pair(u0)
+            mx = fmax_f32(fabs_f32(x0), fabs_f32(x1))
+            x0, x1 = unpack_bf16x2_to_f32_pair(u1)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+            x0, x1 = unpack_bf16x2_to_f32_pair(u2)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+            x0, x1 = unpack_bf16x2_to_f32_pair(u3)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+            x0, x1 = unpack_bf16x2_to_f32_pair(v0)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+            x0, x1 = unpack_bf16x2_to_f32_pair(v1)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+            x0, x1 = unpack_bf16x2_to_f32_pair(v2)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+            x0, x1 = unpack_bf16x2_to_f32_pair(v3)
+            mx = fmax_f32(mx, fmax_f32(fabs_f32(x0), fabs_f32(x1)))
+
+            amax = fmax_f32(reduce_max_8lanes_masked(mx, sub_mask), amax_floor)
+            qs = cutlass.Float32(0.0)
+            if use_ue8m0 != cutlass.Int32(0):
+                qs, ds, _ = e8m0_from_amax(amax, cutlass.Int32(1))
+                if sub_lane == cutlass.Int32(0):
+                    scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = ds
+            else:
+                qs = div_rn_f32(cutlass.Float32(448.0), amax)
+                if sub_lane == cutlass.Int32(0):
+                    scales_f32[cutlass.Int64(kb) * m_pad64 + cutlass.Int64(m)] = div_rn_f32(cutlass.Float32(1.0), qs)
+
+            y0, y1 = unpack_bf16x2_to_f32_pair(u0)
+            y2, y3 = unpack_bf16x2_to_f32_pair(u1)
+            o0 = fp8x4_from_floats(mul_rn_f32(y0, qs), mul_rn_f32(y1, qs), mul_rn_f32(y2, qs), mul_rn_f32(y3, qs))
+            y0, y1 = unpack_bf16x2_to_f32_pair(u2)
+            y2, y3 = unpack_bf16x2_to_f32_pair(u3)
+            o1 = fp8x4_from_floats(mul_rn_f32(y0, qs), mul_rn_f32(y1, qs), mul_rn_f32(y2, qs), mul_rn_f32(y3, qs))
+            y0, y1 = unpack_bf16x2_to_f32_pair(v0)
+            y2, y3 = unpack_bf16x2_to_f32_pair(v1)
+            o2 = fp8x4_from_floats(mul_rn_f32(y0, qs), mul_rn_f32(y1, qs), mul_rn_f32(y2, qs), mul_rn_f32(y3, qs))
+            y0, y1 = unpack_bf16x2_to_f32_pair(v2)
+            y2, y3 = unpack_bf16x2_to_f32_pair(v3)
+            o3 = fp8x4_from_floats(mul_rn_f32(y0, qs), mul_rn_f32(y1, qs), mul_rn_f32(y2, qs), mul_rn_f32(y3, qs))
+
+            if is_vec16:
+                stg128_v4_u32(out_u8.iterator + off_x, o0, o1, o2, o3)
+            else:
+                stg64_v2_u32(out_u8.iterator + off_x, o0, o1)
+                stg64_v2_u32(out_u8.iterator + off_x + cutlass.Int64(8), o2, o3)
+        kb = kb + dkb
+        m = m + dm
+        if kb >= k_blocks:
+            kb = kb - k_blocks
+            m = m + cutlass.Int32(1)
+
+
+@cute.jit
+def quantize_1x128_fallback_lanes_sm90(
+    x_u16: cute.Tensor,
+    out_u8: cute.Tensor,
+    scales_f32: cute.Tensor,
+    M: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    use_ue8m0: cutlass.Int32,
+    bf16_floor: cutlass.Int32,
+    zero_pad_rows: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_fallback_lanes_sm90_kernel(
+            x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_fallback_lanes_sm90_kernel(
+            x_u16, out_u8, scales_f32, M, K, m_pad, use_ue8m0, bf16_floor, zero_pad_rows, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 # =============================================================================
 # 3. Weight 128x128 Block Quantizer (256 threads/tile, arbitrary N and K)
@@ -551,7 +734,7 @@ def _quantize_1x128_grouped_gather_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = K >> cutlass.Int32(7)
@@ -587,7 +770,6 @@ def _quantize_1x128_grouped_gather_sm90_kernel(
                 g, m_in = fast_divmod_u32(slot, m_cap, mc_mul, mc_slo, mc_shi)
                 sfa_f32[(cutlass.Int64(g) * kb_cnt64 + cutlass.Int64(kb)) * m_cap64 + cutlass.Int64(m_in)] = dequant
         w = w + n_warps
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -648,7 +830,7 @@ def _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = inter >> cutlass.Int32(7)
@@ -686,7 +868,6 @@ def _silu_chunk_mul_quantize_1x128_grouped_sm90_kernel(
                 g, m_in = fast_divmod_u32(slot, m_cap, mc_mul, mc_slo, mc_shi)
                 sfa_f32[(cutlass.Int64(g) * kb_cnt64 + cutlass.Int64(kb)) * m_cap64 + cutlass.Int64(m_in)] = dequant
         w = w + n_warps
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -746,7 +927,7 @@ def _quantize_1x128_sorted_gather_pair_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = K >> cutlass.Int32(7)
@@ -781,7 +962,6 @@ def _quantize_1x128_sorted_gather_pair_sm90_kernel(
             if lane == cutlass.Int32(0):
                 sfa_f32[cutlass.Int64(kb) * sfa_ld64 + cutlass.Int64(r)] = dequant
         w = w + n_warps
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit
@@ -826,8 +1006,8 @@ _TOKEN_GATHER_THREADS = 128
 _TOKEN_GATHER_WARPS = _TOKEN_GATHER_THREADS // 32
 
 
-@cute.kernel
-def _quantize_1x128_sorted_gather_token_sm90_kernel(
+@cute.jit
+def _quantize_1x128_sorted_gather_token_body(
     x_u32: cute.Tensor,           # [M * K // 2] uint32 (8B or 16B aligned)
     flat_to_sorted: cute.Tensor,  # [n_pairs] int32
     out_u32: cute.Tensor,         # [P_max * K // 4] uint32 (8B aligned)
@@ -843,11 +1023,12 @@ def _quantize_1x128_sorted_gather_token_sm90_kernel(
     n_items: cutlass.Int32,
     vec16: cutlass.Int32,
     pdl: cutlass.Int32,
+    late_pdl: cutlass.Constexpr[bool],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0 if late_pdl else 1))
 
     lane = tidx & cutlass.Int32(31)
     half = lane >> cutlass.Int32(4)
@@ -1002,7 +1183,56 @@ def _quantize_1x128_sorted_gather_token_sm90_kernel(
                     p = p + cutlass.Int32(1)
                 s = s + cutlass.Int32(1)
         item = item + n_warps
-    pdl_epilogue(pdl, tidx)
+    if cutlass.const_expr(late_pdl):
+        pdl_epilogue_rethread(pdl)
+
+
+@cute.kernel
+def _quantize_1x128_sorted_gather_token_sm90_kernel(
+    x_u32: cute.Tensor,
+    flat_to_sorted: cute.Tensor,
+    out_u32: cute.Tensor,
+    sfa_f32: cute.Tensor,
+    n_pairs: cutlass.Int32,
+    topk: cutlass.Int32,
+    sfa_ld: cutlass.Int32,
+    K: cutlass.Int32,
+    steps_per_chunk: cutlass.Int32,
+    log2_chunks: cutlass.Int32,
+    pairs_per_group: cutlass.Int32,
+    log2_groups: cutlass.Int32,
+    n_items: cutlass.Int32,
+    vec16: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _quantize_1x128_sorted_gather_token_body(
+        x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, topk, sfa_ld, K,
+        steps_per_chunk, log2_chunks, pairs_per_group, log2_groups, n_items, vec16, pdl, False,
+    )
+
+
+@cute.kernel
+def _quantize_1x128_sorted_gather_token_late_sm90_kernel(
+    x_u32: cute.Tensor,
+    flat_to_sorted: cute.Tensor,
+    out_u32: cute.Tensor,
+    sfa_f32: cute.Tensor,
+    n_pairs: cutlass.Int32,
+    topk: cutlass.Int32,
+    sfa_ld: cutlass.Int32,
+    K: cutlass.Int32,
+    steps_per_chunk: cutlass.Int32,
+    log2_chunks: cutlass.Int32,
+    pairs_per_group: cutlass.Int32,
+    log2_groups: cutlass.Int32,
+    n_items: cutlass.Int32,
+    vec16: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _quantize_1x128_sorted_gather_token_body(
+        x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, topk, sfa_ld, K,
+        steps_per_chunk, log2_chunks, pairs_per_group, log2_groups, n_items, vec16, pdl, True,
+    )
 
 
 @cute.jit
@@ -1027,39 +1257,45 @@ def quantize_1x128_sorted_gather_token_sm90(
 ):
     if pdl != cutlass.Int32(0):
         _quantize_1x128_sorted_gather_token_sm90_kernel(
-            x_u32,
-            flat_to_sorted,
-            out_u32,
-            sfa_f32,
-            n_pairs,
-            topk,
-            sfa_ld,
-            K,
-            steps_per_chunk,
-            log2_chunks,
-            pairs_per_group,
-            log2_groups,
-            n_items,
-            vec16,
-            pdl,
+            x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, topk, sfa_ld, K,
+            steps_per_chunk, log2_chunks, pairs_per_group, log2_groups, n_items, vec16, pdl,
         ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=True)
     else:
         _quantize_1x128_sorted_gather_token_sm90_kernel(
-            x_u32,
-            flat_to_sorted,
-            out_u32,
-            sfa_f32,
-            n_pairs,
-            topk,
-            sfa_ld,
-            K,
-            steps_per_chunk,
-            log2_chunks,
-            pairs_per_group,
-            log2_groups,
-            n_items,
-            vec16,
-            pdl,
+            x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, topk, sfa_ld, K,
+            steps_per_chunk, log2_chunks, pairs_per_group, log2_groups, n_items, vec16, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=False)
+
+
+@cute.jit
+def quantize_1x128_sorted_gather_token_late_sm90(
+    x_u32: cute.Tensor,
+    flat_to_sorted: cute.Tensor,
+    out_u32: cute.Tensor,
+    sfa_f32: cute.Tensor,
+    n_pairs: cutlass.Int32,
+    topk: cutlass.Int32,
+    sfa_ld: cutlass.Int32,
+    K: cutlass.Int32,
+    steps_per_chunk: cutlass.Int32,
+    log2_chunks: cutlass.Int32,
+    pairs_per_group: cutlass.Int32,
+    log2_groups: cutlass.Int32,
+    n_items: cutlass.Int32,
+    vec16: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_sorted_gather_token_late_sm90_kernel(
+            x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, topk, sfa_ld, K,
+            steps_per_chunk, log2_chunks, pairs_per_group, log2_groups, n_items, vec16, pdl,
+        ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_sorted_gather_token_late_sm90_kernel(
+            x_u32, flat_to_sorted, out_u32, sfa_f32, n_pairs, topk, sfa_ld, K,
+            steps_per_chunk, log2_chunks, pairs_per_group, log2_groups, n_items, vec16, pdl,
         ).launch(grid=[grid_x, 1, 1], block=[_TOKEN_GATHER_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 
@@ -1084,7 +1320,7 @@ def _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(1))
 
     lane = tidx & cutlass.Int32(31)
     kb_cnt = inter >> cutlass.Int32(7)
@@ -1120,7 +1356,6 @@ def _silu_chunk_mul_quantize_1x128_sorted_sm90_kernel(
             if lane == cutlass.Int32(0):
                 sfa_f32[cutlass.Int64(kb) * sfa_ld64 + cutlass.Int64(r)] = dequant
         w = w + n_warps
-    pdl_epilogue(pdl, tidx)
 
 
 @cute.jit

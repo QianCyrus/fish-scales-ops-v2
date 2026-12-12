@@ -566,6 +566,65 @@ def stg64_v2_u32(
     )
 
 
+
+@dsl_user_op
+def ptr_to_i64(ptr: cute.Pointer, *, loc=None, ip=None) -> cutlass.Int64:
+    """Convert a global cute.Pointer to raw 64-bit address integer (for alignment checks)."""
+    return cutlass.Int64(ptr.toint(loc=loc, ip=ip))
+
+
+@dsl_user_op
+def ldg32_nc_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> cutlass.Uint32:
+    """32-bit read-only global load (ld.global.nc.u32)."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    res = llvm.inline_asm(
+        T.i32(),
+        [addr],
+        "ld.global.nc.u32 $0, [$1];",
+        "=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def stg32_u32(ptr: cute.Pointer, w0: cutlass.Uint32, *, loc=None, ip=None) -> None:
+    """32-bit global store (st.global.u32)."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [addr, cutlass.Uint32(w0).ir_value(loc=loc, ip=ip)],
+        "st.global.u32 [$0], $1;",
+        "l,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stg16_u16(ptr: cute.Pointer, w0: cutlass.Uint16, *, loc=None, ip=None) -> None:
+    """16-bit global store (st.global.u16)."""
+    addr = ptr.toint(loc=loc, ip=ip).ir_value()
+    llvm.inline_asm(
+        None,
+        [addr, cutlass.Uint16(w0).ir_value(loc=loc, ip=ip)],
+        "st.global.u16 [$0], $1;",
+        "l,h,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 # =============================================================================
 # Warp Shuffle & Reduction Helpers (Width 8 / 16 / 32)
 # =============================================================================
@@ -898,6 +957,17 @@ def pdl_epilogue(pdl: cutlass.Int32, tidx: cutlass.Int32):
     if pdl != cutlass.Int32(0):
         cute.arch.barrier()
         if tidx == cutlass.Int32(0):
+            pdl_launch_dependents_fence()
+
+
+
+@cute.jit
+def pdl_epilogue_rethread(pdl: cutlass.Int32):
+    """CTA-wide barrier + runtime-gated thread-0 launch_dependents re-reading tidx to avoid keeping it live."""
+    if pdl != cutlass.Int32(0):
+        cute.arch.barrier()
+        tidx_end, _, _ = cute.arch.thread_idx()
+        if tidx_end == cutlass.Int32(0):
             pdl_launch_dependents_fence()
 
 

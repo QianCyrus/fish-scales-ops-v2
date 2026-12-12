@@ -78,9 +78,15 @@ class QuantSM90(QuantBase):
                 )
             return x_q.view(x.shape), scales
 
-        grid_x = fast_grid(rows_to_run * k_blocks, self.flat_cap, self.stride_cap)
+        num_groups = rows_to_run * k_blocks
+        if ((K & 127) == 0) and ((x2.data_ptr() & 7) == 0) and ((x_q.data_ptr() & 7) == 0):
+            fb_kernel = "quantize_1x128_fallback_lanes_sm90"
+            grid_x = max(1, min(ceil_div(num_groups, 32), self.sm_count * 6))
+        else:
+            fb_kernel = "quantize_1x128_fallback_sm90"
+            grid_x = fast_grid(num_groups, self.flat_cap, self.stride_cap)
         with device_guard(dev):
-            get_kernel("quantize_1x128_fallback_sm90", 9)(
+            get_kernel(fb_kernel, 9)(
                 x2.view(-1).view(torch.uint16),
                 x_q.view(-1).view(torch.uint8),
                 scales.reshape(-1),
@@ -136,9 +142,15 @@ class QuantSM90(QuantBase):
                     self.pdl,
                 )
         else:
-            grid_x = fast_grid(m_pad * k_blocks, self.flat_cap, self.stride_cap)
+            num_groups = m_pad * k_blocks
+            if ((x.data_ptr() & 7) == 0) and ((x_q.data_ptr() & 7) == 0):
+                fb_kernel = "quantize_1x128_fallback_lanes_sm90"
+                grid_x = max(1, min(ceil_div(num_groups, 32), self.sm_count * 6))
+            else:
+                fb_kernel = "quantize_1x128_fallback_sm90"
+                grid_x = fast_grid(num_groups, self.flat_cap, self.stride_cap)
             with device_guard(x.device):
-                get_kernel("quantize_1x128_fallback_sm90", 9)(
+                get_kernel(fb_kernel, 9)(
                     x.view(-1).view(torch.uint16),
                     x_q.view(-1).view(torch.uint8),
                     scales.reshape(-1),
@@ -264,8 +276,13 @@ class QuantSM90(QuantBase):
             ctas = ceil_div(n_items, 4)
             wave128 = self.sm_count * 16
             grid_x = ctas if ctas <= wave128 * 16 else min(ctas, wave128 * 4)
+            token_kernel = (
+                "quantize_1x128_sorted_gather_token_late_sm90"
+                if n_tokens > 512
+                else "quantize_1x128_sorted_gather_token_sm90"
+            )
             with device_guard(dev):
-                get_kernel("quantize_1x128_sorted_gather_token_sm90", 9)(
+                get_kernel(token_kernel, 9)(
                     x.view(-1).view(torch.uint32),
                     flat_to_sorted.reshape(-1),
                     xq_out.view(-1).view(torch.uint32),
