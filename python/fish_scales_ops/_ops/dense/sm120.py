@@ -9,6 +9,13 @@ from ..._core.buffers import dummy_f32, dummy_i32, dummy_u16, streamk_flags_i32
 from ..._core.config import get_config, log_stderr
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.loader import get_kernel, get_tuning_table
+from ..._core.plan import (
+    ZERO_WORKSPACE,
+    LaunchPlan,
+    WorkspaceSpec,
+    cached_planner,
+    epilogue_label,
+)
 from ..._core.routing import resolve_force_and_bi, select_dense_family
 from ..._core.workspace import alloc_workspace
 from .._align import require_bf16_vector_aligned, require_tma_aligned
@@ -21,6 +28,7 @@ from ..quant import (
 from .base import (
     DenseBase,
     _plan_smallm_launch,
+    _sm120_smallm_rules_cached,
     _validate_dense_epilogue,
     compute_split_k,
     dense_pdl_flag,
@@ -583,8 +591,458 @@ def plan_bsfp8_tma_dense(M: int, N: int, K: int, ctx: DeviceContext) -> tuple[in
     return 32, 64, 1, swizzle_log2
 
 
+@cached_planner(maxsize=4096)
+def _plan_sm120_dense_cached(
+    M: int,
+    N: int,
+    K: int,
+    dtype: str,
+    has_bias: bool,
+    has_res: bool,
+    act_code: int,
+    quantized: bool,
+    bf16x: bool,
+    weights_ready: bool,
+    allow_smallm: bool,
+    tma_align_ok: bool,
+    has_cascade_force: bool,
+    smallm_route: str,
+    disable_streamk: bool,
+    static_cfg: tuple[int, ...],
+) -> LaunchPlan:
+    """Pure scalar-keyed cached SM120/SM121 LaunchPlan builder (single source of truth)."""
+    (
+        sm_count,
+        sm_minor,
+        smallm_m_max,
+        pdl_smallm,
+        pdl_mxfp8,
+        pdl_bsfp8,
+        bi_mxfp8,
+        force_mxfp8,
+        bi_bsfp8,
+        force_bsfp8,
+    ) = static_cfg
+    sm = max(1, sm_count)
+    arch = "sm_121a" if sm_minor >= 1 else "sm_120a"
+    epi = epilogue_label(has_bias, has_res, act_code, quantized=quantized)
+    ctx = DeviceContext(0, 12, sm_minor, sm, 101376, arch)
+
+    if dtype == "bf16":
+        tiles_m = (M + 63) // 64
+        tiles_n = (N + 127) // 128
+        fam_cfg = get_tuning_table(12)["families"]["dense_bsfp8"]
+        swizzle_log2 = max(0, int(fam_cfg.get("raster_swizzle_log2", 0)))
+        return LaunchPlan(
+            arch=arch,
+            op_family="sm120.bf16",
+            kernel_id="dense_bf16_sm120",
+            grid=(max(1, tiles_m * tiles_n), 1, 1),
+            cluster=(1, 1, 1),
+            tile=(64, 128, 32),
+            split_k=1,
+            input_layout="bf16_row_major",
+            output_layout="bf16_row_major",
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_bsfp8),
+            weights_ready=bool(weights_ready),
+            epilogue=epi,
+            extra=(("swizzle_log2", swizzle_log2), ("pdl_flag", pdl_bsfp8)),
+        )
+
+    if dtype == "bsfp8":
+        if tma_align_ok and (N & 63) == 0 and K >= 128:
+            tm, tn, split_k, swizzle_log2 = plan_bsfp8_tma_dense(M, N, K, ctx)
+            tiles_m = (M + tm - 1) // tm
+            tiles_n = max(1, N // tn)
+            k_blocks = K // 128
+            sk_ok = (bi_bsfp8 == 0) and (not disable_streamk) and (force_bsfp8 != 1)
+            if split_k == 1:
+                if tm in (256, 128) and tn == 128:
+                    total_tiles = tiles_m * tiles_n
+                    min_kb_sk = 8 if M >= 1024 else 32
+                    under_k = (
+                        min(4, sm // max(1, total_tiles), k_blocks // 8)
+                        if (sk_ok and k_blocks >= min_kb_sk)
+                        else 1
+                    )
+                    if total_tiles < sm and sk_ok and k_blocks >= min_kb_sk and under_k >= 2:
+                        dp_tiles, sk_tiles, grid_x = 0, total_tiles, total_tiles * under_k
+                    else:
+                        dp_tiles, sk_tiles, grid_x = plan_hybrid_sk(total_tiles, k_blocks, sm, bi_bsfp8, not sk_ok)
+                    kname = "dense_bsfp8_256x128_sm120" if tm == 256 else "dense_bsfp8_128x128_sm120"
+                    slot_bytes = 131072 if tm == 256 else 65536
+                    ws = (
+                        WorkspaceSpec(grid_x * slot_bytes, 256, False, True, False)
+                        if sk_tiles > 0
+                        else ZERO_WORKSPACE
+                    )
+                    return LaunchPlan(
+                        arch=arch,
+                        op_family="sm120.fp8",
+                        kernel_id=kname,
+                        grid=(grid_x, 1, 1),
+                        cluster=(1, 1, 1),
+                        tile=(tm, tn, 128),
+                        split_k=1,
+                        input_layout="bsfp8_1x128_ue8m0_packed",
+                        output_layout="bf16_row_major",
+                        workspace=ws,
+                        pdl=bool(pdl_bsfp8),
+                        weights_ready=bool(weights_ready),
+                        epilogue=epi,
+                        extra=(
+                            ("dp_tiles", dp_tiles),
+                            ("sk_tiles", sk_tiles),
+                            ("swizzle_log2", swizzle_log2),
+                            ("pdl_flag", pdl_bsfp8),
+                        ),
+                    )
+                grid_x = tiles_m * tiles_n
+                kname = _BSFP8_DP_KERNELS[(tm, tn)]
+                return LaunchPlan(
+                    arch=arch,
+                    op_family="sm120.fp8",
+                    kernel_id=kname,
+                    grid=(grid_x, 1, 1),
+                    cluster=(1, 1, 1),
+                    tile=(tm, tn, 128),
+                    split_k=1,
+                    input_layout="bsfp8_1x128_ue8m0_packed",
+                    output_layout="bf16_row_major",
+                    workspace=ZERO_WORKSPACE,
+                    pdl=bool(pdl_bsfp8),
+                    weights_ready=bool(weights_ready),
+                    epilogue=epi,
+                    extra=(("swizzle_log2", swizzle_log2), ("pdl_flag", pdl_bsfp8)),
+                )
+            grid_x = tiles_m * tiles_n
+            sk_kn = _BSFP8_SPLITK_KERNELS[(tm, tn)]
+            ws = WorkspaceSpec(split_k * M * N * 2, 256, False, True, True)
+            return LaunchPlan(
+                arch=arch,
+                op_family="sm120.fp8",
+                kernel_id=sk_kn,
+                grid=(grid_x, 1, 1),
+                cluster=(1, 1, 1),
+                tile=(tm, tn, 128),
+                split_k=split_k,
+                input_layout="bsfp8_1x128_ue8m0_packed",
+                output_layout="bf16_row_major",
+                workspace=ws,
+                pdl=bool(pdl_bsfp8),
+                weights_ready=bool(weights_ready),
+                epilogue=epi,
+                extra=(
+                    ("reduce_kernel", "dense_splitk_reduce_bf16p_sm120"),
+                    ("swizzle_log2", swizzle_log2),
+                    ("pdl_flag", pdl_bsfp8),
+                ),
+            )
+        split_k, swizzle_log2, pdl_v = compute_split_k(M, N, K, 64, 128, "dense_bsfp8", ctx)
+        grid_x = ((M + 63) // 64) * ((N + 127) // 128)
+        if split_k == 1:
+            return LaunchPlan(
+                arch=arch,
+                op_family="sm120.fp8",
+                kernel_id="dense_bsfp8_sm120",
+                grid=(grid_x, 1, 1),
+                cluster=(1, 1, 1),
+                tile=(64, 128, 128),
+                split_k=1,
+                input_layout="bsfp8_1x128_ue8m0_packed",
+                output_layout="bf16_row_major",
+                workspace=ZERO_WORKSPACE,
+                pdl=bool(pdl_v),
+                weights_ready=bool(weights_ready),
+                epilogue=epi,
+                extra=(("swizzle_log2", swizzle_log2), ("pdl_flag", pdl_v)),
+            )
+        ws = WorkspaceSpec(split_k * M * N * 4, 256, False, True, True)
+        return LaunchPlan(
+            arch=arch,
+            op_family="sm120.fp8",
+            kernel_id="dense_bsfp8_splitk_sm120",
+            grid=(grid_x, 1, 1),
+            cluster=(1, 1, 1),
+            tile=(64, 128, 128),
+            split_k=split_k,
+            input_layout="bsfp8_1x128_ue8m0_packed",
+            output_layout="bf16_row_major",
+            workspace=ws,
+            pdl=bool(pdl_v),
+            weights_ready=bool(weights_ready),
+            epilogue=epi,
+            extra=(
+                ("reduce_kernel", "dense_splitk_reduce_bf16_sm120"),
+                ("swizzle_log2", swizzle_log2),
+                ("pdl_flag", pdl_v),
+            ),
+        )
+
+    # Default: MXFP8 dense (small-M decode vs general MXFP8 DP / Hybrid Stream-K / Split-K)
+    use_smallm = False
+    if allow_smallm and not quantized and bi_mxfp8 == 0 and not has_cascade_force and smallm_route != "off":
+        if 1 <= M <= smallm_m_max:
+            if smallm_route == "on":
+                use_smallm = True
+            else:
+                rules = _sm120_smallm_rules_cached(M, N, K, sm, has_cascade_force, smallm_route)
+                use_smallm = bool(rules[1 if bf16x else 0])
+
+    if use_smallm:
+        sp = _plan_smallm_launch(M, N, K, sm)
+        kname = _SMALLM_BF16X_KERNELS[sp.variant] if bf16x else _SMALLM_PREQUANT_KERNELS[sp.variant]
+        pdl_v = 0 if (not weights_ready) else pdl_smallm
+        tile_m = 8 if sp.variant.startswith("m8") else (16 if sp.variant.startswith("m16") else 64)
+        return LaunchPlan(
+            arch=arch,
+            op_family="sm120.smallm",
+            kernel_id=kname,
+            grid=(sp.grid_x, sp.grid_y, 1),
+            cluster=(1, 1, 1),
+            tile=(tile_m, 16 * sp.rt, 128),
+            split_k=1,
+            input_layout="bf16_row_major" if bf16x else "mxfp8_1x32_ue8m0_colmajor",
+            output_layout="bf16_row_major",
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_v),
+            weights_ready=bool(weights_ready),
+            epilogue=epi,
+            extra=(
+                ("variant", sp.variant),
+                ("smem", sp.smem),
+                ("pdl_flag", pdl_v),
+            ),
+        )
+
+    tm, tn, stages, min_blocks, split_k, swizzle_log2, pdl_v = plan_mxfp8_dense(M, N, K, ctx)
+    out_layout = "mxfp8_1x32_ue8m0_colmajor" if quantized else "bf16_row_major"
+    if split_k == 1:
+        tm_eff = 128 if (quantized and tm == 256) else tm
+        tiles_m = (M + tm_eff - 1) // tm_eff
+        tiles_n = max(1, N // tn)
+        if tm_eff in (256, 128) and tn == 128:
+            dp_tiles, sk_tiles, grid_x = plan_hybrid_sk(
+                tiles_m * tiles_n, K // 128, sm, bi_mxfp8, disable_streamk or (force_mxfp8 == 1)
+            )
+            if quantized:
+                kname = "dense_mxfp8_quant_sm120"
+                slot_bytes = 65536
+            elif tm_eff == 256:
+                kname = "dense_mxfp8_bf16_256x128_sm120"
+                slot_bytes = 131072
+            else:
+                kname = "dense_mxfp8_bf16_sm120"
+                slot_bytes = 65536
+            ws = (
+                WorkspaceSpec(grid_x * slot_bytes, 256, False, True, False)
+                if sk_tiles > 0
+                else ZERO_WORKSPACE
+            )
+            return LaunchPlan(
+                arch=arch,
+                op_family="sm120.mxfp8",
+                kernel_id=kname,
+                grid=(grid_x, 1, 1),
+                cluster=(1, 1, 1),
+                tile=(tm_eff, tn, 128),
+                split_k=1,
+                input_layout="mxfp8_1x32_ue8m0_colmajor",
+                output_layout=out_layout,
+                workspace=ws,
+                pdl=bool(pdl_v),
+                weights_ready=bool(weights_ready),
+                epilogue=epi,
+                extra=(
+                    ("stages", stages),
+                    ("min_blocks", min_blocks),
+                    ("dp_tiles", dp_tiles),
+                    ("sk_tiles", sk_tiles),
+                    ("swizzle_log2", swizzle_log2),
+                    ("pdl_flag", pdl_v),
+                ),
+            )
+        grid_x = tiles_m * tiles_n
+        if quantized:
+            kname = (
+                "dense_mxfp8_quant_32x64_bk128_sm120"
+                if (tm_eff == 32 and tn == 64 and min_blocks == 1)
+                else _MXFP8_DP_QUANT_KERNELS[(tm_eff, tn)]
+            )
+        else:
+            kname = (
+                "dense_mxfp8_bf16_32x64_bk128_sm120"
+                if (tm_eff == 32 and tn == 64 and min_blocks == 1)
+                else _MXFP8_DP_BF16_KERNELS[(tm_eff, tn)]
+            )
+        return LaunchPlan(
+            arch=arch,
+            op_family="sm120.mxfp8",
+            kernel_id=kname,
+            grid=(grid_x, 1, 1),
+            cluster=(1, 1, 1),
+            tile=(tm_eff, tn, 128),
+            split_k=1,
+            input_layout="mxfp8_1x32_ue8m0_colmajor",
+            output_layout=out_layout,
+            workspace=ZERO_WORKSPACE,
+            pdl=bool(pdl_v),
+            weights_ready=bool(weights_ready),
+            epilogue=epi,
+            extra=(
+                ("stages", stages),
+                ("min_blocks", min_blocks),
+                ("swizzle_log2", swizzle_log2),
+                ("pdl_flag", pdl_v),
+            ),
+        )
+
+    tiles_m = (M + tm - 1) // tm
+    tiles_n = max(1, N // tn)
+    grid_x = tiles_m * tiles_n
+    sk_kname = _MXFP8_SPLITK_KERNELS[(tm, tn)]
+    red_kname = "dense_splitk_reduce_quant_sm120" if quantized else "dense_splitk_reduce_bf16_sm120"
+    ws = WorkspaceSpec(split_k * M * N * 4, 256, False, True, True)
+    return LaunchPlan(
+        arch=arch,
+        op_family="sm120.mxfp8",
+        kernel_id=sk_kname,
+        grid=(grid_x, 1, 1),
+        cluster=(1, 1, 1),
+        tile=(tm, tn, 128),
+        split_k=split_k,
+        input_layout="mxfp8_1x32_ue8m0_colmajor",
+        output_layout=out_layout,
+        workspace=ws,
+        pdl=bool(pdl_v),
+        weights_ready=bool(weights_ready),
+        epilogue=epi,
+        extra=(
+            ("stages", stages),
+            ("min_blocks", min_blocks),
+            ("reduce_kernel", red_kname),
+            ("swizzle_log2", swizzle_log2),
+            ("pdl_flag", pdl_v),
+        ),
+    )
+
+
+def plan_sm120_dense(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    ctx: DeviceContext,
+    dtype: str = "mxfp8",
+    has_bias: bool = False,
+    has_res: bool = False,
+    act_code: int = 0,
+    quantized: bool = False,
+    bf16x: bool = False,
+    weights_ready: bool = True,
+    allow_smallm: bool = True,
+    tma_align_ok: bool = True,
+) -> LaunchPlan:
+    """Return the cached SM120/SM121 LaunchPlan for (M, N, K, dtype, epilogue, weights_ready)."""
+    cfg = get_config()
+    tuning = get_tuning_table(12)
+    fams = tuning["families"]
+    force_ks = parse_force_ksplit()
+    bi_mx, force_mx = resolve_force_and_bi(fams["dense_mxfp8"], force_override=force_ks, arch_major=12)
+    bi_bs, force_bs = resolve_force_and_bi(fams["dense_bsfp8"], force_override=force_ks, arch_major=12)
+    static_cfg = (
+        max(1, int(ctx.sm_count)),
+        int(ctx.sm_minor),
+        int(tuning["host_family_select"]["smallm_m_max"]),
+        dense_pdl_flag(fams["dense_smallm"]),
+        dense_pdl_flag(fams["dense_mxfp8"]),
+        dense_pdl_flag(fams["dense_bsfp8"]),
+        int(bi_mx),
+        int(force_mx),
+        int(bi_bs),
+        int(force_bs),
+    )
+    return _plan_sm120_dense_cached(
+        int(M),
+        int(N),
+        int(K),
+        str(dtype),
+        bool(has_bias),
+        bool(has_res),
+        int(act_code),
+        bool(quantized),
+        bool(bf16x),
+        bool(weights_ready),
+        bool(allow_smallm),
+        bool(tma_align_ok),
+        bool(cfg.has_cascade_force),
+        str(cfg.smallm_route),
+        bool(cfg.disable_streamk),
+        static_cfg,
+    )
+
 class DenseSM120(DenseBase):
     """Blackwell (sm_120a / sm_121) dense MXFP8, small-M decode, BSFP8, and BF16 launchers."""
+
+    def __init__(self, ctx: DeviceContext) -> None:
+        super().__init__(ctx)
+        tuning = get_tuning_table(12)
+        fams = tuning["families"]
+        sm_minor = int(ctx.sm_minor)
+        smallm_m_max = int(tuning["host_family_select"]["smallm_m_max"])
+        pdl_sm = 1 if int(fams["dense_smallm"].get("pdl_enabled", 1)) != 0 else 0
+        pdl_mx = 1 if int(fams["dense_mxfp8"].get("pdl_enabled", 1)) != 0 else 0
+        pdl_bs = 1 if int(fams["dense_bsfp8"].get("pdl_enabled", 1)) != 0 else 0
+        bi_mx = 1 if int(fams["dense_mxfp8"].get("batch_invariant", 0)) != 0 else 0
+        force_mx = -1 if bi_mx else int(fams["dense_mxfp8"].get("force_route", -1))
+        bi_bs = 1 if int(fams["dense_bsfp8"].get("batch_invariant", 0)) != 0 else 0
+        force_bs = -1 if bi_bs else int(fams["dense_bsfp8"].get("force_route", -1))
+        self._static_pdl_on = (
+            self.sm_count, sm_minor, smallm_m_max, pdl_sm, pdl_mx, pdl_bs, bi_mx, force_mx, bi_bs, force_bs,
+        )
+        self._static_pdl_off = (
+            self.sm_count, sm_minor, smallm_m_max, 0, 0, 0, bi_mx, force_mx, bi_bs, force_bs,
+        )
+
+    def plan(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        *,
+        dtype: str = "mxfp8",
+        has_bias: bool = False,
+        has_res: bool = False,
+        act_code: int = 0,
+        quantized: bool = False,
+        bf16x: bool = False,
+        weights_ready: bool = True,
+    ) -> LaunchPlan:
+        cfg = get_config()
+        if cfg.force_ksplit is not None:
+            return plan_sm120_dense(
+                M, N, K, ctx=self.ctx, dtype=dtype, has_bias=has_bias, has_res=has_res,
+                act_code=act_code, quantized=quantized, bf16x=bf16x, weights_ready=weights_ready,
+            )
+        return _plan_sm120_dense_cached(
+            M,
+            N,
+            K,
+            dtype,
+            has_bias,
+            has_res,
+            act_code,
+            quantized,
+            bf16x,
+            weights_ready,
+            True,
+            True,
+            cfg.has_cascade_force,
+            cfg.smallm_route,
+            cfg.disable_streamk,
+            self._static_pdl_on if cfg.pdl_enabled else self._static_pdl_off,
+        )
 
     def _launch_smallm_prequant(
         self,

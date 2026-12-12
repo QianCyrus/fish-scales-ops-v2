@@ -12,7 +12,7 @@ from ..._core.loader import get_kernel, get_tuning_table, has_aot_library
 from ..._core.routing import resolve_force_and_bi
 from ..._ops.attention import get_decode_op
 from ..._ops.attention.base import _LOG2E, _alloc_out_ptr, _contig, _finalize_out
-from ..._ops.attention.sm120 import _get_raw_stream
+from ..._ops.attention.sm120 import _get_raw_stream, plan_sm120_decode_paged
 from . import _require_sm120
 
 FP8_E4M3_MAX = 448.0
@@ -351,7 +351,12 @@ class DecodePagedPlan:
         self._fn: Optional[Callable[..., Any]] = (
             get_kernel(f"mxfp8_decode_paged_d{D}_sm120", 12) if has_aot_library(12) else None
         )
-        self._grid_x = int(self.B * self.H_kv * ((gqa_group + 15) >> 4))
+        self.launch_plan = plan_sm120_decode_paged(
+            self.B, self.H_q, self.H_kv, self.D, ctx=self._op.ctx, max_blocks=self.max_blocks, kv_split_k=ns
+        )
+        self.workspace_spec = self.launch_plan.workspace
+        self.workspace_bytes = self.launch_plan.workspace.size_bytes
+        self._grid_x = int(self.launch_plan.grid[0])
         self._default_scale_log2 = float((1.0 / math.sqrt(D)) * _LOG2E)
         self._out_shape = (self.B, self.H_q, self.D)
         self._ns = ns

@@ -19,6 +19,7 @@ from ..._core.loader import get_tuning_table
 from ..._core.routing import resolve_force_and_bi
 from .._align import require_tma_store_aligned
 from .prewait import routing_prewait_active
+from .capabilities import CompactRoutingMixin
 from .base import (
     MoEBase,
     _ceil_div,
@@ -206,7 +207,7 @@ def _refuse_sm100_compact_extras(
         raise RuntimeError(f"{op}: sm_120/121 has no pointer-array route (pass ptr_arrays=None)")
 
 
-class MoESM120(MoEBase):
+class MoESM120(CompactRoutingMixin, MoEBase):
     """Blackwell sm_120 / sm_121 MoE backend."""
 
     arch_sfx: ClassVar[str] = "sm120"

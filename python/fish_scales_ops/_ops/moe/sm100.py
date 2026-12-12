@@ -16,6 +16,7 @@ import torch
 from ..._core.config import get_config
 from ..._core.device_ctx import device_guard
 from .._align import require_tma_aligned, require_tma_store_aligned
+from .capabilities import CompactRoutingMixin
 from .base import (
     _COMPACT_ROWS,
     _COMPACT_TILE_MAX_BLOCKS,
@@ -209,10 +210,11 @@ def _sm100_validate_compact_extras(
             )
 
 
-class MoESM100(MoEBase):
+class MoESM100(CompactRoutingMixin, MoEBase):
     """Blackwell sm_100 / sm_103 MoE backend."""
 
     arch_sfx: ClassVar[str] = "sm100"
+    supports_shared_expert: bool = True
 
     # ------------------------------------------------------------------
     # Host queries

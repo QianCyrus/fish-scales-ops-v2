@@ -10,7 +10,17 @@ from typing import Iterator, Optional
 import torch
 
 from ..._core.config import get_config
-from ..._core.device_ctx import ArchDispatcher, DeviceContext
+from abc import ABC, abstractmethod
+
+from ..._core.device_ctx import DeviceContext
+from .capabilities import (
+    CommAllReduceArgs,
+    CommAllReduceRMSNormArgs,
+    CommMoeCombineArgs,
+    CommMoeCombineRMSNormArgs,
+    CommRingDesc,
+    CommSelftestArgs,
+)
 from .._align import require_bf16_vector_aligned, require_out_aligned
 
 NUM_SLOTS = 4
@@ -476,7 +486,7 @@ def _validate_combine_inputs(
     return M, topk, H, out_rows, has_bias, has_bias_scale, dn, bias
 
 
-class CommBase:
+class CommBase(ABC):
     """Base class for architecture-dispatched P2P collectives and fused MoE combine."""
 
     __slots__ = ("ctx", "sm_count", "sm_major")
@@ -495,7 +505,15 @@ class CommBase:
         timeout_ms: int = 5000,
     ) -> tuple[int, int, int, int]:
         timeout_ns = max(1_000_000, int(timeout_ms) * 1_000_000)
-        vals = self._launch_selftest(local_selftest, peer_selftest, rank, timeout_ns, device)
+        vals = self._launch_selftest(
+            CommSelftestArgs(
+                local_selftest=int(local_selftest),
+                peer_selftest=int(peer_selftest),
+                rank=int(rank),
+                timeout_ns=int(timeout_ns),
+                device=device,
+            )
+        )
         return int(vals[0]), int(vals[1]), int(vals[2]) & 0xFFFFFFFF, int(vals[3]) & 0xFFFFFFFF
 
     def allreduce(
@@ -529,28 +547,25 @@ class CommBase:
         grid_x = _resolve_grid(out_rows, max_ctas)
         slot_rows_per_cta = max(1, int(stage_rows) // int(max_ctas))
 
-        self._launch_allreduce(
-            x,
-            out,
-            int(local_buf),
-            int(peer_buf),
-            int(local_flags),
-            int(peer_flags),
-            int(local_epochs),
-            M,
-            H,
-            int(slot_hidden),
-            int(stage_rows),
-            slot_rows_per_cta,
-            int(slot_mask),
-            int(flag_stride),
-            int(rank),
-            int(reduce_mode),
-            grid_x,
-            pdl,
-            sync_mode,
-            max_spin,
+        ring = CommRingDesc(
+            local_buf=int(local_buf),
+            peer_buf=int(peer_buf),
+            local_flags=int(local_flags),
+            peer_flags=int(peer_flags),
+            local_epochs=int(local_epochs),
+            slot_hidden=int(slot_hidden),
+            stage_rows=int(stage_rows),
+            slot_rows_per_cta=slot_rows_per_cta,
+            slot_mask=int(slot_mask),
+            flag_stride=int(flag_stride),
+            rank=int(rank),
+            reduce_mode=int(reduce_mode),
+            grid_x=grid_x,
+            pdl=pdl,
+            sync_mode=sync_mode,
+            max_spin=max_spin,
         )
+        self._launch_allreduce(CommAllReduceArgs(x=x, out=out, M=M, H=H, ring=ring))
         return out
 
     def allreduce_rmsnorm(
@@ -593,32 +608,37 @@ class CommBase:
         grid_x = _resolve_grid(out_rows, max_ctas)
         slot_rows_per_cta = max(1, int(stage_rows) // int(max_ctas))
 
+        ring = CommRingDesc(
+            local_buf=int(local_buf),
+            peer_buf=int(peer_buf),
+            local_flags=int(local_flags),
+            peer_flags=int(peer_flags),
+            local_epochs=int(local_epochs),
+            slot_hidden=int(slot_hidden),
+            stage_rows=int(stage_rows),
+            slot_rows_per_cta=slot_rows_per_cta,
+            slot_mask=int(slot_mask),
+            flag_stride=int(flag_stride),
+            rank=int(rank),
+            reduce_mode=int(reduce_mode),
+            grid_x=grid_x,
+            pdl=pdl,
+            sync_mode=sync_mode,
+            max_spin=max_spin,
+        )
         self._launch_allreduce_rmsnorm(
-            x,
-            residual,
-            norm_weight,
-            norm_out,
-            res_out,
-            int(local_buf),
-            int(peer_buf),
-            int(local_flags),
-            int(peer_flags),
-            int(local_epochs),
-            M,
-            H,
-            int(slot_hidden),
-            int(stage_rows),
-            slot_rows_per_cta,
-            int(slot_mask),
-            int(flag_stride),
-            int(rank),
-            int(reduce_mode),
-            float(norm_eps),
-            float(norm_weight_offset),
-            grid_x,
-            pdl,
-            sync_mode,
-            max_spin,
+            CommAllReduceRMSNormArgs(
+                x=x,
+                residual=residual,
+                norm_weight=norm_weight,
+                norm_out=norm_out,
+                res_out=res_out,
+                M=M,
+                H=H,
+                norm_eps=float(norm_eps),
+                norm_weight_offset=float(norm_weight_offset),
+                ring=ring,
+            )
         )
         return norm_out, res_out
 
@@ -662,36 +682,41 @@ class CommBase:
         bias_i64 = bias.view(-1).view(torch.int64) if has_bias else out_i64
         bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
 
+        ring = CommRingDesc(
+            local_buf=int(local_buf),
+            peer_buf=int(peer_buf),
+            local_flags=int(local_flags),
+            peer_flags=int(peer_flags),
+            local_epochs=int(local_epochs),
+            slot_hidden=int(slot_hidden),
+            stage_rows=int(stage_rows),
+            slot_rows_per_cta=slot_rows_per_cta,
+            slot_mask=int(slot_mask),
+            flag_stride=int(flag_stride),
+            rank=int(rank),
+            reduce_mode=int(reduce_mode),
+            grid_x=grid_x,
+            pdl=pdl,
+            sync_mode=sync_mode,
+            max_spin=max_spin,
+        )
         self._launch_moe_combine(
-            dn_i64,
-            slot_of_flat.reshape(-1),
-            topk_w.reshape(-1),
-            out_i64,
-            bias_i64,
-            bscale_arg,
-            int(local_buf),
-            int(peer_buf),
-            int(local_flags),
-            int(peer_flags),
-            int(local_epochs),
-            M,
-            topk,
-            H,
-            int(slot_hidden),
-            1 if has_bias else 0,
-            1 if has_bias_scale else 0,
-            1 if bias_after_reduce else 0,
-            int(stage_rows),
-            slot_rows_per_cta,
-            int(slot_mask),
-            int(flag_stride),
-            int(rank),
-            int(reduce_mode),
-            grid_x,
-            pdl,
-            sync_mode,
-            max_spin,
-            dev,
+            CommMoeCombineArgs(
+                dn_i64=dn_i64,
+                slot_of_flat_1d=slot_of_flat.reshape(-1),
+                topk_w_1d=topk_w.reshape(-1),
+                out_i64=out_i64,
+                bias_i64=bias_i64,
+                bscale_arg=bscale_arg,
+                M=M,
+                topk=topk,
+                H=H,
+                has_bias_i=1 if has_bias else 0,
+                has_bias_scale_i=1 if has_bias_scale else 0,
+                bias_after_reduce_i=1 if bias_after_reduce else 0,
+                ring=ring,
+                device=dev,
+            )
         )
         return out
 
@@ -746,539 +771,65 @@ class CommBase:
         bias_i64 = bias.view(-1).view(torch.int64) if has_bias else norm_out_i64
         bscale_arg = bias_scale.reshape(-1) if has_bias_scale else topk_w.reshape(-1)
 
+        ring = CommRingDesc(
+            local_buf=int(local_buf),
+            peer_buf=int(peer_buf),
+            local_flags=int(local_flags),
+            peer_flags=int(peer_flags),
+            local_epochs=int(local_epochs),
+            slot_hidden=int(slot_hidden),
+            stage_rows=int(stage_rows),
+            slot_rows_per_cta=slot_rows_per_cta,
+            slot_mask=int(slot_mask),
+            flag_stride=int(flag_stride),
+            rank=int(rank),
+            reduce_mode=int(reduce_mode),
+            grid_x=grid_x,
+            pdl=pdl,
+            sync_mode=sync_mode,
+            max_spin=max_spin,
+        )
         self._launch_moe_combine_rmsnorm(
-            dn_i64,
-            slot_of_flat.reshape(-1),
-            topk_w.reshape(-1),
-            bias_i64,
-            bscale_arg,
-            residual.view(-1).view(torch.int64),
-            norm_weight.view(-1).view(torch.int64),
-            norm_out_i64,
-            res_out.view(-1).view(torch.int64),
-            int(local_buf),
-            int(peer_buf),
-            int(local_flags),
-            int(peer_flags),
-            int(local_epochs),
-            M,
-            topk,
-            H,
-            int(slot_hidden),
-            1 if has_bias else 0,
-            1 if has_bias_scale else 0,
-            1 if bias_after_reduce else 0,
-            int(stage_rows),
-            slot_rows_per_cta,
-            int(slot_mask),
-            int(flag_stride),
-            int(rank),
-            int(reduce_mode),
-            float(norm_eps),
-            float(norm_weight_offset),
-            grid_x,
-            pdl,
-            sync_mode,
-            max_spin,
-            dev,
+            CommMoeCombineRMSNormArgs(
+                dn_i64=dn_i64,
+                slot_of_flat_1d=slot_of_flat.reshape(-1),
+                topk_w_1d=topk_w.reshape(-1),
+                bias_i64=bias_i64,
+                bscale_arg=bscale_arg,
+                residual_i64=residual.view(-1).view(torch.int64),
+                norm_weight_i64=norm_weight.view(-1).view(torch.int64),
+                norm_out_i64=norm_out_i64,
+                res_out_i64=res_out.view(-1).view(torch.int64),
+                M=M,
+                topk=topk,
+                H=H,
+                has_bias_i=1 if has_bias else 0,
+                has_bias_scale_i=1 if has_bias_scale else 0,
+                bias_after_reduce_i=1 if bias_after_reduce else 0,
+                norm_eps=float(norm_eps),
+                norm_weight_offset=float(norm_weight_offset),
+                ring=ring,
+                device=dev,
+            )
         )
         return norm_out, res_out
 
-    def _launch_selftest(self, local_selftest: int, peer_selftest: int, rank: int, timeout_ns: int, device: torch.device) -> list[int]:
-        raise NotImplementedError
+    @abstractmethod
+    def _launch_selftest(self, args: CommSelftestArgs) -> list[int]:
+        """Architecture-specific P2P selftest launch."""
 
-    def _launch_allreduce(self, *args) -> None:
-        raise NotImplementedError
+    @abstractmethod
+    def _launch_allreduce(self, args: CommAllReduceArgs) -> None:
+        """Architecture-specific P2P all-reduce launch."""
 
-    def _launch_allreduce_rmsnorm(self, *args) -> None:
-        raise NotImplementedError
+    @abstractmethod
+    def _launch_allreduce_rmsnorm(self, args: CommAllReduceRMSNormArgs) -> None:
+        """Architecture-specific fused P2P all-reduce + RMSNorm launch."""
 
-    def _launch_moe_combine(self, *args) -> None:
-        raise NotImplementedError
+    @abstractmethod
+    def _launch_moe_combine(self, args: CommMoeCombineArgs) -> None:
+        """Architecture-specific fused MoE combine + P2P all-reduce launch."""
 
-    def _launch_moe_combine_rmsnorm(self, *args) -> None:
-        raise NotImplementedError
-
-
-from .sm120 import CommSM120  # noqa: E402
-
-_COMM_DISPATCH = ArchDispatcher(
-    "fish_scales_ops_comm",
-    {12: CommSM120},
-    err_cls=NotImplementedError,
-)
-
-
-def run_selftest_kernel(
-    local_selftest: int,
-    peer_selftest: int,
-    rank: int,
-    device: torch.device,
-    timeout_ms: int = 5000,
-) -> tuple[int, int, int, int]:
-    dev = torch.device(device) if isinstance(device, str) else device
-    return _COMM_DISPATCH.get(dev, "fish_scales_ops.comm.connect").selftest(
-        local_selftest, peer_selftest, rank, dev, timeout_ms=timeout_ms
-    )
-
-
-# =============================================================================
-# Raw CUDA Op Implementations
-# =============================================================================
-
-
-def p2p_allreduce_cuda(
-    x: torch.Tensor,
-    local_buf: int,
-    peer_buf: int,
-    local_flags: int,
-    peer_flags: int,
-    local_epochs: int,
-    slot_hidden: int,
-    stage_rows: int,
-    slot_mask: int,
-    flag_stride: int,
-    max_ctas: int,
-    rank: int,
-    reduce_mode: int,
-) -> torch.Tensor:
-    return _COMM_DISPATCH.get(x.device, "fish_scales_ops_comm::p2p_allreduce").allreduce(
-        x,
-        local_buf,
-        peer_buf,
-        local_flags,
-        peer_flags,
-        local_epochs,
-        slot_hidden,
-        stage_rows,
-        slot_mask,
-        flag_stride,
-        max_ctas,
-        rank,
-        reduce_mode,
-        None,
-    )
-
-
-def p2p_allreduce_out_cuda(
-    x: torch.Tensor,
-    local_buf: int,
-    peer_buf: int,
-    local_flags: int,
-    peer_flags: int,
-    local_epochs: int,
-    slot_hidden: int,
-    stage_rows: int,
-    slot_mask: int,
-    flag_stride: int,
-    max_ctas: int,
-    rank: int,
-    reduce_mode: int,
-    out: torch.Tensor,
-) -> None:
-    _COMM_DISPATCH.get(x.device, "fish_scales_ops_comm::p2p_allreduce_out").allreduce(
-        x,
-        local_buf,
-        peer_buf,
-        local_flags,
-        peer_flags,
-        local_epochs,
-        slot_hidden,
-        stage_rows,
-        slot_mask,
-        flag_stride,
-        max_ctas,
-        rank,
-        reduce_mode,
-        out,
-    )
-
-
-def p2p_allreduce_rmsnorm_cuda(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    norm_weight: torch.Tensor,
-    norm_eps: float,
-    norm_weight_offset: float,
-    local_buf: int,
-    peer_buf: int,
-    local_flags: int,
-    peer_flags: int,
-    local_epochs: int,
-    slot_hidden: int,
-    stage_rows: int,
-    slot_mask: int,
-    flag_stride: int,
-    max_ctas: int,
-    rank: int,
-    reduce_mode: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _COMM_DISPATCH.get(x.device, "fish_scales_ops_comm::p2p_allreduce_rmsnorm").allreduce_rmsnorm(
-        x,
-        residual,
-        norm_weight,
-        norm_eps,
-        norm_weight_offset,
-        local_buf,
-        peer_buf,
-        local_flags,
-        peer_flags,
-        local_epochs,
-        slot_hidden,
-        stage_rows,
-        slot_mask,
-        flag_stride,
-        max_ctas,
-        rank,
-        reduce_mode,
-    )
-
-
-def moe_combine_p2p_cuda(
-    dn: torch.Tensor,
-    slot_of_flat: torch.Tensor,
-    topk_w: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    bias_scale: Optional[torch.Tensor],
-    bias_after_reduce: bool,
-    local_buf: int,
-    peer_buf: int,
-    local_flags: int,
-    peer_flags: int,
-    local_epochs: int,
-    slot_hidden: int,
-    stage_rows: int,
-    slot_mask: int,
-    flag_stride: int,
-    max_ctas: int,
-    rank: int,
-    reduce_mode: int,
-) -> torch.Tensor:
-    return _COMM_DISPATCH.get(dn.device, "fish_scales_ops_comm::moe_combine_p2p").moe_combine(
-        dn,
-        slot_of_flat,
-        topk_w,
-        bias,
-        bias_scale,
-        bias_after_reduce,
-        local_buf,
-        peer_buf,
-        local_flags,
-        peer_flags,
-        local_epochs,
-        slot_hidden,
-        stage_rows,
-        slot_mask,
-        flag_stride,
-        max_ctas,
-        rank,
-        reduce_mode,
-        None,
-    )
-
-
-def moe_combine_p2p_out_cuda(
-    dn: torch.Tensor,
-    slot_of_flat: torch.Tensor,
-    topk_w: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    bias_scale: Optional[torch.Tensor],
-    bias_after_reduce: bool,
-    local_buf: int,
-    peer_buf: int,
-    local_flags: int,
-    peer_flags: int,
-    local_epochs: int,
-    slot_hidden: int,
-    stage_rows: int,
-    slot_mask: int,
-    flag_stride: int,
-    max_ctas: int,
-    rank: int,
-    reduce_mode: int,
-    out: torch.Tensor,
-) -> None:
-    _COMM_DISPATCH.get(dn.device, "fish_scales_ops_comm::moe_combine_p2p_out").moe_combine(
-        dn,
-        slot_of_flat,
-        topk_w,
-        bias,
-        bias_scale,
-        bias_after_reduce,
-        local_buf,
-        peer_buf,
-        local_flags,
-        peer_flags,
-        local_epochs,
-        slot_hidden,
-        stage_rows,
-        slot_mask,
-        flag_stride,
-        max_ctas,
-        rank,
-        reduce_mode,
-        out,
-    )
-
-
-def moe_combine_p2p_rmsnorm_cuda(
-    dn: torch.Tensor,
-    slot_of_flat: torch.Tensor,
-    topk_w: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    bias_scale: Optional[torch.Tensor],
-    bias_after_reduce: bool,
-    residual: torch.Tensor,
-    norm_weight: torch.Tensor,
-    norm_eps: float,
-    norm_weight_offset: float,
-    local_buf: int,
-    peer_buf: int,
-    local_flags: int,
-    peer_flags: int,
-    local_epochs: int,
-    slot_hidden: int,
-    stage_rows: int,
-    slot_mask: int,
-    flag_stride: int,
-    max_ctas: int,
-    rank: int,
-    reduce_mode: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _COMM_DISPATCH.get(dn.device, "fish_scales_ops_comm::moe_combine_p2p_rmsnorm").moe_combine_rmsnorm(
-        dn,
-        slot_of_flat,
-        topk_w,
-        bias,
-        bias_scale,
-        bias_after_reduce,
-        residual,
-        norm_weight,
-        norm_eps,
-        norm_weight_offset,
-        local_buf,
-        peer_buf,
-        local_flags,
-        peer_flags,
-        local_epochs,
-        slot_hidden,
-        stage_rows,
-        slot_mask,
-        flag_stride,
-        max_ctas,
-        rank,
-        reduce_mode,
-    )
-
-
-# =============================================================================
-# Fake / Meta Implementations (torch.compile(fullgraph=True) Safe)
-# =============================================================================
-
-
-def _p2p_allreduce_meta(
-    x,
-    local_buf,
-    peer_buf,
-    local_flags,
-    peer_flags,
-    local_epochs,
-    slot_hidden,
-    stage_rows,
-    slot_mask,
-    flag_stride,
-    max_ctas,
-    rank,
-    reduce_mode,
-):
-    out_rows = x.shape[0] if reduce_mode == 0 else (x.shape[0] // 2)
-    return x.new_empty((out_rows, x.shape[1]))
-
-
-def _p2p_allreduce_out_meta(
-    x,
-    local_buf,
-    peer_buf,
-    local_flags,
-    peer_flags,
-    local_epochs,
-    slot_hidden,
-    stage_rows,
-    slot_mask,
-    flag_stride,
-    max_ctas,
-    rank,
-    reduce_mode,
-    out,
-):
-    return None
-
-
-def _p2p_allreduce_rmsnorm_meta(
-    x,
-    residual,
-    norm_weight,
-    norm_eps,
-    norm_weight_offset,
-    local_buf,
-    peer_buf,
-    local_flags,
-    peer_flags,
-    local_epochs,
-    slot_hidden,
-    stage_rows,
-    slot_mask,
-    flag_stride,
-    max_ctas,
-    rank,
-    reduce_mode,
-):
-    out_rows = x.shape[0] if reduce_mode == 0 else (x.shape[0] // 2)
-    return x.new_empty((out_rows, x.shape[1])), x.new_empty((out_rows, x.shape[1]))
-
-
-def _moe_combine_p2p_meta(
-    dn,
-    slot_of_flat,
-    topk_w,
-    bias,
-    bias_scale,
-    bias_after_reduce,
-    local_buf,
-    peer_buf,
-    local_flags,
-    peer_flags,
-    local_epochs,
-    slot_hidden,
-    stage_rows,
-    slot_mask,
-    flag_stride,
-    max_ctas,
-    rank,
-    reduce_mode,
-):
-    out_rows = topk_w.shape[0] if reduce_mode == 0 else (topk_w.shape[0] // 2)
-    return dn.new_empty((out_rows, dn.shape[-1]))
-
-
-def _moe_combine_p2p_out_meta(
-    dn,
-    slot_of_flat,
-    topk_w,
-    bias,
-    bias_scale,
-    bias_after_reduce,
-    local_buf,
-    peer_buf,
-    local_flags,
-    peer_flags,
-    local_epochs,
-    slot_hidden,
-    stage_rows,
-    slot_mask,
-    flag_stride,
-    max_ctas,
-    rank,
-    reduce_mode,
-    out,
-):
-    return None
-
-
-def _moe_combine_p2p_rmsnorm_meta(
-    dn,
-    slot_of_flat,
-    topk_w,
-    bias,
-    bias_scale,
-    bias_after_reduce,
-    residual,
-    norm_weight,
-    norm_eps,
-    norm_weight_offset,
-    local_buf,
-    peer_buf,
-    local_flags,
-    peer_flags,
-    local_epochs,
-    slot_hidden,
-    stage_rows,
-    slot_mask,
-    flag_stride,
-    max_ctas,
-    rank,
-    reduce_mode,
-):
-    out_rows = topk_w.shape[0] if reduce_mode == 0 else (topk_w.shape[0] // 2)
-    return dn.new_empty((out_rows, dn.shape[-1])), dn.new_empty((out_rows, dn.shape[-1]))
-
-
-def register_comm_ops() -> None:
-    """Register isolated `fish_scales_ops_comm::*` custom ops and Meta/fake kernels lazily once."""
-    global _COMM_LIB
-    if _COMM_LIB is not None:
-        return
-    lib = torch.library.Library("fish_scales_ops_comm", "DEF")
-
-    specs = (
-        (
-            "p2p_allreduce",
-            "p2p_allreduce(Tensor x, int local_buf, int peer_buf, int local_flags, int peer_flags, "
-            "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
-            "int rank, int reduce_mode) -> Tensor",
-            p2p_allreduce_cuda,
-            _p2p_allreduce_meta,
-        ),
-        (
-            "p2p_allreduce_out",
-            "p2p_allreduce_out(Tensor x, int local_buf, int peer_buf, int local_flags, int peer_flags, "
-            "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
-            "int rank, int reduce_mode, Tensor(a!) out) -> ()",
-            p2p_allreduce_out_cuda,
-            _p2p_allreduce_out_meta,
-        ),
-        (
-            "p2p_allreduce_rmsnorm",
-            "p2p_allreduce_rmsnorm(Tensor x, Tensor residual, Tensor norm_weight, float norm_eps, "
-            "float norm_weight_offset, int local_buf, int peer_buf, int local_flags, int peer_flags, "
-            "int local_epochs, int slot_hidden, int stage_rows, int slot_mask, int flag_stride, int max_ctas, "
-            "int rank, int reduce_mode) -> (Tensor, Tensor)",
-            p2p_allreduce_rmsnorm_cuda,
-            _p2p_allreduce_rmsnorm_meta,
-        ),
-        (
-            "moe_combine_p2p",
-            "moe_combine_p2p(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
-            "Tensor? bias_scale, bool bias_after_reduce, int local_buf, int peer_buf, "
-            "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
-            "int flag_stride, int max_ctas, int rank, int reduce_mode) -> Tensor",
-            moe_combine_p2p_cuda,
-            _moe_combine_p2p_meta,
-        ),
-        (
-            "moe_combine_p2p_out",
-            "moe_combine_p2p_out(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
-            "Tensor? bias_scale, bool bias_after_reduce, int local_buf, int peer_buf, "
-            "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
-            "int flag_stride, int max_ctas, int rank, int reduce_mode, Tensor(a!) out) -> ()",
-            moe_combine_p2p_out_cuda,
-            _moe_combine_p2p_out_meta,
-        ),
-        (
-            "moe_combine_p2p_rmsnorm",
-            "moe_combine_p2p_rmsnorm(Tensor dn, Tensor slot_of_flat, Tensor topk_w, Tensor? bias, "
-            "Tensor? bias_scale, bool bias_after_reduce, Tensor residual, Tensor norm_weight, "
-            "float norm_eps, float norm_weight_offset, int local_buf, int peer_buf, "
-            "int local_flags, int peer_flags, int local_epochs, int slot_hidden, int stage_rows, int slot_mask, "
-            "int flag_stride, int max_ctas, int rank, int reduce_mode) -> (Tensor, Tensor)",
-            moe_combine_p2p_rmsnorm_cuda,
-            _moe_combine_p2p_rmsnorm_meta,
-        ),
-    )
-
-    for name, schema, cuda_fn, meta_fn in specs:
-        lib.define(schema)
-        lib.impl(name, cuda_fn, "CUDA")
-        lib.impl(name, meta_fn, "Meta")
-
-    _COMM_LIB = lib
+    @abstractmethod
+    def _launch_moe_combine_rmsnorm(self, args: CommMoeCombineRMSNormArgs) -> None:
+        """Architecture-specific fused MoE combine + P2P all-reduce + RMSNorm launch."""
