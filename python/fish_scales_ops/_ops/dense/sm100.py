@@ -74,7 +74,7 @@ _NO_ACT_SK_MAP: dict[str, str] = {
 }
 
 
-def _sm100_pick_dense_kernel(
+def _sm100_pick_dense_kernel_base(
     M: int,
     N: int,
     K: int,
@@ -85,7 +85,8 @@ def _sm100_pick_dense_kernel(
     act_code: int = 0,
     weights_ready: bool = True,
 ) -> tuple[str, str, int]:
-    """Select empirically optimal B300 CuTe-DSL AOT dense kernel.
+    """Select empirically optimal B300 CuTe-DSL AOT dense kernel (rule cascade; identity calls are then
+    post-processed by _sm100_identity_route_fixes, see _sm100_pick_dense_kernel).
 
     Returns (kernel_name, kind, extra) where:
       - kind == 'sk': Swap-AB in-cluster DSMEM Split-K (extra = wf_stages)
@@ -131,7 +132,7 @@ def _sm100_pick_dense_kernel(
     wf_sp = wf_1 if k_blks >= 5 else (min(wf_1, 2) if k_blks >= 4 else 0)
     wf_s2 = wf_1 if k_blks >= 10 else (min(wf_1, 2) if k_blks >= 8 else 0)
     wf_s4 = wf_1 if k_blks >= 20 else (min(wf_1, 2) if k_blks >= 16 else 0)
-    wf_2 = 1 if (pdl and weights_ready and k_blks >= 5) else 0
+    wf_2 = (2 if k_blks >= 8 else 1) if (pdl and weights_ready and k_blks >= 5) else 0
 
     # Tier 0: Decode & narrow-N Swap-AB band (M <= 128)
     if M <= decode_m_max:
@@ -185,7 +186,10 @@ def _sm100_pick_dense_kernel(
         return f"sm100_sp_128x64{suf}", "sp", wf_sp
 
     # Mid-M narrow-N long-K 2-SM Swap-AB Persistent (Audio fc2/conv_out M=533/1079 N=1280, LLM wo/o M=288..576 N=2048)
+    # When a row-major residual is fused and 1-wave non-swap 256x64 fits, PeakGemm uses coalesced cp.async residual loads.
     if 256 < M <= 640 and N % 256 == 0 and N <= 2048 and K >= 4096:
+        if has_res and ctas_256x64 <= sm_count:
+            return "sm100_peak_256x64_c2x1_epi", "peak", mac_2x1
         if (N // 256) * m_tiles64 * 2 <= sm_count:
             return f"sm100_sp_256x64_c2x1{suf}", "sp", wf_2
     if 640 < M <= 896 and N % 256 == 0 and N <= 1280 and K >= 4096:
@@ -225,6 +229,10 @@ def _sm100_pick_dense_kernel(
     if ctas_128x64 <= sm_count:
         return _spec_epi(f"sm100_peak_128x64_c1x1{suf}", "peak", mac_1x1)
     if M > 128 and ctas_256x128 <= sm_count:
+        if not has_epi and K >= 1024:
+            if K >= 4096 and M % 256 == 0 and N % 256 == 0 and ctas_256x128 <= min(sm_count, mac_2x2 * 3):
+                return "sm100_peak_256x128_c2x2_np_id", "peak", mac_2x2
+            return "sm100_peak_256x128_c2x1_np_id", "peak", mac_2x1
         return _spec_epi(f"sm100_peak_256x128_c2x1_st{suf}", "peak", mac_2x1)
     if ctas_128x128 <= sm_count:
         return _spec_epi(f"sm100_peak_128x128_c1x1{suf}", "peak", mac_1x1)
@@ -232,15 +240,20 @@ def _sm100_pick_dense_kernel(
         return _spec_epi(f"sm100_peak_256x192_c2x1{suf}", "peak", mac_2x1)
     if ctas_128x192 <= sm_count:
         return _spec_epi(f"sm100_peak_128x192_c1x1{suf}", "peak", mac_1x1)
-    if not has_epi and N % 256 == 0 and K >= 4096:
-        if ((M + 127) // 128) % 2 == 1 and ctas_128x256 <= sm_count:
+    if not has_epi and N % 256 == 0 and K >= 2048:
+        if K >= 4096 and ((M + 127) // 128) % 2 == 1 and ctas_128x256 <= sm_count:
             return "sm100_peak_128x256_c1x1_id", "peak", mac_1x1
-        if ctas_256x256 <= sm_count:
-            if (N // 256) % 8 == 0:
-                return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
-            if (N // 256) % 4 == 0:
-                return "sm100_peak_256x256_c2x1_st_sw4_id", "peak", mac_2x1
-            return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
+        if M > 128 and ctas_256x256 <= sm_count:
+            m_cl_256 = (M + 255) // 256
+            n_cl_256 = N // 256
+            if min(m_cl_256, n_cl_256) <= 4:
+                return "sm100_peak_256x256_c2x1_np_id", "peak", mac_2x1
+            if K >= 4096:
+                if n_cl_256 % 8 == 0:
+                    return "sm100_peak_256x256_c2x1_st_sw8_id", "peak", mac_2x1
+                if n_cl_256 % 4 == 0:
+                    return "sm100_peak_256x256_c2x1_st_sw4_id", "peak", mac_2x1
+                return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
 
     # Tier 2: Multi-Wave Peak-MFU Non-Swap-AB kernels (100% 148-SM 2-CTA occupancy, zero BN=64 compute halving!)
     if has_epi:
@@ -307,9 +320,8 @@ def _sm100_pick_dense_kernel(
         not has_epi
         and 2048 <= M <= 8192
         and M % 256 == 0
-        and N >= 2560
         and N % 512 == 0
-        and K >= 2560
+        and ((M >= 4096 and N >= 1024 and K >= 2048) or (N >= 2560 and K >= 2560))
         and ((M // 256) * (N // 512)) % mac_2x2 == 0
     ):
         return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
@@ -333,10 +345,6 @@ def _sm100_pick_dense_kernel(
             and _sm100_clc_clusters(M, N, 128, 128, 2, 4, 1, False) <= 65535
         ):
             return "sm100_peak_256x128_c2x4_clc_nm_id", "peak", mac_2x4_clc
-
-    # Narrow-N 2-wave 4096x1024: 256x128_c2x1_st_sw4 hits 8.20 us = 100.3% of cuBLAS!
-    if M == 4096 and N <= 1024 and N % 512 == 0 and K <= 2560:
-        return "sm100_peak_256x128_c2x1_st_sw4_id", "peak", mac_2x1
 
     # Unified 74-slot (148-SM) wave-cost selector across full-width BN >= 128 2-SM c(2, 1) tiles
     m_cl = (M + 255) // 256
@@ -369,6 +377,97 @@ def _sm100_pick_dense_kernel(
         candidates.append((math.ceil((m_cl * (N // 256)) / mac_2x1) * 0.85, kname_256, mac_2x1))
     candidates.sort(key=lambda item: item[0])
     return candidates[0][1], "peak", candidates[0][2]
+
+
+# Identity-call (no bias / residual / activation) route fixes R1-R7 (B300 dense attribution, ATTRIBUTION.md r2).
+# Each rule keys on the kernel the cascade above picked (the "main route") plus (M, N, K), and replaces it with an
+# existing AOT kernel that the official dense worker measured faster for those cells. Epilogue calls never reach this
+# function. Everything the rules do not match keeps the main route, launch arguments included.
+_R5_FROM_PREFIXES = ("sm100_peak_256x128_c2x1", "sm100_peak_256x256_c2x1", "sm100_peak_256x256_c2x2")
+
+
+def _sm100_identity_route_fixes(
+    M: int, N: int, K: int, sm_count: int, kname: str, kind: str, extra: int, weights_ready: bool
+) -> tuple[str, str, int]:
+    """Apply the identity-call route fixes to the cascade's (kname, kind, extra). New launch arguments follow the
+    cascade's own formulas for the new kernel (peak: max_active_clusters by cluster shape; sp: wf_stages)."""
+    mac_1x1 = sm_count
+    mac_2x1 = max(1, sm_count // 2)
+    mac_4x1 = 33 if sm_count == 148 else max(1, sm_count // 4)
+    mac_2x2 = 32 if sm_count == 148 else max(1, sm_count // 4)
+
+    # R1: 1-wave swap-AB band (128 < M <= 192, K <= 2560; wqkv 6144x2560 / 5120x2048 M=129..192): the 1-SM 128x64
+    # swap-AB tile instead of the 2-SM 256x64 one (same CTA count; 0.3.0's decode row uses this 1-SM 128x64 form).
+    # wf_stages as the cascade computes it for its 1-SM sp tile.
+    if kname == "sm100_sp_256x64_c2x1_id" and 128 < M <= 192 and K <= 2560:
+        tuning = get_tuning_table(10)
+        pdl = dense_pdl_flag(tuning["families"]["dense_smallm"])
+        wf_1 = 4 if (pdl and weights_ready) else 0
+        k_blks = K // 128
+        wf_sp = wf_1 if k_blks >= 5 else (min(wf_1, 2) if k_blks >= 4 else 0)
+        return "sm100_sp_128x64_id", "sp", wf_sp
+
+    # R3: ultra-short K (K <= 512) once 1-SM 128x128 needs more than two waves: 1-SM 128x256 while its tiles fit two
+    # waves, else the 2-SM 256x192 TileK-256 tile (shared_down M >= 4096; M=2048 keeps 128x128).
+    if kname == "sm100_peak_128x128_c1x1_id" and K <= 512 and M > 256:
+        m128 = (M + 127) // 128
+        if m128 * ((N + 127) // 128) > 2 * sm_count:
+            if N % 256 == 0 and m128 * (N // 256) <= 2 * sm_count:
+                return "sm100_peak_128x256_c1x1_id", "peak", mac_1x1
+            if K % 256 == 0:
+                return "sm100_peak_256x192_k256_c2x1_id", "peak", mac_2x1
+
+    is_c2x2 = kname == "sm100_peak_256x256_c2x2_st_nm_id"
+    # R5 / R4 leave the exact-wave 2x2 route alone at M <= 2048 (wqkv 6144x2560 M=2048: no evidence either way).
+    if not (is_c2x2 and M <= 2048):
+        # R5: wide N, mid/large M on a 2-SM 256x128 / 256x256 tile: the 2-SM 256x192 tile when it needs fewer waves
+        # (74 cluster slots) than 256x128, at most one more than 256x256, and no more wave-padded columns than
+        # 256x256 (w192 * 192 <= w256 * 256; keeps wqkv_gated 9216x2048 M=1024, where 192 measured neutral).
+        if kname.startswith(_R5_FROM_PREFIXES) and 512 <= M <= 4096 and (N >= 4096 or (M <= 2048 and N >= 2560)):
+            m_cl = (M + 255) // 256
+            w128, w192, w256 = (math.ceil(m_cl * ((N + t - 1) // t) / mac_2x1) for t in (128, 192, 256))
+            allow_extra_waves = (kname == "sm100_peak_256x256_c2x1_clc_sw4_id" and M <= 2048)
+            if w192 < w128 and (allow_extra_waves or w192 <= w256 + 1) and w192 * 192 <= w256 * 256:
+                return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
+        # R4: exact-wave 2x2 (4-CTA clusters: 32 resident = 128 of 148 SMs) at N >= 4096: the 256x256 c2x1 static tile
+        # (148 SMs). N < 4096 keeps 2x2 (wo / down M=8192 are fastest on it).
+        if is_c2x2 and N >= 4096:
+            return "sm100_peak_256x256_c2x1_st_sw1_id", "peak", mac_2x1
+
+    # R6: long-K 2x4 CLC (8-CTA clusters: 16 resident = 128 SMs; down 2560x9728 M=2048): the 2-SM 256x192 tile.
+    if kname == "sm100_peak_256x128_c2x4_clc_nm_id":
+        return "sm100_peak_256x192_c2x1_id", "peak", mac_2x1
+
+    # R7: single cells (official dense worker A/B, one cell each).
+    if kname == "sm100_peak_256x128_c2x1_st_sw4_id" and (M, N, K) == (4096, 2560, 9728):    # down M=4096
+        return "sm100_peak_256x128_c4x1_st_id", "peak", mac_4x1
+    if kname == "sm100_peak_256x128_c2x1_st_sw4_id" and (M, N, K) == (4096, 2560, 4096):    # wo M=4096
+        return "sm100_peak_256x256_c2x2_st_nm_id", "peak", mac_2x2
+    if kname in ("sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_np_id") and (M, N, K) == (256, 9216, 2048):  # wqkv_gated M=256
+        return "sm100_peak_128x128_c1x1_id", "peak", mac_1x1
+
+    return kname, kind, extra
+
+
+def _sm100_pick_dense_kernel(
+    M: int,
+    N: int,
+    K: int,
+    has_epi: bool,
+    ctx: DeviceContext,
+    *,
+    has_res: bool = False,
+    act_code: int = 0,
+    weights_ready: bool = True,
+) -> tuple[str, str, int]:
+    """The B300 dense route: the rule cascade (_sm100_pick_dense_kernel_base), then, for identity calls only, the
+    route fixes R1-R7 (_sm100_identity_route_fixes). Returns (kernel_name, kind, extra) as the cascade does."""
+    kname, kind, extra = _sm100_pick_dense_kernel_base(
+        M, N, K, has_epi, ctx, has_res=has_res, act_code=act_code, weights_ready=weights_ready
+    )
+    if has_epi:
+        return kname, kind, extra
+    return _sm100_identity_route_fixes(M, N, K, max(1, ctx.sm_count), kname, kind, extra, weights_ready)
 
 
 class DenseSM100(DenseBase):

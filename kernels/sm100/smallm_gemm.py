@@ -1079,7 +1079,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
             tiled_mma, self.mma_tiler, self.a_dtype, self.a_major_mode,
             self.b_dtype, self.b_major_mode, self.epi_tile, self.c_dtype,
             self.c_layout, self.sf_dtype, self.sf_vec_size,
-            self.smem_capacity, self.occupancy, 2048,
+            self.smem_capacity, self.occupancy, (1024 if self.cta_tile_shape_mnk[1] >= 64 else 2048),
         )
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage
@@ -1483,8 +1483,9 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         )
         work_tile = tile_sched.initial_work_tile_info()
 
-        if warp_idx != self.tma_warp_id and pdl != Int32(0):
-            griddepcontrol_wait()
+        if cutlass.const_expr(self.cta_tile_shape_mnk[1] < 64):
+            if warp_idx != self.tma_warp_id and pdl != Int32(0):
+                griddepcontrol_wait()
 
         # =====================================================================
         # TMA load warp
@@ -1630,6 +1631,9 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         # =====================================================================
         if warp_idx == self.mma_warp_id:
             tmem.wait_for_alloc()
+            if cutlass.const_expr(self.cta_tile_shape_mnk[1] >= 64):
+                if pdl != Int32(0):
+                    griddepcontrol_wait()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
@@ -1740,6 +1744,9 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
+            if cutlass.const_expr(self.cta_tile_shape_mnk[1] >= 64):
+                if pdl != Int32(0):
+                    griddepcontrol_wait()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
@@ -1841,20 +1848,34 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                     c_buffer = (num_prev_subtiles + Int32(subtile_idx)) % Int32(self.num_c_stage)
                     cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    if warp_idx == self.epilog_warp_id[0]:
-                        cute.arch.cp_async_bulk_wait_group(self.num_c_stage - 2, read=True)
-                    epilog_sync_barrier.arrive_and_wait()
-                    if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_idx)])
-                        c_pipeline.producer_commit()
+                    if cutlass.const_expr(self.cta_tile_shape_mnk[1] >= 64 and self.num_c_stage == 2):
+                        epilog_sync_barrier.arrive_and_wait()
+                        if warp_idx == self.epilog_warp_id[0]:
+                            cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_idx)])
+                            c_pipeline.producer_commit()
+                            c_pipeline.producer_acquire()
+                        epilog_sync_barrier.arrive_and_wait()
+                    else:
+                        if warp_idx == self.epilog_warp_id[0]:
+                            cute.arch.cp_async_bulk_wait_group(self.num_c_stage - 2, read=True)
+                        epilog_sync_barrier.arrive_and_wait()
+                        if warp_idx == self.epilog_warp_id[0]:
+                            cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_idx)])
+                            c_pipeline.producer_commit()
 
                 epi_tiles_executed = epi_tiles_executed + Int32(1)
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
 
-            c_pipeline.producer_tail()
-            tmem.relinquish_alloc_permit()
-            tmem.free(acc_tmem_ptr)
+            if cutlass.const_expr(self.cta_tile_shape_mnk[1] >= 64):
+                epilog_sync_barrier.arrive_and_wait()
+                tmem.relinquish_alloc_permit()
+                tmem.free(acc_tmem_ptr)
+                c_pipeline.producer_tail()
+            else:
+                c_pipeline.producer_tail()
+                tmem.relinquish_alloc_permit()
+                tmem.free(acc_tmem_ptr)
 
 
 # =============================================================================
@@ -1911,6 +1932,7 @@ def make_persistent_entry(
     cluster_shape_mn: Tuple[int, int] = (1, 1),
     mma_inst_tile_k: int = 4,
     with_epilogue: bool = False,
+    use_l2_policy: bool = True,
     name: Optional[str] = None,
 ):
     gemm = Sm100SwapABPersistentGemm(
@@ -1918,6 +1940,7 @@ def make_persistent_entry(
         cluster_shape_mn=cluster_shape_mn,
         mma_inst_tile_k=mma_inst_tile_k,
         with_epilogue=with_epilogue,
+        use_l2_policy=use_l2_policy,
     )
 
     @cute.jit
@@ -1979,15 +2002,15 @@ sm100_sk_128x64_s4_biasres = make_splitk_entry((128, 64), 4, with_epilogue=True,
 sm100_sp_128x8_id = make_persistent_entry((128, 8), (1, 1), with_epilogue=False, name="sm100_sp_128x8_id")
 sm100_sp_128x16_id = make_persistent_entry((128, 16), (1, 1), with_epilogue=False, name="sm100_sp_128x16_id")
 sm100_sp_128x32_id = make_persistent_entry((128, 32), (1, 1), with_epilogue=False, name="sm100_sp_128x32_id")
-sm100_sp_128x64_id = make_persistent_entry((128, 64), (1, 1), with_epilogue=False, name="sm100_sp_128x64_id")
+sm100_sp_128x64_id = make_persistent_entry((128, 64), (1, 1), with_epilogue=False, use_l2_policy=False, name="sm100_sp_128x64_id")
 
 sm100_sp_128x8_epi = make_persistent_entry((128, 8), (1, 1), with_epilogue=True, name="sm100_sp_128x8_epi")
 sm100_sp_128x16_epi = make_persistent_entry((128, 16), (1, 1), with_epilogue=True, name="sm100_sp_128x16_epi")
 sm100_sp_128x32_epi = make_persistent_entry((128, 32), (1, 1), with_epilogue=True, name="sm100_sp_128x32_epi")
-sm100_sp_128x64_epi = make_persistent_entry((128, 64), (1, 1), with_epilogue=True, name="sm100_sp_128x64_epi")
+sm100_sp_128x64_epi = make_persistent_entry((128, 64), (1, 1), with_epilogue=True, use_l2_policy=False, name="sm100_sp_128x64_epi")
 
 # Persistent Swap-AB (2-SM cluster(2,1) 64-tok & 128-tok — shares activations across 256 weight rows)
-sm100_sp_256x64_c2x1_id = make_persistent_entry((256, 64), (2, 1), with_epilogue=False, name="sm100_sp_256x64_c2x1_id")
-sm100_sp_256x64_c2x1_epi = make_persistent_entry((256, 64), (2, 1), with_epilogue=True, name="sm100_sp_256x64_c2x1_epi")
-sm100_sp_256x128_c2x1_id = make_persistent_entry((256, 128), (2, 1), with_epilogue=False, name="sm100_sp_256x128_c2x1_id")
-sm100_sp_256x128_c2x1_epi = make_persistent_entry((256, 128), (2, 1), with_epilogue=True, name="sm100_sp_256x128_c2x1_epi")
+sm100_sp_256x64_c2x1_id = make_persistent_entry((256, 64), (2, 1), with_epilogue=False, use_l2_policy=False, name="sm100_sp_256x64_c2x1_id")
+sm100_sp_256x64_c2x1_epi = make_persistent_entry((256, 64), (2, 1), with_epilogue=True, use_l2_policy=False, name="sm100_sp_256x64_c2x1_epi")
+sm100_sp_256x128_c2x1_id = make_persistent_entry((256, 128), (2, 1), with_epilogue=False, use_l2_policy=False, name="sm100_sp_256x128_c2x1_id")
+sm100_sp_256x128_c2x1_epi = make_persistent_entry((256, 128), (2, 1), with_epilogue=True, use_l2_policy=False, name="sm100_sp_256x128_c2x1_epi")

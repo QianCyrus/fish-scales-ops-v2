@@ -840,6 +840,8 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
             "sm100_peak_256x256_c2x1_clc_sw4_id", "sm100_peak_256x256_c2x1_clc_sw4_epi",
             "sm100_peak_256x256_c2x1_st_sw8_id",
             "sm100_peak_256x256_c2x1_ns_clc_sw8_id",
+            "sm100_peak_256x128_c2x1_np_id", "sm100_peak_256x128_c2x2_np_id",
+            "sm100_peak_256x256_c2x1_np_id",
         )
     ),
     # Fused 1-WG / 2-WG Quantized-Output MXFP8 GEMMs (linear_quantized)
