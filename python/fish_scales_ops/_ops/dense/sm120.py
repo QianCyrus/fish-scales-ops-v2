@@ -1522,3 +1522,9 @@ class DenseSM120(DenseBase):
                 pdl,
             )
         return y
+
+
+def select_dense_swiglu_route(sm_count: int, M: int, I: int, K: int, tuned: dict) -> tuple[bool, int, int]:
+    """S2 route of the fused dense SwiGLU gate/up kernel: sm_90 only (_ops/dense/sm90.py); never taken on this arch."""
+    del sm_count, M, I, K, tuned
+    return False, 0, 0

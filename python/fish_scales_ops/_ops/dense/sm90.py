@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 import functools
+import os
 import sys
 from typing import Optional
 
@@ -22,6 +23,7 @@ from ..._core.config import get_config, log_stderr
 from ..._core.device_ctx import DeviceContext, device_guard
 from ..._core.fast_divmod import fast_divmod_u32_params
 from ..._core.loader import get_kernel, get_tuning_table
+from ..._core.routing import quant_pdl_flag
 from .._align import require_bf16_vector_aligned
 from ..quant import quantize_1x128_contract, quantize_128x128
 from .base import DenseBase, dense_pdl_flag
@@ -990,3 +992,161 @@ class DenseSM90(DenseBase):
         x_q, sx = quantize_1x128_contract(x)
         w_q, sw = quantize_128x128(w, False)
         return launch_sm90_dense_fp8(x_q, w_q, sx, sw, None, None, 0, 0, 0, M, N, K, self.ctx)
+
+
+# =============================================================================
+# S2 (H200 dense SwiGLU; spec ~/fso-work/opt/specs/S2-h200-fused-swiglu.md r3, sections 2.5, 6.1):
+#   - select_dense_swiglu_route: does the fused dual-box gate/up + SiLU * up + 1x128 FP8 kernel take (M, I, K)?
+#   - launch_sm90_dense_swiglu: that kernel (or its bf16 "pair" debug variant) on a pre-quantized x;
+#   - launch_sm90_silu_mul_quantize_1x128: the standalone SiLU * up + 1x128 FP8 quantize with the same numerics.
+# keel's C++ port (kernels/fso/v2/fso_v2_sm90.cc) mirrors every function here line by line (fso_v2_check enforces it).
+# =============================================================================
+
+# BLOCK_N -> kernel (4 stages: the fastest of 2..6 on H200 for both BLOCK_N, runs/perf/s2a/dev/stage_dev4.jsonl)
+_SWIGLU_KERNELS: dict[int, str] = {
+    16: "dense_bsfp8_gemm_swapab_swiglu_128x16_s4_sm90",
+    32: "dense_bsfp8_gemm_swapab_swiglu_128x32_s4_sm90",
+}
+_SWIGLU_PAIR_KERNELS: dict[int, str] = {
+    16: "dense_bsfp8_gemm_swapab_pair_128x16_s4_sm90",
+    32: "dense_bsfp8_gemm_swapab_pair_128x32_s4_sm90",
+}
+# TMA L2 hint of the streamed weights: EVICT_FIRST (the MoE swap-AB value for BLOCK_N <= 32).
+_SWIGLU_W_CACHE_POLICY = 0x12F0000000000000
+# keel run_silu_mul_quantize_internal (kernels/fso/fso_api.cu): the tanh form and the half-warp mapping from m >= 32,
+# streaming gu loads from m >= 512. silu_form changes the result (it must equal keel's); the other two are speed only.
+_SILU_TANH_MIN_M = 32
+_SILU_HALF_WARP_MIN_M = 32
+_SILU_STREAM_MIN_M = 512
+_SILU_THREADS = 256
+_SWIGLU_TRIGGER_RESOLVED: Optional[int] = None
+
+
+def silu_form_for_m(M: int) -> int:
+    """keel's SiLU form at this M: 0 = exp form (M < 32), 1 = tanh form (M >= 32)."""
+    return 0 if M < _SILU_TANH_MIN_M else 1
+
+
+def swiglu_trigger_mode() -> int:
+    """PDL trigger of the fused kernel: FSO_SM90_SWIGLU_TRIGGER = 0 never (default), 1 right after the wait, 2 after
+    the producer's last TMA load; any other value is 0 with a one-time stderr line. FSO_SM90_SWIGLU_WPREF=1 adds bit 2
+    (the producer issues its first stages' weight tiles before its wait). Resolved once per process."""
+    global _SWIGLU_TRIGGER_RESOLVED
+    if _SWIGLU_TRIGGER_RESOLVED is not None:
+        return _SWIGLU_TRIGGER_RESOLVED
+    raw = os.environ.get("FSO_SM90_SWIGLU_TRIGGER")
+    mode = 0
+    if raw:
+        if raw in ("0", "1", "2"):
+            mode = int(raw)
+        else:
+            print(
+                f"[fish_scales_ops] FSO_SM90_SWIGLU_TRIGGER={raw} is not 0, 1 or 2; using 0",
+                file=sys.stderr,
+                flush=True,
+            )
+    if os.environ.get("FSO_SM90_SWIGLU_WPREF") == "1":
+        mode |= 4  # trigger bit 2: W prefetch before the producer's wait (A/B option, spec section 2.3)
+    _SWIGLU_TRIGGER_RESOLVED = mode
+    return mode
+
+
+def select_dense_swiglu_route(sm_count: int, M: int, I: int, K: int, tuned: dict) -> tuple[bool, int, int]:
+    """(fused, block_n, silu_form) for gate_up [2I, K] at M tokens (spec section 6.1, pure, zero GPU syncs).
+
+    Fused iff I % 128 == 0, K % 128 == 0, and the tile count (I/128) * ceil(M / BLOCK_N) (BLOCK_N = 16 for M <= 16,
+    32 above) is at most one wave (one tile per CTA) and at least tuned dense_bsfp8.swiglu_min_tiles_pct % of the SMs.
+    silu_form is keel's for this M either way (the standalone SiLU kernel of the unfused path uses it too)."""
+    silu_form = silu_form_for_m(M)
+    if M <= 0 or I <= 0 or K <= 0 or (I & 127) != 0 or (K & 127) != 0:
+        return False, 0, silu_form
+    block_n = 16 if M <= 16 else 32
+    tiles = (I >> 7) * ((M + block_n - 1) // block_n)
+    sms = max(1, int(sm_count))
+    min_pct = int(tuned.get("swiglu_min_tiles_pct", 50))
+    if tiles > sms or 100 * tiles < min_pct * sms:
+        return False, 0, silu_form
+    return True, block_n, silu_form
+
+
+def launch_sm90_dense_swiglu(
+    x_fp8: torch.Tensor,
+    sx: torch.Tensor,
+    w_fp8: torch.Tensor,
+    sw: torch.Tensor,
+    M: int,
+    I: int,
+    K: int,
+    ctx: DeviceContext,
+    block_n: int,
+    silu_form: int,
+    trigger: int,
+    fused: bool = True,
+):
+    """Fused: (hq [M, I] e4m3, hs [m_pad, I/128] f32 with strides (1, m_pad) over the [I/128][m_pad] scale storage,
+    the M-fastest view fso.dense.quantize_activation returns (activation contract v1: hs[m, j] is the scale of row m,
+    group j; fso.dense.linear(hq, w, x_scale=hs) accepts it). fused=False: the bf16 gate | up [M, 2I] of the same
+    mainloop (debug)."""
+    dev = x_fp8.device
+    m_pad = (M + 3) & ~3
+    kb = K >> 7
+    n_blocks = I >> 7
+    sa_col, _sx_flat = _sm90_sa_views(sx, m_pad, kb)
+    sw_flat = sw.contiguous().view(-1)
+    total = n_blocks * ((M + block_n - 1) // block_n)
+    grid_x = max(1, min(max(1, ctx.sm_count), total))
+    pdl = dense_pdl_flag(get_tuning_table(9)["families"]["dense_bsfp8"])
+    if fused:
+        kname = _SWIGLU_KERNELS[block_n]
+        out = torch.empty((M, I), dtype=torch.float8_e4m3fn, device=dev)
+        sd = torch.empty((n_blocks * m_pad,), dtype=torch.float32, device=dev)
+        hs = sd.view(n_blocks, m_pad).t()
+    else:
+        kname = _SWIGLU_PAIR_KERNELS[block_n]
+        out = torch.empty((M, 2 * I), dtype=torch.bfloat16, device=dev)
+        hs = None
+        sd = torch.empty((1,), dtype=torch.float32, device=dev)
+    log_stderr(f"sm90.dense route=swiglu k={kname} M={M} I={I} K={K} grid={grid_x} silu_form={silu_form} "
+               f"trigger={trigger}")
+    with device_guard(dev):
+        get_kernel(kname, 9)(
+            w_fp8, x_fp8, sw_flat, sa_col, out, sd,
+            M, I, K, m_pad, grid_x, silu_form, trigger, _SWIGLU_W_CACHE_POLICY, pdl,
+        )
+    return (out, hs) if fused else out
+
+
+def launch_sm90_silu_mul_quantize_1x128(
+    gu: torch.Tensor,
+    M: int,
+    I: int,
+    silu_form: int,
+    ctx: DeviceContext,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """gu [M, 2I] bf16 (gate | up) -> (xq [M, I] e4m3, sx [m_pad, I/128] f32 with strides (1, m_pad) over the
+    [I/128][m_pad] storage: the M-fastest view of activation contract v1, as fso.dense.quantize_activation returns)."""
+    dev = gu.device
+    m_pad = (M + 3) & ~3
+    k_groups = I >> 7
+    xq = torch.empty((M, I), dtype=torch.float8_e4m3fn, device=dev)
+    sx_flat = torch.empty((k_groups * m_pad,), dtype=torch.float32, device=dev)
+    sx = sx_flat.view(k_groups, m_pad).t()
+    if M == 0:
+        return xq, sx
+    groups = m_pad * k_groups
+    half_warp = 1 if M >= _SILU_HALF_WARP_MIN_M else 0
+    if half_warp:
+        grid_x = min(2048, (groups + 15) // 16)
+    else:
+        grid_x = (groups + 7) // 8
+    stream_ld = 1 if M >= _SILU_STREAM_MIN_M else 0
+    kg_mul, kg_slo, kg_shi = fast_divmod_u32_params(k_groups)
+    pdl = quant_pdl_flag(9)
+    with device_guard(dev):
+        get_kernel("silu_mul_quantize_1x128_sm90", 9)(
+            gu.view(-1).view(torch.uint32),
+            xq.view(-1).view(torch.uint32),
+            sx_flat,
+            M, I, m_pad, silu_form, half_warp, stream_ld, kg_mul, kg_slo, kg_shi, grid_x, pdl,
+        )
+    return xq, sx

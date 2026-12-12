@@ -426,3 +426,35 @@ def ref_rmsnorm_keel_tree(
     g = (1.0 + w) if is_offset else w
     out = ((x * inv.reshape(M, 1)) * g).to(torch.bfloat16)
     return s, out
+
+
+# -----------------------------------------------------------------------------
+# S2 (H200 dense SwiGLU; spec ~/fso-work/opt/specs/S2-h200-fused-swiglu.md section 6.2)
+# -----------------------------------------------------------------------------
+
+def ref_gate_up_swiglu_quant_sm90(xq, sx, w, sw, silu_form=None):
+    """Bitwise reference of fish_scales_ops._dense_swiglu.gate_up_swiglu_quant (and of the fused kernel): the unfused
+    V2 path, gu = linear_fp8(xq, w, sx, sw) (bf16 [M, 2I]) then the standalone SiLU * up + 1x128 quantize with keel's
+    numerics (silu_form None = keel's for this M). Returns (hq, hs, gu)."""
+    from fish_scales_ops import _dense_swiglu as dsw
+    from fish_scales_ops._ops.dense import linear_fp8
+
+    gu = linear_fp8(xq, w, sx, sw)
+    hq, hs = dsw.silu_mul_quantize_1x128(gu, silu_form)
+    return hq, hs, gu
+
+
+def ref_silu_mul_fp64(gu: torch.Tensor) -> torch.Tensor:
+    """Math reference h64 = silu(g) * u in float64 from the same bf16 gu [M, 2I] (g = gu[:, :I], u = gu[:, I:])."""
+    inter = gu.shape[1] // 2
+    g = gu[:, :inter].to(torch.float64)
+    u = gu[:, inter:].to(torch.float64)
+    return g * torch.sigmoid(g) * u
+
+
+def dequant_1x128_fp64(hq: torch.Tensor, hs: torch.Tensor) -> torch.Tensor:
+    """hq [M, I] e4m3 times its 1x128 fp32 scales in float64; hs [align4(M), I/128] follows activation contract v1
+    (hs[m, j] is the scale of row m, group j; the M-fastest view fso.dense.quantize_activation returns)."""
+    M, inter = hq.shape
+    s = hs[:M].to(torch.float64)  # [M, I/128]
+    return (hq.to(torch.float64).reshape(M, inter // 128, 128) * s.unsqueeze(-1)).reshape(M, inter)

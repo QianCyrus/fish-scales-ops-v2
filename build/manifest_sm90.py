@@ -944,6 +944,99 @@ SM90_MOE_GEMM_SPECS: tuple[KernelSpec, ...] = tuple(
     for kname, cap, fake_fn in _SM90_MOE_GEMM_LIST
 )
 
+# -----------------------------------------------------------------------------
+# S2 (H200 dense SwiGLU; spec ~/fso-work/opt/specs/S2-h200-fused-swiglu.md r3): the dual-box swap-AB gate/up GEMM
+# with the fused SiLU * up + 1x128 FP8 epilogue (keel's V2 numerics), its bf16 "pair" debug variant (the bit test of
+# the GEMM part), and the standalone SiLU * up + 1x128 quantize with the same numerics.
+# -----------------------------------------------------------------------------
+
+def _dense_swapab_swiglu_args(cute, cutlass):
+    sm = cute.sym_int(divisibility=1)
+    smp = cute.sym_int(divisibility=4)
+    sn2 = cute.sym_int(divisibility=256)
+    si = cute.sym_int(divisibility=128)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sn2, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_2d_compact(cute, cutlass.Float32, smp, skb, (0, 1), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, si, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32,
+        i64, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_swapab_pair_args(cute, cutlass):
+    sm = cute.sym_int(divisibility=1)
+    smp = cute.sym_int(divisibility=4)
+    sn2 = cute.sym_int(divisibility=256)
+    sk = cute.sym_int(divisibility=128)
+    skb = cute.sym_int(divisibility=1)
+    i32 = cutlass.Int32(0)
+    i64 = cutlass.Int64(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sn2, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_2d_compact(cute, cutlass.Float32, smp, skb, (0, 1), 16),
+        _fake_2d_compact(cute, cutlass.BFloat16, sm, sn2, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32,
+        i64, i32,
+        _env_stream(cute),
+    )
+
+
+def _silu_1x128_dense_args(cute, cutlass):
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Uint32, 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+# 4 stages: the fastest of 2..6 for both BLOCK_N on H200 (S2-A runs/perf/s2a/dev/stage_dev4.jsonl, stage_dev5.jsonl).
+_SM90_DENSE_SWIGLU_LIST: tuple[tuple[str, int, object], ...] = (
+    ("dense_bsfp8_gemm_swapab_swiglu_128x16_s4_sm90", 168, _dense_swapab_swiglu_args),
+    ("dense_bsfp8_gemm_swapab_swiglu_128x32_s4_sm90", 168, _dense_swapab_swiglu_args),
+    ("dense_bsfp8_gemm_swapab_pair_128x16_s4_sm90", 168, _dense_swapab_pair_args),
+    ("dense_bsfp8_gemm_swapab_pair_128x32_s4_sm90", 168, _dense_swapab_pair_args),
+)
+
+SM90_DENSE_SWIGLU_SPECS: tuple[KernelSpec, ...] = tuple(
+    KernelSpec(
+        name=kname,
+        module="kernels.sm90.dense_gemm",
+        fn=kname,
+        family="dense",
+        tuning_family="dense_bsfp8",
+        route_fields=("swiglu_min_tiles_pct", "pdl_enabled"),
+        reg_cap=cap,
+        make_fake_args=fake_fn,
+    )
+    for kname, cap, fake_fn in _SM90_DENSE_SWIGLU_LIST
+) + (
+    KernelSpec(
+        name="silu_mul_quantize_1x128_sm90",
+        module="kernels.sm90.quant",
+        fn="silu_mul_quantize_1x128_sm90",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_silu_1x128_dense_args,
+    ),
+)
+
 SM90_KERNELS: tuple[KernelSpec, ...] = (
-    SM90_QUANT_SPECS + SM90_MOE_GLUE_SPECS + SM90_DENSE_SPECS + SM90_MOE_GEMM_SPECS
+    SM90_QUANT_SPECS + SM90_MOE_GLUE_SPECS + SM90_DENSE_SPECS + SM90_MOE_GEMM_SPECS + SM90_DENSE_SWIGLU_SPECS
 )
