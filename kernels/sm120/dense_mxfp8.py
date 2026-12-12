@@ -28,6 +28,7 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from kernels.sm120.dense_views import mxfp8_bf16_views
 from kernels.common.epilogue import (
     add_rn_f32,
     apply_dense_epilogue_pair,
@@ -2251,6 +2252,7 @@ def dense_mxfp8_bf16_64x64_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     s_layout = cute.make_composed_layout(
         cute.make_swizzle(2, 4, 3), 0, cute.make_layout((64, 64), stride=(64, 1)),
     )
@@ -2628,6 +2630,7 @@ def dense_mxfp8_bf16_32x64_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(
         cute.make_swizzle(2, 4, 3), 0, cute.make_layout((32, 64), stride=(64, 1)),
     )
@@ -3033,6 +3036,7 @@ def dense_mxfp8_bf16_32x64_bk128_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(
         cute.make_swizzle(3, 4, 3), 0, cute.make_layout((32, 128), stride=(128, 1)),
     )
@@ -4674,6 +4678,7 @@ def dense_mxfp8_bf16_128x64_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(
         cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)),
     )
@@ -5600,6 +5605,7 @@ def dense_mxfp8_bf16_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     s_layout = cute.make_composed_layout(
         cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)),
     )
@@ -6421,6 +6427,7 @@ def dense_mxfp8_bf16_256x128_sm120(
     pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(
         cute.make_swizzle(2, 4, 3), 0, cute.make_layout((256, 64), stride=(64, 1)),
     )
@@ -7009,6 +7016,7 @@ def dense_mxfp8_bf16_16x128_sm120(
     swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((16, 64), stride=(64, 1)))
     sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 64))
@@ -7585,6 +7593,7 @@ def dense_mxfp8_bf16_32x128_sm120(
     swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((32, 64), stride=(64, 1)))
     sB_layout = cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, cute.make_layout((128, 64), stride=(64, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (32, 64))
@@ -8079,6 +8088,7 @@ def dense_mxfp8_bf16_64x128_sm120(
     swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (64, 128))
@@ -8577,6 +8587,7 @@ def dense_mxfp8_bf16_96x128_sm120(
     swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((96, 128), stride=(128, 1)))
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (96, 128))
@@ -9088,6 +9099,7 @@ def dense_mxfp8_bf16_160x128_sm120(
     swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((160, 128), stride=(128, 1)))
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((128, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (160, 128))
@@ -9771,6 +9783,7 @@ def dense_mxfp8_bf16_16x64_sm120(
     swizzle_log2: cutlass.Int32, grid_x: cutlass.Int32, pdl: cutlass.Int32,
     stream: cuda.CUstream,
 ):
+    A_u8, B_u8, SA_i32, SB_i32, D_u16 = mxfp8_bf16_views(A_u8, B_u8, SA_i32, SB_i32, D_u16)
     sA_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((16, 128), stride=(128, 1)))
     sB_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout((64, 128), stride=(128, 1)))
     tma_a, mA_tma = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), A_u8, sA_layout, (16, 128))

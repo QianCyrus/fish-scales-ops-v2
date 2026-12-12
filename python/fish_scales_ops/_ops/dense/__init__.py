@@ -93,28 +93,34 @@ def linear_mxfp8_raw(
     if x_fp8.dim() != 2 or w_fp8.dim() != 2:
         raise RuntimeError("x_fp8 / w_fp8 must be 2D")
 
-    M, K = int(x_fp8.shape[0]), int(x_fp8.shape[1])
-    N = int(w_fp8.shape[0])
-    if int(w_fp8.shape[1]) != K:
+    M, K = x_fp8.shape
+    N, weight_k = w_fp8.shape
+    if weight_k != K:
         raise RuntimeError("w.size(1) must match x.size(1)")
     if K % 128 != 0:
         raise RuntimeError("K must be a multiple of 128")
     if N % 128 != 0:
         raise RuntimeError("N must be a multiple of 128 (BlockScaled atom requires it)")
 
-    backend = DenseBase.for_device(x_fp8.device, op)
-    require_tma_aligned(x_fp8, op, "x_fp8")
-    require_tma_aligned(sx_int32, op, "sx_int32")
-    if M > 0:
-        if backend.sm_major != 10 or w_fp8.is_contiguous():
-            require_tma_aligned(w_fp8, op, "w_fp8")
-        if backend.sm_major != 10 or sw_int32.is_contiguous() or (sw_int32.dim() == 2 and sw_int32.t().is_contiguous()):
-            require_tma_aligned(sw_int32, op, "sw_int32")
+    dev = x_fp8.device
+    backend = DenseBase.for_device(dev, op)
+    # All four nonempty SM120 operands have the same alignment rule. Resolve
+    # failures individually to preserve the offending tensor and error text.
+    if (
+        backend.sm_major != 12 or not (M and N and K)
+        or (x_fp8.data_ptr() | w_fp8.data_ptr() | sx_int32.data_ptr() | sw_int32.data_ptr()) & 15
+    ):
+        require_tma_aligned(x_fp8, op, "x_fp8")
+        require_tma_aligned(sx_int32, op, "sx_int32")
+        if M > 0:
+            if backend.sm_major != 10 or w_fp8.is_contiguous():
+                require_tma_aligned(w_fp8, op, "w_fp8")
+            if backend.sm_major != 10 or sw_int32.is_contiguous() or (sw_int32.dim() == 2 and sw_int32.t().is_contiguous()):
+                require_tma_aligned(sw_int32, op, "sw_int32")
 
-    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x_fp8.device)
+    has_bias, has_res, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, dev)
     if not isinstance(backend, DenseMXFP8Capable):
         raise backend._require_blackwell_error(op)
-    dev = x_fp8.device
     if w_fp8.device != dev or sx_int32.device != dev or sw_int32.device != dev:
         raise RuntimeError(f"{op}: all tensors must be on {dev}")
     if hasattr(backend, "_require_residual_aligned16"):
@@ -123,6 +129,12 @@ def linear_mxfp8_raw(
         return torch.empty((M, N), dtype=torch.bfloat16, device=dev)
     if K == 0:
         return zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+    if backend.sm_major == 12:
+        # Validate scales once while preparing physical matrices for the SM120 host wrapper.
+        return backend.linear_mxfp8_raw(
+            x_fp8, w_fp8, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code,
+            M, N, K, _strict_scales=True,
+        )
     _check_mxfp8_scale_bounds(op, backend.sm_major, M, N, K, sx_int32, sw_int32)
     return backend.linear_mxfp8_raw(
         x_fp8, w_fp8, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
