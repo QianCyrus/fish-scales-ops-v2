@@ -230,6 +230,28 @@ def _dense_normal_args(cute, cutlass):
 
 
 def _dense_swapab_args(cute, cutlass):
+    """Swap-AB (bb8a72c design): SX is the flat [K/128 * m_pad] fp32 activation-scale buffer."""
+    sm = cute.sym_int(divisibility=1)
+    sn = cute.sym_int(divisibility=8)
+    sk = cute.sym_int(divisibility=128)
+    i32 = cutlass.Int32(0)
+    return (
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sn, sk, (1, 0), 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 4),
+        _fake_1d(cute, cutlass.Float32, 16),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_1d(cute, cutlass.Uint16, 2),
+        _fake_2d_compact(cute, cutlass.BFloat16, sm, sn, (1, 0), 16),
+        i32, i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        i32, i32, i32, i32,
+        _env_stream(cute),
+    )
+
+
+def _dense_swapab_sxtma_args(cute, cutlass):
+    """Swap-AB per-stage SX TMA variant (cb8feed): SA is the 2D col-major [m_pad, K/128] fp32 view."""
     sm = cute.sym_int(divisibility=1)
     smp = cute.sym_int(divisibility=4)
     sn = cute.sym_int(divisibility=8)
@@ -491,6 +513,16 @@ SM90_QUANT_SPECS: tuple[KernelSpec, ...] = (
         make_fake_args=_q1x128_lanes_args,
     ),
     KernelSpec(
+        name="quantize_1x128_lanes_late_sm90",
+        module="kernels.sm90.quant",
+        fn="quantize_1x128_lanes_late_sm90",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("pdl_enabled",),
+        reg_cap=64,
+        make_fake_args=_q1x128_lanes_args,
+    ),
+    KernelSpec(
         name="quantize_1x128_fallback_sm90",
         module="kernels.sm90.quant",
         fn="quantize_1x128_fallback_sm90",
@@ -733,6 +765,25 @@ _SM90_DENSE_NORMAL_LIST: tuple[tuple[str, int], ...] = (
 _SM90_DENSE_SWAPAB_LIST: tuple[tuple[str, int], ...] = (
     # Persistent multi-tile non-split-K (C=1; bitwise identical to Normal WGMMA)
     ("dense_bsfp8_gemm_swapab_64x16_s9_sm90", 168),
+    # large-K twins of restored kernels (per-stage SX TMA factory, used only when kb exceeds the bb8a72c limit)
+    ("dense_bsfp8_gemm_swapab_64x16_s9_sxtma_sm90", 168),
+    ("dense_bsfp8_gemm_swapab_64x24_s8_sxtma_sm90", 168),
+    ("dense_bsfp8_gemm_swapab_64x32_s8_sxtma_sm90", 168),
+    ("dense_bsfp8_gemm_swapab_64x48_s6_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_64x64_s6_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_128x32_s6_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sxtma_sm90", 224),
+    ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sxtma_sm90", 224),
     ("dense_bsfp8_gemm_swapab_64x24_s8_sm90", 168),
     ("dense_bsfp8_gemm_swapab_64x32_s8_sm90", 168),
     ("dense_bsfp8_gemm_swapab_64x40_s8_sm90", 224),
@@ -813,7 +864,16 @@ SM90_DENSE_SPECS: tuple[KernelSpec, ...] = tuple(
         tuning_family="dense_smallm",
         route_fields=("splitk_max_s", "batch_invariant", "pdl_enabled"),
         reg_cap=cap,
-        make_fake_args=_dense_swapab_args,
+        make_fake_args=(
+            _dense_swapab_sxtma_args
+            if kname.endswith("_sxtma_sm90") or kname in (
+                "dense_bsfp8_gemm_swapab_64x40_s8_sm90",
+                "dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90",
+                "dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90",
+                "dense_bsfp8_gemm_swapab_splitk2_th_t96_c3_s8_sm90",
+            )
+            else _dense_swapab_args
+        ),
     )
     for kname, cap in _SM90_DENSE_SWAPAB_LIST
 )

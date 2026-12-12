@@ -80,6 +80,32 @@ def _absmax_bf16x8_u32(
     return f0, f1, f2, f3, f4, f5, f6, f7, mx
 
 
+@cute.jit
+def _absmax_only_bf16x8_u32(
+    w0: cutlass.Uint32, w1: cutlass.Uint32, w2: cutlass.Uint32, w3: cutlass.Uint32
+) -> cutlass.Float32:
+    """Compute fp32 absmax of 4 bf16x2 words without keeping 8 fp32 values live."""
+    f0, f1 = unpack_bf16x2_to_f32_pair(w0)
+    mx = fmax_f32(fabs_f32(f0), fabs_f32(f1))
+    f2, f3 = unpack_bf16x2_to_f32_pair(w1)
+    mx = fmax_f32(mx, fmax_f32(fabs_f32(f2), fabs_f32(f3)))
+    f4, f5 = unpack_bf16x2_to_f32_pair(w2)
+    mx = fmax_f32(mx, fmax_f32(fabs_f32(f4), fabs_f32(f5)))
+    f6, f7 = unpack_bf16x2_to_f32_pair(w3)
+    mx = fmax_f32(mx, fmax_f32(fabs_f32(f6), fabs_f32(f7)))
+    return mx
+
+
+@cute.jit
+def _quant_pack_bf16x4(w0: cutlass.Uint32, w1: cutlass.Uint32, qs: cutlass.Float32) -> cutlass.Uint32:
+    """Unpack 2 bf16x2 words to fp32, scale by qs, and pack into fp8x4 uint32."""
+    a0, a1 = unpack_bf16x2_to_f32_pair(w0)
+    a2, a3 = unpack_bf16x2_to_f32_pair(w1)
+    return fp8x4_from_floats(
+        mul_rn_f32(a0, qs), mul_rn_f32(a1, qs), mul_rn_f32(a2, qs), mul_rn_f32(a3, qs)
+    )
+
+
 # =============================================================================
 # 1. Dense 1x128 Lanes Kernel (16B LDG.128 / STG.128, 8 lanes/group, 1-wave PDL)
 #    Serves both quantize_1x128 (use_ue8m0=False, 16B aligned) and
@@ -89,11 +115,11 @@ def _absmax_bf16x8_u32(
 _LANES_THREADS = 256
 
 
-@cute.kernel
-def _quantize_1x128_lanes_sm90_kernel(
-    x_u32: cute.Tensor,       # [M * K // 2] uint32 (16B aligned)
-    out_u32: cute.Tensor,     # [M * K // 4] uint32 (16B aligned)
-    scales_f32: cute.Tensor,  # [k_groups * m_pad] float32 (K-major)
+@cute.jit
+def _quantize_1x128_lanes_body(
+    x_u32: cute.Tensor,
+    out_u32: cute.Tensor,
+    scales_f32: cute.Tensor,
     M: cutlass.Int32,
     K: cutlass.Int32,
     m_pad: cutlass.Int32,
@@ -103,11 +129,12 @@ def _quantize_1x128_lanes_sm90_kernel(
     kg_slo: cutlass.Int32,
     kg_shi: cutlass.Int32,
     pdl: cutlass.Int32,
+    late_pdl: cutlass.Constexpr[bool],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdimx, _, _ = cute.arch.grid_dim()
-    pdl_prologue(pdl, tidx, cutlass.Int32(0))
+    pdl_prologue(pdl, tidx, cutlass.Int32(0 if late_pdl else 1))
 
     k_groups = K >> cutlass.Int32(7)
     m_pad64 = cutlass.Int64(m_pad)
@@ -146,29 +173,84 @@ def _quantize_1x128_lanes_sm90_kernel(
                 scales_f32[scale_index] = cutlass.Float32(0.0)
         else:
             x0, x1, x2, x3, x4, x5, x6, x7, mx_a = _absmax_bf16x8_u32(u0, u1, u2, u3)
-            x8, x9, x10, x11, x12, x13, x14, x15, mx_b = _absmax_bf16x8_u32(v0, v1, v2, v3)
-            amax = reduce_max_8lanes_masked(fmax_f32(mx_a, mx_b), sub_mask)
-            amax = fmax_f32(amax, amax_floor)
-
-            qs = div_rn_f32(cutlass.Float32(448.0), amax)
-            o0 = fp8x4_from_floats(
-                mul_rn_f32(x0, qs), mul_rn_f32(x1, qs), mul_rn_f32(x2, qs), mul_rn_f32(x3, qs)
-            )
-            o1 = fp8x4_from_floats(
-                mul_rn_f32(x4, qs), mul_rn_f32(x5, qs), mul_rn_f32(x6, qs), mul_rn_f32(x7, qs)
-            )
-            o2 = fp8x4_from_floats(
-                mul_rn_f32(x8, qs), mul_rn_f32(x9, qs), mul_rn_f32(x10, qs), mul_rn_f32(x11, qs)
-            )
-            o3 = fp8x4_from_floats(
-                mul_rn_f32(x12, qs), mul_rn_f32(x13, qs), mul_rn_f32(x14, qs), mul_rn_f32(x15, qs)
-            )
+            if cutlass.const_expr(late_pdl):
+                # Keep v0..v3 packed across reduce+div so ptxas stays at 39 regs (6 CTAs/SM) with pdl_epilogue.
+                mx_b = _absmax_only_bf16x8_u32(v0, v1, v2, v3)
+                amax = reduce_max_8lanes_masked(fmax_f32(mx_a, mx_b), sub_mask)
+                amax = fmax_f32(amax, amax_floor)
+                qs = div_rn_f32(cutlass.Float32(448.0), amax)
+                o0 = fp8x4_from_floats(
+                    mul_rn_f32(x0, qs), mul_rn_f32(x1, qs), mul_rn_f32(x2, qs), mul_rn_f32(x3, qs)
+                )
+                o1 = fp8x4_from_floats(
+                    mul_rn_f32(x4, qs), mul_rn_f32(x5, qs), mul_rn_f32(x6, qs), mul_rn_f32(x7, qs)
+                )
+                o2 = _quant_pack_bf16x4(v0, v1, qs)
+                o3 = _quant_pack_bf16x4(v2, v3, qs)
+            else:
+                x8, x9, x10, x11, x12, x13, x14, x15, mx_b = _absmax_bf16x8_u32(v0, v1, v2, v3)
+                amax = reduce_max_8lanes_masked(fmax_f32(mx_a, mx_b), sub_mask)
+                amax = fmax_f32(amax, amax_floor)
+                qs = div_rn_f32(cutlass.Float32(448.0), amax)
+                o0 = fp8x4_from_floats(
+                    mul_rn_f32(x0, qs), mul_rn_f32(x1, qs), mul_rn_f32(x2, qs), mul_rn_f32(x3, qs)
+                )
+                o1 = fp8x4_from_floats(
+                    mul_rn_f32(x4, qs), mul_rn_f32(x5, qs), mul_rn_f32(x6, qs), mul_rn_f32(x7, qs)
+                )
+                o2 = fp8x4_from_floats(
+                    mul_rn_f32(x8, qs), mul_rn_f32(x9, qs), mul_rn_f32(x10, qs), mul_rn_f32(x11, qs)
+                )
+                o3 = fp8x4_from_floats(
+                    mul_rn_f32(x12, qs), mul_rn_f32(x13, qs), mul_rn_f32(x14, qs), mul_rn_f32(x15, qs)
+                )
             out_u32_off = (g64 << cutlass.Int64(5)) + (cutlass.Int64(sub) << cutlass.Int64(2))
             stg128_v4_u32(out_u32.iterator + out_u32_off, o0, o1, o2, o3)
             if sub == cutlass.Int32(0):
                 scales_f32[scale_index] = div_rn_f32(cutlass.Float32(1.0), qs)
         g = g + stride
-    pdl_epilogue(pdl, tidx)
+    if cutlass.const_expr(late_pdl):
+        pdl_epilogue(pdl, tidx)
+
+
+@cute.kernel
+def _quantize_1x128_lanes_sm90_kernel(
+    x_u32: cute.Tensor,
+    out_u32: cute.Tensor,
+    scales_f32: cute.Tensor,
+    M: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    bf16_floor: cutlass.Int32,
+    zero_pad_rows: cutlass.Int32,
+    kg_mul: cutlass.Int32,
+    kg_slo: cutlass.Int32,
+    kg_shi: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _quantize_1x128_lanes_body(
+        x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl, False
+    )
+
+
+@cute.kernel
+def _quantize_1x128_lanes_late_sm90_kernel(
+    x_u32: cute.Tensor,
+    out_u32: cute.Tensor,
+    scales_f32: cute.Tensor,
+    M: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    bf16_floor: cutlass.Int32,
+    zero_pad_rows: cutlass.Int32,
+    kg_mul: cutlass.Int32,
+    kg_slo: cutlass.Int32,
+    kg_shi: cutlass.Int32,
+    pdl: cutlass.Int32,
+):
+    _quantize_1x128_lanes_body(
+        x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl, True
+    )
 
 
 @cute.jit
@@ -197,6 +279,32 @@ def quantize_1x128_lanes_sm90(
             x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl
         ).launch(grid=[grid_x, 1, 1], block=[_LANES_THREADS, 1, 1], stream=stream, use_pdl=False)
 
+
+@cute.jit
+def quantize_1x128_lanes_late_sm90(
+    x_u32: cute.Tensor,
+    out_u32: cute.Tensor,
+    scales_f32: cute.Tensor,
+    M: cutlass.Int32,
+    K: cutlass.Int32,
+    m_pad: cutlass.Int32,
+    bf16_floor: cutlass.Int32,
+    zero_pad_rows: cutlass.Int32,
+    kg_mul: cutlass.Int32,
+    kg_slo: cutlass.Int32,
+    kg_shi: cutlass.Int32,
+    grid_x: cutlass.Int32,
+    pdl: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    if pdl != cutlass.Int32(0):
+        _quantize_1x128_lanes_late_sm90_kernel(
+            x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_LANES_THREADS, 1, 1], stream=stream, use_pdl=True)
+    else:
+        _quantize_1x128_lanes_late_sm90_kernel(
+            x_u32, out_u32, scales_f32, M, K, m_pad, bf16_floor, zero_pad_rows, kg_mul, kg_slo, kg_shi, pdl
+        ).launch(grid=[grid_x, 1, 1], block=[_LANES_THREADS, 1, 1], stream=stream, use_pdl=False)
 
 # =============================================================================
 # 2. Dense 1x128 Fallback Kernel (4B bf16x2 loads, arbitrary even K, UE8M0 opt)

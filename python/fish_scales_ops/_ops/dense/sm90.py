@@ -70,6 +70,49 @@ def _validate_sm90_scale_2d(
             )
 
 
+# Swap-AB kernels compiled from the per-stage SX TMA factory (kernels/sm90/dense_gemm.py::_SXTMA_SWAPAB_NAMES) take
+# the 2D col-major [m_pad, kb] SA view; every other swap-AB kernel (bb8a72c design) takes the flat [kb * m_pad] SX.
+_SXTMA_SWAPAB_NAMES = frozenset((
+    "dense_bsfp8_gemm_swapab_64x40_s8_sm90",
+    "dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90",
+    "dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90",
+    "dense_bsfp8_gemm_swapab_splitk2_th_t96_c3_s8_sm90",
+))
+
+
+# Large-K twins: restored kernel -> (twin built from the per-stage SX TMA factory, the twin's max_slice = main's value).
+# The pickers switch to the twin only when the restored kernel's bb8a72c max_slice is exceeded.
+_SXTMA_TWINS: dict[str, tuple[str, int]] = {
+    "dense_bsfp8_gemm_swapab_64x16_s9_sm90": ("dense_bsfp8_gemm_swapab_64x16_s9_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x24_s8_sm90": ("dense_bsfp8_gemm_swapab_64x24_s8_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x32_s8_sm90": ("dense_bsfp8_gemm_swapab_64x32_s8_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x48_s6_sm90": ("dense_bsfp8_gemm_swapab_64x48_s6_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_64x64_s6_sm90": ("dense_bsfp8_gemm_swapab_64x64_s6_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_128x32_s6_sm90": ("dense_bsfp8_gemm_swapab_128x32_s6_sxtma_sm90", 256),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sxtma_sm90", 64),
+    "dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sm90": ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sxtma_sm90", 64),
+}
+
+
+def _sxtma_twin(kname: str, kb_slice: int) -> Optional[str]:
+    t = _SXTMA_TWINS.get(kname)
+    return t[0] if (t is not None and kb_slice <= t[1]) else None
+
+
+def _swapab_sx_arg(kname: str, sa_col: torch.Tensor, sx_flat: torch.Tensor) -> torch.Tensor:
+    return sa_col if (kname in _SXTMA_SWAPAB_NAMES or kname.endswith("_sxtma_sm90")) else sx_flat
+
+
 def _sm90_splitk_mode() -> str:
     """Resolve sm_90 split-K mode once per process with exact 0.3.0 precedence & stderr line."""
     global _SPLITK_MODE_RESOLVED
@@ -250,34 +293,34 @@ _SPLITK2_TH_MAP: dict[tuple[int, int], tuple[str, int]] = {
     (64, 5):  ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c5_s8_sm90", 32),
     (80, 5):  ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c5_s8_sm90", 32),
     (96, 5):  ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c5_s8_sm90", 32),
-    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90", 64),
+    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c5_s7_sm90", 28),
     (128, 5): ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c5_s7_sm90", 64),
-    (64, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90", 64),
-    (80, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90", 64),
-    (96, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90", 64),
-    (112, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90", 64),
+    (64, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t64_c6_s8_sm90", 32),
+    (80, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t80_c6_s8_sm90", 32),
+    (96, 6):  ("dense_bsfp8_gemm_swapab_splitk2_th_t96_c6_s8_sm90", 32),
+    (112, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t112_c6_s7_sm90", 28),
     (128, 6): ("dense_bsfp8_gemm_swapab_splitk2_th_t128_c6_s7_sm90", 64),
 }
 
 _SPLITK2_WH_MAP: dict[tuple[int, int], tuple[str, int]] = {
-    (64, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90", 64),
-    (96, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90", 64),
-    (112, 4): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sm90", 64),
-    (64, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sm90", 64),
-    (80, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sm90", 64),
-    (96, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sm90", 64),
-    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sm90", 64),
+    (64, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c4_s7_sm90", 28),
+    (96, 4):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c4_s5_sm90", 28),
+    (112, 4): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c4_s4_sm90", 28),
+    (64, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t64_c5_s7_sm90", 28),
+    (80, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t80_c5_s6_sm90", 28),
+    (96, 5):  ("dense_bsfp8_gemm_swapab_splitk2_wh_t96_c5_s5_sm90", 28),
+    (112, 5): ("dense_bsfp8_gemm_swapab_splitk2_wh_t112_c5_s4_sm90", 28),
 }
 
 _SWAPAB_C1_MAP: dict[tuple[int, int], tuple[str, int]] = {
     # (BLOCK_W, BLOCK_T) -> (kernel_name, max_slice)
-    (64, 16):  ("dense_bsfp8_gemm_swapab_64x16_s9_sm90", 256),
-    (64, 24):  ("dense_bsfp8_gemm_swapab_64x24_s8_sm90", 256),
-    (64, 32):  ("dense_bsfp8_gemm_swapab_64x32_s8_sm90", 256),
+    (64, 16):  ("dense_bsfp8_gemm_swapab_64x16_s9_sm90", 128),
+    (64, 24):  ("dense_bsfp8_gemm_swapab_64x24_s8_sm90", 128),
+    (64, 32):  ("dense_bsfp8_gemm_swapab_64x32_s8_sm90", 96),
     (64, 40):  ("dense_bsfp8_gemm_swapab_64x40_s8_sm90", 256),
-    (64, 48):  ("dense_bsfp8_gemm_swapab_64x48_s6_sm90", 256),
-    (64, 64):  ("dense_bsfp8_gemm_swapab_64x64_s6_sm90", 256),
-    (128, 32): ("dense_bsfp8_gemm_swapab_128x32_s6_sm90", 256),
+    (64, 48):  ("dense_bsfp8_gemm_swapab_64x48_s6_sm90", 96),
+    (64, 64):  ("dense_bsfp8_gemm_swapab_64x64_s6_sm90", 96),
+    (128, 32): ("dense_bsfp8_gemm_swapab_128x32_s6_sm90", 96),
 }
 
 
@@ -381,7 +424,9 @@ def _pick_splitk2(
         kname, max_sl = entry
         kb_slice = (kb + c - 1) // c
         if kb_slice > max_sl:
-            return None
+            kname = _sxtma_twin(kname, kb_slice)
+            if kname is None:
+                return None
         return kname, 128, c
 
     # Token halves
@@ -398,7 +443,9 @@ def _pick_splitk2(
     kname, max_sl = entry
     kb_slice = (kb + c - 1) // c
     if kb_slice > max_sl:
-        return None
+        kname = _sxtma_twin(kname, kb_slice)
+        if kname is None:
+            return None
     return kname, 64, c
 
 
@@ -527,7 +574,9 @@ def _pick_swapab_c1(
         return None
     kname, max_sl = entry
     if kb > max_sl:
-        return None
+        kname = _sxtma_twin(kname, kb)
+        if kname is None:
+            return None
     return kname, bw, bt
 
 
@@ -606,9 +655,10 @@ def _pick_normal_cached(M: int, N: int, K: int, sms: int) -> tuple[str, int, int
         if bm >= 128:
             if num_waves < min_2wg_waves:
                 min_2wg_waves = num_waves
-            if num_waves == 1 and (
-                4 * num_blocks >= 3 * sms or (empty_128 < 48 and (128 % bn) == 0 and 5 * num_blocks >= 3 * sms)
-            ):
+            # bb8a72c rule (>= 75 % of one wave). cb8feed also counted 80..96-CTA 1-wave 128x64 launches
+            # (5 * num_blocks >= 3 * sms), which moved qwen3-4b wo/down M=256 and wqkv / qwen3-30a3 wqkv M=128 from
+            # 64x80 / 64x96 2s to 128x64_s8: 10-18 % slower on H200 (runs/perf/revert_sm90).
+            if num_waves == 1 and 4 * num_blocks >= 3 * sms:
                 has_full_2wg_1wave = True
         candidates.append((kname, bm, bn, cm, cn, two_sets, num_blocks, num_waves, wave_eff, proven_c2x1_midm))
 
@@ -683,7 +733,7 @@ def launch_sm90_dense_fp8(
     m_pad = (M + 3) & ~3
     kb = K >> 7
 
-    sa_col, _sx_flat = _sm90_sa_views(sx, m_pad, kb)
+    sa_col, sx_flat = _sm90_sa_views(sx, m_pad, kb)
     sw_flat = sw.contiguous().view(-1)
     b_u16 = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
     r_u16 = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
@@ -723,7 +773,7 @@ def launch_sm90_dense_fp8(
         log_stderr(f"sm90.dense route=splitk2 k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
             get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, sa_col, b_u16, r_u16, y,
+                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 1, 0, 0, 0,
                 has_bias, has_res, act_code, pdl_smallm,
@@ -753,7 +803,7 @@ def launch_sm90_dense_fp8(
         log_stderr(f"sm90.dense route=splitk1 k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
             get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, sa_col, b_u16, r_u16, y,
+                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 1, 0, 0, 0,
                 has_bias, has_res, act_code, pdl_smallm,
@@ -775,7 +825,7 @@ def launch_sm90_dense_fp8(
         log_stderr(f"sm90.dense route=swapab k={kname} M={M} N={N} K={K} grid={grid_x}")
         with device_guard(dev):
             get_kernel(kname, 9)(
-                w_fp8, x_fp8, sw_flat, sa_col, b_u16, r_u16, y,
+                w_fp8, x_fp8, sw_flat, _swapab_sx_arg(kname, sa_col, sx_flat), b_u16, r_u16, y,
                 M, N, K, m_pad, grid_x,
                 tiles_t, tt_mul, tt_sh1, tt_sh2,
                 has_bias, has_res, act_code, pdl_smallm,

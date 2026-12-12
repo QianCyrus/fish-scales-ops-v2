@@ -51,12 +51,17 @@ class QuantSM90(QuantBase):
         rows_to_run = m_pad if zero_pad_rows else M
         if use_sm90_lanes and ((x_q.data_ptr() & 15) == 0):
             num_groups = rows_to_run * k_blocks
-            # 1 resident wave cap (6 CTAs/SM matching 0.3.0 lanes occupancy, 32 groups/CTA)
-            max_ctas = self.sm_count * 6
-            grid_x = max(1, min(ceil_div(num_groups, 32), max_ctas))
+            # M <= 128: early PDL release (1-wave cap, overlaps small-grid consumer launch);
+            # M > 128: late PDL release (39 regs = 6 CTAs/SM, uncapped multi-wave grid for balanced SM scheduling).
+            if M <= 128:
+                kname = "quantize_1x128_lanes_sm90"
+                grid_x = max(1, min(ceil_div(num_groups, 32), self.sm_count * 6))
+            else:
+                kname = "quantize_1x128_lanes_late_sm90"
+                grid_x = max(1, min(ceil_div(num_groups, 32), 65535))
             kg_mul, kg_slo, kg_shi = fast_divmod_u32_params(k_blocks)
             with device_guard(dev):
-                get_kernel("quantize_1x128_lanes_sm90", 9)(
+                get_kernel(kname, 9)(
                     x2.view(-1).view(torch.uint32),
                     x_q.view(-1).view(torch.uint32),
                     scales.reshape(-1),
@@ -107,11 +112,15 @@ class QuantSM90(QuantBase):
 
         if use_lanes and ((x_q.data_ptr() & 15) == 0) and (self.force_route != 1):
             num_groups = m_pad * k_blocks
-            max_ctas = self.sm_count * 6
-            grid_x = max(1, min(ceil_div(num_groups, 32), max_ctas))
+            if M <= 128:
+                kname = "quantize_1x128_lanes_sm90"
+                grid_x = max(1, min(ceil_div(num_groups, 32), self.sm_count * 6))
+            else:
+                kname = "quantize_1x128_lanes_late_sm90"
+                grid_x = max(1, min(ceil_div(num_groups, 32), 65535))
             kg_mul, kg_slo, kg_shi = fast_divmod_u32_params(k_blocks)
             with device_guard(x.device):
-                get_kernel("quantize_1x128_lanes_sm90", 9)(
+                get_kernel(kname, 9)(
                     x.view(-1).view(torch.uint32),
                     x_q.view(-1).view(torch.uint32),
                     scales.reshape(-1),
