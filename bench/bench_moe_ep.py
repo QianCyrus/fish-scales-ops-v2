@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import torch
 import torch.distributed as dist
 
 
-H, I, E, K = 2048, 512, 256, 8
+H, INTER, E, K = 2048, 512, 256, 8
 EP, LOCAL_E = 2, E // 2
 
 
@@ -59,14 +60,23 @@ def traffic(ids, rank):
     )
 
 
+def traffic_per_call(slot_ids, rank, calls):
+    """Weight each slot by how often the timed loop actually selected it."""
+    if len(slot_ids) == 1:
+        return traffic(slot_ids[0], rank)
+    per_slot = [traffic(ids, rank) for ids in slot_ids]
+    counts = [calls // len(slot_ids) + (i < calls % len(slot_ids)) for i in range(len(slot_ids))]
+    return {key: sum(n * stats[key] for n, stats in zip(counts, per_slot)) / calls for key in per_slot[0]}
+
+
 def make_experts(fso, rank, seed, device, need_shard):
     """Use identical checkpoint bytes in the independent full layer and each shard."""
     g = torch.Generator(device=device).manual_seed(seed)
     def rand(n, k, low, high):
         return torch.randint(low, high, (E, n, k), dtype=torch.uint8, device=device, generator=g)
 
-    w13, w2 = rand(2 * I, H // 2, 0, 256), rand(H, I // 2, 0, 256)
-    s13, s2 = rand(2 * I, H // 32, 119, 122), rand(H, I // 32, 120, 123)
+    w13, w2 = rand(2 * INTER, H // 2, 0, 256), rand(H, INTER // 2, 0, 256)
+    s13, s2 = rand(2 * INTER, H // 32, 119, 122), rand(H, INTER // 32, 120, 123)
 
     def prepare(s):
         return fso.moe.prepare_experts(w13[s], w2[s], format="mxfp4", sw13=s13[s], sw2=s2[s])
@@ -227,7 +237,7 @@ def summarize(samples):
                 p99_us=quantile(0.99), samples_us=critical)
 
 
-def measure(call, args):
+def measure_hot(call, args):
     # One uninterrupted train of batches. No per-step rank/host barriers.
     events = [torch.cuda.Event(enable_timing=True) for _ in range(args.samples + 1)]
     for event in events:
@@ -245,13 +255,46 @@ def measure(call, args):
     return summarize(gather_ranks(samples))
 
 
-def run_method(args, method, m, rank, route, device, fso, full, shard, buffer):
+def measure_cold(call, args, eviction, load_slot=None):
+    """Keep the eviction, input copies and both-rank rendezvous outside every event pair."""
+    rendezvous = eviction.new_zeros(1)
+    pairs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+             for _ in range(args.samples * args.iters)]
+    for start, stop in pairs:
+        start.record()
+        stop.record()
+
+    def before_step(i):
+        eviction.add_(1)
+        if load_slot is not None:
+            load_slot(i % args.slots)
+        if dist.is_initialized():
+            # Enqueue the current stream's wait for NCCL before the start event.
+            dist.all_reduce(rendezvous, async_op=True).wait()
+
+    for i in range(args.warmup):
+        before_step(i)
+        call()
+    synchronize()
+    for i, (start, stop) in enumerate(pairs):
+        before_step(i)
+        start.record()
+        call()
+        stop.record()
+    pairs[-1][1].synchronize()
+    us = [start.elapsed_time(stop) * 1000 for start, stop in pairs]
+    samples = [sum(us[j:j + args.iters]) / args.iters for j in range(0, len(us), args.iters)]
+    return summarize(gather_ranks(samples))
+
+
+def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction):
     def data(layout, seed):
         if method == "single":
             return join(make_batch(m, r, layout, seed, device) for r in range(EP))
         return make_batch(m, rank, layout, seed, device)
 
-    fixed = data(route, args.seed)
+    slots = [data(route, args.seed + i * 1000003) for i in range(args.slots)]
+    fixed = slots[0]
     trial = data("local" if route == "uniform" else "uniform", args.seed + 100000)
     static = Batch(*(t.clone() for t in fixed))
     meta = {}
@@ -288,18 +331,32 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer):
         check_output(identity, identity_reference(fixed), exact=True)
         meta["identity_exact"] = True
 
+    def load(inputs):
+        for dst, src in zip(static, inputs):
+            dst.copy_(src)
+
     expected = reference(fixed)
     expected_trial = reference(trial)
     call = prepare_call(forward, args.mode)
     # Mutate all three inputs at stable addresses. Even graph replay must rebuild
     # the routing layout and consume new probabilities and receive counts.
-    for key, inputs, target in (("changed", trial, expected_trial), ("fixed", fixed, expected)):
-        for dst, src in zip(static, inputs):
-            dst.copy_(src)
-        meta[key] = check_output(call(), target, exact=args.comm_only)
-
-    times = {"total": measure(call, args)}
+    load(trial)
+    meta["changed"] = check_output(call(), expected_trial, exact=args.comm_only)
+    meta["rotated"] = []
+    for inputs in slots[1:]:
+        load(inputs)
+        target = reference(inputs)
+        meta["rotated"].append(check_output(call(), target, exact=args.comm_only))
+    load(fixed)
+    meta["fixed"] = check_output(call(), expected, exact=args.comm_only)
+    if args.cold:
+        times = {"total": measure_cold(call, args, eviction, lambda i: load(slots[i]))}
+    else:
+        times = {"total": measure_hot(call, args)}
+    load(fixed)
     meta["after"] = check_output(call(), expected, exact=args.comm_only)
+    load(trial)
+    meta["changed_after"] = check_output(call(), expected_trial, exact=args.comm_only)
     del call
     if args.phases and comm is not None:
         # These are isolated measurements at the original fixed layout. Reusing
@@ -311,7 +368,7 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer):
         phases["combine"] = lambda: comm.combine(partial, handle)
         for name, fn in phases.items():
             phase = prepare_call(fn, args.mode)
-            times[name] = measure(phase, args)
+            times[name] = measure_cold(phase, args, eviction) if args.cold else measure_hot(phase, args)
             out = phase()
             if name == "dispatch":
                 check_dispatch(*out, sources, rank)
@@ -322,8 +379,11 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer):
             del out, phase
 
     by_rank = gather_ranks(meta)
-    sends = [traffic(t, r) for r, t in enumerate(fixed.ids.chunk(EP))] if method == "single" else (
-        gather_ranks(traffic(fixed.ids, rank)))
+    calls = args.samples * args.iters
+    if method == "single":
+        sends = [traffic_per_call([b.ids.chunk(EP)[r] for b in slots], r, calls) for r in range(EP)]
+    else:
+        sends = gather_ranks(traffic_per_call([b.ids for b in slots], rank, calls))
     return dict(method=method, route=route, m=m, global_tokens=EP * m, traffic=sends, checks=by_rank,
                 timing=times, tokens_per_second=EP * m * 1e6 / times["total"]["median_us"])
 
@@ -338,14 +398,24 @@ def parse_args():
     parser.add_argument("--phases", action="store_true", help="Also measure isolated dispatch/local/combine")
     parser.add_argument("--comm-only", action="store_true", help="Replace experts by the exact identity probe")
     parser.add_argument("--num-sms", type=int, default=0, help="DeepEP SM count (0 uses the official estimate)")
+    parser.add_argument("--cold", action="store_true", help="Evict L2 and rotate input slots outside each forward")
+    parser.add_argument("--slots", type=int, help="Number of cold-mode inputs (default 4)")
     parser.add_argument("--warmup", type=int, default=10)
-    parser.add_argument("--samples", type=int, default=30)
-    parser.add_argument("--iters", type=int, default=10, help="Consecutive forward calls per sample")
+    parser.add_argument("--samples", type=int, default=32)
+    parser.add_argument("--iters", type=int, help="Calls per sample (cold default 1, warm default 10)")
     parser.add_argument("--seed", type=int, default=1214)
     parser.add_argument("--output", type=Path, help="Append one JSON line per completed measurement")
     args = parser.parse_args()
-    if min(*args.m, args.iters, args.samples, args.warmup) < 1 or args.num_sms < 0:
-        parser.error("M, warmup, samples and iters must be positive, num-sms nonnegative")
+    if args.slots is not None and not args.cold:
+        parser.error("--slots requires --cold")
+    if args.slots is None:
+        args.slots = 4 if args.cold else 1
+    if args.iters is None:
+        args.iters = 1 if args.cold else 10
+    if min(*args.m, args.iters, args.samples, args.warmup, args.slots) < 1:
+        parser.error("M, warmup, samples, slots and iters must be positive")
+    if args.num_sms < 0 or args.num_sms % 2:
+        parser.error("DeepEP SM count must be an even positive number or 0 for the upstream default")
     if "deepep-sync" in args.methods and args.mode != "eager":
         parser.error("deepep-sync waits for CPU receive counts and requires --mode eager")
     if "single" in args.methods and args.methods != ["single"]:
@@ -361,6 +431,8 @@ def parse_args():
 def setup_deepep(args, rank):
     import deep_ep
 
+    if args.num_sms > torch.cuda.get_device_properties(rank).multi_processor_count:
+        raise ValueError("Requested more SMs than the device provides")
     group = dist.group.WORLD
     domain = tuple(deep_ep.get_physical_domain_size(group))
     print(f"rank={rank} DeepEP {deep_ep.__version__} physical domain (RDMA, NVLink)={domain}", flush=True)
@@ -371,6 +443,18 @@ def setup_deepep(args, rank):
     return buffer, deep_ep.__version__
 
 
+def nccl_runtime():
+    """Query the already loaded library. PyTorch's compile-time headers may differ."""
+    try:
+        nccl = ctypes.CDLL("libnccl.so.2", mode=os.RTLD_NOLOAD)
+        version = ctypes.c_int()
+        if nccl.ncclGetVersion(ctypes.byref(version)) == 0:
+            return version.value
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
 @torch.no_grad()
 def main():
     args = parse_args()
@@ -378,9 +462,16 @@ def main():
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     buffer = fso = full = shard = None
+    eviction = None
+    if args.cold:
+        size = int(torch.cuda.get_device_properties(device).L2_cache_size)
+        if size <= 0:
+            raise RuntimeError("A valid device L2 size is required for cold runs")
+        eviction = torch.zeros((3 * size + 3) // 4, device=device, dtype=torch.int32)
     details = dict(mode=args.mode, comm_only=args.comm_only, seed=args.seed,
+                   cold=args.cold, slots=args.slots, eviction_bytes=eviction.nbytes if args.cold else 0,
                    warmup=args.warmup, samples=args.samples, iters=args.iters,
-                   hidden=H, intermediate=I, experts=E, topk=K, gpu=torch.cuda.get_device_name(),
+                   hidden=H, intermediate=INTER, experts=E, topk=K, gpu=torch.cuda.get_device_name(),
                    torch_version=torch.__version__, cuda_version=torch.version.cuda)
     try:
         if args.methods != ["single"]:
@@ -388,7 +479,8 @@ def main():
             if dist.get_rank() != rank:
                 raise RuntimeError("This experiment requires a single node")
             dist.barrier()
-            details["nccl_version"] = torch.cuda.nccl.version()
+            details["torch_nccl_version"] = torch.cuda.nccl.version()
+            details["nccl_runtime"] = nccl_runtime()
         if any(method.startswith("deepep") for method in args.methods):
             buffer, details["deepep_version"] = setup_deepep(args, rank)
         if not args.comm_only:
@@ -405,7 +497,7 @@ def main():
                     for method in args.methods:
                         if rank == 0:
                             print(f"Running {method} {args.mode} M/rank={m} route={route}", flush=True)
-                        result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer)
+                        result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction)
                         if rank == 0:
                             line = json.dumps({**details, **result}, allow_nan=False)
                             print(line, flush=True)

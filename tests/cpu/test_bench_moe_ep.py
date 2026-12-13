@@ -74,3 +74,11 @@ def test_latency_uses_slowest_rank_per_sample():
     assert times["first_us"] == 10
     assert times["median_us"] == 20
     assert times["p90_us"] == 28
+
+
+def test_cold_loop_counts_include_partial_slot_rotation():
+    ids = [torch.full((1, ep.K), expert, dtype=torch.int32) for expert in (0, ep.LOCAL_E)]
+    stats = ep.traffic_per_call(ids, 0, 5)
+    assert stats["remote_token_fraction"] == 2 / 5
+    assert stats["tokens_touching_local"] == 3 / 5
+    assert stats["tokens_touching_both"] == 0
