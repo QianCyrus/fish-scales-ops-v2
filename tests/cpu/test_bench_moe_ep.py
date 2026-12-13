@@ -82,3 +82,32 @@ def test_cold_loop_counts_include_partial_slot_rotation():
     assert stats["remote_token_fraction"] == 2 / 5
     assert stats["tokens_touching_local"] == 3 / 5
     assert stats["tokens_touching_both"] == 0
+
+
+@pytest.mark.parametrize("route", ["uniform", "local"])
+@pytest.mark.parametrize("m", [1, 8, 128])
+def test_packed_nccl_single_gather(route, m, monkeypatch):
+    inputs = [ep.make_batch(m, r, route, 1214, "cpu") for r in range(ep.EP)]
+    full = ep.join(inputs)
+    partials = []
+    calls = []
+
+    def gather(words):
+        assert words.shape == (m, ep.H // 2 + 2 * ep.K)
+        assert words.dtype == torch.int32
+        calls.append(words)
+        return torch.cat([ep.pack_rows(b) for b in inputs])
+
+    monkeypatch.setattr(ep, "all_gather", gather)
+    for rank, part in enumerate(inputs):
+        rx, handle = ep.PackedNccl(rank).dispatch(part)
+        assert handle is None
+        assert len(calls) == rank + 1
+        assert torch.equal(calls[-1], ep.pack_rows(part))
+        assert all(t.is_contiguous() for t in rx)
+        assert torch.equal(rx.x.view(torch.int16), full.x.view(torch.int16))
+        assert torch.equal(rx.probs.view(torch.int32), full.probs.view(torch.int32))
+        assert torch.equal(rx.ids, full.ids - rank * ep.LOCAL_E)
+        ep.check_dispatch(rx, handle, full, rank)
+        partials.append(ep.identity_partial(rx))
+    ep.check_output(sum(partials), ep.identity_reference(full), exact=True)

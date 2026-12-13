@@ -111,6 +111,26 @@ class Nccl:
         return result
 
 
+def pack_rows(batch):
+    # Copy bits without a floating-point conversion, two BF16 lanes per word.
+    return torch.cat((batch.x.view(torch.int32), batch.ids, batch.probs.view(torch.int32)), dim=1)
+
+
+def unpack_rows(words, rank):
+    x, ids, probs = words.split((H // 2, K, K), dim=1)
+    # FSO skips every ID outside [0, LOCAL_E), so subtracting the offset
+    # suffices here. The elementwise subtraction also makes the IDs contiguous.
+    return Batch(x.view(torch.bfloat16).contiguous(), ids - rank * LOCAL_E,
+                 probs.view(torch.float32).contiguous())
+
+
+class PackedNccl(Nccl):
+    """One AllGather with pack and unpack inside the timed boundary."""
+
+    def dispatch(self, batch):
+        return unpack_rows(all_gather(pack_rows(batch)), self.rank), None
+
+
 def mask_capacity(received, valid_rows, rows):
     # GPU-only receive counts. The non-expanded DeepEP tail is uninitialized.
     valid = rows < valid_rows
@@ -149,7 +169,8 @@ class DeepEP:
 
 def identity_partial(received):
     """Return one copy per participating rank, selecting zero for inactive NCCL rows."""
-    return torch.where((received.ids >= 0).any(1, keepdim=True), received.x, 0)
+    active = (received.ids >= 0) & (received.ids < LOCAL_E)
+    return torch.where(active.any(1, keepdim=True), received.x, 0)
 
 
 def identity_reference(batch):
@@ -163,6 +184,8 @@ def check_dispatch(received, handle, sources, rank):
     ids = localize(sources.ids, rank)
     if handle is None:
         rows = torch.arange(len(ids), device=ids.device)
+        # Canonicalize the out-of-range sentinels used by the packed control.
+        received = received._replace(ids=localize(received.ids, 0))
     else:
         n = int(handle.psum_num_recv_tokens_per_scaleup_rank[-1])
         rows = handle.recv_src_metadata[:n, 0].long()
@@ -189,6 +212,16 @@ def check_output(y, reference, exact=False):
     if not (result["rel_l2"] <= 0.01 and result["max_row_rel_l2"] <= 0.02):
         raise AssertionError(f"Mismatch vs unsharded FSO layer {result}")
     return result
+
+
+def compare_shards(actual, batch, rank, local):
+    """Use the same shard weights and dense three-gather NCCL reference."""
+    nccl = Nccl(rank)
+    rx, handle = nccl.dispatch(batch)
+    reference = nccl.combine(local(rx), handle)
+    errors = check_output(actual, reference)
+    different = int((actual.view(torch.int16) != reference.view(torch.int16)).sum())
+    return {**errors, "bitwise_equal": different == 0, "different_elements": different}
 
 
 def gather_ranks(data):
@@ -298,8 +331,8 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     trial = data("local" if route == "uniform" else "uniform", args.seed + 100000)
     static = Batch(*(t.clone() for t in fixed))
     meta = {}
-    if method == "nccl":
-        comm = Nccl(rank)
+    if method in ("nccl", "packed"):
+        comm = Nccl(rank) if method == "nccl" else PackedNccl(rank)
     elif method.startswith("deepep"):
         comm = DeepEP(buffer, m, device, method == "deepep-sync", args.num_sms)
     else:
@@ -341,14 +374,20 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     # Mutate all three inputs at stable addresses. Even graph replay must rebuild
     # the routing layout and consume new probabilities and receive counts.
     load(trial)
-    meta["changed"] = check_output(call(), expected_trial, exact=args.comm_only)
+    changed = call()
+    meta["changed"] = check_output(changed, expected_trial, exact=args.comm_only)
+    if args.check_shards and method in ("packed", "deepep", "deepep-sync"):
+        meta["vs_nccl"] = {"changed": compare_shards(changed, trial, rank, local)}
     meta["rotated"] = []
     for inputs in slots[1:]:
         load(inputs)
         target = reference(inputs)
         meta["rotated"].append(check_output(call(), target, exact=args.comm_only))
     load(fixed)
-    meta["fixed"] = check_output(call(), expected, exact=args.comm_only)
+    original = call()
+    meta["fixed"] = check_output(original, expected, exact=args.comm_only)
+    if "vs_nccl" in meta:
+        meta["vs_nccl"]["fixed"] = compare_shards(original, fixed, rank, local)
     if args.cold:
         times = {"total": measure_cold(call, args, eviction, lambda i: load(slots[i]))}
     else:
@@ -390,12 +429,13 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--methods", nargs="+", choices=["single", "replica", "nccl", "deepep", "deepep-sync"],
+    parser.add_argument("--methods", nargs="+", choices=["single", "replica", "nccl", "packed", "deepep", "deepep-sync"],
                         default=["nccl", "deepep"])
     parser.add_argument("--m", type=int, nargs="+", default=[1, 8, 32, 64, 128, 256, 1024])
     parser.add_argument("--routes", nargs="+", choices=["uniform", "local"], default=["uniform"])
     parser.add_argument("--mode", choices=["graph", "eager"], default="graph")
     parser.add_argument("--phases", action="store_true", help="Also measure isolated dispatch/local/combine")
+    parser.add_argument("--check-shards", action="store_true", help="Compare packed and DeepEP results against NCCL shards")
     parser.add_argument("--comm-only", action="store_true", help="Replace experts by the exact identity probe")
     parser.add_argument("--num-sms", type=int, default=0, help="DeepEP SM count (0 uses the official estimate)")
     parser.add_argument("--cold", action="store_true", help="Evict L2 and rotate input slots outside each forward")
@@ -487,7 +527,7 @@ def main():
             import fish_scales_ops as fso
             details.update(format="mxfp4", fso_version=getattr(fso, "__version__", "unknown"))
             full, shard = make_experts(fso, rank, args.seed, device,
-                                       bool({"nccl", "deepep", "deepep-sync"}.intersection(args.methods)))
+                                       bool({"nccl", "packed", "deepep", "deepep-sync"}.intersection(args.methods)))
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
