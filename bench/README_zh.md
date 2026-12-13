@@ -158,6 +158,7 @@ GPU 底层算子的微基准评测极易在无意间失真，常见陷阱包括�
 | `nccl` | 三次 AllGather 分别收集激活、专家编号和概率。每卡将远端编号置为 `-1`，调用 128 个本地专家，再用 ReduceScatter 求和。 |
 | `packed` | 按位打包成 int32，一次 AllGather 收齐三个张量。打包、还原连续存储、减去本卡专家编号偏移均计时。FSO 跳过越界编号，ReduceScatter 汇总加权结果。 |
 | `fso-rs` | 与 `packed` 共用打包 AllGather 和本地 FSO 层，仅把返回路径换为 `fso.comm.reduce_scatter`。要求两张支持 P2P 的 SM120 卡。CUDA IPC 连接和数据自检在计时前完成。 |
+| `fso-p2p` | 双 RTX 5090 专用的可选实验。CUDA IPC AllGather 分别生成激活、局部编号和原始概率，接 FSO MoE 与 ReduceScatter。见[构建和校验](#moe-p2p-5090)。 |
 | `deepep` | DeepEP 2.6 每个 token 向每张命中卡发送一行。每卡按 GPU 接收计数屏蔽尾部未初始化行，运行本地 128 个专家，再用当轮 handle 做 combine。 |
 | `deepep-sync` | DeepEP 在 CPU 等待精确接收行数，仅支持 `--mode eager`。 |
 
@@ -180,6 +181,32 @@ python bench/bench_moe_ep.py --methods single --routes uniform local \
 - **计时。** 完成初始化、JIT、预热和可选的图捕获后，用 CUDA event 计整轮前向。每个样本取两卡中较慢的平均耗时，再报预热后首样本、中位数、p90、p99，单位为微秒。常规模式每样本默认用固定输入重复 10 次，分位数反映每组均值，可用 `--iters` 调整。`--num-sms 0` 使用 DeepEP 官方估计值，也可为 dispatch 与 combine 主核指定偶数个 SM。上游复制和归约尾核仍可使用整卡 SM。
 - **缓存。** `--cold` 每样本默认一次调用。每轮先读写容量为设备 L2 三倍的独立张量，复制轮换输入，再让当前流等待双卡单元素 NCCL AllReduce。这些动作均在计时区间外。JSONL 记录 `eviction_bytes` 和 `slots`。该方法施加缓存压力，无法保证具体的缓存未命中率。结果只反映单层延迟，不测 DRAM 带宽利用率，也不控制时钟频率。
 - **结果。** `--output` 每完成一组便追加一行 JSONL。`timing.total` 包含路由格式转换、通信与计算。`--phases` 分别测 dispatch、本地计算和 combine，固定第一组路由，冷测时仍做缓存驱逐。仅独立测 combine 时复用固定 handle。各段独立测得的时间之和可能与完整前向不同。`torch_nccl_version` 对应 PyTorch 编译头文件，`nccl_runtime` 来自实际加载的动态库。
+
+<a id="moe-p2p-5090"></a>
+
+### 双 RTX 5090 的实验性 MoE AllGather
+
+`--methods fso-p2p` 只在同机两张不同的 NVIDIA GeForce RTX 5090（SM120）上启用，要求两端都能通过 PCIe 直接访问对方。该选项与 FSO 的默认调度和构建相互独立。显式选择时如设备条件不符，程序会报错。前向图只包括[自定义 AllGather](p2p_5090.cu)、`fso.moe.layer` 和 `fso.comm.reduce_scatter`。NCCL 用于图外初始化、同步、校验及对照组。
+
+从项目根目录运行。共享主机上请通过队列将 CPU 构建与两次 GPU 测试分开提交，双卡测试使用 5090 的 2、3 号卡。构建脚本需要支持 `sm_120a` 的 nvcc、可加载的 CUDA 运行库以及 `nm`。它会检查动态符号并用 Python 解析启动函数，然后发布 `bench/libp2p_5090.so`。GPU 环境需能导入完整的 SM120 FSO AOT 包。
+
+```bash
+CUDA_VISIBLE_DEVICES="" bash bench/build_p2p_5090.sh
+
+python -m torch.distributed.run --standalone --nproc-per-node=2 bench/p2p_5090.py \
+  --m 1 127 128 129 257 1024 1025 4096 --replays 12 --cycles 2
+
+FSO_COMM_MAX_SPIN=100000000 python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  bench/bench_moe_ep.py --methods replica nccl packed fso-rs fso-p2p \
+  --mode graph --routes uniform local --m 1 8 32 64 128 256 1024 4096 \
+  --cold --slots 4 --samples 32 --phases --strict-shards --output runs/bench/p2p_5090.jsonl
+```
+
+**输入约定。** [MoEAllGather](p2p_5090.py) 在两端按同一顺序接收相同行数的三个连续、16 字节对齐的 CUDA 张量，分别是 BF16 激活 `[M,2048]`、int32 全局专家编号 `[M,8]` 和 FP32 概率 `[M,8]`。每张卡给对端发送每行 4160 字节数据，另有同步标志。输出按 rank 0、rank 1 顺序组成 `2M` 行。编号减去本卡偏移，远端专家置为 `-1`，概率位模式原样保留。每卡 128 个专家，由 FSO 在 FC2 后加权一次。即使 route 为 local，也会交换全部输入行。
+
+**流量。** `M` 始终是每卡的 token 数，两卡合计 `2M`。`local` 每个来源有 `t = round(M / 5)` 行需要远端专家，跨卡 token 占比为 `t/M`，跨卡专家分配占比为 `t/(2M)`。例如每卡 `M=64` 时，13/64 个 token（20.31%）和 52/512 次专家分配（10.16%）涉及远端。均匀路由命中远端的概率为 `1 − C(128,8)/C(256,8)`，约 99.65%。每卡每行 AllGather 发送 4160 字节，ReduceScatter 返回 4096 字节。两种路由的每卡发送量均为 `8256 × M` 字节，每卡 `M=2048` 时为 16.125 MiB。即使多数专家在本地，链路流量仍随 M 线性增长。
+
+**同步与检查。** AllGather 和 ReduceScatter 各自使用一个 FSO CUDA IPC 工作区。每个通信实例只在同一条流上顺序执行，图重放必须在集体关闭前完成。独立测试逐次更换三个输入，保存连续重放结果，最后按字节核对，并重复建立和释放通信实例。`--strict-shards` 在计时外将各分片方法的 BF16 输出与相同分片的三次 AllGather NCCL 参考逐位比较，覆盖全部轮换输入、换路由和计时后复验。任一 rank 有差异，两端均报错。用 `packed` 和 `fso-rs` 比较返回路径，用 `fso-rs` 和 `fso-p2p` 比较分发路径。
 
 ### 快速运行命令
 

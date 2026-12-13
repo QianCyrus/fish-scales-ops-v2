@@ -158,6 +158,7 @@ In keeping with strict engineering transparency, a small subset of ultra-low-lat
 | `nccl` | Three AllGathers collect activations, IDs and probabilities. Each rank masks remote IDs to `-1`, evaluates its 128 experts and calls ReduceScatter with SUM. |
 | `packed` | One AllGather carries all three tensors packed as int32 words. Packing, unpacking, materializing contiguous tensors and subtracting the local expert offset are timed. FSO skips out-of-range IDs. ReduceScatter sums the partials. |
 | `fso-rs` | Same packed NCCL AllGather and FSO layer as `packed`. On a pair of SM120 GPUs with peer access, replace only ReduceScatter with `fso.comm.reduce_scatter`. The CUDA IPC communicator and data self-test run before timing. |
+| `fso-p2p` | Opt-in experiment for two RTX 5090s. A CUDA IPC AllGather produces separate activations, local IDs and original probabilities for FSO MoE and ReduceScatter. See [build and validation](#moe-p2p-5090). |
 | `deepep` | DeepEP 2.6 dispatches one row per token per participating rank. Each rank uses the GPU receive count to mask uninitialized capacity rows, runs its 128 experts and combines partials with the current handle. |
 | `deepep-sync` | DeepEP waits for exact receive sizes on the CPU. This path requires `--mode eager`. |
 
@@ -180,6 +181,32 @@ python bench/bench_moe_ep.py --methods single --routes uniform local \
 - **Timing.** CUDA events bracket the full forward after initialization, JIT, warmup and optional graph capture. The driver takes the slower rank's mean time for each sample, then reports the first measured sample, median, p90 and p99 in microseconds. The first sample already has warmup. By default warm runs repeat one input ten times per sample, so their percentiles describe batch means. The `--iters` option controls that count. `--num-sms 0` uses DeepEP's own estimate. Even positive values set the main dispatch and combine kernels' SM count. The upstream copy and reduction epilogues can use all SMs.
 - **Cache state.** `--cold` defaults to one call per sample. Before each timed call, the driver reads and writes a separate buffer three times the reported L2 capacity, copies the next input slot and waits on the current stream for a one-word NCCL AllReduce across ranks. These operations are outside the event pair. The JSONL records `eviction_bytes` and `slots`. This induces cache pressure without proving a specific cache miss rate. Treat these results as isolated layer latencies. The driver does not report DRAM bandwidth utilization or control clock frequency.
 - **Output.** `--output` appends a self-contained line per completed case. `timing.total` includes routing conversions, communication and local computation. `--phases` separately times dispatch, local computation and combine with the first slot fixed, including in cold mode. Only the isolated combine measurement holds a fixed dispatch handle. The independently measured phase latencies need not add up to the full forward. `torch_nccl_version` identifies PyTorch's compile-time headers and `nccl_runtime` queries the loaded library.
+
+<a id="moe-p2p-5090"></a>
+
+### Experimental MoE AllGather on two RTX 5090s
+
+`--methods fso-p2p` requires two distinct NVIDIA GeForce RTX 5090 GPUs (SM120) on one host with bidirectional PCIe peer access. This experiment has a separate build. Explicit selection on an unsupported pair fails, and all default FSO paths remain unchanged. The forward graph contains only the [custom AllGather](p2p_5090.cu), `fso.moe.layer` and `fso.comm.reduce_scatter`. NCCL handles initialization, synchronization, validation and control methods outside this graph.
+
+Run from the repository root. On shared hosts submit the CPU build and the two GPU tests separately through the queue. The shared 5090 pair is cards 2 and 3. The build needs nvcc with `sm_120a` support, a loadable CUDA runtime and `nm`. It verifies the dynamic symbol and resolves the launcher from Python before publishing `bench/libp2p_5090.so`. The GPU environment needs the full SM120 FSO AOT package on its import path.
+
+```bash
+CUDA_VISIBLE_DEVICES="" bash bench/build_p2p_5090.sh
+
+python -m torch.distributed.run --standalone --nproc-per-node=2 bench/p2p_5090.py \
+  --m 1 127 128 129 257 1024 1025 4096 --replays 12 --cycles 2
+
+FSO_COMM_MAX_SPIN=100000000 python -m torch.distributed.run --standalone --nproc-per-node=2 \
+  bench/bench_moe_ep.py --methods replica nccl packed fso-rs fso-p2p \
+  --mode graph --routes uniform local --m 1 8 32 64 128 256 1024 4096 \
+  --cold --slots 4 --samples 32 --phases --strict-shards --output runs/bench/p2p_5090.jsonl
+```
+
+**Input contract.** Both ranks call [MoEAllGather](p2p_5090.py) with matching row counts in the same order. The three inputs are contiguous, 16-byte aligned CUDA tensors with BF16 activations `[M,2048]`, int32 global expert IDs `[M,8]` and FP32 probabilities `[M,8]`. Each GPU sends 4,160 payload bytes per row plus synchronization flags. The outputs contain `2M` rows in rank order. The kernel subtracts the local expert offset and sets remote IDs to `-1`. It preserves probability bits so FSO can weight FC2 results exactly once across 128 experts per GPU. All input rows are exchanged even for local routing.
+
+**Traffic.** `M` always counts tokens per GPU, so the pair processes `2M`. Under `local`, `t = round(M / 5)` rows per source need remote experts. The remote fraction is `t/M` for tokens and `t/(2M)` for assignments. At `M=64`, 13/64 tokens (20.31%) and 52/512 assignments (10.16%) touch the other GPU. Uniform routing reaches the remote GPU with probability `1 − C(128,8)/C(256,8)`, about 99.65%. AllGather sends 4,160 bytes per row and ReduceScatter returns 4,096. Both distributions thus send `8,256 × M` payload bytes per GPU, or 16.125 MiB at `M=2048`. Link traffic grows linearly even when most experts are local.
+
+**Ordering and checks.** The AllGather and ReduceScatter have independent FSO CUDA IPC workspaces. Use one ordered stream per instance and finish graph replays before collective close. The standalone test mutates all inputs and saves each replay output before checking its bytes, then repeats communicator creation and destruction. Outside timing, `--strict-shards` checks each sharded method against the same experts with three NCCL AllGathers. Both ranks fail on any BF16 bit difference across all rotated inputs, changed routing and post-timing checks. Compare `packed` with `fso-rs` for the return path and `fso-rs` with `fso-p2p` for dispatch.
 
 ### Quick Start Commands
 

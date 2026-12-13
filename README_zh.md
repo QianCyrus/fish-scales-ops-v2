@@ -258,6 +258,8 @@ gdn_out = fso.gdn.decode_step(
 )
 ```
 
+[双 RTX 5090 的实验性 MoE 通信](bench/README_zh.md#moe-p2p-5090) 需单独编译并显式选择 `fso-p2p`。它在前向中组合 PCIe AllGather 和 FSO ReduceScatter。所有设备的默认通信路径保持不变。
+
 ---
 
 ### B300 与 RTX 5090 上的 MXFP4A8（W4A8）

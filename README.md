@@ -259,6 +259,8 @@ gdn_out = fso.gdn.decode_step(
 )
 ```
 
+The [experimental MoE transport for two RTX 5090s](bench/README.md#moe-p2p-5090) pairs a PCIe AllGather with FSO ReduceScatter. It needs a separate build and explicit `fso-p2p` selection. Default communication stays unchanged on every GPU.
+
 ---
 
 ### MXFP4A8 (W4A8) on B300 and RTX 5090
