@@ -1,0 +1,76 @@
+"""CPU contracts for the two-source FSO communication benchmark."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from bench import bench_moe_ep as ep
+
+pytestmark = pytest.mark.cpu
+
+
+@pytest.mark.parametrize("route", ["uniform", "local"])
+@pytest.mark.parametrize("m", [1, 8, 32, 1024])
+def test_routes_and_identity(m, route):
+    parts = [ep.make_batch(m, r, route, 1214, "cpu") for r in range(ep.EP)]
+    assert not torch.equal(parts[0].x, parts[1].x)
+    for rank, part in enumerate(parts):
+        assert torch.equal(part.ids, ep.make_batch(m, rank, route, 1214, "cpu").ids)
+        assert part.ids.sort().values.diff().gt(0).all()
+        assert (part.ids >= 0).all() and (part.ids < ep.E).all()
+        torch.testing.assert_close(part.probs.sum(1), torch.ones(m))
+        if route == "local":
+            traffic = ep.traffic(part.ids, rank)
+            assert traffic["tokens_touching_local"] == m
+            assert traffic["tokens_touching_remote"] == round(m / 5)
+            assert traffic["tokens_touching_both"] == round(m / 5)
+    full = ep.join(parts)
+    local = [ep.Batch(full.x, ep.localize(full.ids, r), full.probs) for r in range(ep.EP)]
+    assert torch.equal((local[0].ids >= 0), (local[1].ids < 0))
+    # Filtering experts conserves the original probability of each assignment.
+    total = sum(part.probs * part.ids.ge(0) for part in local)
+    assert torch.equal(total, full.probs)
+    combined = sum(ep.identity_partial(part) for part in local)
+    ep.check_output(combined, ep.identity_reference(full), exact=True)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_nonexpanded_dispatch_contract(rank):
+    # Model a non-deterministic receive order and completely uninitialized tail.
+    full = ep.join(ep.make_batch(32, r, "local", 1214, "cpu") for r in range(ep.EP))
+    ids = ep.localize(full.ids, rank)
+    rows = (ids >= 0).any(1).nonzero().flatten().flip(0)
+    n = torch.tensor(len(rows))
+    handle = SimpleNamespace(psum_num_recv_tokens_per_scaleup_rank=n[None], recv_src_metadata=rows[:, None])
+    raw = ep.Batch(torch.full_like(full.x, torch.nan), torch.zeros_like(ids), torch.full_like(full.probs, torch.nan))
+    raw.x[:n], raw.ids[:n], raw.probs[:n] = full.x[rows], ids[rows], full.probs[rows]
+    rx = ep.mask_capacity(raw, n, torch.arange(len(ids))[:, None])
+    meta = ep.check_dispatch(rx, handle, full, rank)
+    assert meta["received_rows"] == len(rows)
+    assert meta["capacity_rows"] == len(ids)
+    assert (ep.identity_partial(rx)[n:] == 0).all()
+    with pytest.raises(AssertionError):
+        ep.check_dispatch(raw, handle, full, rank)
+    rx.probs[0, 0] *= 2
+    with pytest.raises(AssertionError):
+        ep.check_dispatch(rx, handle, full, rank)
+
+
+def test_error_checks_reject_bad_rows_and_nan():
+    expected = torch.ones((256, 64), dtype=torch.bfloat16)
+    changed = expected.clone()
+    changed[0] *= 1.05
+    with pytest.raises(AssertionError):
+        ep.check_output(changed, expected)
+    changed[0] = torch.nan
+    with pytest.raises(AssertionError):
+        ep.check_output(changed, expected)
+
+
+def test_latency_uses_slowest_rank_per_sample():
+    times = ep.summarize([[1, 30, 6], [10, 4, 20]])
+    assert times["samples_us"] == [10, 30, 20]
+    assert times["first_us"] == 10
+    assert times["median_us"] == 20
+    assert times["p90_us"] == 28
