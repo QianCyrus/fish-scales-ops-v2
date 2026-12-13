@@ -145,7 +145,7 @@ In keeping with strict engineering transparency, a small subset of ultra-low-lat
 | [perf_report.py](perf_report.py) | CPU-only (zero PyTorch) | Renders Markdown summary tables and side-by-side `0.3.0` vs `V2` A/B diff tables with per-suite geomeans, `> 30 MHz` clock-drift alerts, and `--fail-regression` CI gates |
 | [bench_p2p_comm_5090.py](bench_p2p_comm_5090.py) | 2× RTX 5090 (`PHB`, GPUs 2,3) | Issue #6 2-process CUDA-Graph head-to-head benchmark: `fso.comm` fused & separate P2P vs NCCL (`M=1..64` + prefill) with bit-exact rank checks & 107-collective step rollup |
 | [bench_qwen35_35a3_5090_tp2.py](bench_qwen35_35a3_5090_tp2.py) | 1× / 2× RTX 5090 (`sm_120a`) | End-to-end `Qwen3.5-35B-A3B` (40 layers: 10 Full-Attn + 30 Gated DeltaNet) TP=2 / EP=2 Cold-L2 benchmark + step-time rollup |
-| [bench_moe_ep.py](bench_moe_ep.py) | 1–2 × B300 | Single-layer MXFP4A8 MoE with DeepEP and NCCL controls, including fresh routing on graph replay |
+| [bench_moe_ep.py](bench_moe_ep.py) | B300 / RTX 5090 | Single-layer MXFP4A8 MoE with DeepEP and NCCL controls, including fresh routing on graph replay |
 
 ### Two-source MoE inference with DeepEP or NCCL
 
@@ -157,6 +157,7 @@ In keeping with strict engineering transparency, a small subset of ultra-low-lat
 | `replica` | Two GPUs each run a full 256-expert copy on their own `M` tokens. |
 | `nccl` | Three AllGathers collect activations, IDs and probabilities. Each rank masks remote IDs to `-1`, evaluates its 128 experts and calls ReduceScatter with SUM. |
 | `packed` | One AllGather carries all three tensors packed as int32 words. Packing, unpacking, materializing contiguous tensors and subtracting the local expert offset are timed. FSO skips out-of-range IDs. ReduceScatter sums the partials. |
+| `fso-rs` | Same packed NCCL AllGather and FSO layer as `packed`. On a pair of SM120 GPUs with peer access, replace only ReduceScatter with `fso.comm.reduce_scatter`. The CUDA IPC communicator and data self-test run before timing. |
 | `deepep` | DeepEP 2.6 dispatches one row per token per participating rank. Each rank uses the GPU receive count to mask uninitialized capacity rows, runs its 128 experts and combines partials with the current handle. |
 | `deepep-sync` | DeepEP waits for exact receive sizes on the CPU. This path requires `--mode eager`. |
 

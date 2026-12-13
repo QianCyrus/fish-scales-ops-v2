@@ -111,3 +111,24 @@ def test_packed_nccl_single_gather(route, m, monkeypatch):
         ep.check_dispatch(rx, handle, full, rank)
         partials.append(ep.identity_partial(rx))
     ep.check_output(sum(partials), ep.identity_reference(full), exact=True)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_fso_rs_reuses_packed_dispatch_and_passes_weighted_bf16_once(rank, monkeypatch):
+    parts = [ep.make_batch(8, r, "local", 1214, "cpu") for r in range(ep.EP)]
+    full = ep.join(parts)
+    monkeypatch.setattr(ep, "all_gather", lambda _: ep.pack_rows(full))
+    p2p = object()
+    partial = torch.randn_like(full.x)
+    result = partial.chunk(2)[rank]
+
+    def reduce_scatter(x, comm):
+        assert x is partial and x.dtype == torch.bfloat16
+        assert comm is p2p
+        return result
+
+    fso = SimpleNamespace(comm=SimpleNamespace(reduce_scatter=reduce_scatter))
+    transport = ep.FsoReduceScatter(rank, fso, p2p)
+    rx, handle = transport.dispatch(parts[rank])
+    ep.check_dispatch(rx, handle, full, rank)
+    assert transport.combine(partial, handle) is result

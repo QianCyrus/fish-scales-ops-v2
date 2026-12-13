@@ -131,6 +131,18 @@ class PackedNccl(Nccl):
         return unpack_rows(all_gather(pack_rows(batch)), self.rank), None
 
 
+class FsoReduceScatter(PackedNccl):
+    """SM120 PCIe control. Only the return path differs from PackedNccl."""
+
+    def __init__(self, rank, fso, p2p):
+        super().__init__(rank)
+        self.p2p = p2p
+        self.reduce_scatter = fso.comm.reduce_scatter
+
+    def combine(self, partial, handle):
+        return self.reduce_scatter(partial, self.p2p)
+
+
 def mask_capacity(received, valid_rows, rows):
     # GPU-only receive counts. The non-expanded DeepEP tail is uninitialized.
     valid = rows < valid_rows
@@ -320,7 +332,7 @@ def measure_cold(call, args, eviction, load_slot=None):
     return summarize(gather_ranks(samples))
 
 
-def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction):
+def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction, p2p=None):
     def data(layout, seed):
         if method == "single":
             return join(make_batch(m, r, layout, seed, device) for r in range(EP))
@@ -333,6 +345,10 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     meta = {}
     if method in ("nccl", "packed"):
         comm = Nccl(rank) if method == "nccl" else PackedNccl(rank)
+    elif method == "fso-rs":
+        comm = FsoReduceScatter(rank, fso, p2p)
+        meta.update(p2p_selftest=p2p.selftest_passed, p2p_stage_rows=p2p.stage_rows,
+                    p2p_workspace_bytes=p2p.workspace_bytes)
     elif method.startswith("deepep"):
         comm = DeepEP(buffer, m, device, method == "deepep-sync", args.num_sms)
     else:
@@ -376,7 +392,7 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     load(trial)
     changed = call()
     meta["changed"] = check_output(changed, expected_trial, exact=args.comm_only)
-    if args.check_shards and method in ("packed", "deepep", "deepep-sync"):
+    if args.check_shards and method in ("packed", "fso-rs", "deepep", "deepep-sync"):
         meta["vs_nccl"] = {"changed": compare_shards(changed, trial, rank, local)}
     meta["rotated"] = []
     for inputs in slots[1:]:
@@ -429,13 +445,14 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--methods", nargs="+", choices=["single", "replica", "nccl", "packed", "deepep", "deepep-sync"],
+    parser.add_argument("--methods", nargs="+", choices=["single", "replica", "nccl", "packed", "fso-rs",
+                                                          "deepep", "deepep-sync"],
                         default=["nccl", "deepep"])
     parser.add_argument("--m", type=int, nargs="+", default=[1, 8, 32, 64, 128, 256, 1024])
     parser.add_argument("--routes", nargs="+", choices=["uniform", "local"], default=["uniform"])
     parser.add_argument("--mode", choices=["graph", "eager"], default="graph")
     parser.add_argument("--phases", action="store_true", help="Also measure isolated dispatch/local/combine")
-    parser.add_argument("--check-shards", action="store_true", help="Compare packed and DeepEP results against NCCL shards")
+    parser.add_argument("--check-shards", action="store_true", help="Compare alternative transports against NCCL shards")
     parser.add_argument("--comm-only", action="store_true", help="Replace experts by the exact identity probe")
     parser.add_argument("--num-sms", type=int, default=0, help="DeepEP SM count (0 uses the official estimate)")
     parser.add_argument("--cold", action="store_true", help="Evict L2 and rotate input slots outside each forward")
@@ -501,7 +518,7 @@ def main():
     rank = int(os.environ.get("LOCAL_RANK", "0"))
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
-    buffer = fso = full = shard = None
+    buffer = p2p = fso = full = shard = None
     eviction = None
     if args.cold:
         size = int(torch.cuda.get_device_properties(device).L2_cache_size)
@@ -523,11 +540,17 @@ def main():
             details["nccl_runtime"] = nccl_runtime()
         if any(method.startswith("deepep") for method in args.methods):
             buffer, details["deepep_version"] = setup_deepep(args, rank)
-        if not args.comm_only:
+        if not args.comm_only or "fso-rs" in args.methods:
             import fish_scales_ops as fso
-            details.update(format="mxfp4", fso_version=getattr(fso, "__version__", "unknown"))
+            details.update(fso_version=getattr(fso, "__version__", "unknown"))
+        if "fso-rs" in args.methods:
+            p2p = fso.comm.prepare(world_size=EP, rank=rank, max_tokens=EP * max(args.m), hidden=H, device=device)
+            handles = gather_ranks(p2p.export_handle())
+            p2p.connect(handles, timeout_ms=5000)
+        if not args.comm_only:
+            details.update(format="mxfp4")
             full, shard = make_experts(fso, rank, args.seed, device,
-                                       bool({"nccl", "packed", "deepep", "deepep-sync"}.intersection(args.methods)))
+                                       bool({"nccl", "packed", "fso-rs", "deepep", "deepep-sync"}.intersection(args.methods)))
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -537,7 +560,7 @@ def main():
                     for method in args.methods:
                         if rank == 0:
                             print(f"Running {method} {args.mode} M/rank={m} route={route}", flush=True)
-                        result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction)
+                        result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction, p2p)
                         if rank == 0:
                             line = json.dumps({**details, **result}, allow_nan=False)
                             print(line, flush=True)
@@ -547,6 +570,8 @@ def main():
                                     fp.write(line + "\n")
         synchronize()
     finally:
+        if p2p is not None:
+            p2p.close()
         if buffer is not None:
             buffer.destroy()
         if dist.is_initialized():

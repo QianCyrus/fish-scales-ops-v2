@@ -145,7 +145,7 @@ GPU 底层算子的微基准评测极易在无意间失真，常见陷阱包括�
 | [perf_report.py](perf_report.py) | 纯 CPU（零 PyTorch 依赖） | 生成 GitHub Markdown 汇总表与 `0.3.0` vs `V2` A/B 对比表，附分套件几何均值、`> 30 MHz` 频偏告警与 `--fail-regression` 门禁 |
 | [bench_p2p_comm_5090.py](bench_p2p_comm_5090.py) | 双卡 RTX 5090（`PHB`，GPUs 2,3） | Issue #6 双进程 CUDA Graph 实测：`fso.comm` 融合/非融合 P2P vs NCCL（`M=1..64` 及 prefill），附逐位一致校验与 107 次通信整步收益核算 |
 | [bench_qwen35_35a3_5090_tp2.py](bench_qwen35_35a3_5090_tp2.py) | 单卡 / 双卡 RTX 5090（`sm_120a`） | `Qwen3.5-35B-A3B`（40 层：10 层 Full-Attn + 30 层 Gated DeltaNet）TP=2 / EP=2 端到端冷 L2 业务基准与整步汇总 |
-| [bench_moe_ep.py](bench_moe_ep.py) | 1–2 × B300 | 单层 MXFP4A8 MoE，比较 DeepEP 与 NCCL，图重放时重新计算路由 |
+| [bench_moe_ep.py](bench_moe_ep.py) | B300 / RTX 5090 | 单层 MXFP4A8 MoE，比较 DeepEP 与 NCCL，图重放时重新计算路由 |
 
 ### 用 DeepEP 或 NCCL 测双卡 MoE 推理
 
@@ -157,6 +157,7 @@ GPU 底层算子的微基准评测极易在无意间失真，常见陷阱包括�
 | `replica` | 两卡各保留完整的 256 个专家，各算本卡的 `M` 个 token。 |
 | `nccl` | 三次 AllGather 分别收集激活、专家编号和概率。每卡将远端编号置为 `-1`，调用 128 个本地专家，再用 ReduceScatter 求和。 |
 | `packed` | 按位打包成 int32，一次 AllGather 收齐三个张量。打包、还原连续存储、减去本卡专家编号偏移均计时。FSO 跳过越界编号，ReduceScatter 汇总加权结果。 |
+| `fso-rs` | 与 `packed` 共用打包 AllGather 和本地 FSO 层，仅把返回路径换为 `fso.comm.reduce_scatter`。要求两张支持 P2P 的 SM120 卡。CUDA IPC 连接和数据自检在计时前完成。 |
 | `deepep` | DeepEP 2.6 每个 token 向每张命中卡发送一行。每卡按 GPU 接收计数屏蔽尾部未初始化行，运行本地 128 个专家，再用当轮 handle 做 combine。 |
 | `deepep-sync` | DeepEP 在 CPU 等待精确接收行数，仅支持 `--mode eager`。 |
 
