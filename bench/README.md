@@ -145,6 +145,40 @@ In keeping with strict engineering transparency, a small subset of ultra-low-lat
 | [perf_report.py](perf_report.py) | CPU-only (zero PyTorch) | Renders Markdown summary tables and side-by-side `0.3.0` vs `V2` A/B diff tables with per-suite geomeans, `> 30 MHz` clock-drift alerts, and `--fail-regression` CI gates |
 | [bench_p2p_comm_5090.py](bench_p2p_comm_5090.py) | 2× RTX 5090 (`PHB`, GPUs 2,3) | Issue #6 2-process CUDA-Graph head-to-head benchmark: `fso.comm` fused & separate P2P vs NCCL (`M=1..64` + prefill) with bit-exact rank checks & 107-collective step rollup |
 | [bench_qwen35_35a3_5090_tp2.py](bench_qwen35_35a3_5090_tp2.py) | 1× / 2× RTX 5090 (`sm_120a`) | End-to-end `Qwen3.5-35B-A3B` (40 layers: 10 Full-Attn + 30 Gated DeltaNet) TP=2 / EP=2 Cold-L2 benchmark + step-time rollup |
+| [bench_moe_ep.py](bench_moe_ep.py) | 1–2 × B300 | Single-layer MXFP4A8 MoE with DeepEP and NCCL controls, including fresh routing on graph replay |
+
+### Two-source MoE inference with DeepEP or NCCL
+
+[bench_moe_ep.py](bench_moe_ep.py) times a single routed layer from BF16 inputs, int32 expert IDs and FP32 probabilities to BF16 results on the source GPUs. Each source contributes a different batch of `M` tokens. All methods process `2M` tokens in total with identical seeded inputs and packed E2M1 weights. The layer uses 256 experts, top-8 routing, hidden size 2048, SwiGLU intermediate size 512 and native MXFP4A8. The benchmark prepares experts and computes top-k selections before timing.
+
+| Method | Computation and communication |
+|---|---|
+| `single` | One GPU runs all 256 experts on the concatenated inputs from both sources. Launch one Python process. |
+| `replica` | Two GPUs each run a full 256-expert copy on their own `M` tokens. |
+| `nccl` | Three AllGathers collect activations, IDs and probabilities. Each rank masks remote IDs to `-1`, evaluates its 128 experts and calls ReduceScatter with SUM. |
+| `packed` | One AllGather carries all three tensors packed as int32 words. Packing, unpacking, materializing contiguous tensors and subtracting the local expert offset are timed. FSO skips out-of-range IDs. ReduceScatter sums the partials. |
+| `deepep` | DeepEP 2.6 dispatches one row per token per participating rank. Each rank uses the GPU receive count to mask uninitialized capacity rows, runs its 128 experts and combines partials with the current handle. |
+| `deepep-sync` | DeepEP waits for exact receive sizes on the CPU. This path requires `--mode eager`. |
+
+For B300 use the [pinned environment](env/deep_ep_b300/README.md). Launch each example in a fresh GPU allocation from the repository root. On shared hosts, use the shared GPU queue and preserve the GPU visibility it sets. The two-rank DeepEP path checks for a single two-GPU NVLink domain. The single-GPU, replica and NCCL controls run without DeepEP.
+
+```bash
+# Two GPUs, with torch and FSO importable and the DeepEP environment active
+python -m torch.distributed.run --standalone --nproc-per-node=2 bench/bench_moe_ep.py \
+  --methods replica nccl packed deepep --mode graph --routes uniform local \
+  --m 1 8 32 64 128 256 1024 --cold --slots 4 --samples 32 \
+  --phases --check-shards --output runs/bench/ep2.jsonl
+
+# One GPU, matching the two-rank experiment's seed, routes and tokens per source
+python bench/bench_moe_ep.py --methods single --routes uniform local \
+  --m 1 8 32 64 128 256 1024 --cold --slots 4 --samples 32 --output runs/bench/single.jsonl
+```
+
+- **Routing.** `uniform` selects eight distinct experts from all 256. In `local`, each source sends `round(M / 5)` tokens to four experts on each GPU. Other tokens select eight experts on the source GPU. At `M=1`, the local case stays entirely on its source. The per-source `traffic` fields give measured mean counts and fractions per call. A token can touch both destinations.
+- **Correctness.** Each forward computes a fresh dispatch layout. FSO applies the original probability once after FC2. DeepEP sums those weighted partials. Exact checks cover the dispatched source data, local IDs, probabilities and an identity round trip that returns one copy per participating destination. The driver also changes activations and routing at the same addresses before and after timing. It compares results in FP32 against the BF16 output of a full FSO layer on the same source input. Global relative L2 must be at most 1% and every row at most 2%, allowing for BF16 rounding on each shard. This comparison isolates integration errors and shares the FSO arithmetic. `--check-shards` records BF16 bit differences against the three-gather NCCL result for fixed and changed inputs. This comparison records bit differences and enforces the same numerical thresholds. `--comm-only` includes the ID conversions and identity probe in the total.
+- **Timing.** CUDA events bracket the full forward after initialization, JIT, warmup and optional graph capture. The driver takes the slower rank's mean time for each sample, then reports the first measured sample, median, p90 and p99 in microseconds. The first sample already has warmup. By default warm runs repeat one input ten times per sample, so their percentiles describe batch means. The `--iters` option controls that count. `--num-sms 0` uses DeepEP's own estimate. Even positive values set the main dispatch and combine kernels' SM count. The upstream copy and reduction epilogues can use all SMs.
+- **Cache state.** `--cold` defaults to one call per sample. Before each timed call, the driver reads and writes a separate buffer three times the reported L2 capacity, copies the next input slot and waits on the current stream for a one-word NCCL AllReduce across ranks. These operations are outside the event pair. The JSONL records `eviction_bytes` and `slots`. This induces cache pressure without proving a specific cache miss rate. Treat these results as isolated layer latencies. The driver does not report DRAM bandwidth utilization or control clock frequency.
+- **Output.** `--output` appends a self-contained line per completed case. `timing.total` includes routing conversions, communication and local computation. `--phases` separately times dispatch, local computation and combine with the first slot fixed, including in cold mode. Only the isolated combine measurement holds a fixed dispatch handle. The independently measured phase latencies need not add up to the full forward. `torch_nccl_version` identifies PyTorch's compile-time headers and `nccl_runtime` queries the loaded library.
 
 ### Quick Start Commands
 

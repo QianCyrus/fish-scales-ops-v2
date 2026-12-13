@@ -145,6 +145,40 @@ GPU 底层算子的微基准评测极易在无意间失真，常见陷阱包括�
 | [perf_report.py](perf_report.py) | 纯 CPU（零 PyTorch 依赖） | 生成 GitHub Markdown 汇总表与 `0.3.0` vs `V2` A/B 对比表，附分套件几何均值、`> 30 MHz` 频偏告警与 `--fail-regression` 门禁 |
 | [bench_p2p_comm_5090.py](bench_p2p_comm_5090.py) | 双卡 RTX 5090（`PHB`，GPUs 2,3） | Issue #6 双进程 CUDA Graph 实测：`fso.comm` 融合/非融合 P2P vs NCCL（`M=1..64` 及 prefill），附逐位一致校验与 107 次通信整步收益核算 |
 | [bench_qwen35_35a3_5090_tp2.py](bench_qwen35_35a3_5090_tp2.py) | 单卡 / 双卡 RTX 5090（`sm_120a`） | `Qwen3.5-35B-A3B`（40 层：10 层 Full-Attn + 30 层 Gated DeltaNet）TP=2 / EP=2 端到端冷 L2 业务基准与整步汇总 |
+| [bench_moe_ep.py](bench_moe_ep.py) | 1–2 × B300 | 单层 MXFP4A8 MoE，比较 DeepEP 与 NCCL，图重放时重新计算路由 |
+
+### 用 DeepEP 或 NCCL 测双卡 MoE 推理
+
+[bench_moe_ep.py](bench_moe_ep.py) 从 BF16 激活、int32 专家编号和 FP32 路由概率开始计时，直到源卡收到 BF16 输出。两张卡各提供不同的 `M` 个 token。每种方法都处理共 `2M` 个 token，按相同种子生成输入和 E2M1 打包权重。该层含 256 个专家，top-8 路由，隐藏维度 2048，SwiGLU 中间维度 512，使用原生 MXFP4A8。权重准备和 top-k 选择在计时前完成。
+
+| 方法 | 计算和通信 |
+|---|---|
+| `single` | 单进程、单卡，将两份输入拼成 `2M`，使用完整的 256 个专家。 |
+| `replica` | 两卡各保留完整的 256 个专家，各算本卡的 `M` 个 token。 |
+| `nccl` | 三次 AllGather 分别收集激活、专家编号和概率。每卡将远端编号置为 `-1`，调用 128 个本地专家，再用 ReduceScatter 求和。 |
+| `packed` | 按位打包成 int32，一次 AllGather 收齐三个张量。打包、还原连续存储、减去本卡专家编号偏移均计时。FSO 跳过越界编号，ReduceScatter 汇总加权结果。 |
+| `deepep` | DeepEP 2.6 每个 token 向每张命中卡发送一行。每卡按 GPU 接收计数屏蔽尾部未初始化行，运行本地 128 个专家，再用当轮 handle 做 combine。 |
+| `deepep-sync` | DeepEP 在 CPU 等待精确接收行数，仅支持 `--mode eager`。 |
+
+B300 使用[固定版本环境](env/deep_ep_b300/README.md)。以下示例分别在已分配 GPU 的项目根目录执行。共享机器上须走共享 GPU 队列，保留队列提供的可见设备。DeepEP 路径会先核对两卡属于同一 NVLink 域。仅选其他方法时无需安装 DeepEP。
+
+```bash
+# 双卡，已激活 DeepEP 环境并可导入 torch 和 FSO
+python -m torch.distributed.run --standalone --nproc-per-node=2 bench/bench_moe_ep.py \
+  --methods replica nccl packed deepep --mode graph --routes uniform local \
+  --m 1 8 32 64 128 256 1024 --cold --slots 4 --samples 32 \
+  --phases --check-shards --output runs/bench/ep2.jsonl
+
+# 单卡，种子、路由和每个来源的 token 数与双卡实验相同
+python bench/bench_moe_ep.py --methods single --routes uniform local \
+  --m 1 8 32 64 128 256 1024 --cold --slots 4 --samples 32 --output runs/bench/single.jsonl
+```
+
+- **路由。** `uniform` 从 256 个专家中均匀选择 8 个不同专家。`local` 每卡有 `round(M / 5)` 个 token 选择本地、远端各 4 个专家，其余 token 仅选本地 8 个专家。故 `M=1` 的 local 全在本地。`traffic` 给出每个来源实际每轮平均计数与占比，一个 token 可同时命中两卡。
+- **正确性。** 每轮重新计算分发方案，FSO 只在 FC2 后乘一次原始概率，DeepEP 做加法汇总。逐项核对分发后的源数据、编号和概率。恒等测试按命中的目标卡数返回一份或两份原激活，要求精确一致。计时前后在原地址更换激活与路由，检查重放输出。参考值是同一源输入在完整 FSO 层上的 BF16 输出，误差用 FP32 计算，全局相对 L2 限 1%，逐行相对 L2 限 2%，允许各分片的 BF16 舍入差异。该检查验证分片集成，两边使用相同的 FSO 计算。`--check-shards` 额外记录固定和更换输入后与三次 AllGather 的 NCCL 同分片输出的 BF16 位差异，仍按相同误差阈值判定是否通过。`--comm-only` 的总时间包含编号转换和恒等测试。
+- **计时。** 完成初始化、JIT、预热和可选的图捕获后，用 CUDA event 计整轮前向。每个样本取两卡中较慢的平均耗时，再报预热后首样本、中位数、p90、p99，单位为微秒。常规模式每样本默认用固定输入重复 10 次，分位数反映每组均值，可用 `--iters` 调整。`--num-sms 0` 使用 DeepEP 官方估计值，也可为 dispatch 与 combine 主核指定偶数个 SM。上游复制和归约尾核仍可使用整卡 SM。
+- **缓存。** `--cold` 每样本默认一次调用。每轮先读写容量为设备 L2 三倍的独立张量，复制轮换输入，再让当前流等待双卡单元素 NCCL AllReduce。这些动作均在计时区间外。JSONL 记录 `eviction_bytes` 和 `slots`。该方法施加缓存压力，无法保证具体的缓存未命中率。结果只反映单层延迟，不测 DRAM 带宽利用率，也不控制时钟频率。
+- **结果。** `--output` 每完成一组便追加一行 JSONL。`timing.total` 包含路由格式转换、通信与计算。`--phases` 分别测 dispatch、本地计算和 combine，固定第一组路由，冷测时仍做缓存驱逐。仅独立测 combine 时复用固定 handle。各段独立测得的时间之和可能与完整前向不同。`torch_nccl_version` 对应 PyTorch 编译头文件，`nccl_runtime` 来自实际加载的动态库。
 
 ### 快速运行命令
 
