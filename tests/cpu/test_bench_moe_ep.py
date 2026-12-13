@@ -132,3 +132,36 @@ def test_fso_rs_reuses_packed_dispatch_and_passes_weighted_bf16_once(rank, monke
     rx, handle = transport.dispatch(parts[rank])
     ep.check_dispatch(rx, handle, full, rank)
     assert transport.combine(partial, handle) is result
+
+
+@pytest.mark.parametrize("state", ["complete", "failed", "barrier-error"])
+def test_p2p_export_outlives_both_imports(monkeypatch, state):
+    from fish_scales_ops._ops import comm
+
+    calls = []
+    ipc = SimpleNamespace(_local_base=0x1234, device_index=1)
+
+    def close():
+        assert ipc._local_base == 0
+        calls.append("unmap")
+
+    def barrier():
+        calls.append("barrier")
+        if state == "barrier-error":
+            raise RuntimeError("peer error")
+
+    def release(ptr, device):
+        assert (ptr, device) == (0x1234, 1)
+        calls.append("free")
+
+    ipc.close = close
+    monkeypatch.setattr(comm, "cuda_free_ptr", release)
+    monkeypatch.setattr(ep.dist, "barrier", barrier)
+    if state == "barrier-error":
+        with pytest.raises(RuntimeError, match="peer error"):
+            ep.close_p2p(ipc, True)
+        assert calls == ["unmap", "barrier"]
+    else:
+        ep.close_p2p(ipc, state == "complete")
+        assert calls == (["unmap", "barrier", "free"] if state == "complete" else ["unmap"])
+    assert ipc._local_base == 0

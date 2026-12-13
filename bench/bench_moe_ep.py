@@ -143,6 +143,20 @@ class FsoReduceScatter(PackedNccl):
         return self.reduce_scatter(partial, self.p2p)
 
 
+def close_p2p(p2p, completed):
+    # P2PComm.close() unmaps the peer and immediately frees its own export.
+    # Separate the two operations so neither exporter frees a mapped allocation.
+    # On failure leave the export to process cleanup, without another collective.
+    local = p2p._local_base
+    p2p._local_base = 0
+    p2p.close()
+    if completed:
+        from fish_scales_ops._ops.comm import cuda_free_ptr
+
+        dist.barrier()
+        cuda_free_ptr(local, p2p.device_index)
+
+
 def mask_capacity(received, valid_rows, rows):
     # GPU-only receive counts. The non-expanded DeepEP tail is uninitialized.
     valid = rows < valid_rows
@@ -519,6 +533,7 @@ def main():
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     buffer = p2p = fso = full = shard = None
+    completed = False
     eviction = None
     if args.cold:
         size = int(torch.cuda.get_device_properties(device).L2_cache_size)
@@ -569,9 +584,10 @@ def main():
                                 with args.output.open("a") as fp:
                                     fp.write(line + "\n")
         synchronize()
+        completed = True
     finally:
         if p2p is not None:
-            p2p.close()
+            close_p2p(p2p, completed)
         if buffer is not None:
             buffer.destroy()
         if dist.is_initialized():
