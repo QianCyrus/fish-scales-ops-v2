@@ -18,7 +18,8 @@ pytestmark = pytest.mark.cpu
 def _peers():
     return [
         {"host": "node", "name": "NVIDIA GeForce RTX 5090", "sm": (12, 0), "device": rank,
-         "visible": 2, "uuid": f"device-{rank}", "peer": True, "max_tokens": 4096}
+         "visible": 2, "uuid": f"device-{rank}", "peer_uuid": f"device-{1 - rank}",
+         "peer": True, "max_tokens": 4096}
         for rank in range(2)
     ]
 
@@ -26,7 +27,7 @@ def _peers():
 @pytest.mark.parametrize(("key", "value"), [
     ("host", "other"), ("name", "NVIDIA RTX PRO 6000 Blackwell"), ("sm", (12, 1)),
     ("device", 0), ("visible", 4), ("uuid", "device-0"), ("uuid", ""), ("peer", False),
-    ("max_tokens", 1024),
+    ("max_tokens", 1024), ("peer_uuid", "device-2"),
 ])
 def test_refuse_wrong_device_or_peer(key, value):
     peers = _peers()
@@ -189,3 +190,111 @@ def test_strict_shard_check_detects_even_signed_zero(monkeypatch, remote):
     assert relaxed["max_abs"] == 0 and relaxed["different_elements"] == int(not remote)
     with pytest.raises(AssertionError, match="bit differences"):
         ep.compare_shards(actual, reference, 0, lambda x: x, strict=True)
+
+
+def test_constructor_and_eligibility_are_separate(monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError("Unexpected library load or collective")
+
+    monkeypatch.setattr(ag.ctypes, "CDLL", fail)
+    monkeypatch.setattr(ag, "_exchange", fail)
+    monkeypatch.setattr(ag.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(ag.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(ag.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(ag.torch.cuda, "is_current_stream_capturing", lambda: True)
+    context = ag.MoeEP2(8, library="not_installed.so")
+    with pytest.raises(RuntimeError, match="outside CUDA graph capture"):
+        with context:
+            pass
+    with pytest.raises(RuntimeError, match="inside its context"):
+        context.describe()
+    for capacity in (0, True, 1.25, 2**20 + 1):
+        with pytest.raises(ValueError):
+            ag.MoeEP2(capacity, library="not_installed.so")
+
+
+def test_remote_or_local_setup_failure_ends_both_ranks(monkeypatch):
+    monkeypatch.setattr(ag, "_exchange", lambda error: [error, "peer allocation failed"])
+    with pytest.raises(RuntimeError, match="peer allocation failed"):
+        ag._setup_both("test", object)
+
+    def missing():
+        raise OSError("unavailable library")
+
+    monkeypatch.setattr(ag, "_exchange", lambda error: [error, None])
+    with pytest.raises(RuntimeError, match="unavailable library"):
+        ag._setup_both("test", missing)
+
+
+def test_public_layer_uses_exactly_one_application_of_weights(monkeypatch):
+    from fish_scales_ops import moe
+
+    ctx = ag.MoeEP2(2, library="not_installed.so")
+    ctx._ag = ctx._rs = object()
+    ctx.device = torch.device("cpu")
+    hidden, ids, weights = ep.make_batch(2, 0, "uniform", 1, "cpu")
+    data = torch.empty(0)
+    experts = moe.MoeExperts("mxfp4", 120, 128, 2048, 512, data, data, data, data, True)
+    events = []
+
+    def dispatch(x, idx, probs):
+        assert x is hidden and idx is ids and probs is weights
+        events.append("dispatch")
+        return x.repeat(2, 1), ep.localize(idx.repeat(2, 1), 0), probs.repeat(2, 1)
+
+    def layer(x, local, idx, probs):
+        assert local is experts and torch.equal(probs[:2], weights)
+        assert torch.equal(idx[:2], ep.localize(ids, 0))
+        events.append("layer")
+        return x
+
+    def combine(partial):
+        assert torch.equal(partial[:2], hidden)
+        events.append("combine")
+        return partial[:2]
+
+    monkeypatch.setattr(ctx, "dispatch", dispatch)
+    monkeypatch.setattr(ctx, "combine", combine)
+    monkeypatch.setattr(moe, "layer", layer)
+    assert torch.equal(ctx.layer(hidden, experts, ids, weights), hidden)
+    assert events == ["dispatch", "layer", "combine"]
+    with pytest.raises(ValueError):
+        ctx.layer(hidden, object(), ids, weights)
+
+
+def test_public_combine_input_and_stream_guards(monkeypatch):
+    from fish_scales_ops import comm
+
+    ctx = ag.MoeEP2(8, library="not_installed.so")
+    ctx._ag = ctx._rs = object()
+    ctx.device = torch.device("cpu")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: None)
+    stream = SimpleNamespace(cuda_stream=21)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
+    monkeypatch.setattr(comm, "reduce_scatter", lambda x, rs: x[:x.size(0) // 2])
+    for invalid in [torch.empty(2, 2048), torch.empty(3, 2048, dtype=torch.bfloat16),
+                    torch.empty(18, 2048, dtype=torch.bfloat16), torch.empty(4, 8, dtype=torch.bfloat16)]:
+        with pytest.raises(ValueError):
+            ctx.combine(invalid)
+    x = torch.rand(16, 2048, dtype=torch.bfloat16)
+    assert torch.equal(ctx.combine(x), x[:8])
+    stream.cuda_stream = 22
+    with pytest.raises(RuntimeError, match="one ordered stream"):
+        ctx.combine(x)
+
+
+def test_public_teardown_stops_on_prior_reduction_failure(monkeypatch):
+    ctx = ag.MoeEP2(8, library="not_installed.so")
+    ctx._ag, ctx._rs = "ag", "rs"
+    calls = []
+
+    def release(comm, *, completed):
+        calls.append((comm, completed))
+        if comm == "rs":
+            raise RuntimeError("release failed")
+
+    monkeypatch.setattr(ag, "_release_pair", release)
+    with pytest.raises(RuntimeError, match="release failed"):
+        ctx._close(completed=True)
+    assert calls == [("rs", True), ("ag", False)]
+    assert ctx._ag is None and ctx._rs is None

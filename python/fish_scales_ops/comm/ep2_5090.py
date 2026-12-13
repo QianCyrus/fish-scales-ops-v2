@@ -24,6 +24,19 @@ def _exchange(value):
     return both
 
 
+def _setup_both(label, create):
+    """Fail before the next IPC handshake if either local setup failed."""
+    result = error = None
+    try:
+        result = create()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    errors = _exchange(error)
+    if any(errors):
+        raise RuntimeError(f"MoeEP2 {label} failed on at least one rank: {errors}")
+    return result
+
+
 def _validate_pair(peers):
     if len(peers) != 2 or peers[0]["host"] != peers[1]["host"]:
         raise RuntimeError("MoE AllGather requires two local ranks")
@@ -31,7 +44,8 @@ def _validate_pair(peers):
         raise RuntimeError("Two distinct GPU UUIDs are required")
     for rank, p in enumerate(peers):
         if (p["name"] != "NVIDIA GeForce RTX 5090" or p["sm"] != (12, 0)
-                or p["visible"] != 2 or p["device"] != rank or not p["peer"]):
+                or p["visible"] != 2 or p["device"] != rank or not p["peer"]
+                or p["peer_uuid"] != peers[1 - rank]["uuid"]):
             raise RuntimeError(f"Expected two RTX 5090s with bidirectional peer access, got {peers}")
     if peers[0]["max_tokens"] != peers[1]["max_tokens"]:
         raise RuntimeError("Both ranks must use the same token capacity")
@@ -40,11 +54,17 @@ def _validate_pair(peers):
 def _check_pair(max_tokens):
     if not dist.is_initialized() or dist.get_world_size() != 2:
         raise RuntimeError("Initialize exactly two processes first")
+    if not torch.cuda.is_available():
+        raise RuntimeError("MoeEP2 requires CUDA")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Initialize MoeEP2 outside CUDA graph capture")
     dev = torch.cuda.current_device()
     props = torch.cuda.get_device_properties(dev)
     visible = torch.cuda.device_count()
+    peer = torch.cuda.get_device_properties(1 - dev) if visible == 2 else None
     info = {"host": socket.gethostname(), "device": dev, "visible": visible, "name": props.name,
             "sm": (props.major, props.minor), "uuid": str(getattr(props, "uuid", "") or ""),
+            "peer_uuid": str(getattr(peer, "uuid", "") or ""),
             "peer": visible == 2 and torch.cuda.can_device_access_peer(dev, 1 - dev),
             "max_tokens": max_tokens}
     _validate_pair(_exchange(info))
@@ -109,6 +129,8 @@ def _ring(desc, rank):
 
 
 def _check_inputs(tensors, device, max_tokens):
+    if not all(isinstance(t, torch.Tensor) and t.ndim == 2 for t in tensors):
+        raise ValueError("Expected three 2-D tensors")
     m = tensors[0].size(0)
     if not 1 <= m <= max_tokens:
         raise ValueError(f"Expected 1..{max_tokens} rows, got {m}")
@@ -128,7 +150,8 @@ class MoeEP2:
     Use one ordered stream per context, warm up before graph capture and finish
     all replays before leaving the context. The context owns the IPC pointers.
 
-    Example:
+    For example
+
         with MoeEP2(max_tokens=1024, library="/opt/fso/libp2p_5090.so") as ep:
             output = ep.layer(x, local_experts, topk_ids, topk_weights)
     """
@@ -147,21 +170,26 @@ class MoeEP2:
         from . import prepare
 
         self.device = torch.device("cuda", torch.cuda.current_device())
-        self._lib = ctypes.CDLL(str(self.library.resolve(strict=True)))
-        self._launch = self._lib.launch_moe_ag_5090
-        self._launch.argtypes = [ctypes.POINTER(_Ring), ctypes.c_int] + [ctypes.c_void_p] * 7
-        self._launch.restype = ctypes.c_int
+        def bind():
+            lib = ctypes.CDLL(str(self.library.resolve(strict=True)))
+            launch = lib.launch_moe_ag_5090
+            launch.argtypes = [ctypes.POINTER(_Ring), ctypes.c_int] + [ctypes.c_void_p] * 7
+            launch.restype = ctypes.c_int
+            return lib, launch
+
+        self._lib, self._launch = _setup_both("library load", bind)
 
         # Keep the gather and reduction rings independent across graph replays.
         stage_rows = min(1024, (self.max_tokens + 127) // 128 * 128)
         rank = dist.get_rank()
         try:
-            self._ag = prepare(world_size=2, rank=rank, max_tokens=self.max_tokens,
-                               hidden=ROW_BYTES // 2, stage_rows=stage_rows, device=self.device)
+            self._ag = _setup_both("AllGather allocation", lambda: prepare(
+                world_size=2, rank=rank, max_tokens=self.max_tokens,
+                hidden=ROW_BYTES // 2, stage_rows=stage_rows, device=self.device))
             _connect_pair(self._ag)
             self._ring = _ring(self._ag.kernel_descriptors(), rank)
-            self._rs = prepare(world_size=2, rank=rank, max_tokens=2 * self.max_tokens,
-                               hidden=H, device=self.device)
+            self._rs = _setup_both("ReduceScatter allocation", lambda: prepare(
+                world_size=2, rank=rank, max_tokens=2 * self.max_tokens, hidden=H, device=self.device))
             _connect_pair(self._rs)
         except BaseException:
             self._close(completed=False)
@@ -198,7 +226,7 @@ class MoeEP2:
     def combine(self, partial):
         """Sum already weighted BF16 [2M,2048] partials and return this rank's M rows."""
         self._current_stream()
-        if (partial.ndim != 2 or partial.size(1) != H or partial.size(0) % 2
+        if (not isinstance(partial, torch.Tensor) or partial.ndim != 2 or partial.size(1) != H or partial.size(0) % 2
                 or not 1 <= partial.size(0) // 2 <= self.max_tokens
                 or partial.device != self.device or partial.dtype != torch.bfloat16
                 or not partial.is_contiguous() or partial.data_ptr() % 16):
@@ -215,7 +243,8 @@ class MoeEP2:
             raise RuntimeError("Use MoeEP2 inside its context")
         if (not isinstance(experts, moe.MoeExperts) or experts.kind != "mxfp4"
                 or experts.arch != 120 or experts.num_experts != LOCAL_E or experts.hidden != H
-                or experts.inter != 512 or experts.w13.device != self.device):
+                or experts.inter != 512
+                or any(t.device != self.device for t in (experts.w13, experts.w2, experts.sw13, experts.sw2))):
             raise ValueError("Expected 128 local SM120 MXFP4A8 experts with H=2048 and I=512 on the owning GPU")
         x, ids, weights = self.dispatch(hidden, topk_ids, topk_w)
         return self.combine(moe.layer(x, experts, ids, weights))
