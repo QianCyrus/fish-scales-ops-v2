@@ -2,6 +2,10 @@
 """Two-source MoE inference benchmark. See bench/README.md for method definitions."""
 from __future__ import annotations
 
+import argparse
+import json
+import os
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
@@ -175,3 +179,247 @@ def check_output(y, reference, exact=False):
     if not (result["rel_l2"] <= 0.01 and result["max_row_rel_l2"] <= 0.02):
         raise AssertionError(f"Mismatch vs unsharded FSO layer {result}")
     return result
+
+
+def gather_ranks(data):
+    if not dist.is_initialized():
+        return [data]
+    result = [None] * EP
+    dist.all_gather_object(result, data)
+    return result
+
+
+def synchronize():
+    torch.cuda.synchronize()
+    if dist.is_initialized():
+        dist.barrier()
+
+
+def prepare_call(fn, mode):
+    # Initialize JIT kernels, workspaces and NCCL streams before capturing.
+    for _ in range(3):
+        fn()
+    synchronize()
+    if mode == "eager":
+        return fn
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        out = fn()
+
+    def replay():
+        graph.replay()
+        return out
+
+    return replay
+
+
+def summarize(samples):
+    critical = [max(pair) for pair in zip(*samples)]
+    ordered = sorted(critical)
+
+    def quantile(p):
+        pos = (len(ordered) - 1) * p
+        i = int(pos)
+        return ordered[i] + (ordered[min(i + 1, len(ordered) - 1)] - ordered[i]) * (pos - i)
+
+    return dict(first_us=critical[0], median_us=quantile(0.5), p90_us=quantile(0.9),
+                p99_us=quantile(0.99), samples_us=critical)
+
+
+def measure(call, args):
+    # One uninterrupted train of batches. No per-step rank/host barriers.
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(args.samples + 1)]
+    for event in events:
+        event.record()  # allocate the event before timing
+    for _ in range(args.warmup):
+        call()
+    synchronize()
+    events[0].record()
+    for stop in events[1:]:
+        for _ in range(args.iters):
+            call()
+        stop.record()
+    events[-1].synchronize()
+    samples = [start.elapsed_time(end) * 1000 / args.iters for start, end in zip(events, events[1:])]
+    return summarize(gather_ranks(samples))
+
+
+def run_method(args, method, m, rank, route, device, fso, full, shard, buffer):
+    def data(layout, seed):
+        if method == "single":
+            return join(make_batch(m, r, layout, seed, device) for r in range(EP))
+        return make_batch(m, rank, layout, seed, device)
+
+    fixed = data(route, args.seed)
+    trial = data("local" if route == "uniform" else "uniform", args.seed + 100000)
+    static = Batch(*(t.clone() for t in fixed))
+    meta = {}
+    if method == "nccl":
+        comm = Nccl(rank)
+    elif method.startswith("deepep"):
+        comm = DeepEP(buffer, m, device, method == "deepep-sync", args.num_sms)
+    else:
+        comm = None
+
+    def reference(batch):
+        if args.comm_only:
+            return identity_reference(batch)
+        return fso.moe.layer(batch.x, full, batch.ids, batch.probs)
+
+    def local(rx):
+        if args.comm_only:
+            return identity_partial(rx)
+        return fso.moe.layer(rx.x, shard, rx.ids, rx.probs)
+
+    def forward():
+        if comm is None:
+            return reference(static)
+        rx, handle = comm.dispatch(static)
+        return comm.combine(local(rx), handle)
+
+    if comm is not None:
+        sources = Batch(*(all_gather(t) for t in fixed))
+        rx, handle = comm.dispatch(fixed)
+        meta.update(check_dispatch(rx, handle, sources, rank))
+        if handle is not None:
+            meta["num_sms"] = handle.num_sms
+        identity = comm.combine(identity_partial(rx), handle)
+        check_output(identity, identity_reference(fixed), exact=True)
+        meta["identity_exact"] = True
+
+    expected = reference(fixed)
+    expected_trial = reference(trial)
+    call = prepare_call(forward, args.mode)
+    # Mutate all three inputs at stable addresses. Even graph replay must rebuild
+    # the routing layout and consume new probabilities and receive counts.
+    for key, inputs, target in (("changed", trial, expected_trial), ("fixed", fixed, expected)):
+        for dst, src in zip(static, inputs):
+            dst.copy_(src)
+        meta[key] = check_output(call(), target, exact=args.comm_only)
+
+    times = {"total": measure(call, args)}
+    meta["after"] = check_output(call(), expected, exact=args.comm_only)
+    del call
+    if args.phases and comm is not None:
+        # These are isolated measurements at the original fixed layout. Reusing
+        # that handle here measures combine alone. No dispatch ever gets a handle.
+        phases = {"dispatch": lambda: comm.dispatch(fixed)}
+        if not args.comm_only:
+            phases["local"] = lambda: local(rx)
+        partial = local(rx)
+        phases["combine"] = lambda: comm.combine(partial, handle)
+        for name, fn in phases.items():
+            phase = prepare_call(fn, args.mode)
+            times[name] = measure(phase, args)
+            out = phase()
+            if name == "dispatch":
+                check_dispatch(*out, sources, rank)
+            elif name == "combine":
+                check_output(out, expected, exact=args.comm_only)
+            else:
+                check_output(out, partial, exact=True)
+            del out, phase
+
+    by_rank = gather_ranks(meta)
+    sends = [traffic(t, r) for r, t in enumerate(fixed.ids.chunk(EP))] if method == "single" else (
+        gather_ranks(traffic(fixed.ids, rank)))
+    return dict(method=method, route=route, m=m, global_tokens=EP * m, traffic=sends, checks=by_rank,
+                timing=times, tokens_per_second=EP * m * 1e6 / times["total"]["median_us"])
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--methods", nargs="+", choices=["single", "replica", "nccl", "deepep", "deepep-sync"],
+                        default=["nccl", "deepep"])
+    parser.add_argument("--m", type=int, nargs="+", default=[1, 8, 32, 64, 128, 256, 1024])
+    parser.add_argument("--routes", nargs="+", choices=["uniform", "local"], default=["uniform"])
+    parser.add_argument("--mode", choices=["graph", "eager"], default="graph")
+    parser.add_argument("--phases", action="store_true", help="Also measure isolated dispatch/local/combine")
+    parser.add_argument("--comm-only", action="store_true", help="Replace experts by the exact identity probe")
+    parser.add_argument("--num-sms", type=int, default=0, help="DeepEP SM count (0 uses the official estimate)")
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--samples", type=int, default=30)
+    parser.add_argument("--iters", type=int, default=10, help="Consecutive forward calls per sample")
+    parser.add_argument("--seed", type=int, default=1214)
+    parser.add_argument("--output", type=Path, help="Append one JSON line per completed measurement")
+    args = parser.parse_args()
+    if min(*args.m, args.iters, args.samples, args.warmup) < 1 or args.num_sms < 0:
+        parser.error("M, warmup, samples and iters must be positive, num-sms nonnegative")
+    if "deepep-sync" in args.methods and args.mode != "eager":
+        parser.error("deepep-sync waits for CPU receive counts and requires --mode eager")
+    if "single" in args.methods and args.methods != ["single"]:
+        parser.error("Run --methods single separately as one process")
+    if args.comm_only and {"single", "replica"}.intersection(args.methods):
+        parser.error("--comm-only requires communication methods")
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world != (1 if args.methods == ["single"] else EP):
+        parser.error("Launch single with one process, all other methods with two local torchrun processes")
+    return args
+
+
+def setup_deepep(args, rank):
+    import deep_ep
+
+    group = dist.group.WORLD
+    domain = tuple(deep_ep.get_physical_domain_size(group))
+    print(f"rank={rank} DeepEP {deep_ep.__version__} physical domain (RDMA, NVLink)={domain}", flush=True)
+    if domain != (1, EP):
+        raise RuntimeError(f"Expected one NVLink domain with {EP} ranks, got {domain}")
+    buffer = deep_ep.EPBuffer(group=group, num_max_tokens_per_rank=max(args.m), hidden=H, num_topk=K,
+                              allow_hybrid_mode=False, explicitly_destroy=True)
+    return buffer, deep_ep.__version__
+
+
+@torch.no_grad()
+def main():
+    args = parse_args()
+    rank = int(os.environ.get("LOCAL_RANK", "0"))
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    buffer = fso = full = shard = None
+    details = dict(mode=args.mode, comm_only=args.comm_only, seed=args.seed,
+                   warmup=args.warmup, samples=args.samples, iters=args.iters,
+                   hidden=H, intermediate=I, experts=E, topk=K, gpu=torch.cuda.get_device_name(),
+                   torch_version=torch.__version__, cuda_version=torch.version.cuda)
+    try:
+        if args.methods != ["single"]:
+            dist.init_process_group(backend="nccl", device_id=device)
+            if dist.get_rank() != rank:
+                raise RuntimeError("This experiment requires a single node")
+            dist.barrier()
+            details["nccl_version"] = torch.cuda.nccl.version()
+        if any(method.startswith("deepep") for method in args.methods):
+            buffer, details["deepep_version"] = setup_deepep(args, rank)
+        if not args.comm_only:
+            import fish_scales_ops as fso
+            details.update(format="mxfp4", fso_version=getattr(fso, "__version__", "unknown"))
+            full, shard = make_experts(fso, rank, args.seed, device,
+                                       bool({"nccl", "deepep", "deepep-sync"}.intersection(args.methods)))
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for route in args.routes:
+                for m in args.m:
+                    for method in args.methods:
+                        if rank == 0:
+                            print(f"Running {method} {args.mode} M/rank={m} route={route}", flush=True)
+                        result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer)
+                        if rank == 0:
+                            line = json.dumps({**details, **result}, allow_nan=False)
+                            print(line, flush=True)
+                            if args.output:
+                                args.output.parent.mkdir(parents=True, exist_ok=True)
+                                with args.output.open("a") as fp:
+                                    fp.write(line + "\n")
+        synchronize()
+    finally:
+        if buffer is not None:
+            buffer.destroy()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
