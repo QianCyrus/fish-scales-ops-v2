@@ -29,7 +29,7 @@ def _setup_both(label, create):
     result = error = None
     try:
         result = create()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - propagate every local setup error before peer IPC
         error = f"{type(exc).__name__}: {exc}"
     errors = _exchange(error)
     if any(errors):

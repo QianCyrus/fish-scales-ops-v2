@@ -78,7 +78,7 @@ def negative_checks(library, device):
     def expect(label, kind, text, fn):
         try:
             fn()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - report all unexpected errors on both test ranks
             if isinstance(exc, kind) and text in str(exc):
                 return
             failures.append(f"{label} raised {type(exc).__name__}: {exc}")
@@ -141,12 +141,14 @@ def main():
         if args.negative_checks:
             negative_checks(args.library, dev)
         for cycle in range(args.cycles):
-            with MoeEP2(max_tokens=max(args.m), library=args.library) as ag:
-                with torch.cuda.stream(torch.cuda.Stream()):
-                    for m in args.m:
-                        stress(ag, m, args.replays)
-                        if dist.get_rank() == 0:
-                            print(f"cycle={cycle} rows={m} replays={args.replays} bytewise=ok", flush=True)
+            with (
+                MoeEP2(max_tokens=max(args.m), library=args.library) as ag,
+                torch.cuda.stream(torch.cuda.Stream()),
+            ):
+                for m in args.m:
+                    stress(ag, m, args.replays)
+                    if dist.get_rank() == 0:
+                        print(f"cycle={cycle} rows={m} replays={args.replays} bytewise=ok", flush=True)
         if dist.get_rank() == 0:
             print(f"AllGather passed {args.cycles} create/release cycles", flush=True)
     finally:

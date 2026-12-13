@@ -1,9 +1,9 @@
-#!/usr/bin/env python3
 """Two-source MoE inference benchmark. See bench/README.md for method definitions."""
 from __future__ import annotations
 
 import argparse
 import ctypes
+import itertools
 import json
 import os
 from contextlib import nullcontext
@@ -12,7 +12,6 @@ from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
-
 
 H, INTER, E, K = 2048, 512, 256, 8
 EP, LOCAL_E = 2, E // 2
@@ -52,13 +51,13 @@ def join(inputs):
 
 def traffic(ids, rank):
     remote = ids // LOCAL_E != rank
-    return dict(
-        tokens_touching_local=int((~remote).any(1).sum()),
-        tokens_touching_remote=int(remote.any(1).sum()),
-        tokens_touching_both=int((remote.any(1) & (~remote).any(1)).sum()),
-        remote_token_fraction=float(remote.any(1).float().mean()),
-        remote_assignment_fraction=float(remote.float().mean()),
-    )
+    return {
+        "tokens_touching_local": int((~remote).any(1).sum()),
+        "tokens_touching_remote": int(remote.any(1).sum()),
+        "tokens_touching_both": int((remote.any(1) & (~remote).any(1)).sum()),
+        "remote_token_fraction": float(remote.any(1).float().mean()),
+        "remote_assignment_fraction": float(remote.float().mean()),
+    }
 
 
 def traffic_per_call(slot_ids, rank, calls):
@@ -238,8 +237,11 @@ def check_dispatch(received, handle, sources, rank):
             raise AssertionError("Unmasked DeepEP capacity rows")
     for got, want in zip(received, Batch(sources.x, ids, sources.probs)):
         torch.testing.assert_close(got[:len(rows)], want[rows], rtol=0, atol=0)
-    return dict(received_rows=len(rows), capacity_rows=len(received.x),
-                local_assignments=int((ids >= 0).sum()))
+    return {
+        "received_rows": len(rows),
+        "capacity_rows": len(received.x),
+        "local_assignments": int((ids >= 0).sum()),
+    }
 
 
 def check_output(y, reference, exact=False):
@@ -251,7 +253,7 @@ def check_output(y, reference, exact=False):
     norm = torch.linalg.vector_norm
     rel = norm(delta) / norm(reference.float()).clamp_min(1e-12)
     by_row = norm(delta, dim=1) / norm(reference.float(), dim=1).clamp_min(1e-12)
-    result = dict(rel_l2=float(rel), max_row_rel_l2=float(by_row.max()), max_abs=float(delta.abs().max()))
+    result = {"rel_l2": float(rel), "max_row_rel_l2": float(by_row.max()), "max_abs": float(delta.abs().max())}
     if not (result["rel_l2"] <= 0.01 and result["max_row_rel_l2"] <= 0.02):
         raise AssertionError(f"Mismatch vs unsharded FSO layer {result}")
     return result
@@ -313,8 +315,10 @@ def summarize(samples):
         i = int(pos)
         return ordered[i] + (ordered[min(i + 1, len(ordered) - 1)] - ordered[i]) * (pos - i)
 
-    return dict(first_us=critical[0], median_us=quantile(0.5), p90_us=quantile(0.9),
-                p99_us=quantile(0.99), samples_us=critical)
+    return {
+        "first_us": critical[0], "median_us": quantile(0.5), "p90_us": quantile(0.9),
+        "p99_us": quantile(0.99), "samples_us": critical,
+    }
 
 
 def measure_hot(call, args):
@@ -331,7 +335,7 @@ def measure_hot(call, args):
             call()
         stop.record()
     events[-1].synchronize()
-    samples = [start.elapsed_time(end) * 1000 / args.iters for start, end in zip(events, events[1:])]
+    samples = [start.elapsed_time(end) * 1000 / args.iters for start, end in itertools.pairwise(events)]
     return summarize(gather_ranks(samples))
 
 
@@ -479,8 +483,11 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
         sends = [traffic_per_call([b.ids.chunk(EP)[r] for b in slots], r, calls) for r in range(EP)]
     else:
         sends = gather_ranks(traffic_per_call([b.ids for b in slots], rank, calls))
-    return dict(method=method, route=route, m=m, global_tokens=EP * m, traffic=sends, checks=by_rank,
-                timing=times, tokens_per_second=EP * m * 1e6 / times["total"]["median_us"])
+    return {
+        "method": method, "route": route, "m": m, "global_tokens": EP * m,
+        "traffic": sends, "checks": by_rank, "timing": times,
+        "tokens_per_second": EP * m * 1e6 / times["total"]["median_us"],
+    }
 
 
 def parse_args():
@@ -570,11 +577,13 @@ def main():
         if size <= 0:
             raise RuntimeError("A valid device L2 size is required for cold runs")
         eviction = torch.zeros((3 * size + 3) // 4, device=device, dtype=torch.int32)
-    details = dict(mode=args.mode, comm_only=args.comm_only, seed=args.seed, strict_shards=args.strict_shards,
-                   cold=args.cold, slots=args.slots, eviction_bytes=eviction.nbytes if args.cold else 0,
-                   warmup=args.warmup, samples=args.samples, iters=args.iters,
-                   hidden=H, intermediate=INTER, experts=E, topk=K, gpu=torch.cuda.get_device_name(),
-                   torch_version=torch.__version__, cuda_version=torch.version.cuda)
+    details = {
+        "mode": args.mode, "comm_only": args.comm_only, "seed": args.seed, "strict_shards": args.strict_shards,
+        "cold": args.cold, "slots": args.slots, "eviction_bytes": eviction.nbytes if args.cold else 0,
+        "warmup": args.warmup, "samples": args.samples, "iters": args.iters,
+        "hidden": H, "intermediate": INTER, "experts": E, "topk": K, "gpu": torch.cuda.get_device_name(),
+        "torch_version": torch.__version__, "cuda_version": torch.version.cuda,
+    }
     try:
         if args.methods != ["single"]:
             dist.init_process_group(backend="nccl", device_id=device)

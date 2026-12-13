@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from fish_scales_ops.comm import ep2_5090 as ag
 
 from bench import bench_moe_ep as ep
 from bench import p2p_5090 as probe
-from fish_scales_ops.comm import ep2_5090 as ag
 
 pytestmark = pytest.mark.cpu
 
@@ -203,9 +203,8 @@ def test_constructor_and_eligibility_are_separate(monkeypatch):
     monkeypatch.setattr(ag.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(ag.torch.cuda, "is_current_stream_capturing", lambda: True)
     context = ag.MoeEP2(8, library="not_installed.so")
-    with pytest.raises(RuntimeError, match="outside CUDA graph capture"):
-        with context:
-            pass
+    with pytest.raises(RuntimeError, match="outside CUDA graph capture"), context:
+        pass
     with pytest.raises(RuntimeError, match="inside its context"):
         context.describe()
     for capacity in (0, True, 1.25, 2**20 + 1):
