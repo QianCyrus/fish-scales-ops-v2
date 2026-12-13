@@ -15,8 +15,8 @@ constexpr int kSlots = 4;
 constexpr int kLocalExperts = 128;
 constexpr int kMaxRows = 1 << 20;
 
-// Must match _Ring in p2p_5090.py. All pointers are device addresses reported
-// by P2PComm.kernel_descriptors(). The host descriptor is copied at launch.
+// Must match fish_scales_ops.comm.ep2_5090._Ring. Device addresses come from
+// P2PComm.kernel_descriptors(). The host descriptor is copied at launch.
 struct Ring {
     uint4* local;
     uint4* peer;
