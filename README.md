@@ -293,8 +293,11 @@ PYTHONPATH=python:. python -m pytest -q tests/cpu/test_dense_mxfp4_checkpoint.py
 
 Run the SM100/103 shared-expert suite and the optional [#15 two-stream routed MoE stress test](tests/gpu/test_moe_mxfp4_issue15.py) separately. [Synchronize streams](#legal-input--concurrency-specification) that reuse the same scratch buffer.
 
+On SM100/103, the fused MXFP8 and MXFP4A8 expert kernel assigns FC1 work only to running thread blocks. Rebuild the SM100 AOT library before using a CUDA green context. The 32-SM regression runs in a subprocess with a timeout.
+
 ```bash
 PYTHONPATH=python:. python -m pytest -q tests/cpu/test_moe_shared_ids.py tests/gpu/test_moe_shared_sm100.py
+PYTHONPATH=python:. python -m pytest -q tests/gpu/test_sm100_moe_green.py
 FSO_MXFP4_STRESS=1 PYTHONPATH=python:. python -m pytest -q tests/gpu/test_moe_mxfp4_issue15.py
 ```
 

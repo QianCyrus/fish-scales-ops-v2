@@ -292,8 +292,11 @@ PYTHONPATH=python:. python -m pytest -q tests/cpu/test_dense_mxfp4_checkpoint.py
 
 可单独运行 SM100/103 共享专家测试和可选的 [#15 路由 MoE 双流压力测试](tests/gpu/test_moe_mxfp4_issue15.py)。多流复用同一工作区时需[显式同步](#合法输入与并发规范)。
 
+在 SM100/103 上，MXFP8 和 MXFP4A8 的融合专家内核仅向已运行的线程块分配 FC1 任务。使用 CUDA 绿色上下文前请重新构建 SM100 AOT 库。32 SM 回归测试在设有超时的子进程中执行。
+
 ```bash
 PYTHONPATH=python:. python -m pytest -q tests/cpu/test_moe_shared_ids.py tests/gpu/test_moe_shared_sm100.py
+PYTHONPATH=python:. python -m pytest -q tests/gpu/test_sm100_moe_green.py
 FSO_MXFP4_STRESS=1 PYTHONPATH=python:. python -m pytest -q tests/gpu/test_moe_mxfp4_issue15.py
 ```
 
