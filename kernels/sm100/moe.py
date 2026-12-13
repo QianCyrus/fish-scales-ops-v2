@@ -563,7 +563,7 @@ def _wait_deferred_draw_or_exhausted(
     mSched: cute.Tensor,
     sched_word_idx: Int32,
     t1: Int32,
-    rem_tiles: Int32,
+    ticket_limit: Int32,
     list_mode: Int32,
     lane: Int32,
 ) -> None:
@@ -574,7 +574,7 @@ def _wait_deferred_draw_or_exhausted(
         stop_w = Int32(0)
         exh_w = Int32(0)
         if lane == Int32(0):
-            if _ld_relaxed_gpu_s32(mSched.iterator) >= rem_tiles:
+            if _ld_relaxed_gpu_s32(mSched.iterator) >= ticket_limit:
                 stop_w = Int32(1)
                 exh_w = Int32(1)
             elif list_mode != Int32(0):
@@ -2067,13 +2067,20 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
 
         # =====================================================================
         # Dedicated Scheduler Warp (Warp 6): 2-stage lookahead behind TMA!
-        #   - fso_resolve_first: deterministic 0-atomic Round-1 draw = bidx * step
+        #   - FC1-first work queue, including the first draw. Never reserve work for a
+        #     blockIdx: an FC2 waiter can otherwise occupy the last SM in a green stream
+        #     while its FC1 producer is still waiting to be scheduled.
         #   - fso_wait_deferred_draw: holds Round-2 draw on unready Round-1 FC2 CTAs
         #     so finishing FC1 CTAs immediately claim remaining FC2 tiles
         #   - Zero mBlk0[expert] load in slot mode when blocks_total == live_entries
         #   - Register tile cache (mTiles[0..7] + prev_item) & L2 panel-0 prefetch
         # =====================================================================
         if warp_idx == self.sched_warp_id:
+            # Overlap the first ticket with the independent routing loads below. A ticket
+            # represents one tile or an aligned pair; only resident CTAs can claim one.
+            first_ticket = Int32(0)
+            if lane == Int32(0):
+                first_ticket = _atom_add_relaxed_gpu_s32(mSched.iterator, Int32(1))
             live_entries = Int32(0)
             unit_blk = Int32(0)
             tile_lane0 = Int32(-1)
@@ -2137,9 +2144,12 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             ):
                 use_pair = Int32(1)
             step = Int32(2) if use_pair != Int32(0) else Int32(1)
-            first_base = cute.arch.make_warp_uniform(Int32(gdimx) * step)
-            rem_tiles = cute.arch.make_warp_uniform(d_total - first_base)
-            hold_cap = d1 if d1 < first_base else first_base
+            # Both t1 and t2 are even for pairs, so no ticket crosses an FC1/FC2
+            # boundary. The grid size only informs the small-tail load-balancing hint.
+            ticket_limit = cute.arch.make_warp_uniform(d_total >> use_pair)
+            wave_tiles = cute.arch.make_warp_uniform(Int32(gdimx) * step)
+            rem_tiles = cute.arch.make_warp_uniform(d_total - wave_tiles)
+            hold_cap = d1 if d1 < wave_tiles else wave_tiles
 
             sq_idx = Int32(0)
             sq_phase = Int32(1)
@@ -2152,16 +2162,16 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             while keep_going:
                 draw = Int32(0)
                 if is_first_draw:
-                    draw = cute.arch.make_warp_uniform(Int32(bidx) * step)
+                    draw = cute.arch.make_warp_uniform(_shfl_idx_i32(first_ticket, Int32(0))) * step
                     is_first_draw = Boolean(0)
                 elif rem_tiles <= Int32(0):
                     draw = d_total
                 else:
                     if lane == Int32(0):
-                        if _ld_relaxed_gpu_s32(mSched.iterator) >= rem_tiles:
+                        if _ld_relaxed_gpu_s32(mSched.iterator) >= ticket_limit:
                             draw = d_total
                         else:
-                            draw = first_base + _atom_add_relaxed_gpu_s32(mSched.iterator, step)
+                            draw = _atom_add_relaxed_gpu_s32(mSched.iterator, Int32(1)) * step
                     draw = cute.arch.make_warp_uniform(_shfl_idx_i32(draw, Int32(0)))
 
                 if draw >= d_total:
@@ -2327,7 +2337,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                         # fso_wait_deferred_draw: hold Round-2 draw ONLY while unclaimed Round-2 tiles
                         # remain AND FC1 is unready (early break saves 1.0-2.5 us/layer on M=1 & *_L1!).
                         _wait_deferred_draw_or_exhausted(
-                            mSched, sched_word_idx, t1, rem_tiles, list_mode, lane
+                            mSched, sched_word_idx, t1, ticket_limit, list_mode, lane
                         )
 
             # Exit sentinel to TMA warp
@@ -2714,7 +2724,8 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
             if warp_idx == self.epilog_warp_id[0]:
                 cute.arch.alloc_tmem(self.num_tmem_alloc_cols, tmem_holding_buf, is_two_cta=False)
             cute.arch.barrier(barrier_id=self.tmem_alloc_sync_bar_id, number_of_threads=self.threads_per_cta - 64)
-            # First-panel L2 TMA prefetch in large list_mode (M >= 128 where Warp 6 copies >64 list entries!)
+            # Cooperatively warm the first FC1 panels in L2. This is only a prefetch;
+            # the CTA that consumes a panel is determined by the ticket queue.
             if list_mode != Int32(0) and tiles_cap > Int32(512) and warp_idx == self.epilog_warp_id[0]:
                 first_slot, panel_pf = _fast_divmod_pos(Int32(bidx), t1)
                 if first_slot < tiles_cap:
