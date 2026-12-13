@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
@@ -134,24 +135,29 @@ class PackedNccl(Nccl):
 class FsoReduceScatter(PackedNccl):
     """SM120 PCIe control. Only the return path differs from PackedNccl."""
 
-    def __init__(self, rank, fso, p2p):
+    def __init__(self, rank, fso, p2p, ep2=None):
         super().__init__(rank)
         self.p2p = p2p
+        self.ep2 = ep2
         self.reduce_scatter = fso.comm.reduce_scatter
 
     def combine(self, partial, handle):
+        if self.ep2 is not None:
+            return self.ep2.combine(partial)
         return self.reduce_scatter(partial, self.p2p)
 
 
-class FsoP2P(FsoReduceScatter):
-    """Dedicated IPC AllGather, unmodified local FSO layer and FSO ReduceScatter."""
+class FsoP2P:
+    """Expose the public context's isolated phases with the same interface as the controls."""
 
-    def __init__(self, rank, fso, p2p, gather):
-        super().__init__(rank, fso, p2p)
-        self.gather = gather
+    def __init__(self, ep2):
+        self.ep2 = ep2
 
     def dispatch(self, batch):
-        return Batch(*self.gather(*batch)), None
+        return Batch(*self.ep2.dispatch(*batch)), None
+
+    def combine(self, partial, handle):
+        return self.ep2.combine(partial)
 
 
 def close_p2p(p2p, completed):
@@ -361,7 +367,7 @@ def measure_cold(call, args, eviction, load_slot=None):
     return summarize(gather_ranks(samples))
 
 
-def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction, p2p=None, gather=None):
+def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, eviction, p2p=None, ep2=None):
     def data(layout, seed):
         if method == "single":
             return join(make_batch(m, r, layout, seed, device) for r in range(EP))
@@ -374,15 +380,16 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     meta = {}
     if method in ("nccl", "packed"):
         comm = Nccl(rank) if method == "nccl" else PackedNccl(rank)
-    elif method in ("fso-rs", "fso-p2p"):
-        if method == "fso-p2p":
-            comm = FsoP2P(rank, fso, p2p, gather)
-            meta.update(ag_selftest=gather.comm.selftest_passed, ag_stage_rows=gather.comm.stage_rows,
-                        ag_workspace_bytes=gather.comm.workspace_bytes)
+    elif method == "fso-p2p":
+        comm = FsoP2P(ep2)
+        meta.update(ep2.describe())
+    elif method == "fso-rs":
+        comm = FsoReduceScatter(rank, fso, p2p, ep2)
+        if ep2 is not None:
+            meta.update({k: v for k, v in ep2.describe().items() if k.startswith("p2p_")})
         else:
-            comm = FsoReduceScatter(rank, fso, p2p)
-        meta.update(p2p_selftest=p2p.selftest_passed, p2p_stage_rows=p2p.stage_rows,
-                    p2p_workspace_bytes=p2p.workspace_bytes)
+            meta.update(p2p_selftest=p2p.selftest_passed, p2p_stage_rows=p2p.stage_rows,
+                        p2p_workspace_bytes=p2p.workspace_bytes)
     elif method.startswith("deepep"):
         comm = DeepEP(buffer, m, device, method == "deepep-sync", args.num_sms)
     else:
@@ -401,6 +408,8 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     def forward():
         if comm is None:
             return reference(static)
+        if method == "fso-p2p" and not args.comm_only:
+            return ep2.layer(static.x, shard, static.ids, static.probs)
         rx, handle = comm.dispatch(static)
         return comm.combine(local(rx), handle)
 
@@ -553,7 +562,7 @@ def main():
     rank = int(os.environ.get("LOCAL_RANK", "0"))
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
-    buffer = p2p = gather = fso = full = shard = None
+    buffer = p2p = fso = full = shard = None
     completed = False
     eviction = None
     if args.cold:
@@ -577,57 +586,46 @@ def main():
         if any(method.startswith("deepep") for method in args.methods):
             buffer, details["deepep_version"] = setup_deepep(args, rank)
         use_rs = bool({"fso-rs", "fso-p2p"}.intersection(args.methods))
+        context = nullcontext()
         if "fso-p2p" in args.methods:
-            if __package__:
-                from . import p2p_5090
-            else:
-                import p2p_5090
-            gather = p2p_5090.MoEAllGather(max(args.m), args.p2p_library)
+            from fish_scales_ops.comm.ep2_5090 import MoeEP2
+
+            context = MoeEP2(max_tokens=max(args.m), library=args.p2p_library)
         if not args.comm_only or use_rs:
             import fish_scales_ops as fso
             details.update(fso_version=getattr(fso, "__version__", "unknown"))
-        if use_rs:
+        if "fso-rs" in args.methods and "fso-p2p" not in args.methods:
             p2p = fso.comm.prepare(world_size=EP, rank=rank, max_tokens=EP * max(args.m), hidden=H, device=device)
-            if gather is not None:
-                p2p_5090.connect_pair(p2p)
-            else:
-                handles = gather_ranks(p2p.export_handle())
-                p2p.connect(handles, timeout_ms=5000)
+            handles = gather_ranks(p2p.export_handle())
+            p2p.connect(handles, timeout_ms=5000)
         if not args.comm_only:
             details.update(format="mxfp4")
             full, shard = make_experts(fso, rank, args.seed, device,
                                        use_rs or bool({"nccl", "packed", "deepep", "deepep-sync"}.intersection(args.methods)))
 
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for route in args.routes:
-                for m in args.m:
-                    for method in args.methods:
-                        if rank == 0:
-                            print(f"Running {method} {args.mode} M/rank={m} route={route}", flush=True)
-                        result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer,
-                                            eviction, p2p, gather)
-                        if rank == 0:
-                            line = json.dumps({**details, **result}, allow_nan=False)
-                            print(line, flush=True)
-                            if args.output:
-                                args.output.parent.mkdir(parents=True, exist_ok=True)
-                                with args.output.open("a") as fp:
-                                    fp.write(line + "\n")
-        synchronize()
+        with context as ep2:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for route in args.routes:
+                    for m in args.m:
+                        for method in args.methods:
+                            if rank == 0:
+                                print(f"Running {method} {args.mode} M/rank={m} route={route}", flush=True)
+                            result = run_method(args, method, m, rank, route, device, fso, full, shard, buffer,
+                                                eviction, p2p, ep2)
+                            if rank == 0:
+                                line = json.dumps({**details, **result}, allow_nan=False)
+                                print(line, flush=True)
+                                if args.output:
+                                    args.output.parent.mkdir(parents=True, exist_ok=True)
+                                    with args.output.open("a") as fp:
+                                        fp.write(line + "\n")
+            synchronize()
         completed = True
     finally:
         try:
-            if gather is not None:
-                released = False
-                try:
-                    if p2p is not None:
-                        p2p_5090.release_pair(p2p, completed=completed)
-                    released = completed
-                finally:
-                    gather.close(completed=released)
-            elif p2p is not None:
+            if p2p is not None:
                 close_p2p(p2p, completed)
         finally:
             if buffer is not None:

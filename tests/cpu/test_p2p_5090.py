@@ -9,7 +9,8 @@ import pytest
 import torch
 
 from bench import bench_moe_ep as ep
-from bench import p2p_5090 as ag
+from bench import p2p_5090 as probe
+from fish_scales_ops.comm import ep2_5090 as ag
 
 pytestmark = pytest.mark.cpu
 
@@ -41,7 +42,7 @@ def test_refuse_mismatched_workspace_before_ipc(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _: None)
     monkeypatch.setattr(ag, "_exchange", lambda current: [current, (("different",), b"two")])
     with pytest.raises(RuntimeError, match="layouts differ"):
-        ag.connect_pair(comm)
+        ag._connect_pair(comm)
 
 
 def test_ring_checks_abi_and_workspace_limits():
@@ -64,7 +65,7 @@ def test_ring_checks_abi_and_workspace_limits():
 
 def test_reject_unaligned_contiguous_slice_and_wrong_types():
     device = torch.device("cpu")
-    inputs = ag._test_input(3, 0, 0, device)
+    inputs = probe._test_input(3, 0, 0, device)
     assert ag._check_inputs(inputs, device, 3) == 3
     for index in range(3):
         src = inputs[index]
@@ -82,7 +83,7 @@ def test_reject_unaligned_contiguous_slice_and_wrong_types():
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("m", [1, 127, 128, 129, 257, 1025, 4096])
 def test_byte_reference_covers_last_probability(monkeypatch, rank, m):
-    sources = [ag._test_input(m, r, 5, "cpu") for r in range(2)]
+    sources = [probe._test_input(m, r, 5, "cpu") for r in range(2)]
     gathered = list(map(torch.cat, zip(*sources)))
     refs = iter(gathered)
 
@@ -92,11 +93,11 @@ def test_byte_reference_covers_last_probability(monkeypatch, rank, m):
 
     monkeypatch.setattr(ag.dist, "all_gather_into_tensor", gather)
     output = (gathered[0], ep.localize(gathered[1], rank), gathered[2].clone())
-    ag._check_bytes(sources[rank], output, rank)
+    probe._check_bytes(sources[rank], output, rank)
     refs = iter(gathered)
     output[2].view(torch.uint8)[-1, -1] ^= 1
     with pytest.raises(AssertionError):
-        ag._check_bytes(sources[rank], output, rank)
+        probe._check_bytes(sources[rank], output, rank)
 
 
 @pytest.mark.parametrize("outcome", ["ok", "aborted", "unmap-error", "free-error"])
@@ -136,7 +137,7 @@ def test_both_unmaps_before_either_free(monkeypatch, outcome):
     monkeypatch.setattr(base, "_cudart_device_guard", lambda *_: nullcontext())
     monkeypatch.setattr(base, "_load_cudart", lambda: lib)
     with pytest.raises(RuntimeError) if outcome.endswith("error") else nullcontext():
-        ag.release_pair(comm, completed=outcome != "aborted")
+        ag._release_pair(comm, completed=outcome != "aborted")
     expected = ["detach"]
     if outcome != "aborted":
         expected += ["drain", "barrier", "unmap", "exchange"]
@@ -167,8 +168,8 @@ def test_fso_forward_uses_only_ipc_for_data_exchange(monkeypatch):
         calls.append("rs")
         return x.chunk(2)[0]
 
-    fso = SimpleNamespace(comm=SimpleNamespace(reduce_scatter=rs))
-    comm = ep.FsoP2P(0, fso, p2p, gather)
+    context = SimpleNamespace(dispatch=gather, combine=lambda x: rs(x, p2p))
+    comm = ep.FsoP2P(context)
     rx, handle = comm.dispatch(parts[0])
     assert handle is None
     assert torch.equal(comm.combine(rx.x, handle), parts[0].x)
