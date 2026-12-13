@@ -251,13 +251,17 @@ def check_output(y, reference, exact=False):
     return result
 
 
-def compare_shards(actual, batch, rank, local):
+def compare_shards(actual, batch, rank, local, strict=False):
     """Use the same shard weights and dense three-gather NCCL reference."""
     nccl = Nccl(rank)
     rx, handle = nccl.dispatch(batch)
     reference = nccl.combine(local(rx), handle)
-    errors = check_output(actual, reference)
     different = int((actual.view(torch.int16) != reference.view(torch.int16)).sum())
+    if strict:
+        differences = gather_ranks(different)
+        if any(differences):
+            raise AssertionError(f"BF16 bit differences from NCCL shards by rank: {differences}")
+    errors = check_output(actual, reference)
     return {**errors, "bitwise_equal": different == 0, "different_elements": different}
 
 
@@ -417,31 +421,28 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
     expected = reference(fixed)
     expected_trial = reference(trial)
     call = prepare_call(forward, args.mode)
+
+    def verify(label, inputs, target):
+        load(inputs)
+        actual = call()
+        if comm is not None and (args.strict_shards or (
+                args.check_shards and method != "nccl" and label in ("changed", "fixed"))):
+            meta.setdefault("vs_nccl", {})[label] = compare_shards(actual, inputs, rank, local, args.strict_shards)
+        return check_output(actual, target, exact=args.comm_only)
+
     # Mutate all three inputs at stable addresses. Even graph replay must rebuild
     # the routing layout and consume new probabilities and receive counts.
-    load(trial)
-    changed = call()
-    meta["changed"] = check_output(changed, expected_trial, exact=args.comm_only)
-    if args.check_shards and method in ("packed", "fso-rs", "fso-p2p", "deepep", "deepep-sync"):
-        meta["vs_nccl"] = {"changed": compare_shards(changed, trial, rank, local)}
+    meta["changed"] = verify("changed", trial, expected_trial)
     meta["rotated"] = []
-    for inputs in slots[1:]:
-        load(inputs)
-        target = reference(inputs)
-        meta["rotated"].append(check_output(call(), target, exact=args.comm_only))
-    load(fixed)
-    original = call()
-    meta["fixed"] = check_output(original, expected, exact=args.comm_only)
-    if "vs_nccl" in meta:
-        meta["vs_nccl"]["fixed"] = compare_shards(original, fixed, rank, local)
+    for i, inputs in enumerate(slots[1:], 1):
+        meta["rotated"].append(verify(f"slot_{i}", inputs, reference(inputs)))
+    meta["fixed"] = verify("fixed", fixed, expected)
     if args.cold:
         times = {"total": measure_cold(call, args, eviction, lambda i: load(slots[i]))}
     else:
         times = {"total": measure_hot(call, args)}
-    load(fixed)
-    meta["after"] = check_output(call(), expected, exact=args.comm_only)
-    load(trial)
-    meta["changed_after"] = check_output(call(), expected_trial, exact=args.comm_only)
+    meta["after"] = verify("after", fixed, expected)
+    meta["changed_after"] = verify("changed_after", trial, expected_trial)
     del call
     if args.phases and comm is not None:
         # These are isolated measurements at the original fixed layout. Reusing
@@ -485,6 +486,8 @@ def parse_args():
     parser.add_argument("--mode", choices=["graph", "eager"], default="graph")
     parser.add_argument("--phases", action="store_true", help="Also measure isolated dispatch/local/combine")
     parser.add_argument("--check-shards", action="store_true", help="Compare alternative transports against NCCL shards")
+    parser.add_argument("--strict-shards", action="store_true",
+                        help="Fail both ranks on any BF16 bit difference from NCCL shards, including rotated inputs")
     parser.add_argument("--comm-only", action="store_true", help="Replace experts by the exact identity probe")
     parser.add_argument("--num-sms", type=int, default=0, help="DeepEP SM count (0 uses the official estimate)")
     parser.add_argument("--cold", action="store_true", help="Evict L2 and rotate input slots outside each forward")
@@ -558,7 +561,7 @@ def main():
         if size <= 0:
             raise RuntimeError("A valid device L2 size is required for cold runs")
         eviction = torch.zeros((3 * size + 3) // 4, device=device, dtype=torch.int32)
-    details = dict(mode=args.mode, comm_only=args.comm_only, seed=args.seed,
+    details = dict(mode=args.mode, comm_only=args.comm_only, seed=args.seed, strict_shards=args.strict_shards,
                    cold=args.cold, slots=args.slots, eviction_bytes=eviction.nbytes if args.cold else 0,
                    warmup=args.warmup, samples=args.samples, iters=args.iters,
                    hidden=H, intermediate=INTER, experts=E, topk=K, gpu=torch.cuda.get_device_name(),
@@ -615,14 +618,22 @@ def main():
         synchronize()
         completed = True
     finally:
-        if p2p is not None:
-            close_p2p(p2p, completed)
-        if gather is not None:
-            gather.close(completed=completed)
-        if buffer is not None:
-            buffer.destroy()
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        try:
+            if gather is not None:
+                released = False
+                try:
+                    if p2p is not None:
+                        p2p_5090.release_pair(p2p, completed=completed)
+                    released = completed
+                finally:
+                    gather.close(completed=released)
+            elif p2p is not None:
+                close_p2p(p2p, completed)
+        finally:
+            if buffer is not None:
+                buffer.destroy()
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 if __name__ == "__main__":

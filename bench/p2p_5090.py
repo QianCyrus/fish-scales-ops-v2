@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import os
 import socket
 from pathlib import Path
 
@@ -53,12 +54,36 @@ def check_pair(max_tokens):
 
 def connect_pair(comm):
     """Validate both exported layouts before the FSO self-test touches peer memory."""
+    torch.cuda.synchronize(comm.device)
     layout = (comm.max_tokens, comm.hidden, comm.stage_rows, comm.max_ctas,
               comm.num_slots, comm.workspace_bytes)
     peers = _exchange((layout, comm.export_handle()))
     if peers[0][0] != peers[1][0]:
         raise RuntimeError("P2P workspace layouts differ between ranks")
     comm.connect([peer[1] for peer in peers], timeout_ms=5000)
+
+
+def release_pair(comm, *, completed):
+    """Drain and unmap both imports before releasing either exported allocation."""
+    # Detach both pointers from P2PComm.close and __del__. After a failed
+    # distributed operation, process teardown owns any remaining allocations.
+    export, peer = comm._local_base, comm._peer_base
+    comm._local_base = comm._peer_base = 0
+    comm.close()
+    if not completed:
+        return
+    from fish_scales_ops._ops.comm.base import _cudart_device_guard, _load_cudart
+
+    torch.cuda.synchronize(comm.device)
+    dist.barrier()
+    lib = _load_cudart()
+    with _cudart_device_guard(lib, comm.device_index):
+        statuses = _exchange(lib.cudaIpcCloseMemHandle(ctypes.c_void_p(peer)))
+        if any(statuses):
+            raise RuntimeError(f"Peer unmap failed with CUDA statuses {statuses}")
+        statuses = _exchange(lib.cudaFree(ctypes.c_void_p(export)))
+        if any(statuses):
+            raise RuntimeError(f"Workspace free failed with CUDA statuses {statuses}")
 
 
 class _Ring(ctypes.Structure):
@@ -146,21 +171,8 @@ class MoEAllGather:
     def close(self, *, completed=True):
         if self.comm is None:
             return
-        from fish_scales_ops._ops.comm import cuda_free_ptr
-
         comm, self.comm = self.comm, None
-        export, comm._local_base = comm._local_base, 0
-        if not completed:
-            # A peer might still be using either mapping. Leave both to process
-            # cleanup after a failed distributed run instead of freeing live memory.
-            comm._peer_base = 0
-            comm.close()
-            return
-        torch.cuda.synchronize(self.device)
-        dist.barrier()
-        comm.close()
-        dist.barrier()
-        cuda_free_ptr(export, self.device.index)
+        release_pair(comm, completed=completed)
 
     def __enter__(self):
         return self
@@ -229,8 +241,6 @@ def main():
     args = parser.parse_args()
     if min(*args.m, args.replays, args.cycles) < 1:
         parser.error("Positive M, replays and cycles required")
-    import os
-
     dev = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(dev)
     dist.init_process_group(backend="nccl", device_id=dev)
