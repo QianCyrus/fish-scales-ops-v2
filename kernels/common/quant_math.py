@@ -284,13 +284,24 @@ def fp8x4_from_scaled_f32(
 
 
 @dsl_user_op
-def e8m0_from_amax_ue8m0(amax: cutlass.Float32, *, loc=None, ip=None):
+def e8m0_from_amax_ue8m0(amax: cutlass.Float32, *, allow_min_scale: bool = False, loc=None, ip=None):
     """Division-free bit-exact UE8M0 scale + power-of-two reciprocal for amax >= 1e-10f.
 
     Exhaustively verified 0 mismatches across all 1,352,931,586 IEEE-754 fp32 patterns
     in [1e-10, +inf] against fso_e8m0_from_amax (2x div.rn.f32).
+    For unfloored MXFP4 SwiGLU, allow_min_scale distinguishes a zero block
+    from a nonzero block with byte 0 (scale 2**-127, reciprocal 2**127).
     Returns (quant_scale: Float32, e8m0_byte: Uint32, dequant_scale: Float32).
     """
+    # The exponent subtraction already gives the exact reciprocal at byte 0.
+    # Only an all-zero block needs the identity multiplier and zero dequant.
+    zero_test = "  setp.eq.u32 p0, b_u, 0;\n"
+    if allow_min_scale:
+        zero_test = (
+            "  setp.eq.f32 p0, $3, 0f00000000;\n"
+            "  max.u32 ds_u, ds_u, 0x00400000;\n"
+            "  selp.u32 ds_u, 0, ds_u, p0;\n"
+        )
     res = llvm.inline_asm(
         cutlass._mlir.ir.Type.parse("!llvm.struct<(f32, i32, f32)>"),
         [cutlass.Float32(amax).ir_value(loc=loc, ip=ip)],
@@ -309,12 +320,12 @@ def e8m0_from_amax_ue8m0(amax: cutlass.Float32, *, loc=None, ip=None):
         "  min.s32 b_s, b_s, 254;\n"
         "  setp.eq.u32 p_inf, e, 255;\n"
         "  selp.u32 b_u, 254, b_s, p_inf;\n"
-        "  mov.b32 $1, b_u;\n"
         "  shl.b32 ds_u, b_u, 23;\n"
+        f"{zero_test}"
+        "  mov.b32 $1, b_u;\n"
         "  mov.b32 $2, ds_u;\n"
         "  sub.u32 inv_e, 254, b_u;\n"
         "  shl.b32 q_u, inv_e, 23;\n"
-        "  setp.eq.u32 p0, b_u, 0;\n"
         "  setp.eq.u32 p254, b_u, 254;\n"
         "  selp.u32 q_u, 0x3f800000, q_u, p0;\n"
         "  selp.u32 q_u, 0x00400000, q_u, p254;\n"

@@ -74,6 +74,7 @@ class MXFP8QuantCapable(Protocol):
         dq: torch.Tensor,
         sd: torch.Tensor,
         op_name: str,
+        *, allow_min_scale: bool = False,
     ) -> None: ...
 
 
@@ -244,6 +245,7 @@ class BlackwellMXFP8QuantMixin:
         dq: torch.Tensor,
         sd: torch.Tensor,
         op_name: str,
+        *, allow_min_scale: bool = False,
     ) -> None:
         dev = gu.device
         if gu.dim() == 2:
@@ -285,7 +287,7 @@ class BlackwellMXFP8QuantMixin:
                 n_pairs,
                 m_cap,
                 inter,
-                1 if use_ue8m0 else 0,
+                2 if allow_min_scale else int(use_ue8m0),
                 1 if pairwise else 0,
                 iters,
                 grid_x,

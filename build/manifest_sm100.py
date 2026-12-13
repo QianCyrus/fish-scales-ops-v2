@@ -1061,6 +1061,27 @@ _sm100_swapab_pers_pdl_args = _with_pdl_arg(_sm100_swapab_pers_args)
 _sm100_peak_pdl_args = _with_pdl_arg(_sm100_peak_args)
 _sm100_qout_pdl_args = _with_pdl_arg(_sm100_qout_args)
 
+
+def _dense_fp4_weight_args(base_fn, weight_idx: int, n_div: int = 16):
+    def _make(cute, cutlass):
+        from cutlass.cute.runtime import make_fake_compact_tensor
+        args = list(base_fn(cute, cutlass))
+        sym_n = cute.sym_int(divisibility=n_div)
+        sym_k_half = cute.sym_int(divisibility=64)
+        args[weight_idx] = make_fake_compact_tensor(
+            cutlass.Uint8, (sym_n, sym_k_half), stride_order=(1, 0), assumed_align=16
+        )
+        return tuple(args)
+
+    return _make
+
+
+_SM100_SWAPAB_SPLITK_FP4_ARGS = _dense_fp4_weight_args(_sm100_swapab_splitk_pdl_args, 0, n_div=16)
+_SM100_SWAPAB_PERS_FP4_ARGS = _dense_fp4_weight_args(_sm100_swapab_pers_pdl_args, 0, n_div=16)
+_SM100_PEAK_FP4_ARGS = _dense_fp4_weight_args(_sm100_peak_pdl_args, 1, n_div=16)
+_SM100_QOUT_FP4_ARGS = _dense_fp4_weight_args(_sm100_qout_pdl_args, 1, n_div=128)
+
+
 SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
     # In-cluster DSMEM Split-K Swap-AB (narrow-N decode & mid-M: s2, s4)
     *tuple(
@@ -1124,6 +1145,48 @@ SM100_DENSE_SPECS: tuple[KernelSpec, ...] = (
     _dense_spec("sm100_qout_128x128_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x128_c1x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_128x192_c1x1", "kernels.sm100.bs_gemm", "sm100_qout_128x192_c1x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
     _dense_spec("sm100_qout_256x128_c2x1", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1", _sm100_qout_pdl_args, "dense_mxfp8", 192),
+    # Native MXFP4A8 Dense GEMMs (TMA U4_UNPACK_U8 x tcgen05 kind::mxf8f6f4)
+    *tuple(
+        _dense_spec(f"{nm}_fp4", "kernels.sm100.smallm_gemm", f"{nm}_fp4", _SM100_SWAPAB_SPLITK_FP4_ARGS, "dense_smallm", 168)
+        for nm in (
+            "sm100_sk_128x8_s2_id", "sm100_sk_128x8_s4_id",
+            "sm100_sk_128x16_s2_id", "sm100_sk_128x16_s4_id",
+            "sm100_sk_128x32_s2_id", "sm100_sk_128x32_s4_id",
+            "sm100_sk_128x64_s2_id", "sm100_sk_128x64_s4_id",
+            "sm100_sk_128x8_s2_epi", "sm100_sk_128x8_s4_epi",
+            "sm100_sk_128x16_s2_epi", "sm100_sk_128x16_s4_epi",
+            "sm100_sk_128x32_s2_epi", "sm100_sk_128x32_s4_epi",
+            "sm100_sk_128x64_s2_epi", "sm100_sk_128x64_s4_epi",
+        )
+    ),
+    *tuple(
+        _dense_spec(f"{nm}_fp4", "kernels.sm100.smallm_gemm", f"{nm}_fp4", _SM100_SWAPAB_PERS_FP4_ARGS, "dense_smallm", 168)
+        for nm in (
+            "sm100_sp_128x8_id", "sm100_sp_128x16_id",
+            "sm100_sp_128x32_id", "sm100_sp_128x64_id",
+            "sm100_sp_128x8_epi", "sm100_sp_128x16_epi",
+            "sm100_sp_128x32_epi", "sm100_sp_128x64_epi",
+        )
+    ),
+    *tuple(
+        _dense_spec(
+            f"{nm}_fp4", "kernels.sm100.bs_gemm", f"{nm}_fp4", _SM100_PEAK_FP4_ARGS, "dense_mxfp8",
+            168 if nm.endswith("_epi") else 96,
+        )
+        for nm in (
+            "sm100_peak_128x64_c1x1_id", "sm100_peak_128x64_c1x1_epi",
+            "sm100_peak_128x128_c1x1_id", "sm100_peak_128x128_c1x1_epi",
+            "sm100_peak_128x192_c1x1_id", "sm100_peak_128x192_c1x1_epi",
+            "sm100_peak_128x256_c1x1_id",
+            "sm100_peak_256x128_c2x1_st_id", "sm100_peak_256x128_c2x1_st_epi",
+            "sm100_peak_256x192_c2x1_id", "sm100_peak_256x192_c2x1_epi",
+            "sm100_peak_256x256_c2x1_clc_sw4_id", "sm100_peak_256x256_c2x1_clc_sw4_epi",
+            "sm100_peak_256x256_c2x1_st_sw8_id",
+        )
+    ),
+    _dense_spec("sm100_qout_128x64_c1x1_fp4", "kernels.sm100.bs_gemm", "sm100_qout_128x64_c1x1_fp4", _SM100_QOUT_FP4_ARGS, "dense_mxfp8", 192),
+    _dense_spec("sm100_qout_128x128_c1x1_fp4", "kernels.sm100.bs_gemm", "sm100_qout_128x128_c1x1_fp4", _SM100_QOUT_FP4_ARGS, "dense_mxfp8", 192),
+    _dense_spec("sm100_qout_256x128_c2x1_fp4", "kernels.sm100.bs_gemm", "sm100_qout_256x128_c2x1_fp4", _SM100_QOUT_FP4_ARGS, "dense_mxfp8", 192),
 )
 
 def _sm100_gdn_decode_args(cute, cutlass):

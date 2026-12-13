@@ -20,6 +20,7 @@ from kernels.common.quant_math import (
     abs_max_bf16x4_f32,
     byte_perm,
     e8m0_from_amax,
+    e8m0_from_amax_ue8m0,
     fabs_f32,
     float_as_u32,
     fmax_f32,
@@ -1621,6 +1622,24 @@ def quantize_1x32_grouped_gather_sm120(
 # 10. silu_chunk_mul_quantize_1x32_grouped (MoE masked + compact, pairwise=0/1)
 # =============================================================================
 
+@cute.jit
+def _e8m0_silu_grouped(ax: cutlass.Float32, use_ue8m0: cutlass.Int32):
+    """Derive (quant_scale, e8m0_byte) for grouped SwiGLU quant.
+
+    use_ue8m0 == 2: subnormal-safe no-floor UE8M0 (SM120 MXFP4A8 MoE unfused path)
+    use_ue8m0 == 1: frozen 0.3.0 Activation Contract v1 UE8M0 (1e-10 floor)
+    use_ue8m0 == 0: fp32 reciprocal scale (1e-10 floor)
+    """
+    qs = cutlass.Float32(0.0)
+    byte_v = cutlass.Uint32(0)
+    if use_ue8m0 == cutlass.Int32(2):
+        qs, byte_v, _ = e8m0_from_amax_ue8m0(ax, allow_min_scale=True)
+    else:
+        amax = fmax_f32(ax, cutlass.Float32(1e-10))
+        qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+    return qs, byte_v
+
+
 @cute.kernel
 def _silu_chunk_mul_quantize_1x32_grouped_kernel(
     gu_i64: cute.Tensor,
@@ -1696,8 +1715,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
                         byte_perm(b2, b3, cutlass.Uint32(0x7632)),
                     )
                     my_ax = _abs_max_bf16x8_f32(h01, h23, h45, h67)
-                    amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
-                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    qs, byte_v = _e8m0_silu_grouped(_reduce_max_4lanes(my_ax), use_ue8m0)
                     c0, c1 = _fp8x8_from_bf16x8_scaled(h01, h23, h45, h67, qs)
                     stg64_u32(out_base + cutlass.Uint64(row_inter + col_elem), c0, c1)
                     packed_w = gather_scale_word_16lanes(byte_v)
@@ -1729,8 +1747,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
                     h45 = silu2_mul_bf16x2(g2, u2)
                     h67 = silu2_mul_bf16x2(g3, u3)
                     my_ax = _abs_max_bf16x8_f32(h01, h23, h45, h67)
-                    amax = fmax_f32(_reduce_max_4lanes(my_ax), cutlass.Float32(1e-10))
-                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                    qs, byte_v = _e8m0_silu_grouped(_reduce_max_4lanes(my_ax), use_ue8m0)
                     c0, c1 = _fp8x8_from_bf16x8_scaled(h01, h23, h45, h67, qs)
                     stg64_u32(out_base + cutlass.Uint64(row_inter + col_elem), c0, c1)
                     packed_w = gather_scale_word_16lanes(byte_v)
@@ -1778,8 +1795,7 @@ def _silu_chunk_mul_quantize_1x32_grouped_kernel(
                 h01 = silu2_mul_bf16x2(g_lo, u_lo)
                 h23 = silu2_mul_bf16x2(g_hi, u_hi)
                 my_ax = abs_max_bf16x4_f32(h01, h23)
-                amax = fmax_f32(reduce_max_8lanes(my_ax), cutlass.Float32(1e-10))
-                qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                qs, byte_v = _e8m0_silu_grouped(reduce_max_8lanes(my_ax), use_ue8m0)
                 fp_word = _fp8x4_from_bf16x4_scaled(h01, h23, qs)
                 out_i32[out_row + col_i64] = cutlass.Int32(fp_word)
                 packed_w = pack_4bytes_from_lanes(byte_v)

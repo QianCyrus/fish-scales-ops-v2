@@ -35,14 +35,9 @@ E2M1_LUT = [
 _SEED_SALT = int(os.environ.get("FSO_TEST_SEED", "0"))
 
 
-def _is_sm100() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability()
-    return major == 10
-
-
-pytestmark = pytest.mark.skipif(not _is_sm100(), reason="Native MXFP4A8 MoE requires sm_100/sm_103 (B200/B300)")
+# Let conftest.py identify the architecture without taking an exclusive CUDA
+# context while collecting tests that also launch fresh Python interpreters.
+pytestmark = pytest.mark.sm100
 
 
 @contextmanager
@@ -194,7 +189,7 @@ def test_supported_and_rejections():
     assert fso.moe.supported("mxfp4", "sm_100") is True
     assert fso.moe.supported("mxfp4", "sm_103") is True
     assert fso.moe.supported("mxfp4", "sm_90") is False
-    assert fso.moe.supported("mxfp4", "sm_120") is False
+    assert fso.moe.supported("mxfp4", "sm_120") is True
     assert "mxfp4" in fso.moe.describe()
 
     E, H, I = 4, 256, 128
@@ -580,7 +575,7 @@ def test_dead_row_sentinels_all_fp4_cubins():
             assert torch.equal(dn[live], ref_dn_live), f"{label}: live rows differ under dead-row NaN poison!"
 
 
-def test_determinism_cudagraph_5input_mutation_and_1000call_stress():
+def test_determinism_cuda_graph_5input_mutation_and_1000call_stress():
     """KDA Defense #3: 5-input in-place mutation across ALL routes + dual-stream + 1000-call TMA stress."""
     E, topk, H, I, M = 16, 4, 1536, 384, 68
     w13, sw13, w2, sw2 = _make_random_mxfp4_experts(E, H, I, seed=314)

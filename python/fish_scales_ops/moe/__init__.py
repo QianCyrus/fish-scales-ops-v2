@@ -30,7 +30,7 @@ __all__ = [
 ]
 
 FORMATS = ("bsfp8", "mxfp8", "mxfp4")
-_SERVED = {"bsfp8": (9, 10, 12), "mxfp8": (10, 12), "mxfp4": (10,)}
+_SERVED = {"bsfp8": (9, 10, 12), "mxfp8": (10, 12), "mxfp4": (10, 12)}
 _UNSERVED = (
     "bf16", "bfloat16", "fp16", "float16", "fp32", "float32",
     "fp8", "int8", "w8a8", "int4", "w4a16", "w4a8", "nvfp4",
@@ -145,7 +145,8 @@ def describe() -> str:
             10: "served: packed uint8 MXFP4 checkpoints (compressed-tensors mxfp4-pack-quantized) "
                 "keep their exact nibbles and UE8M0 scales (repacked to SM100 128x4 atoms, FC1 "
                 "rows interleaved) and run native tcgen05 MXFP8xMXFP4 grouped kernels",
-            12: "not served yet: sm_120 MXFP4A8 MoE is not implemented; serve MXFP8 with format 'mxfp8'",
+            12: "served: packed uint8 MXFP4 experts retain their nibbles and UE8M0 scale bytes. "
+                "Native MXFP8 x MXFP4 grouped GEMMs support fused SwiGLU and ordered FC2 reduction",
         },
     }
     heads = {
@@ -240,13 +241,13 @@ def _arch_error(fmt: str, arch: int) -> NotImplementedError:
     if fmt == "mxfp4":
         return NotImplementedError(
             f"fso.moe.prepare_experts: format 'mxfp4' is served on sm_100/sm_103 (B200/B300) "
-            f"and this device is {where}. Serve this checkpoint with format='mxfp8' or another "
+            f"and sm_120/sm_121. This device is {where}. Serve this checkpoint with format='mxfp8' or another "
             f"MoE backend here."
         )
     return NotImplementedError(
         f"fso.moe.prepare_experts: fish_scales_ops has no MoE layer for {where}; format "
         f"'bsfp8' is served on sm_90, sm_100/sm_103 and sm_120/sm_121, format 'mxfp8' on "
-        f"sm_100/sm_103 and sm_120/sm_121, and format 'mxfp4' on sm_100/sm_103. Serve this "
+        f"sm_100/sm_103 and sm_120/sm_121, and format 'mxfp4' on sm_100/sm_103 and sm_120/sm_121. Serve this "
         f"checkpoint with another MoE backend here."
     )
 
@@ -568,9 +569,12 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
     if int(hidden.shape[0]) > 0 and (
         (kind == "bsfp8" and major == 9)
         or (kind == "mxfp8" and major in (10, 12))
-        or (kind == "mxfp4" and major == 10)
+        or (kind == "mxfp4" and major in (10, 12))
     ):
         _require_experts_aligned(kind, w13, sw13, w2, sw2, _arch_label(arch))
+    if kind == "mxfp4" and topk_ids.dtype == torch.int64:
+        # Prevent invalid 64-bit IDs from wrapping into a valid expert on narrowing.
+        topk_ids = topk_ids.clamp(-1, w13.shape[0])
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
         topk_ids = topk_ids.to(torch.int32).contiguous()
     if topk_w.dtype != torch.float32 or not topk_w.is_contiguous():
@@ -606,10 +610,10 @@ def _moe_layer_op(hidden, w13, sw13, w2, sw2, topk_ids, topk_w, bias, bias_scale
                     y.addcmul_(bias, bias_scale.unsqueeze(1))
         return y
     if kind in ("mxfp8", "mxfp4"):
-        if kind == "mxfp4" and major != 10:
+        if kind == "mxfp4" and major not in (10, 12):
             raise NotImplementedError(
-                f"fish_scales_ops::moe_layer: kind 'mxfp4' needs Blackwell datacenter hardware "
-                f"(sm_100/sm_103) and this device is {_arch_label(arch)}"
+                f"fish_scales_ops::moe_layer: kind 'mxfp4' needs Blackwell hardware "
+                f"(sm_100/sm_103 or sm_120/sm_121) and this device is {_arch_label(arch)}"
             )
         if kind == "mxfp8" and major not in (10, 12):
             raise NotImplementedError(
@@ -680,7 +684,10 @@ def layer(hidden, experts, topk_ids, topk_w, *, bias=None, bias_scale=None) -> t
         raise ValueError(
             f"fso.moe.layer ({where}, kind {experts.kind!r}): topk_w must be floating point, got {topk_w.dtype}"
         )
-    ids = (topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)).contiguous()
+    # Narrow FP4 int64 IDs inside the custom op, where invalid indices can be
+    # clamped before conversion without introducing a graph break.
+    ids = topk_ids if topk_ids.dtype == torch.int32 or experts.kind == "mxfp4" else topk_ids.to(torch.int32)
+    ids = ids.contiguous()
     wts = (topk_w if topk_w.dtype == torch.float32 else topk_w.to(torch.float32)).contiguous()
     x = hidden if hidden.is_contiguous() else hidden.contiguous()
     if bias is not None:

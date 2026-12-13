@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from typing import Optional, Tuple
 
+import cuda.bindings.driver as _cuda_drv
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
@@ -37,7 +38,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
 from kernels.common.quant_math import (
-    e8m0_from_amax,
+    e8m0_from_amax_ue8m0,
     fabs_f32,
     fmax_f32,
     fp8x4_from_floats,
@@ -737,7 +738,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
         use_sched: Int32,           # 1 dynamic work-stealing via mSched[0..1], 0 static grid-stride
         grid_x: Int32,
         pdl: Int32,
-        stream,
+        stream: _cuda_drv.CUstream,
     ):
         self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW.element_type
         self.b_dtype = mAct.element_type
@@ -1475,7 +1476,7 @@ class Sm100MoESlotGemm(_Sm100BlockScaledGemmCommon):
                                         sAmax[partner_warp * Int32(32) + lane],
                                     )
                                 ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
-                                qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
+                                qs_lane, byte_u32, _ = e8m0_from_amax_ue8m0(ax, allow_min_scale=self.fp4_weights)
                                 if stores_sf and lane < lim:
                                     row_local = tok_row_base + c0 + lane
                                     word = _sm100_atom_word_index(row_local, kp, num_kp_i)
@@ -1631,7 +1632,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
         list_mode: Int32,
         grid_x: Int32,
         pdl: Int32,
-        stream,
+        stream: _cuda_drv.CUstream,
     ):
         self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW13.element_type
         self.b_dtype = mA1.element_type
@@ -2872,7 +2873,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                     cute.arch.barrier(barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads)
                                     ax0 = fmax_f32(sAmax[epi_warp * Int32(32)], sAmax[partner_warp * Int32(32)])
                                     ax0 = fmax_f32(ax0, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
-                                    qs0, byte0, _ = e8m0_from_amax(ax0, Int32(1))
+                                    qs0, byte0, _ = e8m0_from_amax_ue8m0(ax0, allow_min_scale=self.fp4_weights)
                                     if stores_sf and lane == Int32(0):
                                         word0 = _sm100_atom_word_index(tok_row_base + c0, kp, num_kp_i)
                                         mSD_u8[word0 * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte0))
@@ -2911,7 +2912,7 @@ class Sm100MoEFusedFc1Fc2Gemm(_Sm100BlockScaledGemmCommon):
                                             sAmax[partner_warp * Int32(32) + lane],
                                         )
                                     ax = fmax_f32(ax, Float32(0.0) if cutlass.const_expr(self.fp4_weights) else Float32(1e-10))
-                                    qs_lane, byte_u32, _ = e8m0_from_amax(ax, Int32(1))
+                                    qs_lane, byte_u32, _ = e8m0_from_amax_ue8m0(ax, allow_min_scale=self.fp4_weights)
                                     if stores_sf and lane < lim:
                                         word = _sm100_atom_word_index(tok_row_base + c0 + lane, kp, num_kp_i)
                                         mSD_u8[word * Int64(4) + Int64(sf_byte)] = Uint8(Int32(byte_u32))
@@ -3100,7 +3101,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
         is_compact: Int32,
         grid_x: Int32,
         pdl: Int32,
-        stream,
+        stream: _cuda_drv.CUstream,
     ):
         self.a_dtype = mAct.element_type
         self.b_dtype = cutlass.Float4E2M1FN if self.fp4_weights else mW.element_type
@@ -3836,7 +3837,7 @@ class Sm100MoEPrefillGemm(_Sm100BlockScaledGemmCommon):
                                 with cute.arch.elect_one():
                                     acc_pipeline.consumer_release(acc_consumer_state)
                                 acc_consumer_state.advance()
-                            qscale, b_u32, _ = e8m0_from_amax(amax, Int32(1))
+                            qscale, b_u32, _ = e8m0_from_amax_ue8m0(amax, allow_min_scale=self.fp4_weights)
 
                             half_pair = Int32(blk_i & 1)
                             s_row_off = w_epi_base + (lane << Int32(4))
@@ -3983,7 +3984,7 @@ def make_sm100_moe_slot_aot(fused_swiglu: bool, unique_name: str, fp4_weights: b
         use_sched: Int32,
         grid_x: Int32,
         pdl: Int32,
-        stream,
+        stream: _cuda_drv.CUstream,
     ):
         k.aot_entry(
             mAct, mW, mSAct_u8, mSW_u8, mOut0, mOut1,
@@ -4023,7 +4024,7 @@ def make_sm100_moe_fused_fc1_fc2_aot(unique_name: str, fp4_weights: bool = False
         list_mode: Int32,
         grid_x: Int32,
         pdl: Int32,
-        stream,
+        stream: _cuda_drv.CUstream,
     ):
         k.aot_entry(
             mA1, mW13, mSA1_u8, mSW13_u8, mW2, mSW2_u8, mDQ, mSD_u8, mDN_u16,
@@ -4058,7 +4059,7 @@ def make_sm100_moe_prefill_aot(tile_n: int, fused_swiglu: bool, unique_name: str
         is_compact: Int32,
         grid_x: Int32,
         pdl: Int32,
-        stream,
+        stream: _cuda_drv.CUstream,
     ):
         k.aot_entry(
             mAct, mW, mSAct_u8, mSW_u8, mOut0, mOut1, mMaskedM, mBlk0,
@@ -4095,7 +4096,6 @@ sm100_moe_prefill_128x256_swiglu_fp4 = make_sm100_moe_prefill_aot(256, True, "sm
 # =============================================================================
 # 4. 256-Thread Compact Routing Builder for G <= 256 (eliminates 32-warp barrier tax!)
 # =============================================================================
-import cuda.bindings.driver as _cuda_drv
 from kernels.common.sync import pdl_prologue_gated as _pdl_prologue_gated
 from kernels.sm100.quant import _stg_v4_u32 as _stg_v4_u32_moe
 from kernels.sm120.moe_glue import _emit_problem_shapes, _emit_ptr_arrays_set, _shfl_idx_u32_local

@@ -107,9 +107,9 @@ def _validate_masked_common(
         raise NotImplementedError(f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {ctx.arch_label}")
     if not (a_fp8.is_cuda and w_fp8.is_cuda):
         raise RuntimeError(f"{op}: a/w must be on CUDA")
-    w_is_fp4 = (ctx.sm_major == 10) and (w_fp8.dtype == torch.uint8)
+    w_is_fp4 = (ctx.sm_major in (10, 12)) and (w_fp8.dtype == torch.uint8)
     if a_fp8.dtype != torch.float8_e4m3fn or (w_fp8.dtype != torch.float8_e4m3fn and not w_is_fp4):
-        raise RuntimeError(f"{op}: a_fp8 must be float8_e4m3fn and {w_name} float8_e4m3fn (or packed uint8 MXFP4 on sm_100)")
+        raise RuntimeError(f"{op}: a_fp8 must be float8_e4m3fn and {w_name} float8_e4m3fn (or packed uint8 MXFP4 on sm_100/sm_120)")
     if sa_int32.dtype != torch.int32 or sw_int32.dtype != torch.int32:
         raise RuntimeError(f"{op}: sa / {sw_name} must be int32 (packed UE8M0)")
     if not (masked_m.is_cuda and masked_m.dtype == torch.int32):
@@ -185,9 +185,9 @@ def _validate_compact_common(
         raise NotImplementedError(f"{op}: requires sm_100/sm_103 or sm_120/sm_121, got {ctx.arch_label}")
     if not (a.is_cuda and b.is_cuda):
         raise RuntimeError(f"{op}: a and {b_name} must be CUDA tensors")
-    b_is_fp4 = (ctx.sm_major == 10) and (b.dtype == torch.uint8)
+    b_is_fp4 = (ctx.sm_major in (10, 12)) and (b.dtype == torch.uint8)
     if a.dtype != torch.float8_e4m3fn or (b.dtype != torch.float8_e4m3fn and not b_is_fp4):
-        raise RuntimeError(f"{op}: a must be float8_e4m3fn and {b_name} float8_e4m3fn (or packed uint8 MXFP4 on sm_100)")
+        raise RuntimeError(f"{op}: a must be float8_e4m3fn and {b_name} float8_e4m3fn (or packed uint8 MXFP4 on sm_100/sm_120)")
     if not (a.is_contiguous() and b.is_contiguous()):
         raise RuntimeError(f"{op}: a and {b_name} must be contiguous")
     if not (a.dim() == 2 or (a.dim() == 3 and int(a.shape[0]) == 1)):

@@ -39,6 +39,14 @@ _BF16_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "pf64x256": ("moe_grouped_bf16_pf64x256_sm120", 64, 256, 1),
 }
 
+_BF16_3D_FP4_ROUTES: dict[str, tuple[str, int, int, int]] = {
+    "decode": ("moe_grouped_bf16_decode_sm120_fp4", 16, 64, 2),
+    "dec16x128": ("moe_grouped_bf16_dec16x128_sm120_fp4", 16, 128, 2),
+    "dec16x128s4": ("moe_grouped_bf16_dec16x128s4_sm120_fp4", 16, 128, 1),
+    "pf64": ("moe_grouped_bf16_pf64_sm120_fp4", 64, 128, 1),
+    "pf64x256": ("moe_grouped_bf16_pf64x256_sm120_fp4", 64, 256, 1),
+}
+
 _SWIGLU_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "decode": ("moe_grouped_swiglu_decode_sm120", 16, 64, 2),
     "dec16x128": ("moe_grouped_swiglu_dec16x128_sm120", 16, 128, 1),
@@ -47,6 +55,14 @@ _SWIGLU_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "mid32x64": ("moe_grouped_swiglu_mid32_sm120", 32, 128, 2),
     "pf64": ("moe_grouped_swiglu_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_swiglu_pf64x256_sm120", 64, 256, 1),
+}
+
+_SWIGLU_3D_FP4_ROUTES: dict[str, tuple[str, int, int, int]] = {
+    "decode": ("moe_grouped_swiglu_decode_sm120_fp4", 16, 64, 2),
+    "dec16x128": ("moe_grouped_swiglu_dec16x128_sm120_fp4", 16, 128, 2),
+    "dec16x128s4": ("moe_grouped_swiglu_dec16x128_sm120_fp4", 16, 128, 2),
+    "pf64": ("moe_grouped_swiglu_pf64_sm120_fp4", 64, 128, 1),
+    "pf64x256": ("moe_grouped_swiglu_pf64x256_sm120_fp4", 64, 256, 1),
 }
 
 _COMBINE_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
@@ -58,7 +74,6 @@ _COMBINE_3D_ROUTES: dict[str, tuple[str, int, int, int]] = {
     "pf64": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
     "pf64x256": ("moe_grouped_combine_pf64_sm120", 64, 128, 1),
 }
-
 
 def _resolve_moe_grouped_route(
     m_cap: int,
@@ -350,7 +365,12 @@ class MoESM120(CompactRoutingMixin, MoEBase):
                             route = "mid32x64"
         if route == "pf64x256" and (N % 256 != 0):
             route = "pf64"
-        spec = _BF16_3D_ROUTES.get(route)
+        w_is_fp4 = w.dtype == torch.uint8
+        if w_is_fp4 and route in ("mid32", "mid32x64"):
+            route = "pf64"
+        wk = (K // 2) if w_is_fp4 else K
+        w_3d = w.view(G, N, wk).view(torch.uint8)
+        spec = (_BF16_3D_FP4_ROUTES if w_is_fp4 else _BF16_3D_ROUTES).get(route)
         with device_guard(a.device):
             if spec is not None:
                 kern_name, bm, bn, cps = spec
@@ -359,7 +379,7 @@ class MoESM120(CompactRoutingMixin, MoEBase):
                 blk0_arg = blk0.reshape(-1) if is_compact else masked_m.reshape(-1)
                 self._kernel(kern_name)(
                     a_3d.view(torch.uint8),
-                    w.view(G, N, K).view(torch.uint8),
+                    w_3d,
                     sa.view(-1).view(torch.uint32),
                     sw.view(-1).view(torch.uint32),
                     masked_m.reshape(-1),
@@ -371,9 +391,9 @@ class MoESM120(CompactRoutingMixin, MoEBase):
             else:
                 grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, 128, 128, sm_count, 1)
                 if is_compact:
-                    self._kernel("moe_grouped_compact_bf16_sm120")(
+                    self._kernel("moe_grouped_compact_bf16_sm120_fp4" if w_is_fp4 else "moe_grouped_compact_bf16_sm120")(
                         a.view(act_rows, K).view(torch.uint8),
-                        w.view(G, N, K).view(torch.uint8),
+                        w_3d,
                         sa.view(-1).view(torch.uint32),
                         sw.view(-1).view(torch.uint32),
                         masked_m.reshape(-1),
@@ -383,9 +403,9 @@ class MoESM120(CompactRoutingMixin, MoEBase):
                         perm_stride, group_block, grid_x, pdl,
                     )
                 else:
-                    self._kernel("moe_grouped_masked_bf16_sm120")(
+                    self._kernel("moe_grouped_masked_bf16_sm120_fp4" if w_is_fp4 else "moe_grouped_masked_bf16_sm120")(
                         a.view(G, m_cap, K).view(torch.uint8),
-                        w.view(G, N, K).view(torch.uint8),
+                        w_3d,
                         sa.view(-1).view(torch.uint32),
                         sw.view(-1).view(torch.uint32),
                         masked_m.reshape(-1),
@@ -420,7 +440,12 @@ class MoESM120(CompactRoutingMixin, MoEBase):
         route = _pick_decode_wide(route, m_cap, N, max_active_groups, sm_count, is_swiglu=True)
         if route == "pf64x256" and (N % 256 != 0):
             route = "pf64"
-        spec = _SWIGLU_3D_ROUTES.get(route)
+        w_is_fp4 = w.dtype == torch.uint8
+        if w_is_fp4 and route in ("mid32", "mid32x64"):
+            route = "pf64"
+        wk = (K // 2) if w_is_fp4 else K
+        w_3d = w.view(G, N, wk).view(torch.uint8)
+        spec = (_SWIGLU_3D_FP4_ROUTES if w_is_fp4 else _SWIGLU_3D_ROUTES).get(route)
         with device_guard(a.device):
             if spec is not None:
                 kern_name, bm, bn, cps = spec
@@ -429,7 +454,7 @@ class MoESM120(CompactRoutingMixin, MoEBase):
                 blk0_arg = blk0.reshape(-1) if is_compact else masked_m.reshape(-1)
                 self._kernel(kern_name)(
                     a_3d.view(torch.uint8),
-                    w.view(G, N, K).view(torch.uint8),
+                    w_3d,
                     sa.view(-1).view(torch.uint32),
                     sw.view(-1).view(torch.uint32),
                     masked_m.reshape(-1),
@@ -442,9 +467,9 @@ class MoESM120(CompactRoutingMixin, MoEBase):
             else:
                 grid_x = _grouped_grid_x(G, m_cap, N, max_active_groups, 128, 128, sm_count, 1)
                 if is_compact:
-                    self._kernel("moe_grouped_compact_swiglu_sm120")(
+                    self._kernel("moe_grouped_compact_swiglu_sm120_fp4" if w_is_fp4 else "moe_grouped_compact_swiglu_sm120")(
                         a.view(act_rows, K).view(torch.uint8),
-                        w.view(G, N, K).view(torch.uint8),
+                        w_3d,
                         sa.view(-1).view(torch.uint32),
                         sw.view(-1).view(torch.uint32),
                         masked_m.reshape(-1),
@@ -455,9 +480,9 @@ class MoESM120(CompactRoutingMixin, MoEBase):
                         perm_stride, group_block, grid_x, pdl,
                     )
                 else:
-                    self._kernel("moe_grouped_masked_swiglu_sm120")(
+                    self._kernel("moe_grouped_masked_swiglu_sm120_fp4" if w_is_fp4 else "moe_grouped_masked_swiglu_sm120")(
                         a.view(G, m_cap, K).view(torch.uint8),
-                        w.view(G, N, K).view(torch.uint8),
+                        w_3d,
                         sa.view(-1).view(torch.uint32),
                         sw.view(-1).view(torch.uint32),
                         masked_m.reshape(-1),
@@ -488,6 +513,8 @@ class MoESM120(CompactRoutingMixin, MoEBase):
         sm_count: int,
         is_compact: int,
     ) -> None:
+        if w.dtype == torch.uint8:
+            raise ValueError("MXFP4 FC2 requires ordered route reduction after BF16 output")
         route, perm_stride, group_block, pdl = _resolve_moe_grouped_route(
             m_cap, expected_m, G, max_active_groups
         )

@@ -1,6 +1,6 @@
 """``fish_scales_ops.dense`` — one dense linear surface for every architecture.
 
-Public API and activation contract v1 match fish-scales-ops 0.3.0 verbatim.
+Public signatures and activation contract v1 match fish-scales-ops 0.3.0.
 """
 import dataclasses
 import math
@@ -11,9 +11,16 @@ import torch
 
 from .._core.device_ctx import current_device_ctx, get_device_ctx
 from .._env import env_flag
+from .._ops.dense import DenseBase, DenseMXFP4Capable, DenseMXFP4BF16XCapable
 from ..gemm import _epilogue
 from ..gemm.fp8 import _sm90_act_scale, linear_fp8, quantize_128x128_fp8
-from ..gemm.mxfp8 import _sm_count, _ue8m0_scale_handle, linear_mxfp8, quantize_1x32_fp8
+from ..gemm.mxfp8 import (
+    _quantize_mxfp4_1x32,
+    _sm_count,
+    _ue8m0_scale_handle,
+    linear_mxfp8,
+    quantize_1x32_fp8,
+)
 from ..moe import _arch_label, _arch_major, _build_line, _sm90_jit_compiler_line
 
 
@@ -57,11 +64,11 @@ def _batch_invariant_note(major: int) -> None:
 
 
 _CONTRACT_VERSION = 1
-FORMATS = ("bsfp8", "mxfp8")
-_SERVED = {"bsfp8": (9, 10, 12), "mxfp8": (10, 12)}
+FORMATS = ("bsfp8", "mxfp8", "mxfp4")
+_SERVED = {"bsfp8": (9, 10, 12), "mxfp8": (10, 12), "mxfp4": (10, 12)}
 _UNSERVED = (
     "bf16", "bfloat16", "fp16", "float16", "fp32", "float32",
-    "fp8", "int8", "w8a8", "int4", "w4a16", "w4a8", "mxfp4", "nvfp4",
+    "fp8", "int8", "w8a8", "int4", "w4a16", "w4a8", "nvfp4",
 )
 _CONVERT_BUDGET_BYTES = 256 * 1024 * 1024
 
@@ -110,6 +117,18 @@ def describe() -> str:
                 "2b call likewise), every other call runs the 1x32 activation quantize and the "
                 "CuTe-DSL AOT MXFP8 kernel",
         },
+        "mxfp4": {
+            9: "not served: sm_90 has no native MXFP4A8 hardware; serve a block-FP8 checkpoint or "
+               "bf16 weight with format 'bsfp8' instead",
+            10: "served: packed uint8 MXFP4 checkpoints (compressed-tensors mxfp4-pack-quantized) "
+                "keep their exact nibbles and uint8 UE8M0 scales (repacked to SM100 128x4 atoms), "
+                "and bf16 weights are RTN-quantized to MXFP4 at load time; every call runs native "
+                "tcgen05 MXFP8xMXFP4 Swap-AB / Split-K / Peak kernels (N % 128 != 0 supported)",
+            12: "served: packed uint8 MXFP4 checkpoints (compressed-tensors mxfp4-pack-quantized) "
+                "keep their exact nibbles and uint8 UE8M0 scales (packed to N-fastest int32), "
+                "and bf16 weights are RTN-quantized to MXFP4 at load time; the small-M route and "
+                "CuTe-DSL TMA kernels use native mixed QMMA.SF.16832 (N % 128 != 0 supported)",
+        },
     }
     heads = {
         "bsfp8": "format 'bsfp8': a float8_e4m3fn weight with fp32 128x128 block scales, or a bf16 "
@@ -117,6 +136,10 @@ def describe() -> str:
         "mxfp8": "format 'mxfp8': a bf16 weight quantized to MXFP8 1x32 at load time, or a "
                  "float8_e4m3fn weight with uint8 UE8M0 scales [N, K/32] as an MXFP8 checkpoint "
                  "stores them, or with the int32 MXFP8 scales of quantize_1x32_fp8 on this architecture",
+        "mxfp4": "format 'mxfp4': packed uint8 E2M1 weight [N, K/2] with uint8 UE8M0 scales [N, K/32] "
+                 "(compressed-tensors mxfp4-pack-quantized) or a bf16 weight RTN-quantized at load time, "
+                 "served as native MXFP4A8 on Blackwell. K must be a multiple of 128; linear_quantized "
+                 "also requires N to be a multiple of 128",
     }
     lines = [
         f"fish_scales_ops.dense: one dense linear for every architecture; this device is {_arch_label(arch)}{name}.",
@@ -128,7 +151,7 @@ def describe() -> str:
             mark = "   <- this device" if fam == major else ""
             lines.append(f"  {label:40s} {rows[fmt][fam]}{mark}")
     lines.append(
-        "Any other format (a bf16-precision GEMM, int8, fp4, ...) is served on no architecture: "
+        "Any other format (a bf16-precision GEMM, int8, nvfp4, ...) is served on no architecture: "
         "prepare_weight raises and nothing falls back."
     )
     if major not in (9, 10, 12):
@@ -181,9 +204,10 @@ def _format_error(format, where: str, major: int | None = None) -> Exception:
         )
     return ValueError(
         f"fso.dense.prepare_weight: unknown format {format!r} on {where}; the formats are 'bsfp8' "
-        f"(a float8_e4m3fn weight with fp32 128x128 block scales, or a bf16 weight) and 'mxfp8' (a "
+        f"(a float8_e4m3fn weight with fp32 128x128 block scales, or a bf16 weight), 'mxfp8' (a "
         f"bf16 weight, or a float8_e4m3fn weight with uint8 UE8M0 scales or the MXFP8 scales of "
-        f"quantize_1x32_fp8), and {here}."
+        f"quantize_1x32_fp8), and 'mxfp4' (packed uint8 E2M1 weight with uint8 UE8M0 scales or a "
+        f"bf16 weight on sm_100/sm_103 and sm_120/sm_121), and {here}."
     )
 
 
@@ -195,10 +219,16 @@ def _arch_error(fmt: str, arch: int) -> NotImplementedError:
             f"sm_120/sm_121) and this device is {where}, which has none. On sm_90 serve a block-FP8 "
             f"checkpoint, or a bf16 weight, with format='bsfp8'."
         )
+    if fmt == "mxfp4":
+        return NotImplementedError(
+            f"fso.dense.prepare_weight: format 'mxfp4' is served on sm_100/sm_103 (B200/B300) "
+            f"and sm_120/sm_121 (RTX 5090/RTX PRO 6000) and this device is {where}. Serve this "
+            f"weight with format='bsfp8' (on sm_90) or another GEMM here."
+        )
     return NotImplementedError(
         f"fso.dense.prepare_weight: fish_scales_ops has no dense GEMM for {where}; format 'bsfp8' "
-        f"is served on sm_90, sm_100/sm_103 and sm_120/sm_121 and format 'mxfp8' on sm_100/sm_103 "
-        f"and sm_120/sm_121. Serve this weight with another GEMM here."
+        f"is served on sm_90, sm_100/sm_103 and sm_120/sm_121, and formats 'mxfp8' / 'mxfp4' on "
+        f"sm_100/sm_103 and sm_120/sm_121. Serve this weight with another GEMM here."
     )
 
 
@@ -340,6 +370,75 @@ def _complete_handle(dw: DenseWeight) -> DenseWeight:
     return dw
 
 
+def _prepare_mxfp4_weight(w: torch.Tensor, scale, arch: int, ctx: str) -> DenseWeight:
+    """Validate and prepare a dense MXFP4 weight (packed uint8 checkpoint or bf16 RTN) on sm_100/sm_103/sm_120."""
+    major = arch // 10
+    fp4_x2 = getattr(torch, "float4_e2m1fn_x2", None)
+    e8m0 = getattr(torch, "float8_e8m0fnu", None)
+    wd = w.detach()
+    if w.dtype == torch.uint8:
+        n, k_half = int(w.shape[0]), int(w.shape[1])
+        k = k_half * 2
+        if n < 1 or k < 1:
+            raise ValueError(f"{ctx}: w is empty, shape {tuple(w.shape)}")
+        if k % 128 != 0:
+            raise ValueError(
+                f"{ctx}: packed weight shape {tuple(w.shape)} implies in_features K = {k}, which is not "
+                f"a multiple of 128 (required by Blackwell 1x32 block-scaled GEMMs)"
+            )
+        want_s = (n, k // 32)
+        need = f"uint8 {list(want_s)}, one UE8M0 byte per 32 elements along K (b in [0, 254], 2^(b - 127))"
+        if scale is None:
+            raise ValueError(f"{ctx}: packed uint8 weight requires its scale ({need})")
+        if not isinstance(scale, torch.Tensor):
+            raise ValueError(f"{ctx}: scale must be a tensor, {need}; got {type(scale).__name__}")
+        if scale.dtype != torch.uint8 or tuple(scale.shape) != want_s:
+            hint = "; pass scale.view(torch.uint8)" if (e8m0 is not None and scale.dtype == e8m0) else ""
+            raise ValueError(f"{ctx}: scale must be {need}; got {scale.dtype} {list(scale.shape)}{hint}")
+        if scale.device != w.device:
+            raise ValueError(
+                f"{ctx}: scale is on {scale.device} and the weight on {w.device}; both must be on the serving device"
+            )
+        if bool((scale == 255).any().item()):
+            raise ValueError(f"{ctx}: scale contains UE8M0 NaN byte 255; every scale byte must be in [0, 254]")
+        w_u8 = wd.contiguous()
+        sf_u8 = scale.detach()
+    elif w.dtype == torch.bfloat16:
+        if scale is not None:
+            raise ValueError(
+                f"{ctx}: a bf16 weight is RTN-quantized here and takes no scale; pass scale only with a "
+                f"packed uint8 [N, K/2] MXFP4 checkpoint weight"
+            )
+        n, k = int(w.shape[0]), int(w.shape[1])
+        if n < 1 or k < 1:
+            raise ValueError(f"{ctx}: w is empty, shape {tuple(w.shape)}")
+        if k % 128 != 0:
+            raise ValueError(
+                f"{ctx}: in_features K = {k} is not a multiple of 128, which every "
+                f"block-scaled GEMM here requires (one scale per 128 elements along K)"
+            )
+        w_u8, sf_u8 = _quantize_mxfp4_1x32(wd, budget_bytes=_CONVERT_BUDGET_BYTES)
+    else:
+        hint = "; pass w.view(torch.uint8)" if (fp4_x2 is not None and w.dtype == fp4_x2) else ""
+        raise ValueError(
+            f"{ctx}: w must be packed uint8 [N, K/2] (compressed-tensors mxfp4-pack-quantized, with uint8 "
+            f"UE8M0 scale [N, K/32]) or bf16 [N, K] (quantized here), got {w.dtype}{hint}"
+        )
+
+    # Only odd tails that violate the 16-row TMA/epilogue constraint need physical
+    # padding. In particular N=12352 keeps its original packed weight allocation.
+    if n % 16:
+        pad = _align(n, 128) - n
+        w_u8 = torch.nn.functional.pad(w_u8, (0, 0, 0, pad))
+        if major == 12:
+            sf_u8 = torch.nn.functional.pad(sf_u8, (0, 0, 0, pad))
+    # SM100 atom packing pads the scale rows independently, even for N % 16 == 0.
+    sq = _ue8m0_scale(sf_u8, int(sf_u8.shape[0]), k, w.device, major, ctx)
+    return _complete_handle(DenseWeight(
+        "mxfp4", "mxfp4", arch, k, n, _aligned_storage(w_u8), _aligned_storage(sq, 32 if major == 10 else 16)
+    ))
+
+
 def prepare_weight(w, *, format, scale=None) -> DenseWeight:
     dev_ctx = _dev_ctx(w)
     arch = dev_ctx.arch
@@ -357,6 +456,8 @@ def prepare_weight(w, *, format, scale=None) -> DenseWeight:
         raise ValueError(f"{ctx}: w must be 2-D [N, K] (out_features, in_features), got shape {tuple(w.shape)}")
     if not w.is_cuda:
         raise ValueError(f"{ctx}: w must be on the CUDA device that will serve it, got {w.device}")
+    if fmt == "mxfp4":
+        return _prepare_mxfp4_weight(w, scale, arch, ctx)
     n, k = int(w.shape[0]), int(w.shape[1])
     if n < 1 or k < 1:
         raise ValueError(f"{ctx}: w is empty, shape {tuple(w.shape)}")
@@ -605,10 +706,13 @@ def _x_bf16_storage(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _check_operands(op: str, x, weight, x_scale) -> None:
-    if x.dim() != 2 or weight.dim() != 2 or x.shape[1] != weight.shape[1]:
+def _check_operands(op: str, kind: str, x, weight, x_scale) -> None:
+    is_fp4 = kind == "mxfp4"
+    want_w_dtype = torch.uint8 if is_fp4 else torch.float8_e4m3fn
+    if x.dim() != 2 or weight.dim() != 2 or x.shape[1] != weight.shape[1] * (2 if is_fp4 else 1):
+        w_doc = "[N, K/2]" if is_fp4 else "[N, K]"
         raise ValueError(
-            f"{op}: x must be [M, K] and weight [N, K] with the same K, got "
+            f"{op}: x must be [M, K] and weight {w_doc} with the same K, got "
             f"{tuple(x.shape)} and {tuple(weight.shape)}; fso.dense.linear flattens the leading dimensions of x"
         )
     if x_scale is None:
@@ -618,16 +722,16 @@ def _check_operands(op: str, x, weight, x_scale) -> None:
                 f"with its scale (xq, x_scale = fso.dense.quantize_activation(x)), and a bf16 x is "
                 f"quantized inside the op"
             )
-        if x.dtype != torch.bfloat16 or weight.dtype != torch.float8_e4m3fn:
-            raise ValueError(f"{op}: x must be bf16 and weight float8_e4m3fn, got {x.dtype} and {weight.dtype}")
+        if x.dtype != torch.bfloat16 or weight.dtype != want_w_dtype:
+            raise ValueError(f"{op}: x must be bf16 and weight {want_w_dtype}, got {x.dtype} and {weight.dtype}")
     else:
         if x.dtype == torch.bfloat16:
             raise ValueError(
                 f"{op}: x_scale was given with a bf16 x; x_scale belongs to the float8_e4m3fn x that "
                 f"fso.dense.quantize_activation returns, and a bf16 x is quantized inside the op"
             )
-        if weight.dtype != torch.float8_e4m3fn:
-            raise ValueError(f"{op}: weight must be float8_e4m3fn, got {weight.dtype}")
+        if weight.dtype != want_w_dtype:
+            raise ValueError(f"{op}: weight must be {want_w_dtype}, got {weight.dtype}")
 
 
 def _check_weight_scale(op: str, major: int, kind: str, scale, n: int, k: int) -> None:
@@ -643,30 +747,34 @@ def _check_weight_scale(op: str, major: int, kind: str, scale, n: int, k: int) -
                 f"{op}: scale must be the fp32 [ceil(N/128), K/128] block scales, got {scale.dtype} {list(scale.shape)}"
             )
         return
-    if kind == "mxfp8":
+    if kind in ("mxfp8", "mxfp4"):
+        if kind == "mxfp4":
+            if k % 128 or n % 16:
+                raise ValueError(f"{op}: packed MXFP4 requires K % 128 == 0 and N % 16 == 0; use prepare_weight")
         if major not in (10, 12):
             raise NotImplementedError(
-                f"{op}: kind 'mxfp8' needs MXFP8 hardware (sm_100/sm_103 or sm_120/sm_121); on sm_90 "
+                f"{op}: kind {kind!r} needs Blackwell hardware (sm_100/sm_103 or sm_120/sm_121); on sm_90 "
                 f"prepare the weight with format='bsfp8'"
             )
         kb = k // 128
         if major == 12:
-            ok = scale.dtype == torch.int32 and tuple(scale.shape) == (n, kb) and (kb == 1 or scale.stride() == (1, n))
+            ok = scale.dtype == torch.int32 and tuple(scale.shape) == (n, kb) and (kb <= 1 or scale.stride() == (1, n))
             want = f"int32 [{n}, {kb}] with strides (1, {n}) (N fastest)"
         else:
-            ok = scale.dtype == torch.int32 and scale.dim() == 1 and scale.numel() == n * kb and scale.stride() == (1,)
-            want = f"a contiguous 1-D int32 tensor of {n * kb} words (the atom layout)"
+            words = (_align(n, 128) if kind == "mxfp4" else n) * kb
+            ok = scale.dtype == torch.int32 and scale.dim() == 1 and scale.numel() == words and scale.stride() == (1,)
+            want = f"a contiguous 1-D int32 tensor of {words} words (the atom layout)"
         if not ok:
             raise ValueError(
                 f"{op}: scale must be {want}, got {scale.dtype} {list(scale.shape)} "
                 f"strides {tuple(scale.stride())}; fso.dense.prepare_weight produces it"
             )
         return
-    raise ValueError(f"{op}: unknown kind; the kinds are 'bsfp8' and 'mxfp8', produced by fso.dense.prepare_weight")
+    raise ValueError(f"{op}: unknown kind; the kinds are 'bsfp8', 'mxfp8' and 'mxfp4', produced by fso.dense.prepare_weight")
 
 
 def _check_weight_aligned(op: str, kind: str, weight, scale) -> None:
-    for name, t in (("weight", weight), ("scale", scale)) if kind == "mxfp8" else (("weight", weight),):
+    for name, t in (("weight", weight), ("scale", scale)) if kind in ("mxfp8", "mxfp4") else (("weight", weight),):
         if t.numel() > 0 and t.data_ptr() % 16 != 0:
             raise ValueError(
                 f"{op}: the {name}'s data pointer is {t.data_ptr() % 16} bytes past a 16-byte boundary; "
@@ -694,7 +802,29 @@ def _route_require(major: int, m: int, n: int, k: int, epilogue, op: str, bf16x:
         _epilogue.require("sm100.mxfp8", epilogue, op)
 
 
+def _mxfp4_inputs(x, x_scale, major: int):
+    if x_scale is not None:
+        return x, x_scale
+    if x.shape[1] == 0:
+        return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), _empty_act_scale(major, int(x.shape[0]), 0, x.device)
+    return quantize_1x32_fp8(x)
+
+
 def _gemm(major: int, kind: str, x, weight, scale, x_scale, epilogue):
+    if kind == "mxfp4":
+        backend = DenseBase.for_device(weight.device, "fish_scales_ops::dense_linear")
+        bias, residual, act_code = _epilogue.raw_args(epilogue)
+        if x_scale is None and isinstance(backend, DenseMXFP4BF16XCapable):
+            return backend.linear_mxfp4_bf16x(x.contiguous(), weight, scale, bias, residual, act_code)
+        if not isinstance(backend, DenseMXFP4Capable):
+            raise NotImplementedError("dense MXFP4A8 requires a Blackwell backend")
+        xq, sx = _mxfp4_inputs(x, x_scale, major)
+        # Keep W and SW unchanged so the backend can suppress early PDL reads
+        # when materializing a non-contiguous tensor for this particular call.
+        return backend.linear_mxfp4_raw(
+            xq, weight, sx, scale, bias, residual, int(bias is not None), int(residual is not None),
+            act_code, int(x.shape[0]), int(weight.shape[0]), int(x.shape[1]),
+        )
     kw = {}
     if epilogue is not None:
         kw = {"bias": epilogue.bias, "residual": epilogue.residual, "activation": epilogue.activation}
@@ -716,6 +846,15 @@ def _gemm(major: int, kind: str, x, weight, scale, x_scale, epilogue):
 
 
 def _gemm_quantized(major: int, kind: str, x, weight, scale, x_scale, epilogue, op: str):
+    if kind == "mxfp4":
+        backend = DenseBase.for_device(weight.device, op)
+        if not isinstance(backend, DenseMXFP4Capable):
+            raise NotImplementedError(f"{op}: dense MXFP4A8 requires a Blackwell backend")
+        xq, sx = _mxfp4_inputs(x, x_scale, major)
+        return backend.linear_mxfp4_quantized_raw(
+            xq, weight, sx, scale, epilogue.bias, int(epilogue.bias is not None), epilogue.act_code,
+            int(x.shape[0]), int(weight.shape[0]), int(x.shape[1]),
+        )
     if major in (10, 12) and kind == "mxfp8":
         if x_scale is None:
             x, x_scale = quantize_1x32_fp8(x)
@@ -743,7 +882,9 @@ def _dense_linear_op(x, weight, scale, kind, bias=None, x_scale=None, residual=N
     _batch_invariant_note(major)
     where = _arch_label(dev_ctx.arch)
     op = f"fish_scales_ops::dense_linear ({where}, kind {kind!r})"
-    _check_operands(op, x, weight, x_scale)
+    _check_operands(op, kind, x, weight, x_scale)
+    if kind == "mxfp4" and (weight.device != scale.device or weight.device != x.device):
+        raise ValueError(f"{op}: x, weight and scale must be on the same device")
     m, n, k = int(x.shape[0]), int(weight.shape[0]), int(x.shape[1])
     _check_weight_scale(op, major, kind, scale, n, k)
     epilogue = _epilogue.make(
@@ -783,7 +924,9 @@ def _dense_linear_quantized_op(x, weight, scale, kind, bias=None, x_scale=None, 
     _batch_invariant_note(major)
     where = _arch_label(dev_ctx.arch)
     op = f"fish_scales_ops::dense_linear_quantized ({where}, kind {kind!r})"
-    _check_operands(op, x, weight, x_scale)
+    _check_operands(op, kind, x, weight, x_scale)
+    if kind == "mxfp4" and (weight.device != scale.device or weight.device != x.device):
+        raise ValueError(f"{op}: x, weight and scale must be on the same device")
     m, n, k = int(x.shape[0]), int(weight.shape[0]), int(x.shape[1])
     _check_weight_scale(op, major, kind, scale, n, k)
     if n % 128 != 0:
@@ -849,10 +992,10 @@ def _dense_quantize_activation_op(x):
     op = f"fish_scales_ops::dense_quantize_activation ({_arch_label(_dev_ctx(x).arch)})"
     major = _quantize_activation_checks(x, op)
     k = int(x.shape[-1])
-    x2 = _x_bf16_storage(x.reshape(-1, k))
-    m = int(x2.shape[0])
-    if m == 0:
-        return (x.new_empty((0, k), dtype=torch.float8_e4m3fn), _empty_act_scale(major, 0, k, x.device))
+    m = math.prod(x.shape[:-1]) if x.dim() > 1 else 1
+    if m == 0 or k == 0:
+        return (x.new_empty((m, k), dtype=torch.float8_e4m3fn), _empty_act_scale(major, m, k, x.device))
+    x2 = _x_bf16_storage(x.reshape(m, k))
     if major == 9:
         xq, sx = torch.ops.fish_scales_ops.quantize_1x128_contract(x2.contiguous())
         sx = sx.view(k // 128, sx.shape[0]).t()
@@ -928,7 +1071,8 @@ def _flatten_x(x, weight, x_scale, where: str, ctx: str):
     lead = x.shape[:-1]
     if x_scale is not None:
         return x, lead
-    return x.reshape(-1, weight.in_features), lead
+    m = math.prod(lead) if lead else 1
+    return x.reshape(m, weight.in_features), lead
 
 
 def linear(x, weight, *, bias=None, x_scale=None, residual=None, activation=None) -> torch.Tensor:
@@ -951,11 +1095,24 @@ def linear(x, weight, *, bias=None, x_scale=None, residual=None, activation=None
                 f"fso.dense.linear ({where}, kind {weight.kind!r}): residual must be contiguous, got "
                 f"strides {tuple(residual.stride())}"
             )
-        r2 = residual.view(-1, weight.out_features)
+        r2 = residual.view(int(x2.shape[0]), weight.out_features)
+    n_out = weight.out_features
+    n_pad = int(weight.weight.shape[0]) if weight.kind == "mxfp4" else n_out
+    bias_use = bias
+    if n_out != n_pad:
+        ctx = f"fso.dense.linear ({where}, kind {weight.kind!r})"
+        if bias is not None:
+            _epilogue.make(ctx, m=int(x2.shape[0]), n=n_out, device=weight.weight.device, bias=bias)
+            bias_use = torch.nn.functional.pad(bias, (0, n_pad - n_out))
+        if r2 is not None:
+            _epilogue.make(ctx, m=int(x2.shape[0]), n=n_out, device=weight.weight.device, residual=r2)
+            r2 = torch.nn.functional.pad(r2, (0, n_pad - n_out))
     y = torch.ops.fish_scales_ops.dense_linear(
-        x2, weight.weight, weight.scale, weight.kind, *_trim_none(bias, x_scale, r2, activation)
+        x2, weight.weight, weight.scale, weight.kind, *_trim_none(bias_use, x_scale, r2, activation)
     )
-    return y.reshape(*lead, weight.out_features)
+    if n_out != n_pad:
+        y = y[:, :n_out].contiguous()
+    return y.reshape(*lead, n_out)
 
 
 def linear_quantized(x, weight, *, bias=None, x_scale=None, activation=None):
@@ -963,6 +1120,12 @@ def linear_quantized(x, weight, *, bias=None, x_scale=None, activation=None):
         _dev_ctx(weight.weight).arch if isinstance(weight, DenseWeight) else current_device_ctx().arch
     )
     _check_handle(weight, where, "fso.dense.linear_quantized")
+    if weight.kind == "mxfp4" and weight.out_features % 128 != 0:
+        raise ValueError(
+            f"fso.dense.linear_quantized ({where}, kind {weight.kind!r}): out_features N = "
+            f"{weight.out_features} is not a multiple of 128; the quantized result is the next "
+            f"GEMM's activation, whose K must be a multiple of 128"
+        )
     x2, _ = _flatten_x(x, weight, x_scale, where, "fso.dense.linear_quantized")
     return torch.ops.fish_scales_ops.dense_linear_quantized(
         x2, weight.weight, weight.scale, weight.kind, *_trim_none(bias, x_scale, activation)

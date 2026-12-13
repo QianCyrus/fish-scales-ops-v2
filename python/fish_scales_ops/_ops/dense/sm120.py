@@ -55,6 +55,28 @@ _SMALLM_BF16X_KERNELS: dict[str, str] = {
     "m64": "dense_smallm_bf16x_sm120",
 }
 
+_SMALLM_BF16X_FP4_KERNELS: dict[str, str] = {
+    "m8_rt2": "dense_smallm_bf16x_m8_sm120_fp4",
+    "m8_rt1": "dense_smallm_bf16x_m8_rt1_sm120_fp4",
+    "m16_rt1": "dense_smallm_bf16x_m16_rt1_sm120_fp4",
+    "m64": "dense_smallm_bf16x_sm120_fp4",
+}
+
+_SMALLM_PREQUANT_FP4_KERNELS: dict[str, str] = {
+    "m8_rt2": "dense_smallm_prequant_m8_sm120_fp4",
+    "m8_rt1": "dense_smallm_prequant_m8_rt1_sm120_fp4",
+    "m16_rt1": "dense_smallm_prequant_m16_rt1_sm120_fp4",
+    "m64": "dense_smallm_prequant_sm120_fp4",
+}
+
+_MXFP4_BF16_KERNELS: dict[tuple[int, int], str] = {
+    (256, 128): "dense_mxfp8_bf16_256x128_sm120_fp4",
+    (128, 128): "dense_mxfp8_bf16_sm120_fp4",
+    (128, 64): "dense_mxfp8_bf16_128x64_sm120_fp4",
+    (64, 64): "dense_mxfp8_bf16_64x64_sm120_fp4",
+    (32, 64): "dense_mxfp8_bf16_32x64_sm120_fp4",
+}
+
 _MXFP8_DP_BF16_KERNELS: dict[tuple[int, int], str] = {
     (160, 128): "dense_mxfp8_bf16_160x128_sm120",
     (96, 128): "dense_mxfp8_bf16_96x128_sm120",
@@ -475,6 +497,80 @@ def decode_sk_cta_range(
         iter_start = grp_iter_start + grp_extra * (grp_base + 1) + (pos - grp_extra) * grp_base
         iter_end = iter_start + grp_base
     return iter_start, iter_end, base_eff, extra_eff
+
+
+def _mxfp4_tiles(
+    M: int, N: int, K: int, sm: int, bi: int, force: int, disable_sk: bool, fam: dict,
+) -> tuple[int, int, int]:
+    """Choose a packed-weight CTA tile and split count using the tuned wave thresholds."""
+    kb = K // 128
+    max_s = int(fam["splitk_max_s"])
+    num = int(fam["splitk_tile_ratio_num"])
+    den = max(1, int(fam["splitk_tile_ratio_den"]))
+    split_ok = not bi and not disable_sk and kb > 1 and force != 1
+    if split_ok and force > 1:
+        return 64, 64, min(force, kb)
+    tiles_256 = ((M + 255) // 256) * ((N + 127) // 128)
+    tiles_128 = ((M + 127) // 128) * ((N + 127) // 128)
+    tiles_128x64 = ((M + 127) // 128) * ((N + 63) // 64)
+    tiles_64 = ((M + 63) // 64) * ((N + 63) // 64)
+    tiles_32 = ((M + 31) // 32) * ((N + 63) // 64)
+    if M >= 2048 and tiles_256 >= 6 * sm:
+        return 256, 128, 1
+    if (M >= 256 and tiles_128 * den >= sm * num) or (M >= 128 and tiles_128 >= sm):
+        return 128, 128, 1
+    if (M >= 256 and tiles_128x64 * den >= sm * num) or (M >= 128 and tiles_64 > sm):
+        return 128, 64, 1
+    if (M >= 128 and tiles_64 * den >= sm * num) or (M >= 64 and tiles_32 > sm):
+        return 64, 64, 1
+
+    # A 64-row split-K tile saves a second read of the same weights on narrow projections.
+    target = (sm + tiles_64 - 1) // max(1, tiles_64)
+    if split_ok and 33 <= M <= 64 and tiles_64 <= 48 and kb >= 16:
+        split = min(4, max_s, target, kb // 4)
+        if split > 1:
+            return 64, 64, split
+    if split_ok and kb >= int(fam["splitk_min_k_blocks"]) and tiles_32 * den < sm * num and (M < 16 or tiles_32 < 32):
+        split = min(max_s, target, kb // 2)
+        if split > 1:
+            return 64, 64, split
+    return (32, 64, 1) if M <= 128 or tiles_64 * den < sm * num else (64, 64, 1)
+
+
+def _plan_mxfp4(
+    M: int, N: int, K: int, sm: int, arch: str, epi: str, quantized: bool, bi: int,
+    force: int, disable_sk: bool, pdl: int, weights_ready: bool,
+) -> LaunchPlan:
+    fam = get_tuning_table(12)["families"]["dense_mxfp8"]
+    tm, tn, split = _mxfp4_tiles(M, N, K, sm, bi, force, disable_sk, fam)
+    if quantized and split == 1:
+        tm = tn = 128
+    swizzle = max(0, int(fam.get("raster_swizzle_log2", 0)))
+    grid = max(1, ((M + tm - 1) // tm) * ((N + tn - 1) // tn))
+    ws = ZERO_WORKSPACE
+    extra = (("swizzle_log2", swizzle), ("pdl_flag", pdl), ("stages", 4 if tm == 32 else 3),
+             ("min_blocks", 2 if tm <= 64 else 1))
+    if split > 1:
+        kernel = "dense_mxfp8_splitk_sm120_fp4"
+        reduce = "dense_splitk_reduce_quant_sm120" if quantized else "dense_splitk_reduce_bf16_sm120"
+        ws = WorkspaceSpec(split * M * N * 4, 256, False, True, True)
+        extra += (("reduce_kernel", reduce),)
+    elif quantized:
+        kernel = "dense_mxfp8_quant_sm120_fp4"
+    else:
+        kernel = _MXFP4_BF16_KERNELS[(tm, tn)]
+        if tn == 128:
+            dp, sk, grid = plan_hybrid_sk(grid, K // 128, sm, bi, disable_sk or force == 1)
+            extra += (("dp_tiles", dp), ("sk_tiles", sk))
+            if sk:
+                ws = WorkspaceSpec(grid * tm * tn * 4, 256, False, True, False)
+    return LaunchPlan(
+        arch=arch, op_family="sm120.mxfp4", kernel_id=kernel, grid=(grid, 1, 1),
+        cluster=(1, 1, 1), tile=(tm, tn, 64 if tm == 256 else 128), split_k=split,
+        input_layout="mxfp8_1x32_ue8m0_colmajor",
+        output_layout="mxfp8_1x32_ue8m0_colmajor" if quantized else "bf16_row_major",
+        workspace=ws, pdl=bool(pdl), weights_ready=weights_ready, epilogue=epi, extra=extra,
+    )
 
 
 def plan_mxfp8_dense(
@@ -1072,19 +1168,23 @@ def _plan_sm120_dense_cached(
             ),
         )
 
-    # Default: MXFP8 dense (small-M decode vs general MXFP8 DP / Hybrid Stream-K / Split-K)
+    # MXFP8 and packed MXFP4 share the small-M wave planner and tuning knobs.
+    fp4 = dtype == "mxfp4"
     use_smallm = False
     if allow_smallm and not quantized and bi_mxfp8 == 0 and not has_cascade_force and smallm_route != "off":
         if 1 <= M <= smallm_m_max:
-            if smallm_route == "on":
+            if smallm_route == "on" or (fp4 and M <= 8):
                 use_smallm = True
             else:
                 rules = _sm120_smallm_rules_cached(M, N, K, sm, has_cascade_force, smallm_route)
                 use_smallm = bool(rules[1 if bf16x else 0])
 
     if use_smallm:
-        sp = _plan_smallm_launch(M, N, K, sm)
-        kname = _SMALLM_BF16X_KERNELS[sp.variant] if bf16x else _SMALLM_PREQUANT_KERNELS[sp.variant]
+        sp = _plan_smallm_launch(M, N, K, sm, fp4_weights=fp4)
+        if fp4:
+            kname = (_SMALLM_BF16X_FP4_KERNELS if bf16x else _SMALLM_PREQUANT_FP4_KERNELS)[sp.variant]
+        else:
+            kname = _SMALLM_BF16X_KERNELS[sp.variant] if bf16x else _SMALLM_PREQUANT_KERNELS[sp.variant]
         pdl_v = 0 if (not weights_ready) else pdl_smallm
         tile_m = 8 if sp.variant.startswith("m8") else (16 if sp.variant.startswith("m16") else 64)
         return LaunchPlan(
@@ -1106,6 +1206,12 @@ def _plan_sm120_dense_cached(
                 ("smem", sp.smem),
                 ("pdl_flag", pdl_v),
             ),
+        )
+
+    if fp4:
+        return _plan_mxfp4(
+            M, N, K, sm, arch, epi, quantized, bi_mxfp8, force_mxfp8,
+            disable_streamk, pdl_mxfp8 if weights_ready else 0, weights_ready,
         )
 
     # A BF16 input can reach the prequantized launcher via a separate
@@ -1601,6 +1707,130 @@ class DenseSM120(DenseBase):
                     pdl,
                 )
         return y
+
+    def linear_mxfp4_raw(
+        self, x_fp8: torch.Tensor, w_u8: torch.Tensor, sx_int32: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], residual: Optional[torch.Tensor], has_bias: int, has_res: int,
+        act_code: int, M: int, N: int, K: int,
+    ) -> torch.Tensor:
+        return self._launch_mxfp4(
+            x_fp8, w_u8, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K,
+            quantized=False,
+        )
+
+    def linear_mxfp4_quantized_raw(
+        self, x_fp8: torch.Tensor, w_u8: torch.Tensor, sx_int32: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], has_bias: int, act_code: int, M: int, N: int, K: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._launch_mxfp4(
+            x_fp8, w_u8, sx_int32, sw_int32, bias, None, has_bias, 0, act_code, M, N, K, quantized=True,
+        )
+
+    def linear_mxfp4_bf16x(
+        self, x: torch.Tensor, w_u8: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor] = None, residual: Optional[torch.Tensor] = None, act: int = 0,
+    ) -> torch.Tensor:
+        op = "fish_scales_ops::linear_mxfp4_bf16x"
+        if x.dtype != torch.bfloat16 or x.ndim != 2 or not x.is_contiguous():
+            raise ValueError(f"{op}: expected contiguous BF16 x[M,K]")
+        M, K = x.shape
+        N = w_u8.shape[0]
+        require_bf16_vector_aligned(x, M, K, 8, op, "x")
+        hb, hr, act_code = _validate_dense_epilogue(op, bias, residual, act, M, N, x.device)
+        return self._launch_mxfp4(
+            x, w_u8, None, sw_int32, bias, residual, hb, hr, act_code, M, N, K, quantized=False,
+        )
+
+    def _launch_mxfp4(
+        self, x: torch.Tensor, w_u8: torch.Tensor, sx_int32: Optional[torch.Tensor], sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], residual: Optional[torch.Tensor], has_bias: int, has_res: int,
+        act_code: int, M: int, N: int, K: int, *, quantized: bool,
+    ):
+        """Launch native W4A8. Only the activation operand may require quantization."""
+        dev = x.device
+        op = "fish_scales_ops::linear_mxfp4"
+        if K % 128 or N % (128 if quantized else 16):
+            raise ValueError(f"{op}: K must be 128-aligned, N 16-aligned (128 for quantized output)")
+        if w_u8.dtype != torch.uint8 or w_u8.shape != (N, K // 2):
+            raise ValueError(f"{op}: expected packed uint8 weight [N,K/2]")
+        if w_u8.device != dev or sw_int32.device != dev or (sx_int32 is not None and sx_int32.device != dev):
+            raise ValueError(f"{op}: all tensors must be on {dev}")
+        m_pad = (M + 3) & ~3
+        if M == 0 or N == 0:
+            if quantized:
+                return x.new_empty((M, N), dtype=torch.float8_e4m3fn), x.new_empty((N // 128, m_pad), dtype=torch.int32).t()
+            return x.new_empty((M, N), dtype=torch.bfloat16)
+        if K == 0:
+            y = _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
+            return quantize_1x32_packed(y, True) if quantized else y
+        sw = _packed_scale_matrix(sw_int32, N, K // 128, "sw_int32", allow_copy=True)
+        w = w_u8.contiguous()
+        require_tma_aligned(w, op, "w_u8")
+        require_tma_aligned(sw, op, "sw_int32")
+        weights_ready = w is w_u8 and (sw is sw_int32 or sw.data_ptr() == sw_int32.data_ptr())
+        bf16x = sx_int32 is None
+        if bf16x and x.data_ptr() % 16:
+            x, sx_int32 = quantize_1x32_packed(x, True)
+            bf16x = False
+        plan = self.plan(
+            M, N, K, dtype="mxfp4", has_bias=bool(has_bias), has_res=bool(has_res), act_code=act_code,
+            quantized=quantized, bf16x=bf16x, weights_ready=weights_ready,
+        )
+        smallm = plan.op_family == "sm120.smallm"
+        if bf16x and not smallm:
+            x, sx_int32 = quantize_1x32_packed(x, True)
+        x = x.contiguous()
+        if sx_int32 is not None:
+            sx = _packed_scale_matrix(sx_int32, m_pad, K // 128, "sx_int32", allow_copy=True)
+            require_tma_aligned(x, op, "x")
+            require_tma_aligned(sx, op, "sx_int32")
+            sx = raw_flat_i32(sx)
+        sw = raw_flat_i32(sw)
+        b = bias.view(torch.uint16).view(-1) if bias is not None else dummy_u16(dev)
+        r = residual.view(torch.uint16).view(-1) if residual is not None else dummy_u16(dev)
+        grid, pdl = plan.grid[0], int(plan.pdl)
+        with device_guard(dev):
+            launch = get_kernel(plan.kernel_id, 12)
+            if quantized:
+                y = x.new_empty((M, N), dtype=torch.float8_e4m3fn)
+                sy = x.new_empty((N // 128, m_pad), dtype=torch.int32)
+                output = (b, y.view(torch.uint8).view(-1), sy.view(-1))
+                epi = (has_bias, act_code)
+            else:
+                y = x.new_empty((M, N), dtype=torch.bfloat16)
+                output = (b, r, y.view(torch.uint16).view(-1))
+                epi = (has_bias, has_res, act_code)
+
+            if smallm:
+                coords = (grid,) if plan.get_extra("variant").startswith("m8") else (grid, plan.grid[1])
+                if bf16x:
+                    launch(x.view(-1).view(torch.int64), w.view(-1), sw, *output, M, N, K, *epi, *coords, pdl)
+                else:
+                    launch(x.view(torch.uint8).view(-1), sx, w.view(-1), sw, *output, M, N, K, m_pad, *epi, *coords, pdl)
+                return y
+
+            operands = (x.view(torch.uint8).view(M, K), w.view(N, K // 2), sx, sw)
+            swizzle = plan.get_extra("swizzle_log2")
+            if plan.split_k > 1:
+                partials = alloc_workspace(plan.workspace.size_bytes, dev).view(torch.float32)
+                launch(*operands, partials, M, N, K, m_pad, plan.split_k, swizzle, grid, pdl)
+                dims = (M, N, m_pad) if quantized else (M, N)
+                chunks = (m_pad if quantized else M) * (N // 8)
+                red_ctas = min(max(1, (chunks + 255) // 256), self.sm_count * 16)
+                get_kernel(plan.get_extra("reduce_kernel"), 12)(
+                    partials, *output, *dims, plan.split_k, *epi, red_ctas, pdl,
+                )
+            elif plan.get_extra("sk_tiles") is not None:
+                sk = plan.get_extra("sk_tiles")
+                partials = alloc_workspace(plan.workspace.size_bytes, dev).view(torch.float32) if sk else dummy_f32(dev)
+                flags = streamk_flags_i32(dev, grid) if sk else dummy_i32(dev)
+                launch(
+                    *operands, *output, partials, flags, M, N, K, m_pad, *epi, swizzle,
+                    plan.get_extra("dp_tiles"), sk, grid, pdl,
+                )
+            else:
+                launch(*operands, *output, M, N, K, m_pad, *epi, swizzle, grid, pdl)
+        return (y, sy.t()) if quantized else y
 
     def linear_mxfp8_raw(
         self,

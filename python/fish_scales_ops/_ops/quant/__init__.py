@@ -273,6 +273,20 @@ def quantize_1x32_grouped_gather_out(
     backend.run_grouped_gather(x, slot_of_flat, topk, num_groups, m_cap, use_ue8m0, x_q, packed, op_name)
 
 
+def _silu_grouped_mxfp4(
+    gu: torch.Tensor, slot_of_flat: torch.Tensor, pairwise: bool,
+    dq: torch.Tensor | None = None, sd: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use full-range UE8M0 scaling for a separate Blackwell MXFP4 SwiGLU epilogue."""
+    op = "fish_scales_ops::moe_layer"
+    backend = _require_mxfp8(QuantBase.for_device(gu.device, op), op)
+    if dq is None or sd is None:
+        groups, m_cap, n = gu.shape
+        dq, sd = backend.alloc_silu_grouped_outputs(groups, m_cap, n // 2, gu.device)
+    backend.run_silu_grouped(gu, slot_of_flat, True, pairwise, dq, sd, op, allow_min_scale=True)
+    return dq, sd
+
+
 def silu_chunk_mul_quantize_1x32_grouped(
     gu: torch.Tensor,
     slot_of_flat: torch.Tensor,

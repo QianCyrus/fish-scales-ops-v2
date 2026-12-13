@@ -17,7 +17,7 @@ pytestmark = pytest.mark.cpu
 def test_sm100_dead_cubins_pruned_and_r6_folded_directly() -> None:
     specs = aot_build._load_arch_kernels("sm_100f")
     names = {s.name for s in specs}
-    assert len(specs) == 139, f"Expected 139 sm_100f kernels in Wave-2, got {len(specs)}"
+    assert len(specs) == len(names) == 180
     assert "repack_ue8m0_per_row_sm100" not in names
     assert "repack_ue8m0_atom128x4_sm100" in names
     assert "sm100_peak_256x128_c2x4_clc_nm_id" not in names
@@ -31,13 +31,25 @@ def test_sm100_dead_cubins_pruned_and_r6_folded_directly() -> None:
     assert (bk, bkind, bmac) == ("sm100_peak_256x192_c2x1_id", "peak", 74)
 
 
+def test_all_sm100_dense_mxfp4_variants_are_reachable() -> None:
+    from build.manifest_sm100 import SM100_DENSE_SPECS
+
+    packed = {s.name for s in SM100_DENSE_SPECS if s.name.endswith("_fp4")}
+    assert len(packed) == 41
+    assert sum(name.startswith("sm100_sk_") for name in packed) == 16
+    assert sum(name.startswith("sm100_sp_") for name in packed) == 8
+    assert sum(name.startswith("sm100_peak_") for name in packed) == 14
+    assert sum(name.startswith("sm100_qout_") for name in packed) == 3
+    assert packed <= gates_mod._gate7_dynamic_sweep_sm100()
+
+
 def test_gate7_3layer_passes_cleanly() -> None:
     ok, msg = gates_mod.gate_manifest_reachability()
     assert ok, f"3-Layer Gate 7 failed:\n{msg}"
     assert "L1_static_dead=0" in msg
     assert "uncovered=0" in msg
-    assert "sm_100f: 139 manifest kernels" in msg
-    assert "sm_120a: 127 manifest kernels" in msg
+    assert "sm_100f: 180 manifest kernels" in msg
+    assert "sm_120a: 155 manifest kernels" in msg
 
 
 def test_gate7_layer2_catches_dynamically_shadowed_dense_kernel(

@@ -483,13 +483,15 @@ def test_dense_sm120_canary_guard_bands_oob():
             else:
                 kname = _SMALLM_PREQUANT_KERNELS[plan.variant]
                 args = (
-                    xq.view(torch.uint8).view(-1),
-                    _pure_pytorch_raw_flat_i32(sx),
-                    dw.weight.view(torch.uint8).view(-1),
-                    _pure_pytorch_raw_flat_i32(dw.scale),
+                    # The prequantized TVM-FFI wrapper receives the physical
+                    # FP8 matrices and packed scales. Keep the guard allocation.
+                    xq,
+                    sx,
+                    dw.weight,
+                    dw.scale,
                     dummy,
                     dummy,
-                    out_view,
+                    out_view.view(torch.bfloat16).view(M, N),
                     M, N, K, m_pad, 0, 0, 0,
                 )
             if plan.variant.startswith("m8"):

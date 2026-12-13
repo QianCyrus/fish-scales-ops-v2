@@ -17,6 +17,8 @@ from .base import (
 )
 from .capabilities import (
     DenseBF16XCapable,
+    DenseMXFP4BF16XCapable,
+    DenseMXFP4Capable,
     DenseMXFP8Capable,
     DensePlannable,
     DenseQXCapable,
@@ -543,6 +545,8 @@ __all__ = [
     "DENSE_DISPATCHER",
     "DenseBase",
     "DenseBF16XCapable",
+    "DenseMXFP4BF16XCapable",
+    "DenseMXFP4Capable",
     "DenseMXFP8Capable",
     "DensePlannable",
     "DenseQXCapable",

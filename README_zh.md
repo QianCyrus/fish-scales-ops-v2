@@ -25,9 +25,9 @@
 ├── build/                                   # [第 4 层 - 仅构建期] 离线纯 CPU AOT 编译系统与 7 道门禁
 │   ├── aot_build.py                         #   隔离 spawn 子进程 CuTe-DSL -> .o/.cubin -> .so 链接器 + SHA256 缓存 + 拷贝 tuned/*.json 到 _lib/
 │   ├── gates.py                             #   7 道纯 CPU 自动化 CI 门禁（契约/接口/纯净导入/调优表/AST/ELF与SASS/零死核可达性）
-│   ├── manifest.py                          #   汇总 sm_120a 全量 manifest（127 个内核）
+│   ├── manifest.py                          #   汇总 sm_120a 全量 manifest（155 个内核）
 │   ├── manifest_{dense,moe,attn,comm}.py    #   按算子族拆分的 sm_120a KernelSpec 与占位张量工厂
-│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a manifest（139 个内核）
+│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a manifest（180 个内核）
 │   └── manifest_sm90.py                     #   H200 sm_90a manifest（167 个内核）
 │
 ├── kernels/                                 # [第 4 层 - 仅构建期] 纯 Python CuTe-DSL GPU 内核源码（运行时严禁导入）
@@ -38,7 +38,7 @@
 │   │   ├── dense_gemm.py                    #     TWO_SETS TMA+WGMMA、Swap-AB、簇内 DSMEM Split-K
 │   │   ├── moe_glue.py                      #     Router topk、compact/sorted 路由构建、combine
 │   │   └── moe_gemm.py                      #     5 族分组 WGMMA（2×1×1 Split-Gate/Up、2-WG SwiGLU、masked）
-│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a（139 个内核）
+│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a（180 个内核）
 │   │   ├── quant.py                         #     MXFP8/BSFP8 量化与 128×4 原子缩放因子重排
 │   │   ├── bs_gemm.py                       #     tcgen05 UMMA Peak GEMM（双缓冲 cp.async sRes）与融合 Quant-Out
 │   │   ├── smallm_gemm.py                   #     Swap-AB DSMEM Split-K（s2/s4）与 Persistent 小 M 内核
@@ -47,7 +47,7 @@
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2（224 线程 mSched 重置）、Slot Decode、128×{128,192,256} Prefill（MXFP8 + MXFP4A8）
 │   │   ├── gdn.py                           #     流式 GDN Decode（FP32/BF16 状态、4-CTA DSMEM Gated-RMSNorm）与 Warp Conv1D
 │   │   └── _vendor/flashinfer_sm100_blockscaled/  # NVIDIA BSD-3-Clause 上游 SM100 基础模板及 TRIM.diff
-│   └── sm120/                               #   RTX 5090 sm_120a（127 个内核）
+│   └── sm120/                               #   RTX 5090 sm_120a（155 个内核）
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 量化与 UE8M0 重排
 │       ├── dense_{mxfp8,bsfp8,smallm}.py    #     QMMA.SF Hybrid Stream-K、2-CTA/SM m16_rt1 Small-M、单发射 32×64、Split-K 与 BSFP8/BF16 GEMM
 │       ├── moe_{glue,grouped}.py            #     零 SMEM reg256 Top-K、8-CTA 聚类路由 + WS 3D-TMA decode/prefill/masked/compact MoE
@@ -108,18 +108,18 @@
 
 ---
 
-## 算子全景清点（6 大算子族，共 433 个 AOT 内核）
+## 算子全景清点（6 大算子族，共 502 个 AOT 内核）
 
 | 算子族 | 公共 API 入口 | 支持格式与融合能力 | 各架构核数（`sm_90a` / `sm_100f` / `sm_120a`） | 内核特化 |
 |---|---|---|---|---|
 | **1. 量化与重排**（`quant`） | `fso.dense.quantize_activation`、`fso.compat.{quantize_1x32*, quantize_1x128*, quantize_128x128*, silu_chunk_mul_quantize*, repack_fp8_*_scales}` | `1×32` MXFP8（UE8M0）、`1×128` 与 `128×128` Block-FP8、融合 SwiGLU 量化、MoE 分组/排序 gather 量化、`128×4` 原子与逐行 scale 重排 | `12` / `18` / `10`（**40**） | 向量化 packed / narrow / wide / grouped / sorted 量化器 |
-| **2. Dense 矩阵乘**（`dense`） | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`、`fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`、`Block-FP8`、`BF16`；融合 `bias`、`residual`、`gelu_erf` 及融合输出 MXFP8 量化（`linear_quantized`）；`K==0` 与非对齐残差安全 | `124` / `70` / `61`（**255**） | **sm_90a**：`TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K；**sm_100f**：`tcgen05` UMMA 单波/CLC Peak + 双缓冲 `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`；**sm_120a**：`QMMA.SF` Hybrid Stream-K + 单发射 `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
-| **3. 分组 MoE**（`moe`、`moe_shared`） | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`、`fso.moe_shared.{prepare_experts, layer, transient_bytes, supported}`、`fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K 路由（`f32`/`bf16`）、compact/sorted/slot-tile 调度、`-1` 填充桶与 EP=2 远端专家跳过、融合 FC1+SwiGLU+Quant、7-Warp 融合 FC1+FC2（`sm_100f`）、融合共享专家（`fso.moe_shared`，`sm_100f` / `sm_103a`）、融合 FC2+Combine、`MXFP4A8`（`format="mxfp4"`, `sm_100f`）、`FSO_BATCH_INVARIANT=1`（`sm_90a`） | `31` / `44` / `34`（**109**） | **sm_90a**：5 族 WGMMA（`Cluster 2×1×1` Split-Gate/Up、2-WG SwiGLU、masked）；**sm_100f**：8-CTA DSMEM 聚类路由、7-Warp Fused FC1+FC2、Slot Decode、`128×{128,192,256}` Prefill（MXFP8 + MXFP4A8）；**sm_120a**：零 SMEM `reg256` Top-K、8-CTA 聚类路由、WS 3D-TMA decode/prefill/masked/compact |
+| **2. Dense 矩阵乘**（`dense`） | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`、`fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP4A8`、`MXFP8`、`Block-FP8`、`BF16`；融合 `bias`、`residual`、`gelu_erf` 及融合输出 MXFP8 量化（`linear_quantized`）；`K==0` 与非对齐残差安全 | `124` / `111` / `76`（**311**） | **sm_90a**：`TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K；**sm_100f**：`tcgen05` UMMA 单波/CLC Peak + 双缓冲 `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`；**sm_120a**：`QMMA.SF` Hybrid Stream-K + 单发射 `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
+| **3. 分组 MoE**（`moe`、`moe_shared`） | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`、`fso.moe_shared.{prepare_experts, layer, transient_bytes, supported}`、`fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K 路由（`f32`/`bf16`）、compact/sorted/slot-tile 调度、`-1` 填充桶与 EP=2 远端专家跳过、融合 FC1+SwiGLU+Quant、7-Warp 融合 FC1+FC2（`sm_100f`）、融合共享专家（`fso.moe_shared`，`sm_100f` / `sm_103a`）、融合 FC2+Combine、`MXFP4A8`（`format="mxfp4"`, `sm_100f` / `sm_120a`）、`FSO_BATCH_INVARIANT=1`（`sm_90a`） | `31` / `44` / `47`（**122**） | **sm_90a**：5 族 WGMMA（`Cluster 2×1×1` Split-Gate/Up、2-WG SwiGLU、masked）；**sm_100f**：8-CTA DSMEM 聚类路由、7-Warp Fused FC1+FC2、Slot Decode、`128×{128,192,256}` Prefill（MXFP8 + MXFP4A8）；**sm_120a**：零 SMEM `reg256` Top-K、8-CTA 聚类路由、WS 3D-TMA decode/prefill/masked/compact |
 | **4. MXFP8 Flash Attention**（`attention`） | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_*, quantize_*}` | `D ∈ {32, 64, 128, 256}`、因果/非因果、大比例 GQA（`Hq/Hkv > 16`）、变长分页 Prefill 与分页 KV Decode（Split-KV）、展开式 Softmax、`0x7F` KV 尾槽 V 清理、`softmax_scale==0.0` 安全；非 `sm_120` 自动 SDPA 回退或明确拒绝 | `0` / `0` / `17`（**17**） | 连续 Prefill（`D=32..256`）、变长分页 Prefill（`D=32..256`）、分页 Decode（`D=32..256`，含 Fat-CTA 与 Split-KV） |
 | **5. PCIe Gen5 P2P 通信**（`comm`，惰性） | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 双卡 PCIe Gen5 P2P（同 PHB、兼容 `Exclusive_Process` 与 CUDA Graph）、零原子操作 push/pull、可选融合 `residual + RMSNorm`、融合 `moe_combine + P2P all_reduce`（双卡逐位一致） | `0` / `0` / `5`（**5**） | `p2p_selftest`、`p2p_allreduce[_rmsnorm]`、`moe_combine_p2p[_rmsnorm]` |
 | **6. GDN Decode 与 Conv1D**（`gdn`，惰性） | `fso.gdn.{decode, conv1d_update, decode_step, supported}` | 流式 FP32/BF16 GDN Decode（`K=V=128`）、可选融合 Gated-RMSNorm、4-CTA DSMEM Split-V、因果 Conv1D（`W=4`）、`pad_slot_id` 与零拷贝 `z`/`a`/`b` 视图 | `0` / `7` / `0`（**7**） | `sm100_gdn_decode_{fp32,bf16}_{plain,rmsnorm,rmsnorm_c4}`、`sm100_gdn_conv1d_update` |
 
-三份清单共定义 **433 个内核**（Hopper 167 个、Blackwell 数据中心 GPU 139 个、RTX 5090 127 个）。可选的 `sm_103a` 构建与 `sm_100f` 共用[同一份 139 项清单](build/manifest_sm100.py)，只计一次。
+三份清单共定义 **502 个内核**（Hopper 167 个、Blackwell 数据中心 GPU 180 个、RTX 5090 155 个）。可选的 `sm_103a` 构建与 `sm_100f` 共用[同一份 180 项清单](build/manifest_sm100.py)，只计一次。
 
 ### 算子支持矩阵（Operator Support Matrix）
 
@@ -129,11 +129,12 @@
 |---|---|---|---|
 | `fso.dense.linear`（`bsfp8` / `1×128`）与 `fso.compat.linear_fp8` | **原生 CuTe AOT / Multi-AOT**（WGMMA + Swap-AB + DSMEM Split-K；BF16 `x` 自动衔接 `1×128` 量化） | **Multi-AOT**（`prepare_weight(..., format="bsfp8")` 在加载期转为 MXFP8 供 `fso.dense.linear` 使用；`fso.compat.linear_fp8` 执行 `1×128` scale 重排 + `tcgen05` UMMA） | **原生 CuTe AOT / Multi-AOT**（`prepare_weight(..., format="bsfp8")` 在加载期转为 MXFP8 供 `fso.dense.linear` 使用；`fso.compat.linear_fp8` 走 WS-TMA BSFP8 DP 与 Split-K） |
 | `fso.dense.linear`（`mxfp8` / `1×32`） | **不支持**（Hopper 无 MXFP8 MMA 指令） | **原生 CuTe AOT / Multi-AOT**（`tcgen05` UMMA Peak / Swap-AB；BF16 `x` 自动衔接 `1×32` 量化） | **原生 CuTe AOT / Multi-AOT**（QMMA.SF DP / Small-M / Split-K） |
+| `fso.dense.linear`（`mxfp4` / MXFP4A8） | **不支持** | **原生 CuTe AOT**（TMA 解包，`tcgen05`） | **原生 CuTe AOT**（混合精度块缩放 MMA） |
 | `fso.dense.linear_quantized`（融合 MXFP8 输出） | **不支持** | **原生 CuTe AOT / Multi-AOT**（`sm100_qout_*`；BF16 `x` 自动衔接 `1×32` 量化） | **原生 CuTe AOT / Multi-AOT**（`dense_mxfp8_quant_*` / Split-K 融合量化归约） |
 | `fso.compat.linear_bf16` | **Multi-AOT FP8 量化 GEMM**（`quantize_1x128_contract` + `quantize_128x128` + AOT FP8 GEMM；要求 `K % 128 == 0`、`N % 8 == 0`） | **Multi-AOT FP8 量化 GEMM**（`quantize_1x128_packed` + `quantize_128x128` + `repack_fp8_wgt_scales` + AOT FP8 GEMM；要求 `K % 128 == 0`、`N % 16 == 0`） | **原生 CuTe AOT**（`dense_bf16_sm120`） |
 | `torch.ops.fish_scales_ops.repack_mxfp8_scales` | **不支持** | **原生 CuTe AOT**（`repack_ue8m0_atom128x4_sm100`，单发射 `128×4` 原子重排） | **原生 CuTe AOT**（`repack_ue8m0_per_row_sm120`） |
 | `fso.moe.layer`（`bsfp8` / `mxfp8`） | **Multi-AOT**（仅 `bsfp8`：路由 + gather 量化 + WGMMA 分组 GEMM + combine；不支持 `mxfp8`） | **Multi-AOT**（原生 `mxfp8`，`bsfp8` 在加载期转为 MXFP8：聚类路由 + gather 量化 + 融合 FC1+FC2 / slot / prefill + combine） | **Multi-AOT**（原生 `mxfp8`，`bsfp8` 在加载期转为 MXFP8：聚类路由 + gather 量化 + WS 3D-TMA 分组 GEMM + combine） |
-| `fso.moe.layer`（`mxfp4` / MXFP4A8） | **不支持** | **Multi-AOT**（`*_fp4` slot / 融合 FC1+FC2 / prefill） | **不支持** |
+| `fso.moe.layer`（`mxfp4` / MXFP4A8） | **不支持** | **Multi-AOT**（`*_fp4` slot / 融合 FC1+FC2 / prefill） | **Multi-AOT**（分组 MXFP4A8、SwiGLU、FC2 后加权归约） |
 | `fso.moe_shared.layer`（融合共享专家） | **不支持** | **Multi-AOT**（将共享专家映射为统一虚拟专家 `E..E+S-1` 融入 SM100 常驻 MoE；路由专家与共享专家须同为 `mxfp8` 或同为 `mxfp4`） | **不支持** *（注：`fso.compat.moe_block_mxfp8_sm120` 通过侧流并行重叠独立共享专家，预捕获要求见下文）* |
 | `fso.attention.flash_attn_fwd` | **PyTorch 兼容路径**（`torch.nn.functional.scaled_dot_product_attention`） | **PyTorch 兼容路径**（`torch.nn.functional.scaled_dot_product_attention`） | **PyTorch 兼容路径**（`torch.nn.functional.scaled_dot_product_attention`） |
 | `fso.attention.mxfp8_{fwd,paged_prefill_fwd,decode_paged_fwd}` | **不支持**（报错并提示使用 `flash_attn_fwd`） | **不支持**（报错并提示使用 `flash_attn_fwd`） | **原生 CuTe AOT**（`D ∈ {32, 64, 128, 256}`，连续 Prefill / 分页 Prefill / Split-KV Decode） |
@@ -258,6 +259,36 @@ gdn_out = fso.gdn.decode_step(
 ```
 
 ---
+
+### B300 与 RTX 5090 上的 MXFP4A8（W4A8）
+
+`format="mxfp4"` 使用打包的 E2M1 权重和 MXFP8 激活。BF16 输入在运行时量化。`prepare_weight` 和 `prepare_experts` 保留检查点中的权重与缩放值，仅按架构重排。请先完整构建目标架构的 AOT 库，捕获 CUDA Graph 前在相同形状下预热一次。
+
+- 权重和缩放均用 CUDA `uint8` 张量。每字节的低 4 位对应偶数列，高 4 位对应奇数列。沿 K 每 32 个元素共享一个 UE8M0 缩放字节 `b`，表示 `2**(b - 127)`。加载时拒绝 `255`。
+- Dense 的 `w` 为 `[N,K/2]`，`sw` 为 `[N,K/32]`，`K` 必须是 128 的正整数倍。`linear` 可直接输出 12352 列。`linear_quantized` 要求 `N` 是 128 的倍数，可在加载前将权重和缩放补零至 12416 行。
+- MoE 的 `w13` 按 gate、up 两段排列，形状为 `[E,2I,H/2]`，`w2` 为 `[E,H,I/2]`。`sw13` 和 `sw2` 形状分别为 `[E,2I,H/32]` 和 `[E,H,I/32]`。`H` 和 `I` 均须是 128 的正整数倍。路由权重在 FC2 后应用，`-1` 表示跳过该槽。融合共享专家 `fso.moe_shared` 仅支持 SM100/103。
+
+```python
+import fish_scales_ops as fso
+
+dw = fso.dense.prepare_weight(w, format="mxfp4", scale=sw)
+y = fso.dense.linear(x_bf16, dw, bias=bias)
+xq, sx = fso.dense.quantize_activation(x_bf16)
+y_prequant = fso.dense.linear(xq, dw, x_scale=sx, bias=bias)
+if dw.out_features % 128 == 0:
+    yq, sy = fso.dense.linear_quantized(xq, dw, x_scale=sx)
+
+ex = fso.moe.prepare_experts(w13, w2, format="mxfp4", sw13=sw13, sw2=sw2)
+out = fso.moe.layer(hidden_bf16, ex, topk_ids, topk_w)
+```
+
+在对应 GPU 上运行字节布局、数值及图回放测试。
+
+```bash
+PYTHONPATH=python:. python -m pytest -q tests/cpu/test_dense_mxfp4_checkpoint.py \
+    tests/gpu/test_dense_mxfp4a8_sm100.py tests/gpu/test_moe_mxfp4_min_scale_sm100.py \
+    tests/gpu/test_moe_mxfp4a8.py tests/gpu/test_sm120_mxfp4a8.py
+```
 
 ## 合法输入与并发规范
 

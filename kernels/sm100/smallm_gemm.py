@@ -117,6 +117,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         with_epilogue: bool = False,
         with_activation: bool = True,
         enable_pdl: bool = True,
+        fp4_weights: bool = False,
         use_l2_policy: bool = True,
     ):
         self.acc_dtype = cutlass.Float32
@@ -132,6 +133,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         self.with_epilogue = bool(with_epilogue)
         self.with_activation = bool(with_activation) and self.with_epilogue
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
         self.use_l2_policy = bool(use_l2_policy)
         self._fso_set_epilogue((True, 1, True) if with_epilogue else None)
         self._fso_set_weights_first(False, None)
@@ -149,10 +151,13 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
+        # U4_UNPACK_U8 TMA writes one byte per E2M1 element in shared memory.
+        # The transaction size below still counts the packed bytes fetched.
+        self.a_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.a_dtype
         self.mma_inst_shape_mnk = (
             self.mma_tiler[0],
             self.mma_tiler[1],
-            self.MMA_INST_BITS_K // self.a_dtype.width,
+            self.MMA_INST_BITS_K // self.a_smem_dtype.width,
         )
         self.mma_inst_shape_mnk_sfb = (
             self.mma_inst_shape_mnk[0],
@@ -211,13 +216,13 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         self.reduce_smem_bytes = self.reduce_mailbox_elements * 4 + self.num_epilogue_subtiles * 8
 
         self.num_acc_stage, self.num_ab_stage, self.num_c_stage = self._compute_stages(
-            tiled_mma, self.mma_tiler, self.a_dtype, self.a_major_mode,
+            tiled_mma, self.mma_tiler, self.a_smem_dtype, self.a_major_mode,
             self.b_dtype, self.b_major_mode, self.epi_tile, self.c_dtype,
             self.c_layout, self.sf_dtype, self.sf_vec_size,
             self.smem_capacity, self.occupancy, 1024 + self.reduce_smem_bytes,
         )
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage
+            tiled_mma, self.mma_tiler, self.a_smem_dtype, self.num_ab_stage
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage
@@ -242,7 +247,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
     @cute.jit
     def aot_entry(
         self,
-        mW: cute.Tensor,          # [N, K] fp8_e4m3fn (Swap-AB A)
+        mW: cute.Tensor,          # [N, K] fp8_e4m3fn or [N, K/2] packed e2m1 (Swap-AB A)
         mX: cute.Tensor,          # [M, K] fp8_e4m3fn (Swap-AB B)
         mY: cute.Tensor,          # [M, N] bf16 row-major -> Swap-AB C [N, M] M-major
         mSFW_u8: cute.Tensor,     # 1-D uint8
@@ -257,15 +262,20 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
         stream: cuda.CUstream,
     ):
         n_w = cute.size(mW, mode=[0])
-        k = cute.size(mW, mode=[1])
+        k = cute.size(mX, mode=[1])
         m_tok = cute.size(mX, mode=[0])
         l = 1
 
-        a_tensor = cute.make_tensor(mW.iterator, layout=cute.make_ordered_layout((n_w, k, l), order=(1, 0, 2)))
+        w_iter = (
+            cute.recast_ptr(mW.iterator, dtype=cutlass.Float4E2M1FN)
+            if cutlass.const_expr(self.fp4_weights)
+            else mW.iterator
+        )
+        a_tensor = cute.make_tensor(w_iter, layout=cute.make_ordered_layout((n_w, k, l), order=(1, 0, 2)))
         b_tensor = cute.make_tensor(mX.iterator, layout=cute.make_ordered_layout((m_tok, k, l), order=(1, 0, 2)))
         c_tensor = cute.make_tensor(mY.iterator, layout=cute.make_ordered_layout((n_w, m_tok, l), order=(0, 1, 2)))
 
-        self.a_dtype = cutlass.Float8E4M3FN
+        self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else cutlass.Float8E4M3FN
         self.b_dtype = cutlass.Float8E4M3FN
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
@@ -328,7 +338,7 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
                 self.buffer_align_bytes,
             ]
             sA: cute.struct.Align[
-                cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.a_smem_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
@@ -348,7 +358,8 @@ class Sm100SwapABSplitKGemm(_Sm100BlockScaledGemmCommon):
 
         if Int32(m_tok) > Int32(0) and Int32(n_w) > Int32(0) and Int32(k) > Int32(0):
             tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
-                a_op, a_tensor, a_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
+                a_op, a_tensor, a_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+                internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
             )
             tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
                 b_op, b_tensor, b_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
@@ -990,6 +1001,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         mma_inst_tile_k: int = 4,
         with_epilogue: bool = False,
         enable_pdl: bool = True,
+        fp4_weights: bool = False,
         use_l2_policy: bool = True,
     ):
         self.acc_dtype = cutlass.Float32
@@ -1003,6 +1015,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
 
         self.with_epilogue = bool(with_epilogue)
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
         self.use_l2_policy = bool(use_l2_policy)
         self._fso_set_epilogue((True, 1, True) if with_epilogue else None)
         self._fso_set_weights_first(False, None)
@@ -1020,10 +1033,13 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
+        # U4_UNPACK_U8 TMA writes one byte per E2M1 element in shared memory.
+        # The transaction size below still counts the packed bytes fetched.
+        self.a_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.a_dtype
         self.mma_inst_shape_mnk = (
             self.mma_tiler[0],
             self.mma_tiler[1],
-            self.MMA_INST_BITS_K // self.a_dtype.width,
+            self.MMA_INST_BITS_K // self.a_smem_dtype.width,
         )
         self.mma_inst_shape_mnk_sfb = (
             self.mma_inst_shape_mnk[0] // (2 if self.use_2cta_instrs else 1),
@@ -1076,13 +1092,13 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         )
         self.epi_tile_n = cute.size(self.epi_tile[1])
         self.num_acc_stage, self.num_ab_stage, self.num_c_stage = self._compute_stages(
-            tiled_mma, self.mma_tiler, self.a_dtype, self.a_major_mode,
+            tiled_mma, self.mma_tiler, self.a_smem_dtype, self.a_major_mode,
             self.b_dtype, self.b_major_mode, self.epi_tile, self.c_dtype,
             self.c_layout, self.sf_dtype, self.sf_vec_size,
             self.smem_capacity, self.occupancy, (1024 if self.cta_tile_shape_mnk[1] >= 64 else 2048),
         )
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage
+            tiled_mma, self.mma_tiler, self.a_smem_dtype, self.num_ab_stage
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage
@@ -1107,7 +1123,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
     @cute.jit
     def aot_entry(
         self,
-        mW: cute.Tensor,          # [N, K] fp8_e4m3fn
+        mW: cute.Tensor,          # [N, K] fp8_e4m3fn or [N, K/2] packed e2m1
         mX: cute.Tensor,          # [M, K] fp8_e4m3fn
         mY: cute.Tensor,          # [M, N] bf16 row-major
         mSFW_u8: cute.Tensor,     # 1-D uint8
@@ -1123,15 +1139,20 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
         stream: cuda.CUstream,
     ):
         n_w = cute.size(mW, mode=[0])
-        k = cute.size(mW, mode=[1])
+        k = cute.size(mX, mode=[1])
         m_tok = cute.size(mX, mode=[0])
         l = 1
 
-        a_tensor = cute.make_tensor(mW.iterator, layout=cute.make_ordered_layout((n_w, k, l), order=(1, 0, 2)))
+        w_iter = (
+            cute.recast_ptr(mW.iterator, dtype=cutlass.Float4E2M1FN)
+            if cutlass.const_expr(self.fp4_weights)
+            else mW.iterator
+        )
+        a_tensor = cute.make_tensor(w_iter, layout=cute.make_ordered_layout((n_w, k, l), order=(1, 0, 2)))
         b_tensor = cute.make_tensor(mX.iterator, layout=cute.make_ordered_layout((m_tok, k, l), order=(1, 0, 2)))
         c_tensor = cute.make_tensor(mY.iterator, layout=cute.make_ordered_layout((n_w, m_tok, l), order=(0, 1, 2)))
 
-        self.a_dtype = cutlass.Float8E4M3FN
+        self.a_dtype = cutlass.Float4E2M1FN if self.fp4_weights else cutlass.Float8E4M3FN
         self.b_dtype = cutlass.Float8E4M3FN
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
@@ -1193,7 +1214,7 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
                 self.buffer_align_bytes,
             ]
             sA: cute.struct.Align[
-                cute.struct.MemRange[self.a_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.a_smem_dtype, cute.cosize(self.a_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
@@ -1213,7 +1234,8 @@ class Sm100SwapABPersistentGemm(_Sm100BlockScaledGemmCommon):
 
         if Int32(m_tok) > Int32(0) and Int32(n_w) > Int32(0) and Int32(k) > Int32(0):
             tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
-                a_op, a_tensor, a_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
+                a_op, a_tensor, a_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+                internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
             )
             tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
                 b_op, b_tensor, b_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
@@ -1887,9 +1909,11 @@ def make_splitk_entry(
     mma_inst_tile_k: int = 4,
     with_epilogue: bool = False,
     with_activation: bool = True,
+    fp4_weights: bool = False,
     name: Optional[str] = None,
 ):
     gemm = Sm100SwapABSplitKGemm(
+        fp4_weights=fp4_weights,
         mma_tiler_mn=mma_tiler_mn,
         split_k_slices=split_k_slices,
         mma_inst_tile_k=mma_inst_tile_k,
@@ -1933,9 +1957,11 @@ def make_persistent_entry(
     mma_inst_tile_k: int = 4,
     with_epilogue: bool = False,
     use_l2_policy: bool = True,
+    fp4_weights: bool = False,
     name: Optional[str] = None,
 ):
     gemm = Sm100SwapABPersistentGemm(
+        fp4_weights=fp4_weights,
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         mma_inst_tile_k=mma_inst_tile_k,
@@ -2014,3 +2040,32 @@ sm100_sp_256x64_c2x1_id = make_persistent_entry((256, 64), (2, 1), with_epilogue
 sm100_sp_256x64_c2x1_epi = make_persistent_entry((256, 64), (2, 1), with_epilogue=True, use_l2_policy=False, name="sm100_sp_256x64_c2x1_epi")
 sm100_sp_256x128_c2x1_id = make_persistent_entry((256, 128), (2, 1), with_epilogue=False, use_l2_policy=False, name="sm100_sp_256x128_c2x1_id")
 sm100_sp_256x128_c2x1_epi = make_persistent_entry((256, 128), (2, 1), with_epilogue=True, use_l2_policy=False, name="sm100_sp_256x128_c2x1_epi")
+
+# MXFP4A8 (FP4 weights via TMA U4_UNPACK_U8 x FP8 activations via tcgen05 kind::mxf8f6f4)
+sm100_sk_128x8_s2_id_fp4 = make_splitk_entry((128, 8), 2, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x8_s2_id_fp4")
+sm100_sk_128x8_s4_id_fp4 = make_splitk_entry((128, 8), 4, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x8_s4_id_fp4")
+sm100_sk_128x16_s2_id_fp4 = make_splitk_entry((128, 16), 2, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x16_s2_id_fp4")
+sm100_sk_128x16_s4_id_fp4 = make_splitk_entry((128, 16), 4, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x16_s4_id_fp4")
+sm100_sk_128x32_s2_id_fp4 = make_splitk_entry((128, 32), 2, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x32_s2_id_fp4")
+sm100_sk_128x32_s4_id_fp4 = make_splitk_entry((128, 32), 4, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x32_s4_id_fp4")
+sm100_sk_128x64_s2_id_fp4 = make_splitk_entry((128, 64), 2, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x64_s2_id_fp4")
+sm100_sk_128x64_s4_id_fp4 = make_splitk_entry((128, 64), 4, with_epilogue=False, fp4_weights=True, name="sm100_sk_128x64_s4_id_fp4")
+
+sm100_sk_128x8_s2_epi_fp4 = make_splitk_entry((128, 8), 2, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x8_s2_epi_fp4")
+sm100_sk_128x8_s4_epi_fp4 = make_splitk_entry((128, 8), 4, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x8_s4_epi_fp4")
+sm100_sk_128x16_s2_epi_fp4 = make_splitk_entry((128, 16), 2, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x16_s2_epi_fp4")
+sm100_sk_128x16_s4_epi_fp4 = make_splitk_entry((128, 16), 4, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x16_s4_epi_fp4")
+sm100_sk_128x32_s2_epi_fp4 = make_splitk_entry((128, 32), 2, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x32_s2_epi_fp4")
+sm100_sk_128x32_s4_epi_fp4 = make_splitk_entry((128, 32), 4, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x32_s4_epi_fp4")
+sm100_sk_128x64_s2_epi_fp4 = make_splitk_entry((128, 64), 2, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x64_s2_epi_fp4")
+sm100_sk_128x64_s4_epi_fp4 = make_splitk_entry((128, 64), 4, with_epilogue=True, fp4_weights=True, name="sm100_sk_128x64_s4_epi_fp4")
+
+sm100_sp_128x8_id_fp4 = make_persistent_entry((128, 8), (1, 1), with_epilogue=False, fp4_weights=True, name="sm100_sp_128x8_id_fp4")
+sm100_sp_128x16_id_fp4 = make_persistent_entry((128, 16), (1, 1), with_epilogue=False, fp4_weights=True, name="sm100_sp_128x16_id_fp4")
+sm100_sp_128x32_id_fp4 = make_persistent_entry((128, 32), (1, 1), with_epilogue=False, fp4_weights=True, name="sm100_sp_128x32_id_fp4")
+sm100_sp_128x64_id_fp4 = make_persistent_entry((128, 64), (1, 1), with_epilogue=False, fp4_weights=True, name="sm100_sp_128x64_id_fp4")
+
+sm100_sp_128x8_epi_fp4 = make_persistent_entry((128, 8), (1, 1), with_epilogue=True, fp4_weights=True, name="sm100_sp_128x8_epi_fp4")
+sm100_sp_128x16_epi_fp4 = make_persistent_entry((128, 16), (1, 1), with_epilogue=True, fp4_weights=True, name="sm100_sp_128x16_epi_fp4")
+sm100_sp_128x32_epi_fp4 = make_persistent_entry((128, 32), (1, 1), with_epilogue=True, fp4_weights=True, name="sm100_sp_128x32_epi_fp4")
+sm100_sp_128x64_epi_fp4 = make_persistent_entry((128, 64), (1, 1), with_epilogue=True, fp4_weights=True, name="sm100_sp_128x64_epi_fp4")

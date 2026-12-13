@@ -65,6 +65,7 @@ class Sm100PeakGemm:
         with_epilogue: bool = False,
         with_residual: bool = True,
         enable_pdl: bool = True,
+        fp4_weights: bool = False,
         num_epi_wg: int = 1,
         is_persistent: bool = True,
     ):
@@ -89,6 +90,7 @@ class Sm100PeakGemm:
         self.with_epilogue = bool(with_epilogue)
         self.with_residual = bool(with_residual) and self.with_epilogue
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
         self.num_epi_wg = int(num_epi_wg)
         self.is_persistent = bool(is_persistent)
         assert not (
@@ -127,6 +129,9 @@ class Sm100PeakGemm:
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
+        # U4_UNPACK_U8 TMA writes one byte per E2M1 element in shared memory.
+        # The transaction size below still counts the packed bytes fetched.
+        self.b_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.b_dtype
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
         self.mma_inst_shape_mn_sfb = (
             self.mma_inst_shape_mn[0] // (2 if self.use_2cta_instrs else 1),
@@ -134,6 +139,7 @@ class Sm100PeakGemm:
         )
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
+            self.b_dtype,
             self.a_major_mode,
             self.b_major_mode,
             self.sf_dtype,
@@ -143,6 +149,7 @@ class Sm100PeakGemm:
         )
         tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
+            self.b_dtype,
             self.a_major_mode,
             self.b_major_mode,
             self.sf_dtype,
@@ -205,12 +212,12 @@ class Sm100PeakGemm:
         self.num_c_stage = 2 if self.use_tma_store else 0
 
         a1 = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tiler, self.a_dtype, 1)
-        b1 = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, self.b_dtype, 1)
+        b1 = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, self.b_smem_dtype, 1)
         sfa1 = blockscaled_utils.make_smem_layout_sfa(tiled_mma, self.mma_tiler, self.sf_vec_size, 1)
         sfb1 = blockscaled_utils.make_smem_layout_sfb(tiled_mma, self.mma_tiler, self.sf_vec_size, 1)
         ab_bytes_per_stage = (
             cute.size_in_bytes(self.a_dtype, a1)
-            + cute.size_in_bytes(self.b_dtype, b1)
+            + cute.size_in_bytes(self.b_smem_dtype, b1)
             + cute.size_in_bytes(self.sf_dtype, sfa1)
             + cute.size_in_bytes(self.sf_dtype, sfb1)
         )
@@ -241,7 +248,7 @@ class Sm100PeakGemm:
             tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage
+            tiled_mma, self.mma_tiler, self.b_smem_dtype, self.num_ab_stage
         )
         self.sfa_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
             tiled_mma, self.mma_tiler, self.sf_vec_size, self.num_ab_stage
@@ -271,7 +278,7 @@ class Sm100PeakGemm:
     def aot_entry(
         self,
         mA: cute.Tensor,          # [M, K] fp8_e4m3fn
-        mB: cute.Tensor,          # [N, K] fp8_e4m3fn
+        mB: cute.Tensor,          # [N, K] fp8_e4m3fn or [N, K/2] packed e2m1
         mC: cute.Tensor,          # [M, N] bf16
         mSFA_u8: cute.Tensor,     # 1-D uint8
         mSFB_u8: cute.Tensor,     # 1-D uint8
@@ -290,11 +297,16 @@ class Sm100PeakGemm:
         l = 1
 
         a_tensor = cute.make_tensor(mA.iterator, layout=cute.make_ordered_layout((m, k, l), order=(1, 0, 2)))
-        b_tensor = cute.make_tensor(mB.iterator, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2)))
+        w_iter = (
+            cute.recast_ptr(mB.iterator, dtype=cutlass.Float4E2M1FN)
+            if cutlass.const_expr(self.fp4_weights)
+            else mB.iterator
+        )
+        b_tensor = cute.make_tensor(w_iter, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2)))
         c_tensor = cute.make_tensor(mC.iterator, layout=cute.make_ordered_layout((m, n, l), order=(1, 0, 2)))
 
         self.a_dtype = cutlass.Float8E4M3FN
-        self.b_dtype = cutlass.Float8E4M3FN
+        self.b_dtype = cutlass.Float4E2M1FN if self.fp4_weights else cutlass.Float8E4M3FN
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
         self.a_major_mode = utils.LayoutEnum.from_tensor(a_tensor).mma_major_mode()
@@ -316,11 +328,11 @@ class Sm100PeakGemm:
             res_tensor = cute.make_tensor(mRes.iterator, layout=cute.make_ordered_layout((m, n, l), order=(1, 0, 2)))
 
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.a_major_mode, self.b_major_mode,
+            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
             self.sf_dtype, self.sf_vec_size, self.cta_group, self.mma_inst_shape_mn,
         )
         tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.a_major_mode, self.b_major_mode,
+            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
             self.sf_dtype, self.sf_vec_size, tcgen05.CtaGroup.ONE, self.mma_inst_shape_mn_sfb,
         )
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
@@ -369,7 +381,7 @@ class Sm100PeakGemm:
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
-                cute.struct.MemRange[self.b_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.b_smem_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sSFA: cute.struct.Align[
@@ -388,7 +400,8 @@ class Sm100PeakGemm:
                 a_op, a_tensor, a_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
             )
             tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
-                b_op, b_tensor, b_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
+                b_op, b_tensor, b_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+                internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
             )
             tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
                 sfa_op, sfa_tensor, sfa_smem_layout, self.mma_tiler, tiled_mma,
@@ -1615,9 +1628,11 @@ def make_peak_gemm_entry(
     with_residual: bool = True,
     num_epi_wg: int = 1,
     is_persistent: bool = True,
+    fp4_weights: bool = False,
     name: Optional[str] = None,
 ):
     gemm = Sm100PeakGemm(
+        fp4_weights=fp4_weights,
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         mma_inst_tile_k=mma_inst_tile_k,
@@ -1679,6 +1694,7 @@ class Sm100QuantizedOutGemm:
         mma_inst_tile_k: int = 4,
         swizzle_size: int = 1,
         enable_pdl: bool = True,
+        fp4_weights: bool = False,
     ):
         assert mma_tiler_mn in ((128, 64), (128, 128), (128, 192), (256, 128))
         self.acc_dtype = cutlass.Float32
@@ -1691,6 +1707,7 @@ class Sm100QuantizedOutGemm:
         self.occupancy = 1
         self.swizzle_size = int(swizzle_size)
         self.enable_pdl = bool(enable_pdl)
+        self.fp4_weights = bool(fp4_weights)
 
         self.num_epi_wg = 1 if mma_tiler_mn[1] == 64 else 2
         self.subs_per_wg = mma_tiler_mn[1] // (32 * self.num_epi_wg)
@@ -1715,17 +1732,20 @@ class Sm100QuantizedOutGemm:
         self.num_tmem_alloc_cols = 512
 
     def _setup_attributes(self):
+        # U4_UNPACK_U8 TMA writes one byte per E2M1 element in shared memory.
+        # The transaction size below still counts the packed bytes fetched.
+        self.b_smem_dtype = cutlass.Uint8 if self.fp4_weights else self.b_dtype
         self.mma_inst_shape_mn = (self.mma_tiler[0], self.mma_tiler[1])
         self.mma_inst_shape_mn_sfb = (
             self.mma_inst_shape_mn[0] // (2 if self.use_2cta_instrs else 1),
             cute.round_up(self.mma_inst_shape_mn[1], 128),
         )
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.a_major_mode, self.b_major_mode,
+            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
             self.sf_dtype, self.sf_vec_size, self.cta_group, self.mma_inst_shape_mn,
         )
         tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.a_major_mode, self.b_major_mode,
+            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
             self.sf_dtype, self.sf_vec_size, tcgen05.CtaGroup.ONE, self.mma_inst_shape_mn_sfb,
         )
         mma_inst_shape_k = cute.size(tiled_mma.shape_mnk, mode=[2])
@@ -1768,12 +1788,12 @@ class Sm100QuantizedOutGemm:
         self.num_acc_stage = 2
 
         a1 = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tiler, self.a_dtype, 1)
-        b1 = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, self.b_dtype, 1)
+        b1 = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, self.b_smem_dtype, 1)
         sfa1 = blockscaled_utils.make_smem_layout_sfa(tiled_mma, self.mma_tiler, self.sf_vec_size, 1)
         sfb1 = blockscaled_utils.make_smem_layout_sfb(tiled_mma, self.mma_tiler, self.sf_vec_size, 1)
         ab_bytes = (
             cute.size_in_bytes(self.a_dtype, a1)
-            + cute.size_in_bytes(self.b_dtype, b1)
+            + cute.size_in_bytes(self.b_smem_dtype, b1)
             + cute.size_in_bytes(self.sf_dtype, sfa1)
             + cute.size_in_bytes(self.sf_dtype, sfb1)
         )
@@ -1784,7 +1804,7 @@ class Sm100QuantizedOutGemm:
             tiled_mma, self.mma_tiler, self.a_dtype, self.num_ab_stage
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tiler, self.b_dtype, self.num_ab_stage
+            tiled_mma, self.mma_tiler, self.b_smem_dtype, self.num_ab_stage
         )
         self.sfa_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
             tiled_mma, self.mma_tiler, self.sf_vec_size, self.num_ab_stage
@@ -1814,7 +1834,7 @@ class Sm100QuantizedOutGemm:
     def aot_entry(
         self,
         mA: cute.Tensor,          # [M, K] fp8_e4m3fn
-        mB: cute.Tensor,          # [N, K] fp8_e4m3fn
+        mB: cute.Tensor,          # [N, K] fp8_e4m3fn or [N, K/2] packed e2m1
         mOut_u32: cute.Tensor,    # flat uint32 view of [M, N] fp8 (length M * N // 4)
         mOutScale: cute.Tensor,   # 1-D int32 SM100 atom scales [align(M, 128) * (N // 128)]
         mSFA_u8: cute.Tensor,     # 1-D uint8
@@ -1832,14 +1852,19 @@ class Sm100QuantizedOutGemm:
         l = 1
 
         a_tensor = cute.make_tensor(mA.iterator, layout=cute.make_ordered_layout((m, k, l), order=(1, 0, 2)))
-        b_tensor = cute.make_tensor(mB.iterator, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2)))
+        w_iter = (
+            cute.recast_ptr(mB.iterator, dtype=cutlass.Float4E2M1FN)
+            if cutlass.const_expr(self.fp4_weights)
+            else mB.iterator
+        )
+        b_tensor = cute.make_tensor(w_iter, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2)))
         c_dummy = cute.make_tensor(
             cute.recast_ptr(mOut_u32.iterator, dtype=cutlass.BFloat16),
             layout=cute.make_ordered_layout((m, n, l), order=(1, 0, 2)),
         )
 
         self.a_dtype = cutlass.Float8E4M3FN
-        self.b_dtype = cutlass.Float8E4M3FN
+        self.b_dtype = cutlass.Float4E2M1FN if self.fp4_weights else cutlass.Float8E4M3FN
         self.sf_dtype = cutlass.Float8E8M0FNU
         self.c_dtype = cutlass.BFloat16
         self.a_major_mode = utils.LayoutEnum.from_tensor(a_tensor).mma_major_mode()
@@ -1854,11 +1879,11 @@ class Sm100QuantizedOutGemm:
         sfb_tensor = cute.make_tensor(b_sf_ptr, blockscaled_utils.tile_atom_to_shape_SF(b_tensor.shape, 32))
 
         tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.a_major_mode, self.b_major_mode,
+            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
             self.sf_dtype, self.sf_vec_size, self.cta_group, self.mma_inst_shape_mn,
         )
         tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.a_major_mode, self.b_major_mode,
+            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
             self.sf_dtype, self.sf_vec_size, tcgen05.CtaGroup.ONE, self.mma_inst_shape_mn_sfb,
         )
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
@@ -1895,7 +1920,7 @@ class Sm100QuantizedOutGemm:
                 self.buffer_align_bytes,
             ]
             sB: cute.struct.Align[
-                cute.struct.MemRange[self.b_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.b_smem_dtype, cute.cosize(self.b_smem_layout_staged.outer)],
                 self.buffer_align_bytes,
             ]
             sSFA: cute.struct.Align[
@@ -1914,7 +1939,8 @@ class Sm100QuantizedOutGemm:
                 a_op, a_tensor, a_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
             )
             tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
-                b_op, b_tensor, b_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape
+                b_op, b_tensor, b_smem_layout, self.mma_tiler, tiled_mma, self.cluster_layout_vmnk.shape,
+                internal_type=(cutlass.Uint8 if cutlass.const_expr(self.fp4_weights) else None),
             )
             tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
                 sfa_op, sfa_tensor, sfa_smem_layout, self.mma_tiler, tiled_mma,
@@ -2520,9 +2546,11 @@ def make_quant_out_entry(
     cluster_shape_mn: Tuple[int, int] = (1, 1),
     mma_inst_tile_k: int = 4,
     swizzle_size: int = 1,
+    fp4_weights: bool = False,
     name: Optional[str] = None,
 ):
     gemm = Sm100QuantizedOutGemm(
+        fp4_weights=fp4_weights,
         mma_tiler_mn=mma_tiler_mn,
         cluster_shape_mn=cluster_shape_mn,
         mma_inst_tile_k=mma_inst_tile_k,
@@ -2602,3 +2630,22 @@ sm100_qout_128x64_c1x1 = make_quant_out_entry((128, 64), (1, 1), mma_inst_tile_k
 sm100_qout_128x128_c1x1 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_128x128_c1x1")
 sm100_qout_128x192_c1x1 = make_quant_out_entry((128, 192), (1, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_128x192_c1x1")
 sm100_qout_256x128_c2x1 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=4, swizzle_size=1, name="sm100_qout_256x128_c2x1")
+
+# MXFP4A8 Peak-MFU & Quantized-Out AOT Entries (FP8 act x FP4 weight via TMA U4_UNPACK_U8)
+sm100_peak_128x64_c1x1_id_fp4 = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, fp4_weights=True, name="sm100_peak_128x64_c1x1_id_fp4")
+sm100_peak_128x64_c1x1_epi_fp4 = make_peak_gemm_entry((128, 64), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, fp4_weights=True, name="sm100_peak_128x64_c1x1_epi_fp4")
+sm100_peak_128x128_c1x1_id_fp4 = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, fp4_weights=True, name="sm100_peak_128x128_c1x1_id_fp4")
+sm100_peak_128x128_c1x1_epi_fp4 = make_peak_gemm_entry((128, 128), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, fp4_weights=True, name="sm100_peak_128x128_c1x1_epi_fp4")
+sm100_peak_128x192_c1x1_id_fp4 = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, fp4_weights=True, name="sm100_peak_128x192_c1x1_id_fp4")
+sm100_peak_128x192_c1x1_epi_fp4 = make_peak_gemm_entry((128, 192), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, fp4_weights=True, name="sm100_peak_128x192_c1x1_epi_fp4")
+sm100_peak_128x256_c1x1_id_fp4 = make_peak_gemm_entry((128, 256), (1, 1), use_clc=False, use_tma_store=True, swizzle_size=1, fp4_weights=True, name="sm100_peak_128x256_c1x1_id_fp4")
+sm100_peak_256x128_c2x1_st_id_fp4 = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, fp4_weights=True, name="sm100_peak_256x128_c2x1_st_id_fp4")
+sm100_peak_256x128_c2x1_st_epi_fp4 = make_peak_gemm_entry((256, 128), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, fp4_weights=True, name="sm100_peak_256x128_c2x1_st_epi_fp4")
+sm100_peak_256x192_c2x1_id_fp4 = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, fp4_weights=True, name="sm100_peak_256x192_c2x1_id_fp4")
+sm100_peak_256x192_c2x1_epi_fp4 = make_peak_gemm_entry((256, 192), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=1, with_epilogue=True, fp4_weights=True, name="sm100_peak_256x192_c2x1_epi_fp4")
+sm100_peak_256x256_c2x1_clc_sw4_id_fp4 = make_peak_gemm_entry((256, 256), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, fp4_weights=True, name="sm100_peak_256x256_c2x1_clc_sw4_id_fp4")
+sm100_peak_256x256_c2x1_clc_sw4_epi_fp4 = make_peak_gemm_entry((256, 256), (2, 1), use_clc=True, use_tma_store=True, swizzle_size=4, with_epilogue=True, fp4_weights=True, name="sm100_peak_256x256_c2x1_clc_sw4_epi_fp4")
+sm100_peak_256x256_c2x1_st_sw8_id_fp4 = make_peak_gemm_entry((256, 256), (2, 1), use_clc=False, use_tma_store=True, swizzle_size=8, fp4_weights=True, name="sm100_peak_256x256_c2x1_st_sw8_id_fp4")
+sm100_qout_128x64_c1x1_fp4 = make_quant_out_entry((128, 64), (1, 1), mma_inst_tile_k=4, swizzle_size=1, fp4_weights=True, name="sm100_qout_128x64_c1x1_fp4")
+sm100_qout_128x128_c1x1_fp4 = make_quant_out_entry((128, 128), (1, 1), mma_inst_tile_k=4, swizzle_size=1, fp4_weights=True, name="sm100_qout_128x128_c1x1_fp4")
+sm100_qout_256x128_c2x1_fp4 = make_quant_out_entry((256, 128), (2, 1), mma_inst_tile_k=4, swizzle_size=1, fp4_weights=True, name="sm100_qout_256x128_c2x1_fp4")

@@ -25,9 +25,9 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 ├── build/                                   # [Layer 4 - Build Only] Offline CPU-only AOT compiler & 7-gate CI
 │   ├── aot_build.py                         #   Isolated spawn-worker CuTe-DSL -> .o/.cubin -> .so linker + SHA256 cache + copies tuned/*.json to _lib/
 │   ├── gates.py                             #   7 automated CPU CI gates (contract, surface, clean import, tuned schema, AST, ELF/SASS, zero-dead-cubin)
-│   ├── manifest.py                          #   Aggregates sm_120a kernel manifest (127 kernels)
+│   ├── manifest.py                          #   Aggregates sm_120a kernel manifest (155 kernels)
 │   ├── manifest_{dense,moe,attn,comm}.py    #   Per-family sm_120a KernelSpec & fake-arg factories
-│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a kernel manifest (139 kernels)
+│   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a kernel manifest (180 kernels)
 │   └── manifest_sm90.py                     #   H200 sm_90a kernel manifest (167 kernels)
 │
 ├── kernels/                                 # [Layer 4 - Build Only] Pure Python CuTe-DSL GPU kernel sources (never imported at runtime)
@@ -38,7 +38,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   ├── dense_gemm.py                    #     TWO_SETS TMA+WGMMA, Swap-AB, in-cluster DSMEM Split-K
 │   │   ├── moe_glue.py                      #     Router topk, compact/sorted routing, combine
 │   │   └── moe_gemm.py                      #     5 grouped WGMMA families (2×1×1 Split-Gate/Up, 2-WG SwiGLU, masked)
-│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a (139 kernels)
+│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a (180 kernels)
 │   │   ├── quant.py                         #     MXFP8/BSFP8 quantizers & 128×4 atom scale repacking
 │   │   ├── bs_gemm.py                       #     tcgen05 UMMA Peak GEMM (double-buffered cp.async sRes) & Fused Quant-Out
 │   │   ├── smallm_gemm.py                   #     Swap-AB DSMEM Split-K (s2/s4) & Persistent decode kernels
@@ -47,7 +47,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2 (224-thread mSched reset), Slot Decode, 128×{128,192,256} Prefill (MXFP8 + MXFP4A8)
 │   │   ├── gdn.py                           #     Streaming GDN decode (FP32/BF16 state, 4-CTA DSMEM Gated-RMSNorm) & warp Conv1D
 │   │   └── _vendor/flashinfer_sm100_blockscaled/  # NVIDIA BSD-3-Clause vendored SM100 base templates + TRIM.diff
-│   └── sm120/                               #   RTX 5090 sm_120a (127 kernels)
+│   └── sm120/                               #   RTX 5090 sm_120a (155 kernels)
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 quantizers & UE8M0 repacking
 │       ├── dense_{mxfp8,bsfp8,smallm}.py    #     QMMA.SF Hybrid Stream-K, 2-CTA/SM m16_rt1 Small-M, single-launch 32×64, Split-K, BSFP8/BF16 GEMMs
 │       ├── moe_{glue,grouped}.py            #     Zero-SMEM reg256 topk, 8-CTA cluster routing + WS 3D-TMA decode/prefill/masked/compact MoE
@@ -109,18 +109,18 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 
 ---
 
-## Operator Catalog (6 Families, 433 AOT Kernels)
+## Operator Catalog (6 Families, 502 AOT Kernels)
 
 | Family | Public API Surface | Supported Formats & Fusions | Arch Counts (`sm_90a` / `sm_100f` / `sm_120a`) | Kernel Specializations |
 |---|---|---|---|---|
 | **1. Quantization** (`quant`) | `fso.dense.quantize_activation`, `fso.compat.{quantize_1x32*, quantize_1x128*, quantize_128x128*, silu_chunk_mul_quantize*, repack_fp8_*_scales}` | `1×32` MXFP8 (UE8M0), `1×128` & `128×128` Block-FP8, fused SwiGLU quant, MoE grouped/sorted gather-quant, `128×4` atom / per-row scale repack | `12` / `18` / `10` (**40**) | Vectorized packed / narrow / wide / grouped / sorted quantizers |
-| **2. Dense GEMM** (`dense`) | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`, `fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP8`, `Block-FP8`, `BF16`; fused `bias`, `residual`, `gelu_erf`, fused MXFP8 output quant (`linear_quantized`); `K==0` & misaligned-residual safe | `124` / `70` / `61` (**255**) | **sm_90a**: `TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K; **sm_100f**: `tcgen05` UMMA 1-wave/CLC Peak + double-buffered `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`; **sm_120a**: `QMMA.SF` Hybrid Stream-K + single-launch `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
-| **3. Grouped MoE** (`moe`, `moe_shared`) | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`, `fso.moe_shared.{prepare_experts, layer, transient_bytes, supported}`, `fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K routing (`f32`/`bf16`), compact/sorted/slot-tile dispatch, `-1` padded bucket & EP=2 remote-expert skipping, fused FC1+SwiGLU+Quant, fused FC1+FC2 (`sm_100f`), fused shared expert (`fso.moe_shared` on `sm_100f` / `sm_103a`), fused FC2+Combine, `MXFP4A8` (`format="mxfp4"`, `sm_100f`), `FSO_BATCH_INVARIANT=1` (`sm_90a`) | `31` / `44` / `34` (**109**) | **sm_90a**: 5 WGMMA families (`Cluster 2×1×1` Split-Gate/Up, 2-WG SwiGLU, masked); **sm_100f**: 8-CTA DSMEM cluster routing, 7-Warp Fused FC1+FC2, Slot Decode, `128×{128,192,256}` Prefill (MXFP8 + MXFP4A8); **sm_120a**: zero-SMEM `reg256` topk, 8-CTA cluster routing, WS 3D-TMA decode/prefill/masked/compact |
+| **2. Dense GEMM** (`dense`) | `fso.dense.{prepare_weight, linear, linear_quantized, activation_contract, supported, describe}`, `fso.compat.{linear_mxfp8, linear_fp8, linear_qx, linear_bf16}` | `MXFP4A8`, `MXFP8`, `Block-FP8`, `BF16`; fused `bias`, `residual`, `gelu_erf`, fused MXFP8 output quant (`linear_quantized`); `K==0` & misaligned-residual safe | `124` / `111` / `76` (**311**) | **sm_90a**: `TWO_SETS` TMA+WGMMA + Swap-AB + DSMEM Split-K; **sm_100f**: `tcgen05` UMMA 1-wave/CLC Peak + double-buffered `cp.async` `sRes` + 1-WG Quant-Out + Swap-AB `s2/s4`; **sm_120a**: `QMMA.SF` Hybrid Stream-K + single-launch `32×64` + 2-CTA/SM `m16_rt1` Small-M + Split-K + BSFP8/BF16 |
+| **3. Grouped MoE** (`moe`, `moe_shared`) | `fso.moe.{prepare_experts, layer, transient_bytes, supported, describe}`, `fso.moe_shared.{prepare_experts, layer, transient_bytes, supported}`, `fso.compat.{moe_router_topk, moe_build_routing*, moe_combine*, linear_*_grouped_*}` | Top-K routing (`f32`/`bf16`), compact/sorted/slot-tile dispatch, `-1` padded bucket & EP=2 remote-expert skipping, fused FC1+SwiGLU+Quant, fused FC1+FC2 (`sm_100f`), fused shared expert (`fso.moe_shared` on `sm_100f` / `sm_103a`), fused FC2+Combine, `MXFP4A8` (`format="mxfp4"`, `sm_100f` / `sm_120a`), `FSO_BATCH_INVARIANT=1` (`sm_90a`) | `31` / `44` / `47` (**122**) | **sm_90a**: 5 WGMMA families (`Cluster 2×1×1` Split-Gate/Up, 2-WG SwiGLU, masked); **sm_100f**: 8-CTA DSMEM cluster routing, 7-Warp Fused FC1+FC2, Slot Decode, `128×{128,192,256}` Prefill (MXFP8 + MXFP4A8); **sm_120a**: zero-SMEM `reg256` topk, 8-CTA cluster routing, WS 3D-TMA decode/prefill/masked/compact |
 | **4. MXFP8 Flash Attention** (`attention`) | `fso.attention.{flash_attn_fwd, mxfp8_fwd, mxfp8_paged_prefill_fwd, plan_paged_prefill, mxfp8_decode_paged_fwd, plan_decode_paged, pre_quantize_*, quantize_*}` | `D ∈ {32, 64, 128, 256}`, causal/non-causal, GQA (`Hq/Hkv > 16`), ragged paged prefill & paged KV decode (Split-KV), unfolded softmax, `0x7F` KV-tail V sanitizer, `softmax_scale==0.0` safe; clean SDPA/refusal on non-`sm_120` | `0` / `0` / `17` (**17**) | Contiguous prefill (`D=32..256`), ragged paged prefill (`D=32..256`), paged decode (`D=32..256`, Fat-CTA & Split-KV) |
 | **5. PCIe Gen5 P2P Comm** (`comm`, lazy) | `fso.comm.{prepare, workspace_bytes, supported, describe, all_reduce, reduce_scatter, moe_experts, moe_combine_reduce}` | 2-GPU PCIe Gen5 P2P (`PHB`, `Exclusive_Process` & CUDA Graph safe), zero-atomic push/pull, optional fused `residual + RMSNorm`, fused `moe_combine + P2P all_reduce` (bit-exact across ranks) | `0` / `0` / `5` (**5**) | `p2p_selftest`, `p2p_allreduce[_rmsnorm]`, `moe_combine_p2p[_rmsnorm]` |
 | **6. GDN Decode & Conv1D** (`gdn`, lazy) | `fso.gdn.{decode, conv1d_update, decode_step, supported}` | Streaming FP32/BF16 GDN decode (`K=V=128`), optional fused Gated-RMSNorm, 4-CTA DSMEM split-V, causal Conv1D (`W=4`), `pad_slot_id` & zero-copy `z`/`a`/`b` views | `0` / `7` / `0` (**7**) | `sm100_gdn_decode_{fp32,bf16}_{plain,rmsnorm,rmsnorm_c4}`, `sm100_gdn_conv1d_update` |
 
-The three manifests define **433 kernels** (167 Hopper + 139 Blackwell data center + 127 RTX 5090). The optional `sm_103a` build uses the same [139 entries](build/manifest_sm100.py) as `sm_100f` and is counted once.
+The three manifests define **502 kernels** (167 Hopper + 180 Blackwell data center + 155 RTX 5090). The optional `sm_103a` build uses the same [180 entries](build/manifest_sm100.py) as `sm_100f` and is counted once.
 
 ### Operator Support Matrix
 
@@ -130,11 +130,12 @@ Legend: **Native CuTe AOT** = single arch-native CuTe-DSL AOT kernel; **Multi-AO
 |---|---|---|---|
 | `fso.dense.linear` (`bsfp8` / `1×128`) & `fso.compat.linear_fp8` | **Native CuTe AOT / Multi-AOT** (WGMMA + Swap-AB + DSMEM Split-K; BF16 `x` adds `1×128` quant) | **Multi-AOT** (`prepare_weight(..., format="bsfp8")` converts to MXFP8 at load time for `fso.dense.linear`; `fso.compat.linear_fp8` repacks `1×128` scales + `tcgen05` UMMA) | **Native CuTe AOT / Multi-AOT** (`prepare_weight(..., format="bsfp8")` converts to MXFP8 at load time for `fso.dense.linear`; `fso.compat.linear_fp8` runs WS-TMA BSFP8 DP & Split-K) |
 | `fso.dense.linear` (`mxfp8` / `1×32`) | **Unsupported** (Hopper has no MXFP8 MMA) | **Native CuTe AOT / Multi-AOT** (`tcgen05` UMMA Peak / Swap-AB; BF16 `x` adds `1×32` quant) | **Native CuTe AOT / Multi-AOT** (QMMA.SF DP / Small-M / Split-K) |
+| `fso.dense.linear` (`mxfp4` / MXFP4A8) | **Unsupported** | **Native CuTe AOT** (TMA unpack, `tcgen05`) | **Native CuTe AOT** (mixed block-scaled MMA) |
 | `fso.dense.linear_quantized` (fused MXFP8 out) | **Unsupported** | **Native CuTe AOT / Multi-AOT** (`sm100_qout_*`; BF16 `x` adds `1×32` quant) | **Native CuTe AOT / Multi-AOT** (`dense_mxfp8_quant_*` / Split-K reduce-quant) |
 | `fso.compat.linear_bf16` | **Multi-AOT FP8 quantized GEMM** (`quantize_1x128_contract` + `quantize_128x128` + AOT FP8 GEMM; requires `K % 128 == 0`, `N % 8 == 0`) | **Multi-AOT FP8 quantized GEMM** (`quantize_1x128_packed` + `quantize_128x128` + `repack_fp8_wgt_scales` + AOT FP8 GEMM; requires `K % 128 == 0`, `N % 16 == 0`) | **Native CuTe AOT** (`dense_bf16_sm120`) |
 | `torch.ops.fish_scales_ops.repack_mxfp8_scales` | **Unsupported** | **Native CuTe AOT** (`repack_ue8m0_atom128x4_sm100`, single-launch `128×4` atom repack) | **Native CuTe AOT** (`repack_ue8m0_per_row_sm120`) |
 | `fso.moe.layer` (`bsfp8` / `mxfp8`) | **Multi-AOT** (`bsfp8` only: routing + gather-quant + WGMMA grouped + combine; `mxfp8` unsupported) | **Multi-AOT** (`mxfp8` native; `bsfp8` converted to MXFP8 at load time: cluster routing + gather-quant + fused FC1+FC2 / slot / prefill + combine) | **Multi-AOT** (`mxfp8` native; `bsfp8` converted to MXFP8 at load time: cluster routing + gather-quant + WS 3D-TMA grouped + combine) |
-| `fso.moe.layer` (`mxfp4` / MXFP4A8) | **Unsupported** | **Multi-AOT** (`*_fp4` slot / fused FC1+FC2 / prefill) | **Unsupported** |
+| `fso.moe.layer` (`mxfp4` / MXFP4A8) | **Unsupported** | **Multi-AOT** (`*_fp4` slot / fused FC1+FC2 / prefill) | **Multi-AOT** (grouped MXFP4A8, SwiGLU, weighted reduction after FC2) |
 | `fso.moe_shared.layer` (fused shared expert) | **Unsupported** | **Multi-AOT** (unified virtual experts `E..E+S-1` inside SM100 persistent MoE, with routed and shared experts both `mxfp8` or both `mxfp4`) | **Unsupported** *(note: `fso.compat.moe_block_mxfp8_sm120` overlaps a separate shared expert on a side stream; see pre-capture note below)* |
 | `fso.attention.flash_attn_fwd` | **PyTorch compat** (`torch.nn.functional.scaled_dot_product_attention`) | **PyTorch compat** (`torch.nn.functional.scaled_dot_product_attention`) | **PyTorch compat** (`torch.nn.functional.scaled_dot_product_attention`) |
 | `fso.attention.mxfp8_{fwd,paged_prefill_fwd,decode_paged_fwd}` | **Unsupported** (raises naming `flash_attn_fwd`) | **Unsupported** (raises naming `flash_attn_fwd`) | **Native CuTe AOT** (`D ∈ {32, 64, 128, 256}`, prefill / paged prefill / Split-KV decode) |
@@ -259,6 +260,36 @@ gdn_out = fso.gdn.decode_step(
 ```
 
 ---
+
+### MXFP4A8 (W4A8) on B300 and RTX 5090
+
+`format="mxfp4"` uses packed E2M1 weights and MXFP8 activations. BF16 inputs are quantized at runtime. Both preparation functions preserve checkpoint values while rearranging the data for the target architecture. Rebuild the complete AOT library and run one eager call at the same shape before CUDA Graph capture.
+
+- Use CUDA `uint8` tensors for packed weights and scales. The low nibble stores the even column, the high nibble the odd column. Each 32-element group along K has one UE8M0 byte `b` representing `2**(b - 127)`. Preparation rejects `255`.
+- Dense expects `w` of shape `[N,K/2]` and `sw` of shape `[N,K/32]`. K must be a positive multiple of 128. `linear` accepts 12352 output columns directly. `linear_quantized` requires N divisible by 128, so zero-pad weights and scales to 12416 rows before preparation for that case.
+- MoE expects `w13` of shape `[E,2I,H/2]` in gate-then-up order, `w2` of shape `[E,H,I/2]` and scales `sw13` and `sw2` of shapes `[E,2I,H/32]` and `[E,H,I/32]`. H and I must be positive multiples of 128. Route weights apply after FC2. Use `-1` to skip a slot. Fused shared experts (`fso.moe_shared`) require SM100/103.
+
+```python
+import fish_scales_ops as fso
+
+dw = fso.dense.prepare_weight(w, format="mxfp4", scale=sw)
+y = fso.dense.linear(x_bf16, dw, bias=bias)
+xq, sx = fso.dense.quantize_activation(x_bf16)
+y_prequant = fso.dense.linear(xq, dw, x_scale=sx, bias=bias)
+if dw.out_features % 128 == 0:
+    yq, sy = fso.dense.linear_quantized(xq, dw, x_scale=sx)
+
+ex = fso.moe.prepare_experts(w13, w2, format="mxfp4", sw13=sw13, sw2=sw2)
+out = fso.moe.layer(hidden_bf16, ex, topk_ids, topk_w)
+```
+
+Run the checkpoint, numerical parity, and graph replay tests on the target GPU.
+
+```bash
+PYTHONPATH=python:. python -m pytest -q tests/cpu/test_dense_mxfp4_checkpoint.py \
+    tests/gpu/test_dense_mxfp4a8_sm100.py tests/gpu/test_moe_mxfp4_min_scale_sm100.py \
+    tests/gpu/test_moe_mxfp4a8.py tests/gpu/test_sm120_mxfp4a8.py
+```
 
 ## Legal Input & Concurrency Specification
 

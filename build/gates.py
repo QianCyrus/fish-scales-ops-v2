@@ -516,6 +516,7 @@ def _joined_str_to_exact_regex(node: ast.JoinedStr, arch_sfx: str) -> re.Pattern
         "reg_sfx": "(?:|_reg128|_reg256)",
         "suf": "(?:_id|_epi)",
         "wsuf": "(?:|_fp4)",
+        "decode_tile": "(?:8|16|32|64)",
         "tn": "(?:128|192|256)",
         "D": "(?:32|64|128|256)",
         "self.D": "(?:32|64|128|256)",
@@ -844,6 +845,21 @@ def _gate7_dynamic_sweep_sm100() -> set[str]:
                         )
                         reached.add(kn)
 
+    # Reach the packed-weight variants through the same cached planner used
+    # by eager launches. Include the unpadded output projection N=12352.
+    for ctx in ctxs:
+        for M in (8, 16, 32, 64, 256, 384, 512, 768, 2048, 4096):
+            for N in (2048, 4096, 4864, 5120, 7680, 9216, 12288, 12352):
+                for K in (512, 2048, 4096):
+                    for epi in (False, True):
+                        reached.add(d100.plan_sm100_dense(
+                            M, N, K, ctx=ctx, dtype="mxfp4", has_bias=epi
+                        ).kernel_id)
+                if N % 128 == 0:
+                    reached.add(d100.plan_sm100_dense(
+                        M, N, 512, ctx=ctx, dtype="mxfp4", quantized=True
+                    ).kernel_id)
+
     # SM100 MoE GEMM dispatch (slot vs prefill + fused FC1+FC2, MXFP8 & MXFP4)
     for fp4 in (False, True):
         wsuf = "_fp4" if fp4 else ""
@@ -932,6 +948,18 @@ def _gate7_dynamic_sweep_sm120() -> set[str]:
                     reached.add(d120._SMALLM_BF16X_KERNELS[plan.variant])
                     reached.add(d120._SMALLM_PREQUANT_KERNELS[plan.variant])
 
+    # Exercise the same packed-weight planner that selects the BF16 and prequantized launches.
+    for M, N, K in (
+        (1, 2048, 2048), (8, 12352, 2048), (9, 256, 512), (16, 2048, 2048),
+        (64, 2048, 4096), (128, 2048, 2048), (256, 2048, 512), (512, 2048, 512),
+        (1024, 2048, 512), (2048, 16384, 256),
+    ):
+        for bf16x, quantized in ((False, False), (True, False), (False, True)):
+            if quantized and N % 128:
+                continue
+            plan = d120.plan_sm120_dense(M, N, K, ctx=ctx, dtype="mxfp4", bf16x=bf16x, quantized=quantized)
+            reached.add(plan.kernel_id)
+
     # SM120 MoE grouped routes
     for m_cap, exp_m, n, mag in (
         (4, 2, 2048, 8),
@@ -946,10 +974,16 @@ def _gate7_dynamic_sweep_sm120() -> set[str]:
             (False, m120._BF16_3D_ROUTES),
             (True, m120._SWIGLU_3D_ROUTES),
             (False, m120._COMBINE_3D_ROUTES),
+            (False, m120._BF16_3D_FP4_ROUTES),
+            (True, m120._SWIGLU_3D_FP4_ROUTES),
         ):
             r_eff = m120._pick_decode_wide(route, m_cap, n, mag, ctx.sm_count, is_sw)
             if r_eff == "prefill":
-                if rmap is m120._BF16_3D_ROUTES:
+                if rmap is m120._BF16_3D_FP4_ROUTES:
+                    reached.update(("moe_grouped_compact_bf16_sm120_fp4", "moe_grouped_masked_bf16_sm120_fp4"))
+                elif rmap is m120._SWIGLU_3D_FP4_ROUTES:
+                    reached.update(("moe_grouped_compact_swiglu_sm120_fp4", "moe_grouped_masked_swiglu_sm120_fp4"))
+                elif rmap is m120._BF16_3D_ROUTES:
                     reached.update(("moe_grouped_compact_bf16_sm120", "moe_grouped_masked_bf16_sm120"))
                 elif rmap is m120._SWIGLU_3D_ROUTES:
                     reached.update(("moe_grouped_compact_swiglu_sm120", "moe_grouped_masked_swiglu_sm120"))

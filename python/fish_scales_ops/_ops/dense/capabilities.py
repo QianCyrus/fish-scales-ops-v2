@@ -79,6 +79,56 @@ class DenseBF16XCapable(Protocol):
 
 
 @runtime_checkable
+class DenseMXFP4Capable(Protocol):
+    """Blackwell (sm_100/sm_120) prequantized MXFP8 x MXFP4 GEMM + quantized-output GEMM."""
+
+    def linear_mxfp4_raw(
+        self,
+        x_fp8: torch.Tensor,
+        w_u8: torch.Tensor,
+        sx_int32: torch.Tensor,
+        sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        residual: Optional[torch.Tensor],
+        has_bias: int,
+        has_res: int,
+        act_code: int,
+        M: int,
+        N: int,
+        K: int,
+    ) -> torch.Tensor: ...
+
+    def linear_mxfp4_quantized_raw(
+        self,
+        x_fp8: torch.Tensor,
+        w_u8: torch.Tensor,
+        sx_int32: torch.Tensor,
+        sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        has_bias: int,
+        act_code: int,
+        M: int,
+        N: int,
+        K: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+@runtime_checkable
+class DenseMXFP4BF16XCapable(Protocol):
+    """Direct BF16-activation x MXFP4-weight fused-quantize dense entry (sm_120)."""
+
+    def linear_mxfp4_bf16x(
+        self,
+        x: torch.Tensor,
+        w_u8: torch.Tensor,
+        sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
+        act: int = 0,
+    ) -> torch.Tensor: ...
+
+
+@runtime_checkable
 class DenseRMSNormCapable(Protocol):
     """Fused projection + residual-add + RMSNorm + MXFP8 quantize epilogue (sm_120)."""
 
@@ -132,6 +182,8 @@ class DenseQXCapable(Protocol):
 
 __all__ = [
     "DenseBF16XCapable",
+    "DenseMXFP4BF16XCapable",
+    "DenseMXFP4Capable",
     "DenseMXFP8Capable",
     "DensePlannable",
     "DenseQXCapable",

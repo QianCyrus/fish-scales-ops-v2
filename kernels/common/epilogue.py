@@ -1055,3 +1055,37 @@ def cp_async_bulk_1d(
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def l2_evict_last_policy(*, loc=None, ip=None) -> cutlass.Int64:
+    """Create L2::evict_last TMA cache policy (pins reused activations A in L2)."""
+    res = llvm.inline_asm(
+        T.i64(),
+        [],
+        "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+        "=l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int64(res)
+
+
+@dsl_user_op
+def l2_evict_first_policy(*, loc=None, ip=None) -> cutlass.Int64:
+    """Create L2::evict_first TMA cache policy (streams single-use weights B without polluting L2)."""
+    res = llvm.inline_asm(
+        T.i64(),
+        [],
+        "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+        "=l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int64(res)

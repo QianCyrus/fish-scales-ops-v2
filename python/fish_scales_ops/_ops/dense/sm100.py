@@ -1,4 +1,4 @@
-"""SM100/SM103 (B200 / B300) CuTe-DSL AOT Dense MXFP8 & Quantized-Out launcher."""
+"""SM100/SM103 (B200 / B300) CuTe-DSL AOT Dense MXFP8 / MXFP4A8 & Quantized-Out launcher."""
 from __future__ import annotations
 
 import math
@@ -491,6 +491,103 @@ def _sm100_pick_dense_kernel(
     return _sm100_identity_route_fixes(M, N, K, max(1, ctx.sm_count), kname, kind, extra, weights_ready)
 
 
+def _sm100_pick_mxfp4_kernel(
+    M: int, N: int, K: int, has_epi: bool, sm: int, decode_m_max: int, prefetch: bool,
+) -> tuple[str, str, int]:
+    """Select a packed E2M1 x E4M3 kernel, with the same launch ABI as MXFP8.
+
+    The TMA descriptors clip the last N tile even for swap-AB. Count partial
+    tiles here, in particular the last 64 rows of N=12352.
+    """
+    suf = "_epi" if has_epi else "_id"
+    tn = (N + 127) // 128
+    kb = K // 128
+    wf = 2 if prefetch and kb >= 8 else 0
+    pairs = max(1, sm // 2)
+
+    # Split K only when the resulting work fits in one wave.
+    if M <= min(decode_m_max, 64):
+        decode_tile = 8 if M <= 8 else 16 if M <= 16 else 32 if M <= 32 else 64
+        min_s4 = 16 if decode_tile == 8 or (decode_tile == 64 and tn <= 16) else 32
+        min_s2 = 8 if decode_tile == 8 else 10 if decode_tile == 16 else 16
+        if 4 * tn <= sm and kb >= min_s4:
+            return f"sm100_sk_128x{decode_tile}_s4{suf}_fp4", "sk", wf
+        if 2 * tn <= sm and kb >= min_s2:
+            return f"sm100_sk_128x{decode_tile}_s2{suf}_fp4", "sk", wf
+        return f"sm100_sp_128x{decode_tile}{suf}_fp4", "sp", wf
+    if M <= decode_m_max:
+        if 8 * tn <= sm and (kb >= 32 or (kb >= 8 and 8 * tn <= 96)):
+            return f"sm100_sk_128x64_s4{suf}_fp4", "sk", wf
+        if 4 * tn <= sm and (kb >= 16 or (kb >= 8 and 4 * tn <= 80)):
+            return f"sm100_sk_128x64_s2{suf}_fp4", "sk", wf
+        if 2 * tn <= sm and K <= 2560:
+            return f"sm100_sp_128x64{suf}_fp4", "sp", wf
+
+    if M <= 384 and tn <= 16:
+        tiles = ((M + 63) // 64) * tn
+        if kb >= 32 and tiles * 4 <= sm:
+            return f"sm100_sk_128x64_s4{suf}_fp4", "sk", wf
+        if (kb >= 32 or (M <= 256 and kb >= 16)) and tiles * 2 <= sm:
+            return f"sm100_sk_128x64_s2{suf}_fp4", "sk", wf
+        if M <= 256 and kb <= 8 and tiles <= sm:
+            return f"sm100_sp_128x64{suf}_fp4", "sp", wf
+
+    # Prefer a single wave of independent 1-SM tiles for short K. Otherwise
+    # use 2-SM instructions when all clusters can run concurrently.
+    m128, m256 = (M + 127) // 128, (M + 255) // 256
+    n192 = (N + 191) // 192
+    if m128 * ((N + 63) // 64) <= sm:
+        return f"sm100_peak_128x64_c1x1{suf}_fp4", "peak", sm
+    if has_epi and K <= 2560 and m128 * tn <= sm:
+        return f"sm100_peak_128x128_c1x1{suf}_fp4", "peak", sm
+    if m256 * tn <= pairs:
+        return f"sm100_peak_256x128_c2x1_st{suf}_fp4", "peak", pairs
+    if m128 * tn <= sm:
+        return f"sm100_peak_128x128_c1x1{suf}_fp4", "peak", sm
+    if m256 * n192 <= pairs:
+        return f"sm100_peak_256x192_c2x1{suf}_fp4", "peak", pairs
+    if m128 * n192 <= sm:
+        return f"sm100_peak_128x192_c1x1{suf}_fp4", "peak", sm
+    if m256 * ((N + 255) // 256) <= pairs:
+        if K <= 1024:
+            return f"sm100_peak_128x128_c1x1{suf}_fp4", "peak", sm
+        if not has_epi and N % 256 == 0:
+            if M >= 2048 and M % 256 == 0 and N <= 2048:
+                return "sm100_peak_128x256_c1x1_id_fp4", "peak", sm
+            return "sm100_peak_256x256_c2x1_st_sw8_id_fp4", "peak", pairs
+
+    # Cluster launch control encodes its cluster index in gridDim.z.
+    clc = _sm100_clc_clusters(M, N, 128, 256, 2, 1, 4) <= 65535
+    if has_epi:
+        if M <= 2048 and N <= 4096:
+            return "sm100_peak_128x128_c1x1_epi_fp4", "peak", sm
+        if M >= 2048 and N >= 4096 and K >= 2048 and clc:
+            return "sm100_peak_256x256_c2x1_clc_sw4_epi_fp4", "peak", pairs
+        if M >= 4096 and N == 2048 and K >= 2048:
+            return "sm100_peak_256x128_c2x1_st_epi_fp4", "peak", pairs
+        return "sm100_peak_256x192_c2x1_epi_fp4", "peak", pairs
+    if M >= 2048 and N >= 8192 and (M >= 4096 or K >= 4096) and clc:
+        return "sm100_peak_256x256_c2x1_clc_sw4_id_fp4", "peak", pairs
+    if M >= 2048 and M % 256 == 0 and N <= 2048 and N % 256 == 0 and K >= 2048:
+        return "sm100_peak_128x256_c1x1_id_fp4", "peak", sm
+    if M >= 1024 and N == 2048 and K <= 2560:
+        return "sm100_peak_128x256_c1x1_id_fp4", "peak", sm
+    if M >= 256 and N >= 1280:
+        return "sm100_peak_256x192_c2x1_id_fp4", "peak", pairs
+    return "sm100_peak_256x256_c2x1_st_sw8_id_fp4", "peak", pairs
+
+
+def _sm100_pick_mxfp4_qout_kernel(M: int, N: int, sm: int) -> tuple[str, bool]:
+    m128 = (M + 127) // 128
+    if m128 * (N // 64) <= sm:
+        return "sm100_qout_128x64_c1x1_fp4", False
+    if m128 * (N // 128) <= sm:
+        return "sm100_qout_128x128_c1x1_fp4", False
+    if M <= 640:
+        return "sm100_qout_128x64_c1x1_fp4", False
+    return "sm100_qout_256x128_c2x1_fp4", True
+
+
 def _sm100_pick_qout_kernel(M: int, N: int, sm_count: int) -> tuple[str, bool]:
     """Select the SM100 fused quantized-output GEMM kernel -> (kname, use_2sm)."""
     sms = max(1, sm_count)
@@ -560,10 +657,12 @@ def _plan_sm100_dense_cached(
     sm = max(1, sm_count)
     arch = "sm_103a" if sm_minor >= 3 else "sm_100f"
     epi = epilogue_label(has_bias, has_res, act_code, quantized=quantized)
-    in_layout = "mxfp8_1x32_ue8m0_tcgen05" if dtype == "mxfp8" else f"{dtype}_tcgen05"
+    fp4 = dtype == "mxfp4"
+    in_layout = f"{dtype}_1x32_ue8m0_tcgen05" if dtype in ("mxfp8", "mxfp4") else f"{dtype}_tcgen05"
 
     if quantized:
-        kname, use_2sm = _sm100_pick_qout_kernel(M, N, sm)
+        qout = _sm100_pick_mxfp4_qout_kernel if fp4 else _sm100_pick_qout_kernel
+        kname, use_2sm = qout(M, N, sm)
         mac = max(1, sm // 2) if use_2sm else sm
         pdl_qout = (2 if (weights_ready and K >= 512) else 1) if pdl_mxfp8 else 0
         tile, cluster, split_k = _parse_sm100_kernel_meta(kname, "qout")
@@ -590,19 +689,16 @@ def _plan_sm100_dense_cached(
             ),
         )
 
-    # Delegate directly to the canonical SM100 selector using a lightweight DeviceContext.
-    ctx = DeviceContext(0, 10, sm_minor, sm, 232448, arch)
     has_epi = has_bias or has_res or (act_code != 0)
-    kname, kind, extra = _sm100_pick_dense_kernel(
-        M,
-        N,
-        K,
-        has_epi,
-        ctx,
-        has_res=has_res,
-        act_code=act_code,
-        weights_ready=weights_ready,
-    )
+    if fp4:
+        kname, kind, extra = _sm100_pick_mxfp4_kernel(
+            M, N, K, has_epi, sm, decode_m_max, bool(pdl_smallm and weights_ready)
+        )
+    else:
+        ctx = DeviceContext(0, 10, sm_minor, sm, 232448, arch)
+        kname, kind, extra = _sm100_pick_dense_kernel(
+            M, N, K, has_epi, ctx, has_res=has_res, act_code=act_code, weights_ready=weights_ready
+        )
     tile, cluster, split_k = _parse_sm100_kernel_meta(kname, kind)
     route_tier = "sm100.decode" if kind in ("sk", "sp") else "sm100.cascade"
 
@@ -680,7 +776,7 @@ def plan_sm100_dense(
     )
 
 class DenseSM100(DenseBase):
-    """Blackwell datacenter (sm_100f / sm_103a) dense MXFP8 / BSFP8 GEMM launcher."""
+    """Blackwell datacenter (sm_100f / sm_103a) dense MXFP8 / MXFP4A8 / BSFP8 GEMM launcher."""
 
     def __init__(self, ctx: DeviceContext) -> None:
         super().__init__(ctx)
@@ -748,8 +844,9 @@ class DenseSM100(DenseBase):
         K: int,
         *,
         weights_ready: bool = True,
+        dtype: str = "mxfp8",
     ) -> torch.Tensor:
-        self._require_residual_aligned16("fish_scales_ops::linear_mxfp8_raw", residual, M, N)
+        self._require_residual_aligned16(f"fish_scales_ops::linear_{dtype}_raw", residual, M, N)
         dev = x_fp8.device
         y = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
         has_epi = (has_bias != 0) or (has_res != 0) or (act_code != 0)
@@ -762,6 +859,7 @@ class DenseSM100(DenseBase):
             act_code=act_code,
             quantized=False,
             weights_ready=weights_ready,
+            dtype=dtype,
         )
         kname = lp.kernel_id
         kind = lp.extra[0][1]
@@ -798,6 +896,7 @@ class DenseSM100(DenseBase):
         K: int,
         *,
         weights_ready: bool = True,
+        dtype: str = "mxfp8",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dev = x_fp8.device
         m_pad = ((M + 127) // 128) * 128
@@ -815,6 +914,7 @@ class DenseSM100(DenseBase):
             act_code=act_code,
             quantized=True,
             weights_ready=weights_ready,
+            dtype=dtype,
         )
         kname = lp.kernel_id
         mac = lp.extra[1][1]
@@ -830,9 +930,44 @@ class DenseSM100(DenseBase):
         return xq, sq
 
     def linear_mxfp8_raw(
+        self, x_fp8: torch.Tensor, w_fp8: torch.Tensor, sx_int32: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], residual: Optional[torch.Tensor], has_bias: int, has_res: int,
+        act_code: int, M: int, N: int, K: int,
+    ) -> torch.Tensor:
+        return self._linear_mx_raw(
+            "mxfp8", x_fp8, w_fp8, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+        )
+
+    def linear_mxfp8_quantized_raw(
+        self, x_fp8: torch.Tensor, w_fp8: torch.Tensor, sx_int32: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], has_bias: int, act_code: int, M: int, N: int, K: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._linear_mx_quantized_raw(
+            "mxfp8", x_fp8, w_fp8, sx_int32, sw_int32, bias, has_bias, act_code, M, N, K
+        )
+
+    def linear_mxfp4_raw(
+        self, x_fp8: torch.Tensor, w_u8: torch.Tensor, sx_int32: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], residual: Optional[torch.Tensor], has_bias: int, has_res: int,
+        act_code: int, M: int, N: int, K: int,
+    ) -> torch.Tensor:
+        return self._linear_mx_raw(
+            "mxfp4", x_fp8, w_u8, sx_int32, sw_int32, bias, residual, has_bias, has_res, act_code, M, N, K
+        )
+
+    def linear_mxfp4_quantized_raw(
+        self, x_fp8: torch.Tensor, w_u8: torch.Tensor, sx_int32: torch.Tensor, sw_int32: torch.Tensor,
+        bias: Optional[torch.Tensor], has_bias: int, act_code: int, M: int, N: int, K: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._linear_mx_quantized_raw(
+            "mxfp4", x_fp8, w_u8, sx_int32, sw_int32, bias, has_bias, act_code, M, N, K
+        )
+
+    def _linear_mx_raw(
         self,
+        dtype: str,
         x_fp8: torch.Tensor,
-        w_fp8: torch.Tensor,
+        weight: torch.Tensor,
         sx_int32: torch.Tensor,
         sw_int32: torch.Tensor,
         bias: Optional[torch.Tensor],
@@ -844,7 +979,7 @@ class DenseSM100(DenseBase):
         N: int,
         K: int,
     ) -> torch.Tensor:
-        op = "fish_scales_ops::linear_mxfp8_raw"
+        op = f"fish_scales_ops::linear_{dtype}_raw"
         dev = x_fp8.device
         self._require_residual_aligned16(op, residual, M, N)
         if M == 0 or N == 0:
@@ -852,19 +987,21 @@ class DenseSM100(DenseBase):
         if K == 0:
             return _zero_k_dense_bf16(M, N, dev, bias, residual, act_code)
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
-        w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        w_c = weight if weight.is_contiguous() else weight.contiguous()
         sw_c, sw_ready = _prepare_sm100_weight_scale(sw_int32)
         # If this op just enqueued a D2D copy for W or SW, disable pre-wait PDL TMA weight prefetch so the GEMM
         # waits on griddepcontrol_wait before reading the newly copied buffers.
         return self._launch_dense_mxfp8(
             x_c, w_c, sx_int32, sw_c, bias, residual, has_bias, has_res, act_code, M, N, K,
-            weights_ready=(w_c is w_fp8) and sw_ready,
+            weights_ready=(w_c is weight) and sw_ready,
+            dtype=dtype,
         )
 
-    def linear_mxfp8_quantized_raw(
+    def _linear_mx_quantized_raw(
         self,
+        dtype: str,
         x_fp8: torch.Tensor,
-        w_fp8: torch.Tensor,
+        weight: torch.Tensor,
         sx_int32: torch.Tensor,
         sw_int32: torch.Tensor,
         bias: Optional[torch.Tensor],
@@ -885,12 +1022,13 @@ class DenseSM100(DenseBase):
             y_bf16 = _zero_k_dense_bf16(M, N, dev, bias, None, act_code)
             return quantize_1x32_packed(y_bf16, True)
         x_c = x_fp8 if x_fp8.is_contiguous() else x_fp8.contiguous()
-        w_c = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+        w_c = weight if weight.is_contiguous() else weight.contiguous()
         sw_c, sw_ready = _prepare_sm100_weight_scale(sw_int32)
         # Disable pre-wait PDL TMA weight prefetch (pdl_qout = 1) whenever this op just copied W or SW.
         return self._launch_dense_mxfp8_qout(
             x_c, w_c, sx_int32, sw_c, bias, has_bias, act_code, M, N, K,
-            weights_ready=(w_c is w_fp8) and sw_ready,
+            weights_ready=(w_c is weight) and sw_ready,
+            dtype=dtype,
         )
 
     def linear_fp8(

@@ -216,11 +216,17 @@ def _smallm_m16_tiled_ok(m: int, n: int, k: int, sms: int) -> bool:
 
 
 @functools.lru_cache(maxsize=4096)
-def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLaunchPlan:
+def _plan_smallm_launch(
+    M: int, N: int, K: int, sm_count: int = 170, *, fp4_weights: bool = False,
+) -> SmallMLaunchPlan:
     """Single source of truth for SM120 small-M kernel variant, SMEM, and (grid_x, grid_y)."""
     sm = max(1, int(sm_count))
     nb = K // 32
     if M <= 8:
+        # Packed weights halve the footprint of the two-tile variant. A wide
+        # decode grid can fetch both tiles without spilling even at long K.
+        if fp4_weights and N % 32 == 0 and (K <= 1024 or N // 16 > 2 * sm):
+            return SmallMLaunchPlan("m8_rt2", 1, 2, 8, 0, 44288, max(1, N // 32), 1)
         if (N % 32 == 0) and (K <= 1024):
             ntg = max(1, N // 32)
             passes = (ntg + sm - 1) // sm
@@ -231,7 +237,7 @@ def _plan_smallm_launch(M: int, N: int, K: int, sm_count: int = 170) -> SmallMLa
         grid_x = (ntg + passes - 1) // passes
         cj = 0 if nb <= 160 else 20
         return SmallMLaunchPlan("m8_rt1", 1, 1, 8, cj, 52224, grid_x, 1)
-    if M <= 32 and (N % 32 == 0) and (K <= 1024):
+    if not fp4_weights and M <= 32 and (N % 32 == 0) and (K <= 1024):
         ntg2 = max(1, N // 32)
         grid_y = (M + 15) // 16
         if ntg2 * grid_y <= sm:
@@ -376,7 +382,8 @@ class DenseBase(ABC):
 
     Holds device context, shared validation, and universal abstract contracts
     (`plan`, `linear_fp8`, `linear_bf16`). Architecture-specific capabilities
-    (`DenseMXFP8Capable`, `DenseBF16XCapable`, `DenseRMSNormCapable`,
+    (`DenseMXFP4Capable`, `DenseMXFP4BF16XCapable`,
+    `DenseMXFP8Capable`, `DenseBF16XCapable`, `DenseRMSNormCapable`,
     `DenseQXCapable`) are implemented only by subclasses that genuinely support them.
     """
 

@@ -3032,8 +3032,16 @@ def _silu_chunk_mul_quantize_1x32_grouped_sm100_kernel(
                 h_lo = silu2_mul_bf16x2(g_lo, u_lo)
                 h_hi = silu2_mul_bf16x2(g_hi, u_hi)
                 my_ax = abs_max_bf16x4_f32(h_lo, h_hi)
-                amax = fmax_f32(reduce_max_8lanes(my_ax), u32_as_float(cutlass.Uint32(_FLOOR_F32_BITS)))
-                qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
+                ax = reduce_max_8lanes(my_ax)
+                qs = cutlass.Float32(0.0)
+                byte_v = cutlass.Uint32(0)
+                if use_ue8m0 == cutlass.Int32(2):
+                    # Match the MXFP4 fused FC1 epilogue down to UE8M0 byte zero.
+                    qs, byte_v, _ = e8m0_from_amax_ue8m0(ax, allow_min_scale=True)
+                else:
+                    # Modes 0 and 1 retain the standard activation contract.
+                    amax = fmax_f32(ax, u32_as_float(cutlass.Uint32(_FLOOR_F32_BITS)))
+                    qs, byte_v, _ = e8m0_from_amax(amax, use_ue8m0)
                 out_i32[out_row + col_i64] = cutlass.Int32(_fp8x4_from_bf16x4_scaled(h_lo, h_hi, qs))
                 packed_w = pack_4bytes_from_lanes(byte_v)
                 if lane == cutlass.Int32(0):

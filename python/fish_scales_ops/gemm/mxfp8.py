@@ -321,6 +321,60 @@ def _ue8m0_scale_handle(sf: torch.Tensor, row_perm: torch.Tensor | None = None) 
     return out
 
 
+def _quantize_mxfp4_1x32(w: torch.Tensor, budget_bytes: int = 256 * 1024 * 1024) -> tuple[torch.Tensor, torch.Tensor]:
+    """RTN OCP MXFP4 (E2M1 round-to-nearest-even + 1x32 UE8M0 RCEIL) packing for 2-D [N, K] weights.
+
+    Returns (w_packed_u8 [N, K//2], sf_u8 [N, K//32]) with low nibble = col 2j, high nibble = col 2j+1
+    (compressed-tensors mxfp4-pack-quantized layout) and UE8M0 bytes strictly in [0, 254].
+
+    Rejects NaN with ValueError (OCP E2M1 has no NaN encoding and UE8M0 scale byte 255 is disallowed);
+    ±Inf saturates cleanly to ±6.0 * 2^127 (b = 254, nibbles 0x7 / 0xF), matching satfinite semantics.
+    """
+    if w.dim() != 2 or int(w.shape[1]) % 32 != 0:
+        raise ValueError(f"_quantize_mxfp4_1x32: w must be 2-D [N, K] with K % 32 == 0, got {tuple(w.shape)}")
+    n, k = int(w.shape[0]), int(w.shape[1])
+    dev = w.device
+    if n > 0 and k > 0 and bool(torch.isnan(w).any().item()):
+        raise ValueError(
+            "_quantize_mxfp4_1x32: weight contains NaN; OCP MXFP4 (E2M1) has no NaN encoding "
+            "and UE8M0 scale byte 255 is disallowed"
+        )
+    w_out = torch.empty((n, k // 2), dtype=torch.uint8, device=dev)
+    s_out = torch.empty((n, k // 32), dtype=torch.uint8, device=dev)
+    if n == 0 or k == 0:
+        return w_out, s_out
+    rows = max(1, budget_bytes // max(1, k * 16))
+    for r0 in range(0, n, rows):
+        r1 = min(r0 + rows, n)
+        blk = w[r0:r1].to(torch.float32).reshape(r1 - r0, k // 32, 32)
+        amax = blk.abs().amax(dim=-1)
+        # RCEIL UE8M0: smallest power-of-two scale s = 2^(b-127) with amax / s <= 6.0 (zero clipping, b in [0, 254]).
+        raw = amax / 6.0
+        exp = torch.where(
+            torch.isfinite(raw) & (raw > 0.0),
+            torch.ceil(torch.log2(raw.clamp(min=2.0**-127))),
+            torch.where(torch.isinf(raw), torch.full_like(raw, 127.0), torch.full_like(raw, -127.0)),
+        )
+        b = (exp.clamp(-127.0, 127.0).to(torch.int32) + 127).to(torch.uint8)
+        inv_s = torch.where(amax > 0.0, torch.pow(2.0, (127 - b.to(torch.int32)).to(torch.float32)), torch.zeros_like(amax))
+        v = blk * inv_s.unsqueeze(-1)
+        sign = torch.signbit(blk).to(torch.uint8) << 3
+        av = v.abs()
+        # Exact OCP E2M1 ties-to-even (even codes {0,2,4,6} keep exact midpoints; odd codes {1,3,5,7} open).
+        code = torch.zeros_like(sign)
+        code = torch.where(av > 0.25, torch.ones_like(code), code)
+        code = torch.where(av >= 0.75, torch.full_like(code, 2), code)
+        code = torch.where(av > 1.25, torch.full_like(code, 3), code)
+        code = torch.where(av >= 1.75, torch.full_like(code, 4), code)
+        code = torch.where(av > 2.5, torch.full_like(code, 5), code)
+        code = torch.where(av >= 3.5, torch.full_like(code, 6), code)
+        code = torch.where(av > 5.0, torch.full_like(code, 7), code)
+        nib = (code | sign).reshape(r1 - r0, k)
+        w_out[r0:r1] = nib[:, 0::2] | (nib[:, 1::2] << 4)
+        s_out[r0:r1] = b
+    return w_out, s_out
+
+
 def quantize_1x32_grouped_gather_fp8(
     x: torch.Tensor,
     slot_of_flat: torch.Tensor,
@@ -735,15 +789,17 @@ def _mxfp8_layer_plan(
     # When row-uniqueness is guaranteed (internal top-k router with absent/injective expert_map,
     # or explicit unique_experts_per_token=True), each expert receives <= M rows, keeping M <= 64
     # on the lightweight with_tiles=False (list_mode=0) fast path.
-    if major == 10 and not unique_experts_per_token:
+    cfg = get_config()
+    compact = cfg.moe_compact
+    # SM120 compact routes use act_rows for capacity. Masked routes must also
+    # hold all pairs if every slot in a token repeats the same expert.
+    if (major == 10 and not unique_experts_per_token) or (major == 12 and fp4_weights and not compact):
         m_cap = (rows + 3) // 4 * 4
     else:
         m_cap = (m + 3) // 4 * 4
     expected_m = max(1, (rows + num_experts - 1) // num_experts)
     slot_exp = (expected_m + 1) if (fp4_weights and expected_m == 64) else expected_m
     max_active_groups = min(rows, num_experts)
-    cfg = get_config()
-    compact = cfg.moe_compact
     fused_fc1 = bool(w13_interleaved) and bool(
         ops.mxfp8_grouped_swiglu_fused_route(m_cap, n_w, hidden_size, num_experts, max_active_groups, compact, slot_exp)
     )
@@ -777,7 +833,7 @@ def _mxfp8_layer_plan(
     else:
         maj_tbl = major if major in (9, 10, 12) else None
         bi, _ = resolve_force_and_bi(get_tuning_table(maj_tbl)["families"]["moe_grouped"], arch_major=major)
-        scatter = (bi == 0) and bool(fused_combine) and _fused_combine_engages(m, topk, hidden_size, major)
+        scatter = not fp4_weights and (bi == 0) and bool(fused_combine) and _fused_combine_engages(m, topk, hidden_size, major)
     num_blocks = moe_compact_num_blocks(m, topk, num_experts) if compact else 0
     r = 128 * (num_blocks + 1) if compact else 0
     want_tiles = bool(compact and want_slots and m_cap > _SLOT_TOKEN_TILE)
@@ -987,7 +1043,11 @@ def _moe_layer_mxfp8_compact(
                 a1, w13_fp8, sh, sw13, masked_m, blk0, plan.m_cap, plan.expected_m, plan.max_active_groups,
                 slot_to_expert, ps_fc1, ptr_fc1, gu.view(r, n_w), sched, tiles,
             )
-        ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, w13_interleaved, dq, sd)
+        if w13_fp8.dtype == torch.uint8:
+            from .._ops.quant import _silu_grouped_mxfp4
+            _silu_grouped_mxfp4(gu, slot_of_flat, w13_interleaved, dq, sd)
+        else:
+            ops.silu_chunk_mul_quantize_1x32_grouped_out(gu, slot_of_flat, True, w13_interleaved, dq, sd)
     a2 = dq.view(r, inter)
     if plan.scatter:
         dst = out if out is not None else torch.empty(m, hsz, device=dev, dtype=torch.bfloat16)
@@ -1094,7 +1154,11 @@ def _moe_layer_mxfp8(
             gu = ops.linear_mxfp8_grouped_masked(
                 hq, w13_fp8, sh, sw13, masked_m, plan.expected_m, plan.max_active_groups, slot_to_expert, ps_fc1
             )
-        dq, sd = ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, w13_interleaved)
+        if w13_fp8.dtype == torch.uint8:
+            from .._ops.quant import _silu_grouped_mxfp4
+            dq, sd = _silu_grouped_mxfp4(gu, slot_of_flat, w13_interleaved)
+        else:
+            dq, sd = ops.silu_chunk_mul_quantize_1x32_grouped(gu, slot_of_flat, True, w13_interleaved)
     if plan.scatter:
         dst = out if out is not None else torch.empty(m, hidden_size, device=hidden.device, dtype=torch.bfloat16)
         if join is not None:
