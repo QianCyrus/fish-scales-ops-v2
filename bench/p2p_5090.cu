@@ -128,15 +128,21 @@ __global__ __launch_bounds__(kThreads) void gather(
 }
 }  // namespace
 
-extern "C" int launch_moe_ag_5090(
-        const Ring* ring, int rows, const uint4* x, const uint4* ids, const uint4* probs,
-        uint4* out_x, uint4* out_ids, uint4* out_probs, cudaStream_t stream) {
+// Keep the translation-unit-private Ring and CUDA types out of the public C ABI.
+// CUDA 13 toolchains can build shared libraries with hidden visibility by default.
+extern "C" __attribute__((visibility("default"), used)) int launch_moe_ag_5090(
+        const void* descriptor, int rows, const void* x, const void* ids, const void* probs,
+        void* out_x, void* out_ids, void* out_probs, void* stream) {
+    const auto* ring = static_cast<const Ring*>(descriptor);
     if (!ring || rows < 1 || rows > kMaxRows || ring->max_ctas < 1 || ring->max_ctas > 128 ||
         ring->rank < 0 || ring->rank > 1 || ring->stage_rows < ring->max_ctas ||
         ring->stage_rows > 2048 || ring->flag_stride < 4 || ring->flag_stride % 4 ||
         !ring->local || !ring->peer || !ring->local_flags || !ring->peer_flags || !ring->epochs ||
         !x || !ids || !probs || !out_x || !out_ids || !out_probs) return cudaErrorInvalidValue;
     const int blocks = rows < ring->max_ctas ? rows : ring->max_ctas;
-    gather<<<blocks, kThreads, 0, stream>>>(*ring, rows, x, ids, probs, out_x, out_ids, out_probs);
+    gather<<<blocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        *ring, rows, static_cast<const uint4*>(x), static_cast<const uint4*>(ids),
+        static_cast<const uint4*>(probs), static_cast<uint4*>(out_x),
+        static_cast<uint4*>(out_ids), static_cast<uint4*>(out_probs));
     return static_cast<int>(cudaGetLastError());
 }
