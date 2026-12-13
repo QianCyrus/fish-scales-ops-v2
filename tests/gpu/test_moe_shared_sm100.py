@@ -337,7 +337,7 @@ def test_external_int64_ids_do_not_wrap_on_graph_replay(fmt: str, with_shared: b
     limits = torch.iinfo(torch.int64)
     pattern = torch.tensor([
         [2**32 + 2, -(2**32) + 3, limits.min, limits.max, e, e + 1, -1, -2],
-        [0, e - 1, 2, e, -1, 2**32, -(2**32), 4],
+        [0, e - 1, 2, e, -1, 2**32, -(2**32), 2],  # Expert 2 contributes twice.
         [e - i for i in range(1, 9)],
     ], device="cuda", dtype=torch.int64)
     gen = torch.Generator(device="cuda").manual_seed(_seed() + 1)
