@@ -188,13 +188,13 @@ python bench/bench_moe_ep.py --methods single --routes uniform local \
 
 `--methods fso-p2p` 只在同机两张不同的 NVIDIA GeForce RTX 5090（SM120）上启用，要求两端都能通过 PCIe 直接访问对方。该选项与 FSO 的默认调度和构建相互独立。显式选择时如设备条件不符，程序会报错。前向图只包括[自定义 AllGather](p2p_5090.cu)、`fso.moe.layer` 和 `fso.comm.reduce_scatter`。NCCL 用于图外初始化、同步、校验及对照组。
 
-从项目根目录运行。共享主机上请通过队列将 CPU 构建与两次 GPU 测试分开提交，双卡测试使用 5090 的 2、3 号卡。构建脚本需要支持 `sm_120a` 的 nvcc、可加载的 CUDA 运行库以及 `nm`。它会检查动态符号并用 Python 解析启动函数，然后发布 `bench/libp2p_5090.so`。GPU 环境需能导入完整的 SM120 FSO AOT 包。
+从项目根目录运行。共享主机上请通过队列将 CPU 构建与两次 GPU 测试分开提交，双卡测试使用 5090 的 2、3 号卡。动态库只需单独编译一次，构建脚本需要支持 `sm_120a` 的 nvcc、可加载的 CUDA 运行库以及 `nm`。它会检查动态符号并用 Python 解析启动函数，然后发布 `bench/libp2p_5090.so`。FSO wheel 包含 [Python 接口](../python/fish_scales_ops/comm/ep2_5090.py)，动态库独立提供。GPU 环境需能导入这一版完整的 SM120 FSO AOT 包。
 
 ```bash
 CUDA_VISIBLE_DEVICES="" bash bench/build_p2p_5090.sh
 
 python -m torch.distributed.run --standalone --nproc-per-node=2 bench/p2p_5090.py \
-  --m 1 127 128 129 257 1024 1025 4096 --replays 12 --cycles 2
+  --negative-checks --m 1 127 128 129 257 1024 1025 4096 --replays 12 --cycles 2
 
 FSO_COMM_MAX_SPIN=100000000 python -m torch.distributed.run --standalone --nproc-per-node=2 \
   bench/bench_moe_ep.py --methods replica nccl packed fso-rs fso-p2p \
@@ -202,11 +202,32 @@ FSO_COMM_MAX_SPIN=100000000 python -m torch.distributed.run --standalone --nproc
   --cold --slots 4 --samples 32 --phases --strict-shards --output runs/bench/p2p_5090.jsonl
 ```
 
-**输入约定。** [MoEAllGather](p2p_5090.py) 在两端按同一顺序接收相同行数的三个连续、16 字节对齐的 CUDA 张量，分别是 BF16 激活 `[M,2048]`、int32 全局专家编号 `[M,8]` 和 FP32 概率 `[M,8]`。每张卡给对端发送每行 4160 字节数据，另有同步标志。输出按 rank 0、rank 1 顺序组成 `2M` 行。编号减去本卡偏移，远端专家置为 `-1`，概率位模式原样保留。每卡 128 个专家，由 FSO 在 FC2 后加权一次。即使 route 为 local，也会交换全部输入行。
+**Python 接口。** 启动两个进程，都只看到相同顺序的两张卡。各进程调用 `torch.cuda.set_device(local_rank)`，初始化双 rank 默认进程组，再进入上下文。rank 0 负责 0–127 号专家，rank 1 负责 128–255 号专家。下面的权重和尺度均取自本卡的 128 个 MXFP4A8 专家，隐藏维度为 2048，中间维度为 512。进入上下文时才会加载动态库。导入模块和构造对象不会初始化 GPU。
 
-**流量。** `M` 始终是每卡的 token 数，两卡合计 `2M`。`local` 每个来源有 `t = round(M / 5)` 行需要远端专家，跨卡 token 占比为 `t/M`，跨卡专家分配占比为 `t/(2M)`。例如每卡 `M=64` 时，13/64 个 token（20.31%）和 52/512 次专家分配（10.16%）涉及远端。均匀路由命中远端的概率为 `1 − C(128,8)/C(256,8)`，约 99.65%。每卡每行 AllGather 发送 4160 字节，ReduceScatter 返回 4096 字节。两种路由的每卡发送量均为 `8256 × M` 字节，每卡 `M=2048` 时为 16.125 MiB。即使多数专家在本地，链路流量仍随 M 线性增长。
+```python
+import fish_scales_ops as fso
+from fish_scales_ops.comm.ep2_5090 import MoeEP2
 
-**同步与检查。** AllGather 和 ReduceScatter 各自使用一个 FSO CUDA IPC 工作区。每个通信实例只在同一条流上顺序执行，图重放必须在集体关闭前完成。独立测试逐次更换三个输入，保存连续重放结果，最后按字节核对，并重复建立和释放通信实例。`--strict-shards` 在计时外将各分片方法的 BF16 输出与相同分片的三次 AllGather NCCL 参考逐位比较，覆盖全部轮换输入、换路由和计时后复验。任一 rank 有差异，两端均报错。用 `packed` 和 `fso-rs` 比较返回路径，用 `fso-rs` 和 `fso-p2p` 比较分发路径。
+experts = fso.moe.prepare_experts(w13, w2, format="mxfp4", sw13=sw13, sw2=sw2)
+with MoeEP2(max_tokens=4096, library="bench/libp2p_5090.so") as ep:
+    output = ep.layer(hidden, experts, topk_ids, topk_w)
+```
+
+如需分阶段执行，将上下文内部的调用替换为以下三行。
+
+```python
+    x, ids, weights = ep.dispatch(hidden, topk_ids, topk_w)
+    partial = fso.moe.layer(x, experts, ids, weights)
+    output = ep.combine(partial)
+```
+
+**输入约定。** 两端的每卡容量 `max_tokens`、调用顺序和每次行数 `1 ≤ M ≤ max_tokens` 均须相同。输入为三个连续、16 字节对齐的 CUDA 张量，分别是 BF16 激活 `[M,2048]`、int32 全局专家编号 `[M,8]` 和 FP32 概率 `[M,8]`。分发结果按 rank 0、rank 1 顺序组成 `2M` 行。编号减去本卡偏移，远端专家置为 `-1`，概率位模式原样保留。FSO 在 FC2 后加权一次。`combine` 将两份已加权的 BF16 `[2M,2048]` 局部结果相加，返回本卡输入对应的 BF16 `[M,2048]` 输出。
+
+**流量。** `M` 始终是每卡的 token 数，两卡合计 `2M`。`local` 每个来源有 `t = round(M / 5)` 行需要远端专家，跨卡 token 占比为 `t/M`，跨卡专家分配占比为 `t/(2M)`。例如每卡 `M=64` 时，13/64 个 token（20.31%）和 52/512 次专家分配（10.16%）涉及远端。均匀路由命中远端的概率为 `1 − C(128,8)/C(256,8)`，约 99.65%。每卡每行 AllGather 发送 4160 字节，ReduceScatter 返回 4096 字节。不计同步标志，两种路由的每卡发送量均为 `8256 × M` 字节，每卡 `M=2048` 时为 16.125 MiB。即使多数专家在本地，链路流量仍随 M 线性增长。
+
+**生命周期。** AllGather 和 ReduceScatter 各自使用一个 FSO CUDA IPC 工作区。两端在图捕获外共同进入和退出上下文。每个通信实例只在同一条流上顺序执行，各种形状先预热再捕获，所有重放都必须在退出前完成。退出后再销毁进程组。通信中途失败时需要重启两个进程。
+
+**检查。** [独立测试](p2p_5090.py)逐次更换三个输入，保存连续重放结果，最后按字节核对，并重复建立和释放通信实例。`--negative-checks` 会先测试单侧缺库、捕获中初始化、错误维度、第二条流和后续正常收发。`--strict-shards` 在计时外将各分片方法的 BF16 输出与相同分片的三次 AllGather NCCL 参考逐位比较，覆盖全部轮换输入、换路由和计时后复验。任一 rank 有差异，两端均报错。用 `packed` 和 `fso-rs` 比较返回路径，用 `fso-rs` 和 `fso-p2p` 比较分发路径。
 
 ### 快速运行命令
 
