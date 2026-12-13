@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from datetime import timedelta
 from pathlib import Path
 
 import torch
@@ -67,6 +68,58 @@ def stress(ag, m, replays):
         _check_bytes(inputs, output, rank)
 
 
+def negative_checks(library, device):
+    """Reject invalid calls, then verify a legal exchange before the normal cycles."""
+    from fish_scales_ops.comm.ep2_5090 import MoeEP2
+
+    rank = dist.get_rank()
+    failures = []
+
+    def expect(label, kind, text, fn):
+        try:
+            fn()
+        except Exception as exc:
+            if isinstance(exc, kind) and text in str(exc):
+                return
+            failures.append(f"{label} raised {type(exc).__name__}: {exc}")
+        else:
+            failures.append(f"{label} unexpectedly succeeded")
+
+    def open_pair(path):
+        with MoeEP2(max_tokens=1, library=path):
+            pass
+
+    missing = library.with_name(f".missing-{os.getpid()}.so")
+    expect("one missing library", RuntimeError, "library load failed",
+           lambda: open_pair(missing if rank == 1 else library))
+    with torch.cuda.stream(torch.cuda.Stream()):
+        marker = torch.zeros(1, device=device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            marker.add_(1)
+            expect("capture", RuntimeError, "outside CUDA graph capture", lambda: open_pair(library))
+        graph.replay()
+        if marker.item() != 1:
+            failures.append("graph replay failed after capture rejection")
+
+        # Both ranks reject the same malformed calls before launching a kernel.
+        x, ids, probs = _test_input(1, rank, 17, device)
+        with MoeEP2(max_tokens=1, library=library) as ep:
+            _check_bytes((x, ids, probs), ep.dispatch(x, ids, probs), rank)
+            expect("dispatch width", ValueError, "aligned", lambda: ep.dispatch(x[:, :-1], ids, probs))
+            expect("combine rows", ValueError, "within capacity", lambda: ep.combine(x))
+            with torch.cuda.stream(torch.cuda.Stream()):
+                expect("second stream", RuntimeError, "one ordered stream", lambda: ep.dispatch(x, ids, probs))
+            _check_bytes((x, ids, probs), ep.dispatch(x, ids, probs), rank)
+
+    both = [None, None]
+    dist.all_gather_object(both, failures)
+    if any(both):
+        raise AssertionError(f"Negative checks failed by rank {both}")
+    if rank == 0:
+        print("One-rank library failure, capture, shapes, stream and recovery passed", flush=True)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -74,6 +127,7 @@ def main():
     parser.add_argument("--m", type=int, nargs="+", default=[1, 127, 128, 129, 257, 1024, 1025, 4096])
     parser.add_argument("--replays", type=int, default=12)
     parser.add_argument("--cycles", type=int, default=2)
+    parser.add_argument("--negative-checks", action="store_true", help="Check error handling and recovery first")
     args = parser.parse_args()
     if min(*args.m, args.replays, args.cycles) < 1:
         parser.error("Positive M, replays and cycles required")
@@ -81,8 +135,11 @@ def main():
 
     dev = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(dev)
-    dist.init_process_group(backend="nccl", device_id=dev)
+    timeout = timedelta(seconds=60) if args.negative_checks else None
+    dist.init_process_group(backend="nccl", device_id=dev, timeout=timeout)
     try:
+        if args.negative_checks:
+            negative_checks(args.library, dev)
         for cycle in range(args.cycles):
             with MoeEP2(max_tokens=max(args.m), library=args.library) as ag:
                 with torch.cuda.stream(torch.cuda.Stream()):

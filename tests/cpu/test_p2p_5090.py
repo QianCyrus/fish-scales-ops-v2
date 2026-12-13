@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -298,3 +298,50 @@ def test_public_teardown_stops_on_prior_reduction_failure(monkeypatch):
         ctx._close(completed=True)
     assert calls == [("rs", True), ("ag", False)]
     assert ctx._ag is None and ctx._rs is None
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("peer_failed", [False, True])
+def test_gpu_negative_probe_exercises_both_ranks_and_reports_remote_errors(monkeypatch, tmp_path, rank, peer_failed):
+    library = tmp_path / "libp2p_5090.so"
+    device = torch.device("cpu")
+    streams, opens, calls = [], [], []
+
+    @contextmanager
+    def on_stream(stream):
+        streams.append(stream)
+        yield
+        streams.pop()
+
+    def enter(ctx):
+        opens.append(ctx.library)
+        if len(opens) == 1:
+            raise RuntimeError("MoeEP2 library load failed")
+        if len(opens) == 2:
+            raise RuntimeError("Initialize MoeEP2 outside CUDA graph capture")
+        ctx._ag = ctx._rs = object()
+        ctx.device = device
+        ctx._ring = ag._Ring()
+        ctx._launch = lambda *_: calls.append("launch") or 0
+        return ctx
+
+    def gather(out, local):
+        out[rank] = local
+        out[1 - rank] = ["remote error"] if peer_failed else []
+
+    monkeypatch.setattr(probe.dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(probe.dist, "all_gather_object", gather)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: SimpleNamespace(cuda_stream=len(streams)))
+    monkeypatch.setattr(torch.cuda, "stream", on_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: streams[-1])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: calls.append("replay")))
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(ag.MoeEP2, "__enter__", enter)
+    monkeypatch.setattr(ag.MoeEP2, "__exit__", lambda *_: calls.append("close"))
+    monkeypatch.setattr(probe, "_check_bytes", lambda *_: calls.append("check"))
+    with pytest.raises(AssertionError, match="remote error") if peer_failed else nullcontext():
+        probe.negative_checks(library, device)
+    assert (opens[0] == library) == (rank == 0)
+    assert opens[1:] == [library, library]
+    assert calls == ["replay", "launch", "check", "launch", "check", "close"]

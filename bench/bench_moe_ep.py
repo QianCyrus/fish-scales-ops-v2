@@ -452,7 +452,7 @@ def run_method(args, method, m, rank, route, device, fso, full, shard, buffer, e
         times = {"total": measure_hot(call, args)}
     meta["after"] = verify("after", fixed, expected)
     meta["changed_after"] = verify("changed_after", trial, expected_trial)
-    del call
+    call = None  # Release the full graph before capturing the isolated phases.
     if args.phases and comm is not None:
         # These are isolated measurements at the original fixed layout. Reusing
         # that handle here measures combine alone. No dispatch ever gets a handle.
