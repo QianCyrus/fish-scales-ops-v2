@@ -50,6 +50,13 @@ def _bf16_storage(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def _contiguous_routed_ids(ids: torch.Tensor, num_routed: int) -> torch.Tensor:
+    # Clamp before narrowing. Only [0, num_routed) is routable, even with shared experts.
+    if ids.dtype == torch.int64:
+        ids = ids.clamp(-1, num_routed)
+    return ids.to(torch.int32).contiguous()
+
+
 def _se_slot_max_expected_m() -> int:
     tbl = get_tuning_table(10)
     return int(tbl["host_family_select"].get("se_slot_max_expected_m", 63))
@@ -260,7 +267,7 @@ def _moe_layer_shared_cuda(
     if int(shared_splits) == 0:
         if sm_major(dev) == 10 and kind in ("mxfp8", "mxfp4"):
             if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-                topk_ids = topk_ids.to(torch.int32).contiguous()
+                topk_ids = _contiguous_routed_ids(topk_ids, num_routed)
             if topk_w.dtype != torch.float32 or not topk_w.is_contiguous():
                 topk_w = topk_w.to(torch.float32).contiguous()
             hidden = _bf16_storage(hidden)
@@ -316,7 +323,7 @@ def _moe_layer_shared_cuda(
         )
 
     if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
-        topk_ids = topk_ids.to(torch.int32).contiguous()
+        topk_ids = _contiguous_routed_ids(topk_ids, num_routed)
     if topk_w.dtype != torch.float32 or not topk_w.is_contiguous():
         topk_w = topk_w.to(torch.float32).contiguous()
     hidden = _bf16_storage(hidden)

@@ -267,7 +267,7 @@ gdn_out = fso.gdn.decode_step(
 
 - Use CUDA `uint8` tensors for packed weights and scales. The low nibble stores the even column, the high nibble the odd column. Each 32-element group along K has one UE8M0 byte `b` representing `2**(b - 127)`. Preparation rejects `255`.
 - Dense expects `w` of shape `[N,K/2]` and `sw` of shape `[N,K/32]`. K must be a positive multiple of 128. `linear` accepts 12352 output columns directly. `linear_quantized` requires N divisible by 128, so zero-pad weights and scales to 12416 rows before preparation for that case.
-- MoE expects `w13` of shape `[E,2I,H/2]` in gate-then-up order, `w2` of shape `[E,H,I/2]` and scales `sw13` and `sw2` of shapes `[E,2I,H/32]` and `[E,H,I/32]`. H and I must be positive multiples of 128. Route weights apply after FC2. Use `-1` to skip a slot. Fused shared experts (`fso.moe_shared`) require SM100/103.
+- MoE expects `w13` of shape `[E,2I,H/2]` in gate-then-up order, `w2` of shape `[E,H,I/2]` and scales `sw13` and `sw2` of shapes `[E,2I,H/32]` and `[E,H,I/32]`. H and I must be positive multiples of 128. Route weights apply after FC2. Use `-1` to skip a slot. Fused shared experts (`fso.moe_shared`) require SM100/103. On these GPUs, `fso.moe_shared.layer` skips `int32` and `int64` IDs outside `[0, E)` for both MXFP4 and MXFP8. E counts only routed experts.
 
 ```python
 import fish_scales_ops as fso
@@ -289,6 +289,13 @@ Run the checkpoint, numerical parity, and graph replay tests on the target GPU.
 PYTHONPATH=python:. python -m pytest -q tests/cpu/test_dense_mxfp4_checkpoint.py \
     tests/gpu/test_dense_mxfp4a8_sm100.py tests/gpu/test_moe_mxfp4_min_scale_sm100.py \
     tests/gpu/test_moe_mxfp4a8.py tests/gpu/test_sm120_mxfp4a8.py
+```
+
+Run the SM100/103 shared-expert suite and the optional [#15 two-stream routed MoE stress test](tests/gpu/test_moe_mxfp4_issue15.py) separately. [Synchronize streams](#legal-input--concurrency-specification) that reuse the same scratch buffer.
+
+```bash
+PYTHONPATH=python:. python -m pytest -q tests/cpu/test_moe_shared_ids.py tests/gpu/test_moe_shared_sm100.py
+FSO_MXFP4_STRESS=1 PYTHONPATH=python:. python -m pytest -q tests/gpu/test_moe_mxfp4_issue15.py
 ```
 
 ## Legal Input & Concurrency Specification

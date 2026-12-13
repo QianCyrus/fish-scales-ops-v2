@@ -266,7 +266,7 @@ gdn_out = fso.gdn.decode_step(
 
 - 权重和缩放均用 CUDA `uint8` 张量。每字节的低 4 位对应偶数列，高 4 位对应奇数列。沿 K 每 32 个元素共享一个 UE8M0 缩放字节 `b`，表示 `2**(b - 127)`。加载时拒绝 `255`。
 - Dense 的 `w` 为 `[N,K/2]`，`sw` 为 `[N,K/32]`，`K` 必须是 128 的正整数倍。`linear` 可直接输出 12352 列。`linear_quantized` 要求 `N` 是 128 的倍数，可在加载前将权重和缩放补零至 12416 行。
-- MoE 的 `w13` 按 gate、up 两段排列，形状为 `[E,2I,H/2]`，`w2` 为 `[E,H,I/2]`。`sw13` 和 `sw2` 形状分别为 `[E,2I,H/32]` 和 `[E,H,I/32]`。`H` 和 `I` 均须是 128 的正整数倍。路由权重在 FC2 后应用，`-1` 表示跳过该槽。融合共享专家 `fso.moe_shared` 仅支持 SM100/103。
+- MoE 的 `w13` 按 gate、up 两段排列，形状为 `[E,2I,H/2]`，`w2` 为 `[E,H,I/2]`。`sw13` 和 `sw2` 形状分别为 `[E,2I,H/32]` 和 `[E,H,I/32]`。`H` 和 `I` 均须是 128 的正整数倍。路由权重在 FC2 后应用，`-1` 表示跳过该槽。融合共享专家 `fso.moe_shared` 仅支持 SM100/103。在这些 GPU 上，无论使用 MXFP4 还是 MXFP8，`fso.moe_shared.layer` 都会跳过 `[0, E)` 之外的 `int32` 和 `int64` 编号，E 仅计路由专家。
 
 ```python
 import fish_scales_ops as fso
@@ -288,6 +288,13 @@ out = fso.moe.layer(hidden_bf16, ex, topk_ids, topk_w)
 PYTHONPATH=python:. python -m pytest -q tests/cpu/test_dense_mxfp4_checkpoint.py \
     tests/gpu/test_dense_mxfp4a8_sm100.py tests/gpu/test_moe_mxfp4_min_scale_sm100.py \
     tests/gpu/test_moe_mxfp4a8.py tests/gpu/test_sm120_mxfp4a8.py
+```
+
+可单独运行 SM100/103 共享专家测试和可选的 [#15 路由 MoE 双流压力测试](tests/gpu/test_moe_mxfp4_issue15.py)。多流复用同一工作区时需[显式同步](#合法输入与并发规范)。
+
+```bash
+PYTHONPATH=python:. python -m pytest -q tests/cpu/test_moe_shared_ids.py tests/gpu/test_moe_shared_sm100.py
+FSO_MXFP4_STRESS=1 PYTHONPATH=python:. python -m pytest -q tests/gpu/test_moe_mxfp4_issue15.py
 ```
 
 ## 合法输入与并发规范

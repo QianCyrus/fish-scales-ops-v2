@@ -324,6 +324,51 @@ def test_padded_256_and_ep_all_neg1_live_tokens(fmt: str):
         assert cos_all >= cos_min and rel_all <= rel_max
 
 
+@pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4"])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_external_int64_ids_do_not_wrap_on_graph_replay(fmt: str, with_shared: bool):
+    """Out-of-range IDs have the effect of -1, including E, the first virtual shared expert."""
+    _require_sm100()
+    e, h, inter = 256, 1024, 128
+    make = _make_mxfp4_inputs if fmt == "mxfp4" else _make_mxfp8_inputs
+    w13, sw13, w2, sw2, se13, sse13, se2, sse2 = make(e, h, inter, inter, _seed())[:8]
+    shared = dict(shared_w13=se13, shared_sw13=sse13, shared_w2=se2, shared_sw2=sse2) if with_shared else {}
+    experts = fso.moe_shared.prepare_experts(w13, w2, format=fmt, sw13=sw13, sw2=sw2, **shared)
+    limits = torch.iinfo(torch.int64)
+    pattern = torch.tensor([
+        [2**32 + 2, -(2**32) + 3, limits.min, limits.max, e, e + 1, -1, -2],
+        [0, e - 1, 2, e, -1, 2**32, -(2**32), 4],
+        [e - i for i in range(1, 9)],
+    ], device="cuda", dtype=torch.int64)
+    gen = torch.Generator(device="cuda").manual_seed(_seed() + 1)
+    x = torch.randn((3, h), device="cuda", dtype=torch.bfloat16, generator=gen) * .2
+    weights = torch.full_like(pattern, .125, dtype=torch.float32)
+    ids = pattern.clone()
+
+    def run(indices):
+        return fso.moe_shared.layer(x, experts, indices, weights)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(ids)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = run(ids)
+        for shift in (0, 1, 0):
+            current = pattern.roll(shift, dims=0)
+            ids.copy_(current)
+            expected_ids = torch.where((current >= 0) & (current < e), current, -1).int()
+            expected = run(expected_ids)
+            # The all-padding token retains only the independently scheduled shared contribution.
+            assert bool(expected[shift].count_nonzero()) == with_shared
+            assert torch.equal(run(ids), expected)
+            result.fill_(float("nan"))
+            graph.replay()
+            assert torch.equal(result, expected)
+            assert torch.equal(ids, current)
+
+
 def test_diverse_e_topk_duplicates_hot_expert_and_zero_shared():
     """Test E in {1, 8, 512}, topk in {1, 2, 4, 8}, duplicate IDs, 100% hot expert, and num_se=0."""
     _require_sm100()
