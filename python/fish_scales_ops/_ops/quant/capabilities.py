@@ -84,6 +84,10 @@ class HopperQuantCapable(Protocol):
 
     def quantize_1x128_contract(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]: ...
 
+    def rmsnorm_quantize_1x128_contract(
+        self, x: torch.Tensor, norm_weight: torch.Tensor, eps: float = 1e-6
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
     def quantize_1x128_grouped_gather_sm90(
         self,
         x: torch.Tensor,

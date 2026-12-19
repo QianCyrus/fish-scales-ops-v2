@@ -165,6 +165,50 @@ class QuantSM90(QuantBase):
                 )
         return x_q, scales
 
+    def rmsnorm_quantize_1x128_contract(
+        self,
+        x: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Producer-fused RMSNorm + 1x128 block-FP8 activation quantizer (activation contract v1).
+
+        Returns `(xq [M, K] float8_e4m3fn, x_scale [align4(M), K/128] float32)` with M-fastest
+        strides `(1, align4(M))` ready for zero-copy consumption by `fso.dense.linear`.
+        Allocates fresh stream- & CUDA-Graph-pool-safe output tensors on every call.
+        """
+        M, K = int(x.shape[0]), int(x.shape[1])
+        if (K & 127) != 0:
+            raise ValueError(f"rmsnorm_quantize_1x128_contract: K must be a multiple of 128; got K={K}")
+        m_pad = (M + 3) & ~3
+        k_blocks = K >> 7
+        dev = x.device
+        if M == 0 or K == 0:
+            return (
+                torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((k_blocks * m_pad,), dtype=torch.float32, device=dev).view(k_blocks, m_pad).t(),
+            )
+
+        if self.force_route != 1 and ((x.data_ptr() | norm_weight.data_ptr()) & 15) == 0:
+            x_q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+            if (x_q.data_ptr() & 15) == 0:
+                scales_flat = torch.empty((k_blocks * m_pad,), dtype=torch.float32, device=dev)
+                sx_mfastest = scales_flat.view(k_blocks, m_pad).t()
+                inv_k = 1.0 / float(K)
+                grid_x = min(m_pad, 1024)
+                pdl_mode = 0 if not self.pdl else (1 if m_pad <= self.sm_count else 2)
+                with device_guard(dev):
+                    get_kernel("rmsnorm_quantize_1x128_sm90", 9)(
+                        x, norm_weight, x_q, scales_flat, M, K, m_pad, inv_k, float(eps), grid_x, pdl_mode
+                    )
+                return x_q, sx_mfastest
+
+        xf = x.float()
+        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+        normed = (xf * rstd * norm_weight.float()).to(torch.bfloat16).contiguous()
+        xq_fb, sx_fb = self.quantize_1x128_contract(normed)
+        return xq_fb, sx_fb.view(k_blocks, m_pad).t()
+
     def quantize_1x128_grouped_gather_sm90(
         self,
         x: torch.Tensor,

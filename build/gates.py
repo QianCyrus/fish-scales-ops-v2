@@ -214,7 +214,7 @@ def _audit_sm90_unwaited_releases(sass_text: str) -> list[tuple[str, str, list[s
     bad: list[tuple[str, str, list[str]]] = []
     for name, ins in funcs.items():
         for i, (off, txt, _, wait) in enumerate(ins):
-            if "SYNCS.ARRIVE.TRANS64.A1T0" not in txt or ".RED" in txt:
+            if ("SYNCS.ARRIVE.TRANS64.A1T0" not in txt and "SYNCS.ARRIVE.TRANS64.ART0" not in txt) or ".RED" in txt:
                 continue
             out: dict[int, str] = {}
             for _, t2, wbar, wt2 in ins[max(0, i - 80):i]:
@@ -607,7 +607,8 @@ _GATE7_ALLOWED_CATEGORIES: frozenset[str] = frozenset(
 # and are forbidden from appearing here.
 _GATE7_LAYER3_JUSTIFICATIONS: dict[str, dict[str, tuple[str, str]]] = {
     "sm_90a": {
-        # Quantization (12): direct 1:1 / alignment / late-store / sorted-gather ops
+        # Quantization (13): direct 1:1 / alignment / late-store / sorted-gather ops
+        "rmsnorm_quantize_1x128_sm90": ("direct_1to1_op", "Producer-fused SM90 RMSNorm + 1x128 contract activation quantizer"),
         "quantize_1x128_lanes_sm90": ("direct_1to1_op", "Primary SM90 1x128 activation quantizer"),
         "quantize_1x128_lanes_late_sm90": ("alignment_or_dtype_fallback", "Late-store 1x128 variant for large K/M"),
         "quantize_1x128_fallback_sm90": ("alignment_or_dtype_fallback", "Fallback 1x128 quantizer for unaligned/tail K"),

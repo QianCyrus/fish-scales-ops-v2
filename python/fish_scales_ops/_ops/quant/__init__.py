@@ -137,6 +137,36 @@ def quantize_1x128_contract(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return backend.quantize_1x128_contract(x)
 
 
+def rmsnorm_quantize_1x128_contract(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not (x.is_cuda and x.dtype == torch.bfloat16):
+        raise ValueError("rmsnorm_quantize_1x128_contract: x must be a CUDA bfloat16 tensor")
+    if x.dim() != 2:
+        raise ValueError(f"rmsnorm_quantize_1x128_contract: x must be 2-D [M, K], got {x.dim()}-D")
+    K = int(x.shape[1])
+    if not (
+        norm_weight.is_cuda
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.dim() == 1
+        and int(norm_weight.shape[0]) == K
+        and norm_weight.device == x.device
+    ):
+        raise ValueError(
+            f"rmsnorm_quantize_1x128_contract: norm_weight must be CUDA bfloat16 [{K}] on {x.device}"
+        )
+    x_c = x if x.is_contiguous() else x.contiguous()
+    nw_c = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+    backend = QuantBase.for_device(x_c.device, "fish_scales_ops::rmsnorm_quantize_1x128_contract")
+    if not isinstance(backend, HopperQuantCapable):
+        raise NotImplementedError(
+            f"rmsnorm_quantize_1x128_contract requires sm_90; got {backend.ctx.arch_label}"
+        )
+    return backend.rmsnorm_quantize_1x128_contract(x_c, nw_c, eps)
+
+
 def quantize_1x128_packed(x: torch.Tensor, use_ue8m0: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
     check_cuda_bf16(x, "x", require_contig=True)
     ndim = x.dim()

@@ -300,6 +300,23 @@ def _q1x128_lanes_args(cute, cutlass):
     )
 
 
+def _rmsnorm_q1x128_args(cute, cutlass):
+    sm = cute.sym_int(divisibility=1)
+    sk = cute.sym_int(divisibility=128)
+    i32 = cutlass.Int32(0)
+    f32 = cutlass.Float32(0.0)
+    return (
+        _fake_2d_compact(cute, cutlass.BFloat16, sm, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.BFloat16, 16),
+        _fake_2d_compact(cute, cutlass.Float8E4M3FN, sm, sk, (1, 0), 16),
+        _fake_1d(cute, cutlass.Float32, 16),
+        i32, i32, i32,
+        f32, f32,
+        i32, i32,
+        _env_stream(cute),
+    )
+
+
 def _q1x128_fallback_args(cute, cutlass):
     i32 = cutlass.Int32(0)
     return (
@@ -502,6 +519,16 @@ def _combine_args(cute, cutlass):
 # -----------------------------------------------------------------------------
 
 SM90_QUANT_SPECS: tuple[KernelSpec, ...] = (
+    KernelSpec(
+        name="rmsnorm_quantize_1x128_sm90",
+        module="kernels.sm90.rmsnorm_quant",
+        fn="rmsnorm_quantize_1x128_sm90",
+        family="quant",
+        tuning_family="quant",
+        route_fields=("pdl_enabled",),
+        reg_cap=96,
+        make_fake_args=_rmsnorm_q1x128_args,
+    ),
     KernelSpec(
         name="quantize_1x128_lanes_sm90",
         module="kernels.sm90.quant",
