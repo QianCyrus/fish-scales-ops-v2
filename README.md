@@ -28,17 +28,17 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   ├── manifest.py                          #   Aggregates sm_120a kernel manifest (155 kernels)
 │   ├── manifest_{dense,moe,attn,comm}.py    #   Per-family sm_120a KernelSpec & fake-arg factories
 │   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a kernel manifest (180 kernels)
-│   └── manifest_sm90.py                     #   H200 sm_90a kernel manifest (167 kernels)
+│   └── manifest_sm90.py                     #   H200 sm_90a kernel manifest (168 kernels)
 │
 ├── kernels/                                 # [Layer 4 - Build Only] Pure Python CuTe-DSL GPU kernel sources (never imported at runtime)
 │   ├── common/                              #   Shared CuTe-DSL math, epilogue, sync, and SM120 MMA primitives
-│   ├── sm90/                                #   H200 sm_90a (167 kernels; strictly physically isolated from Blackwell)
+│   ├── sm90/                                #   H200 sm_90a (168 kernels; modular hubs + submodules, isolated from Blackwell)
 │   │   ├── common.py                        #     WGMMA / TMA / DSMEM helpers & stage-release primitives
-│   │   ├── quant.py                         #     1×128 & 128×128 FP8 quantization and sorted MoE gather
+│   │   ├── quant.py                         #     1×128 (incl. fused RMSNorm+Quant) & 128×128 FP8 quant + sorted MoE gather
 │   │   ├── dense_gemm.py                    #     TWO_SETS TMA+WGMMA, Swap-AB, in-cluster DSMEM Split-K
 │   │   ├── moe_glue.py                      #     Router topk, compact/sorted routing, combine
 │   │   └── moe_gemm.py                      #     5 grouped WGMMA families (2×1×1 Split-Gate/Up, 2-WG SwiGLU, masked)
-│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a (180 kernels)
+│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a (180 kernels; modular family hubs + submodules)
 │   │   ├── quant.py                         #     MXFP8/BSFP8 quantizers & 128×4 atom scale repacking
 │   │   ├── bs_gemm.py                       #     tcgen05 UMMA Peak GEMM (double-buffered cp.async sRes) & Fused Quant-Out
 │   │   ├── smallm_gemm.py                   #     Swap-AB DSMEM Split-K (s2/s4) & Persistent decode kernels
@@ -47,7 +47,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2 (224-thread mSched reset), Slot Decode, 128×{128,192,256} Prefill (MXFP8 + MXFP4A8)
 │   │   ├── gdn.py                           #     Streaming GDN decode (FP32/BF16 state, 4-CTA DSMEM Gated-RMSNorm) & warp Conv1D
 │   │   └── _vendor/flashinfer_sm100_blockscaled/  # NVIDIA BSD-3-Clause vendored SM100 base templates + TRIM.diff
-│   └── sm120/                               #   RTX 5090 sm_120a (155 kernels)
+│   └── sm120/                               #   RTX 5090 sm_120a (155 kernels; modular family hubs + submodules)
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 quantizers & UE8M0 repacking
 │       ├── dense_{mxfp8,bsfp8,smallm}.py    #     QMMA.SF Hybrid Stream-K, 2-CTA/SM m16_rt1 Small-M, single-launch 32×64, Split-K, BSFP8/BF16 GEMMs
 │       ├── moe_{glue,grouped}.py            #     Zero-SMEM reg256 topk, 8-CTA cluster routing + WS 3D-TMA decode/prefill/masked/compact MoE
@@ -56,7 +56,7 @@ The repository enforces a strict **4-layer unidirectional architecture** separat
 │
 ├── python/fish_scales_ops/                  # [Layers 1-3 - Runtime Package] Zero cutlass, zero runtime JIT
 │   ├── __init__.py                          #   [Layer 1] Public package root (lazy fso.comm, fso.gdn, fso.moe_shared, zero-warning import)
-│   ├── dense/, moe/, moe_shared/, attention/, comm/, gdn/  # [Layer 1] High-level user-facing Python API modules
+│   ├── quant/, dense/, moe/, moe_shared/, attention/, comm/, gdn/  # [Layer 1] High-level user-facing Python API modules
 │   ├── compat/, gemm/                       #   [Layer 1] Frozen 0.3.0 compatibility layer & deprecated alias surface
 │   ├── _arch.py, _env.py, _build_info.py    #   [Layer 3] SM capability probing, env knobs, package metadata
 │   ├── _core/                               #   [Layer 3] Shared runtime engine (single source of truth across all families)

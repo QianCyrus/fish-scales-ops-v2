@@ -28,17 +28,17 @@
 │   ├── manifest.py                          #   汇总 sm_120a 全量 manifest（155 个内核）
 │   ├── manifest_{dense,moe,attn,comm}.py    #   按算子族拆分的 sm_120a KernelSpec 与占位张量工厂
 │   ├── manifest_sm100.py                    #   B200/B300 sm_100f/sm_103a manifest（180 个内核）
-│   └── manifest_sm90.py                     #   H200 sm_90a manifest（167 个内核）
+│   └── manifest_sm90.py                     #   H200 sm_90a manifest（168 个内核）
 │
 ├── kernels/                                 # [第 4 层 - 仅构建期] 纯 Python CuTe-DSL GPU 内核源码（运行时严禁导入）
 │   ├── common/                              #   跨架构共享数学、epilogue、同步与 SM120 MMA 原语
-│   ├── sm90/                                #   H200 sm_90a（167 个内核；与 Blackwell 严格物理隔离）
+│   ├── sm90/                                #   H200 sm_90a（168 个内核；模块化家族入口与子模块，与 Blackwell 物理隔离）
 │   │   ├── common.py                        #     WGMMA / TMA / DSMEM 辅助与 stage-release 原语
-│   │   ├── quant.py                         #     1×128 与 128×128 FP8 量化及排序 MoE gather
+│   │   ├── quant.py                         #     1×128（含融合 RMSNorm+Quant）与 128×128 FP8 量化及排序 MoE gather
 │   │   ├── dense_gemm.py                    #     TWO_SETS TMA+WGMMA、Swap-AB、簇内 DSMEM Split-K
 │   │   ├── moe_glue.py                      #     Router topk、compact/sorted 路由构建、combine
 │   │   └── moe_gemm.py                      #     5 族分组 WGMMA（2×1×1 Split-Gate/Up、2-WG SwiGLU、masked）
-│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a（180 个内核）
+│   ├── sm100/                               #   B200/B300 sm_100f/sm_103a（180 个内核；模块化家族入口与子模块）
 │   │   ├── quant.py                         #     MXFP8/BSFP8 量化与 128×4 原子缩放因子重排
 │   │   ├── bs_gemm.py                       #     tcgen05 UMMA Peak GEMM（双缓冲 cp.async sRes）与融合 Quant-Out
 │   │   ├── smallm_gemm.py                   #     Swap-AB DSMEM Split-K（s2/s4）与 Persistent 小 M 内核
@@ -47,7 +47,7 @@
 │   │   ├── moe.py                           #     7-Warp Fused FC1+FC2（224 线程 mSched 重置）、Slot Decode、128×{128,192,256} Prefill（MXFP8 + MXFP4A8）
 │   │   ├── gdn.py                           #     流式 GDN Decode（FP32/BF16 状态、4-CTA DSMEM Gated-RMSNorm）与 Warp Conv1D
 │   │   └── _vendor/flashinfer_sm100_blockscaled/  # NVIDIA BSD-3-Clause 上游 SM100 基础模板及 TRIM.diff
-│   └── sm120/                               #   RTX 5090 sm_120a（155 个内核）
+│   └── sm120/                               #   RTX 5090 sm_120a（155 个内核；模块化家族入口与子模块）
 │       ├── quant.py                         #     1×32 / 1×128 / 128×128 量化与 UE8M0 重排
 │       ├── dense_{mxfp8,bsfp8,smallm}.py    #     QMMA.SF Hybrid Stream-K、2-CTA/SM m16_rt1 Small-M、单发射 32×64、Split-K 与 BSFP8/BF16 GEMM
 │       ├── moe_{glue,grouped}.py            #     零 SMEM reg256 Top-K、8-CTA 聚类路由 + WS 3D-TMA decode/prefill/masked/compact MoE
@@ -56,7 +56,7 @@
 │
 ├── python/fish_scales_ops/                  # [第 1-3 层 - 运行时 Python 包] 零 cutlass、零运行时 JIT
 │   ├── __init__.py                          #   [第 1 层] 包入口（fso.comm、fso.gdn、fso.moe_shared 惰性加载，零告警纯净导入）
-│   ├── dense/, moe/, moe_shared/, attention/, comm/, gdn/  # [第 1 层] 面向用户的高层 Python API 模块
+│   ├── quant/, dense/, moe/, moe_shared/, attention/, comm/, gdn/  # [第 1 层] 面向用户的高层 Python API 模块
 │   ├── compat/, gemm/                       #   [第 1 层] 冻结 0.3.0 兼容层与历史弃用别名
 │   ├── _arch.py, _env.py, _build_info.py    #   [第 3 层] SM 架构探测、环境变量开关、构建元信息
 │   ├── _core/                               #   [第 3 层] 共享运行时引擎（跨算子族单一事实源）
